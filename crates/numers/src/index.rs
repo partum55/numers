@@ -1,0 +1,1242 @@
+//! Generalized basic, boolean, and fancy indexing on [`Array`].
+
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+
+use crate::array::Array;
+use crate::dtype::{DType, INTP};
+use crate::error::{Error, Result};
+use crate::kernels::complex::Complex;
+use crate::kernels::element::RawBool;
+use crate::kernels::shape::copy_into;
+use crate::layout::{MAX_NDIM, Order, broadcast_many, checked_count, resolve_axis};
+use crate::scalar::Scalar;
+use crate::shape::cast_array;
+
+/// Single item in an indexing expression (`a[item0, item1, ...]`).
+#[derive(Clone, Debug)]
+pub enum IndexItem {
+    /// Integer index along one axis (selects and collapses that axis).
+    Int(isize),
+    /// Slice `start:stop:step` along one axis.
+    Slice {
+        start: Option<isize>,
+        stop: Option<isize>,
+        step: Option<isize>,
+    },
+    /// Inserts a size-1 axis (`np.newaxis` / `None`).
+    NewAxis,
+    /// Expands to as many full slices as needed (`...`). At most one per index.
+    Ellipsis,
+    /// Boolean mask selecting elements along `mask.ndim()` axes (or adding a 0/1 axis if 0-D).
+    BoolMask(Array),
+    /// Integer fancy-index array selecting positions along one axis.
+    IntArray(Array),
+}
+
+/// Result of [`Array::get`].
+#[derive(Clone, Debug)]
+pub enum IndexOutput {
+    Array(Array),
+    Scalar(Scalar),
+}
+
+/// Value accepted by [`Array::set`].
+#[derive(Clone, Copy, Debug)]
+pub enum IndexValue<'a> {
+    Scalar(Scalar),
+    Array(&'a Array),
+}
+
+enum ExpandedItem<'a> {
+    Int(isize),
+    Slice {
+        start: Option<isize>,
+        stop: Option<isize>,
+        step: Option<isize>,
+    },
+    NewAxis,
+    BoolMask(&'a Array),
+    IntArray(&'a Array),
+}
+
+enum NormItem {
+    Int(usize),
+    Slice {
+        start: usize,
+        step: isize,
+        len: usize,
+    },
+    NewAxis,
+    Fancy(Array),
+    Bool0D(bool),
+}
+
+fn is_int_index_dtype(d: DType) -> bool {
+    matches!(
+        d,
+        DType::I8
+            | DType::I16
+            | DType::I32
+            | DType::I64
+            | DType::U8
+            | DType::U16
+            | DType::U32
+            | DType::U64
+    )
+}
+
+fn resolve_int(raw: isize, len: usize) -> Result<usize> {
+    let pos = if raw < 0 { raw + len as isize } else { raw };
+    usize::try_from(pos)
+        .ok()
+        .filter(|&p| p < len)
+        .ok_or(Error::IndexOutOfRange { index: raw, len })
+}
+
+fn resolve_slice(
+    start: Option<isize>,
+    stop: Option<isize>,
+    step: Option<isize>,
+    len: usize,
+) -> Result<(usize, isize, usize)> {
+    let step = step.unwrap_or(1);
+    if step == 0 {
+        return Err(Error::ZeroStep);
+    }
+    let n = len as isize;
+    let clamp_idx = |i: isize, low: isize, high: isize| {
+        let resolved = if i < 0 { i + n } else { i };
+        resolved.clamp(low, high)
+    };
+    let (low, high, first, last) = if step > 0 {
+        (0, n, 0, n)
+    } else {
+        (-1, n - 1, n - 1, -1)
+    };
+    let start_i = start.map_or(first, |i| clamp_idx(i, low, high));
+    let stop_i = stop.map_or(last, |i| clamp_idx(i, low, high));
+    let dist = if step > 0 {
+        stop_i - start_i
+    } else {
+        start_i - stop_i
+    };
+    let count = if dist <= 0 {
+        0
+    } else {
+        (dist as usize - 1) / step.unsigned_abs() + 1
+    };
+    let start_u = if count == 0 { 0 } else { start_i as usize };
+    Ok((start_u, step, count))
+}
+
+fn expand_ellipsis<'a>(ndim: usize, key: &'a [IndexItem]) -> Result<(Vec<ExpandedItem<'a>>, bool)> {
+    let mut ellipsis_pos = None;
+    let mut used_axes = 0usize;
+    let mut is_advanced = false;
+    for (pos, item) in key.iter().enumerate() {
+        match item {
+            IndexItem::Int(_) | IndexItem::Slice { .. } => used_axes += 1,
+            IndexItem::NewAxis => {}
+            IndexItem::Ellipsis => {
+                if ellipsis_pos.is_some() {
+                    return Err(Error::InvalidValue);
+                }
+                ellipsis_pos = Some(pos);
+            }
+            IndexItem::BoolMask(mask) => {
+                if mask.dtype() != DType::Bool {
+                    return Err(Error::IncompatibleDType {
+                        expected: DType::Bool,
+                        got: mask.dtype(),
+                    });
+                }
+                used_axes += mask.ndim();
+                is_advanced = true;
+            }
+            IndexItem::IntArray(arr) => {
+                if !is_int_index_dtype(arr.dtype()) {
+                    return Err(Error::InvalidValue);
+                }
+                used_axes += 1;
+                is_advanced = true;
+            }
+        }
+    }
+    if used_axes > ndim {
+        return Err(Error::AxisOutOfRange {
+            axis: used_axes - 1,
+            ndim,
+        });
+    }
+    let fill = ndim - used_axes;
+    let mut out = Vec::with_capacity(key.len() + fill);
+    let full_slice = || ExpandedItem::Slice {
+        start: None,
+        stop: None,
+        step: None,
+    };
+    for item in key {
+        match item {
+            IndexItem::Int(i) => out.push(ExpandedItem::Int(*i)),
+            IndexItem::Slice { start, stop, step } => out.push(ExpandedItem::Slice {
+                start: *start,
+                stop: *stop,
+                step: *step,
+            }),
+            IndexItem::NewAxis => out.push(ExpandedItem::NewAxis),
+            IndexItem::Ellipsis => {
+                for _ in 0..fill {
+                    out.push(full_slice());
+                }
+            }
+            IndexItem::BoolMask(m) => out.push(ExpandedItem::BoolMask(m)),
+            IndexItem::IntArray(a) => out.push(ExpandedItem::IntArray(a)),
+        }
+    }
+    if ellipsis_pos.is_none() {
+        for _ in 0..fill {
+            out.push(full_slice());
+        }
+    }
+    Ok((out, is_advanced))
+}
+
+fn basic_view(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<(Array, bool)> {
+    let shape = a.shape();
+    let strides = a.strides();
+    let mut src_ax = 0usize;
+    let mut delta = 0isize;
+    let mut out_shape = Vec::with_capacity(expanded.len());
+    let mut out_strides = Vec::with_capacity(expanded.len());
+    let mut used_int = false;
+    for item in expanded {
+        match *item {
+            ExpandedItem::Int(raw) => {
+                let pos = resolve_int(raw, shape[src_ax])?;
+                delta += pos as isize * strides[src_ax];
+                src_ax += 1;
+                used_int = true;
+            }
+            ExpandedItem::Slice { start, stop, step } => {
+                let (st, sp, count) = resolve_slice(start, stop, step, shape[src_ax])?;
+                if count > 0 {
+                    delta += st as isize * strides[src_ax];
+                }
+                out_shape.push(count);
+                out_strides.push(strides[src_ax] * sp);
+                src_ax += 1;
+            }
+            ExpandedItem::NewAxis => {
+                out_shape.push(1);
+                out_strides.push(0);
+            }
+            ExpandedItem::BoolMask(_) | ExpandedItem::IntArray(_) => unreachable!(),
+        }
+    }
+    let final_delta = if out_shape.contains(&0) { 0 } else { delta };
+    let view = a.view(final_delta, &out_shape, &out_strides)?;
+    Ok((view, used_int))
+}
+
+fn fill_scalar(dst: &Array, val: Scalar) -> Result<()> {
+    let val = val.cast_checked(dst.dtype())?;
+    if dst.is_empty() {
+        return Ok(());
+    }
+    if dst.ndim() == 0 {
+        return dst.set_scalar(&[], val);
+    }
+    match val {
+        Scalar::Bool(v) => {
+            let b = RawBool::from(v);
+            dst.for_each_strided_mut::<RawBool>(|s| *s = b)
+        }
+        Scalar::I8(v) => dst.for_each_strided_mut::<i8>(|s| *s = v),
+        Scalar::U8(v) => dst.for_each_strided_mut::<u8>(|s| *s = v),
+        Scalar::I16(v) => dst.for_each_strided_mut::<i16>(|s| *s = v),
+        Scalar::U16(v) => dst.for_each_strided_mut::<u16>(|s| *s = v),
+        Scalar::I32(v) => dst.for_each_strided_mut::<i32>(|s| *s = v),
+        Scalar::U32(v) => dst.for_each_strided_mut::<u32>(|s| *s = v),
+        Scalar::I64(v) => dst.for_each_strided_mut::<i64>(|s| *s = v),
+        Scalar::U64(v) => dst.for_each_strided_mut::<u64>(|s| *s = v),
+        Scalar::F32(v) => dst.for_each_strided_mut::<f32>(|s| *s = v),
+        Scalar::F64(v) => dst.for_each_strided_mut::<f64>(|s| *s = v),
+        Scalar::C64(v) => dst.for_each_strided_mut::<Complex<f32>>(|s| *s = v),
+        Scalar::C128(v) => dst.for_each_strided_mut::<Complex<f64>>(|s| *s = v),
+    }
+}
+
+fn read_checked_indices(idx_arr: &Array, dim_len: usize) -> Result<Vec<usize>> {
+    let n = idx_arr.len();
+    let mut out = Vec::with_capacity(n);
+    let mut err: Option<Error> = None;
+    let check_signed = |i: i64, err: &mut Option<Error>, out: &mut Vec<usize>| {
+        if err.is_some() {
+            return;
+        }
+        let pos = if i < 0 {
+            i as i128 + dim_len as i128
+        } else {
+            i as i128
+        };
+        if pos < 0 || pos >= dim_len as i128 {
+            *err = Some(Error::IndexOutOfRange {
+                index: i as isize,
+                len: dim_len,
+            });
+        } else {
+            out.push(pos as usize);
+        }
+    };
+    let check_unsigned = |u: u64, err: &mut Option<Error>, out: &mut Vec<usize>| {
+        if err.is_some() {
+            return;
+        }
+        if u >= dim_len as u64 {
+            *err = Some(Error::IndexOutOfRange {
+                index: u as isize,
+                len: dim_len,
+            });
+        } else {
+            out.push(u as usize);
+        }
+    };
+    match idx_arr.dtype() {
+        DType::I8 => {
+            idx_arr.for_each_strided::<i8>(|v| check_signed(v as i64, &mut err, &mut out))?
+        }
+        DType::I16 => {
+            idx_arr.for_each_strided::<i16>(|v| check_signed(v as i64, &mut err, &mut out))?
+        }
+        DType::I32 => {
+            idx_arr.for_each_strided::<i32>(|v| check_signed(v as i64, &mut err, &mut out))?
+        }
+        DType::I64 => idx_arr.for_each_strided::<i64>(|v| check_signed(v, &mut err, &mut out))?,
+        DType::U8 => {
+            idx_arr.for_each_strided::<u8>(|v| check_unsigned(v as u64, &mut err, &mut out))?
+        }
+        DType::U16 => {
+            idx_arr.for_each_strided::<u16>(|v| check_unsigned(v as u64, &mut err, &mut out))?
+        }
+        DType::U32 => {
+            idx_arr.for_each_strided::<u32>(|v| check_unsigned(v as u64, &mut err, &mut out))?
+        }
+        DType::U64 => idx_arr.for_each_strided::<u64>(|v| check_unsigned(v, &mut err, &mut out))?,
+        _ => return Err(Error::InvalidValue),
+    }
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(out)
+}
+
+struct AdvancedPlan {
+    sub_perm: Array,
+    fancy_count: usize,
+    bcast_shape: Vec<usize>,
+    bcast_len: usize,
+    final_out_shape: Vec<usize>,
+    out_perm_axes: Vec<usize>,
+    coords: Vec<Vec<usize>>,
+}
+
+fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<AdvancedPlan> {
+    let shape = a.shape();
+    let strides = a.strides();
+    let mut norm = Vec::with_capacity(expanded.len());
+    let mut src_ax = 0usize;
+    for item in expanded {
+        match *item {
+            ExpandedItem::Int(raw) => {
+                let pos = resolve_int(raw, shape[src_ax])?;
+                norm.push(NormItem::Int(pos));
+                src_ax += 1;
+            }
+            ExpandedItem::Slice { start, stop, step } => {
+                let (st, sp, count) = resolve_slice(start, stop, step, shape[src_ax])?;
+                norm.push(NormItem::Slice {
+                    start: st,
+                    step: sp,
+                    len: count,
+                });
+                src_ax += 1;
+            }
+            ExpandedItem::NewAxis => norm.push(NormItem::NewAxis),
+            ExpandedItem::BoolMask(mask) => {
+                if mask.ndim() == 0 {
+                    let hit = mask.get_scalar(&[])?.to_bool();
+                    norm.push(NormItem::Bool0D(hit));
+                } else {
+                    let mnd = mask.ndim();
+                    if shape.get(src_ax..src_ax + mnd) != Some(mask.shape()) {
+                        return Err(Error::ShapeMismatch);
+                    }
+                    let cols = nonzero(mask)?;
+                    for col in cols {
+                        norm.push(NormItem::Fancy(col));
+                    }
+                    src_ax += mnd;
+                }
+            }
+            ExpandedItem::IntArray(arr) => {
+                norm.push(NormItem::Fancy(arr.clone()));
+                src_ax += 1;
+            }
+        }
+    }
+
+    let mut adv_positions = Vec::new();
+    for (p, item) in norm.iter().enumerate() {
+        if matches!(item, NormItem::Fancy(_) | NormItem::Bool0D(_)) {
+            adv_positions.push(p);
+        }
+    }
+    let contiguous = adv_positions.windows(2).all(|w| w[1] == w[0] + 1);
+    let slices_before = norm[..adv_positions[0]]
+        .iter()
+        .filter(|it| matches!(it, NormItem::Slice { .. } | NormItem::NewAxis))
+        .count();
+    let insert_pos = if contiguous { slices_before } else { 0 };
+
+    // Build `sub_view` keeping Fancy axes intact and applying Int/Slice/NewAxis.
+    let mut sub_delta = 0isize;
+    let mut sub_shape = Vec::new();
+    let mut sub_strides = Vec::new();
+    let mut fancy_axes = Vec::new();
+    let mut tail_axes = Vec::new();
+    let mut fancy_arrays = Vec::new();
+    let mut adv_shapes: Vec<Vec<usize>> = Vec::new();
+    let mut ax_cursor = 0usize;
+
+    for item in &norm {
+        match item {
+            NormItem::Int(pos) => {
+                sub_delta += *pos as isize * strides[ax_cursor];
+                ax_cursor += 1;
+            }
+            NormItem::Slice { start, step, len } => {
+                if *len > 0 {
+                    sub_delta += *start as isize * strides[ax_cursor];
+                }
+                tail_axes.push(sub_shape.len());
+                sub_shape.push(*len);
+                sub_strides.push(strides[ax_cursor] * *step);
+                ax_cursor += 1;
+            }
+            NormItem::NewAxis => {
+                tail_axes.push(sub_shape.len());
+                sub_shape.push(1);
+                sub_strides.push(0);
+            }
+            NormItem::Fancy(arr) => {
+                fancy_axes.push(sub_shape.len());
+                sub_shape.push(shape[ax_cursor]);
+                sub_strides.push(strides[ax_cursor]);
+                fancy_arrays.push(arr.clone());
+                adv_shapes.push(arr.shape().to_vec());
+                ax_cursor += 1;
+            }
+            NormItem::Bool0D(hit) => {
+                adv_shapes.push(vec![usize::from(*hit)]);
+            }
+        }
+    }
+
+    let sub_delta_safe = if sub_shape.contains(&0) { 0 } else { sub_delta };
+    let sub_view = a.view(sub_delta_safe, &sub_shape, &sub_strides)?;
+    let fancy_count = fancy_axes.len();
+    let mut perm = fancy_axes;
+    perm.extend_from_slice(&tail_axes);
+    let sub_perm = sub_view.permute(&perm)?;
+
+    let shape_refs: Vec<&[usize]> = adv_shapes.iter().map(|s| s.as_slice()).collect();
+    let bcast_dims = broadcast_many(&shape_refs)?;
+    let bcast_shape = bcast_dims.to_vec();
+    let bcast_len = checked_count(&bcast_shape).ok_or(Error::InvalidValue)?;
+    let tail_shape = &sub_perm.shape()[fancy_count..];
+    let bcast_ndim = bcast_shape.len();
+    let final_ndim = bcast_ndim + tail_shape.len();
+    if final_ndim > MAX_NDIM {
+        return Err(Error::TooManyDims(final_ndim));
+    }
+
+    let mut final_out_shape = Vec::with_capacity(final_ndim);
+    final_out_shape.extend_from_slice(&tail_shape[..insert_pos]);
+    final_out_shape.extend_from_slice(&bcast_shape);
+    final_out_shape.extend_from_slice(&tail_shape[insert_pos..]);
+
+    let mut out_perm_axes = Vec::with_capacity(final_ndim);
+    for i in 0..bcast_ndim {
+        out_perm_axes.push(insert_pos + i);
+    }
+    for i in 0..insert_pos {
+        out_perm_axes.push(i);
+    }
+    for i in insert_pos..tail_shape.len() {
+        out_perm_axes.push(bcast_ndim + i);
+    }
+
+    let mut coords = Vec::with_capacity(fancy_count);
+    if bcast_len > 0 {
+        for (j, arr) in fancy_arrays.iter().enumerate() {
+            let b_idx = arr.broadcast_to(&bcast_shape)?;
+            coords.push(read_checked_indices(&b_idx, sub_perm.shape()[j])?);
+        }
+    }
+
+    Ok(AdvancedPlan {
+        sub_perm,
+        fancy_count,
+        bcast_shape,
+        bcast_len,
+        final_out_shape,
+        out_perm_axes,
+        coords,
+    })
+}
+
+fn advance_coord(coord: &mut [usize], shape: &[usize]) {
+    for i in (0..shape.len()).rev() {
+        coord[i] += 1;
+        if coord[i] < shape[i] {
+            break;
+        }
+        coord[i] = 0;
+    }
+}
+
+impl Array {
+    /// Generalized NumPy indexing `self[key]`.
+    ///
+    /// Basic keys (`Int`, `Slice`, `NewAxis`, single `Ellipsis`) return a zero-copy
+    /// [`IndexOutput::Array`] view (or [`IndexOutput::Scalar`] when all real axes are collapsed by
+    /// `Int` with no `NewAxis`). Keys containing `BoolMask` or `IntArray` gather into a fresh
+    /// array following NumPy's broadcasting and subspace placement rules.
+    pub fn get(&self, key: &[IndexItem]) -> Result<IndexOutput> {
+        let (expanded, is_advanced) = expand_ellipsis(self.ndim(), key)?;
+        if !is_advanced {
+            let (view, used_int) = basic_view(self, &expanded)?;
+            if view.ndim() == 0 && used_int && !self.dtype().is_opaque() {
+                return Ok(IndexOutput::Scalar(view.get_scalar(&[])?));
+            }
+            return Ok(IndexOutput::Array(view));
+        }
+
+        let plan = prepare_advanced(self, &expanded)?;
+        let out = Array::zeros(self.dtype(), &plan.final_out_shape, Order::C)?;
+        if plan.final_out_shape.contains(&0) {
+            return Ok(IndexOutput::Array(out));
+        }
+        let out_perm = out.permute(&plan.out_perm_axes)?;
+        let bcast_ndim = plan.bcast_shape.len();
+        let tail_shape = &plan.sub_perm.shape()[plan.fancy_count..];
+        let src_tail_strides = &plan.sub_perm.strides()[plan.fancy_count..];
+        let dst_tail_strides = &out_perm.strides()[bcast_ndim..];
+
+        let mut bcast_coord = vec![0usize; bcast_ndim];
+        for m in 0..plan.bcast_len {
+            let mut src_delta = 0isize;
+            for j in 0..plan.fancy_count {
+                src_delta += plan.coords[j][m] as isize * plan.sub_perm.strides()[j];
+            }
+            let dst_delta: isize = bcast_coord
+                .iter()
+                .zip(out_perm.strides())
+                .map(|(&c, &s)| c as isize * s)
+                .sum();
+            let src_tile = plan
+                .sub_perm
+                .view(src_delta, tail_shape, src_tail_strides)?;
+            let dst_tile = out_perm.view(dst_delta, tail_shape, dst_tail_strides)?;
+            copy_into(&src_tile, &dst_tile)?;
+            advance_coord(&mut bcast_coord, &plan.bcast_shape);
+        }
+        Ok(IndexOutput::Array(out))
+    }
+
+    /// Generalized NumPy indexed assignment `self[key] = value`.
+    ///
+    /// Guards against read-only destinations, internal write overlap, and source/destination
+    /// aliasing (`a[1:] = a[:-1]`, `a[::-1] = a`, `a[idx] = a[rev_idx]`), and follows NumPy's
+    /// sequential last-write-wins semantics for duplicate fancy indices.
+    pub fn set(&self, key: &[IndexItem], value: IndexValue<'_>) -> Result<()> {
+        if !self.is_writeable() {
+            return Err(Error::ReadOnly);
+        }
+        let (expanded, is_advanced) = expand_ellipsis(self.ndim(), key)?;
+        if !is_advanced {
+            let (target, _) = basic_view(self, &expanded)?;
+            if target.has_internal_overlap() {
+                return Err(Error::InvalidValue);
+            }
+            return match value {
+                IndexValue::Scalar(s) => fill_scalar(&target, s),
+                IndexValue::Array(src) => {
+                    let b_src = src.broadcast_to(target.shape())?;
+                    if target.is_empty() {
+                        return Ok(());
+                    }
+                    if target.same_layout(&b_src) && target.dtype() == b_src.dtype() {
+                        return Ok(());
+                    }
+                    let safe_src = if target.may_overlap(&b_src) {
+                        Cow::Owned(b_src.copy(Order::C))
+                    } else {
+                        Cow::Borrowed(&b_src)
+                    };
+                    let casted = cast_array(&safe_src, target.dtype())?;
+                    copy_into(&casted, &target)
+                }
+            };
+        }
+
+        let plan = prepare_advanced(self, &expanded)?;
+        if plan.sub_perm.has_internal_overlap() {
+            return Err(Error::InvalidValue);
+        }
+        let bcast_ndim = plan.bcast_shape.len();
+        let tail_shape = &plan.sub_perm.shape()[plan.fancy_count..];
+        let dst_tail_strides = &plan.sub_perm.strides()[plan.fancy_count..];
+
+        match value {
+            IndexValue::Scalar(s) => {
+                let val = s.cast_checked(self.dtype())?;
+                if plan.final_out_shape.contains(&0) {
+                    return Ok(());
+                }
+                let scalar_arr = Array::from_scalar(val)?;
+                let src_tile = scalar_arr.broadcast_to(tail_shape)?;
+                for m in 0..plan.bcast_len {
+                    let mut dst_delta = 0isize;
+                    for j in 0..plan.fancy_count {
+                        dst_delta += plan.coords[j][m] as isize * plan.sub_perm.strides()[j];
+                    }
+                    let dst_tile = plan
+                        .sub_perm
+                        .view(dst_delta, tail_shape, dst_tail_strides)?;
+                    copy_into(&src_tile, &dst_tile)?;
+                }
+                Ok(())
+            }
+            IndexValue::Array(src) => {
+                let b_src = src.broadcast_to(&plan.final_out_shape)?;
+                if plan.final_out_shape.contains(&0) {
+                    return Ok(());
+                }
+                let safe_src = if self.may_overlap(&b_src) {
+                    Cow::Owned(b_src.copy(Order::C))
+                } else {
+                    Cow::Borrowed(&b_src)
+                };
+                let casted = cast_array(&safe_src, self.dtype())?;
+                let src_perm = casted.permute(&plan.out_perm_axes)?;
+                let src_tail_strides = &src_perm.strides()[bcast_ndim..];
+
+                let mut bcast_coord = vec![0usize; bcast_ndim];
+                for m in 0..plan.bcast_len {
+                    let src_delta: isize = bcast_coord
+                        .iter()
+                        .zip(src_perm.strides())
+                        .map(|(&c, &s)| c as isize * s)
+                        .sum();
+                    let mut dst_delta = 0isize;
+                    for j in 0..plan.fancy_count {
+                        dst_delta += plan.coords[j][m] as isize * plan.sub_perm.strides()[j];
+                    }
+                    let src_tile = src_perm.view(src_delta, tail_shape, src_tail_strides)?;
+                    let dst_tile = plan
+                        .sub_perm
+                        .view(dst_delta, tail_shape, dst_tail_strides)?;
+                    copy_into(&src_tile, &dst_tile)?;
+                    advance_coord(&mut bcast_coord, &plan.bcast_shape);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Takes elements at `indices` along `axis` (or the flattened array when `axis` is `None`).
+    pub fn take(&self, indices: &Array, axis: Option<isize>) -> Result<Array> {
+        take(self, indices, axis)
+    }
+
+    /// Counts how many elements of `self` are non-zero (truthy).
+    pub fn count_nonzero(&self) -> Result<usize> {
+        count_nonzero(self)
+    }
+
+    /// Returns the indices of non-zero elements, one 1-D `INTP` array per axis.
+    pub fn nonzero(&self) -> Result<Vec<Array>> {
+        nonzero(self)
+    }
+
+    /// Returns the flat C-order indices of non-zero elements.
+    pub fn flatnonzero(&self) -> Result<Array> {
+        flatnonzero(self)
+    }
+}
+
+/// Takes elements at `indices` along `axis` (or the flattened array when `axis` is `None`).
+pub fn take(a: &Array, indices: &Array, axis: Option<isize>) -> Result<Array> {
+    if !is_int_index_dtype(indices.dtype()) {
+        return Err(Error::InvalidValue);
+    }
+    let (src, ax) = match axis {
+        None => (a.ravel(Order::C)?, 0usize),
+        Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
+    };
+    let mut key = Vec::with_capacity(src.ndim());
+    for i in 0..src.ndim() {
+        if i == ax {
+            key.push(IndexItem::IntArray(indices.clone()));
+        } else {
+            key.push(IndexItem::Slice {
+                start: None,
+                stop: None,
+                step: None,
+            });
+        }
+    }
+    match src.get(&key)? {
+        IndexOutput::Array(arr) => Ok(arr),
+        IndexOutput::Scalar(s) => Array::from_scalar(s),
+    }
+}
+
+/// Counts how many elements of `a` are non-zero (truthy).
+pub fn count_nonzero(a: &Array) -> Result<usize> {
+    if a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    if a.is_empty() {
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    match a.dtype() {
+        DType::Bool => a.for_each_strided::<RawBool>(|x| count += usize::from(bool::from(x)))?,
+        DType::I8 => a.for_each_strided::<i8>(|x| count += usize::from(x != 0))?,
+        DType::U8 => a.for_each_strided::<u8>(|x| count += usize::from(x != 0))?,
+        DType::I16 => a.for_each_strided::<i16>(|x| count += usize::from(x != 0))?,
+        DType::U16 => a.for_each_strided::<u16>(|x| count += usize::from(x != 0))?,
+        DType::I32 => a.for_each_strided::<i32>(|x| count += usize::from(x != 0))?,
+        DType::U32 => a.for_each_strided::<u32>(|x| count += usize::from(x != 0))?,
+        DType::I64 => a.for_each_strided::<i64>(|x| count += usize::from(x != 0))?,
+        DType::U64 => a.for_each_strided::<u64>(|x| count += usize::from(x != 0))?,
+        DType::F32 => a.for_each_strided::<f32>(|x| count += usize::from(x != 0.0))?,
+        DType::F64 => a.for_each_strided::<f64>(|x| count += usize::from(x != 0.0))?,
+        DType::C64 => a.for_each_strided::<Complex<f32>>(|z| {
+            count += usize::from(z.re != 0.0 || z.im != 0.0)
+        })?,
+        DType::C128 => a.for_each_strided::<Complex<f64>>(|z| {
+            count += usize::from(z.re != 0.0 || z.im != 0.0)
+        })?,
+        DType::Opaque { .. } => unreachable!(),
+    }
+    Ok(count)
+}
+
+fn intp_vec_to_array(vals: Vec<usize>, shape: &[usize]) -> Result<Array> {
+    if INTP == DType::I64 {
+        let v: Vec<i64> = vals.into_iter().map(|x| x as i64).collect();
+        Array::from_vec(v, shape)
+    } else {
+        let v: Vec<i32> = vals.into_iter().map(|x| x as i32).collect();
+        Array::from_vec(v, shape)
+    }
+}
+
+/// Returns the indices of non-zero elements of `a`, one 1-D `INTP` array per axis.
+pub fn nonzero(a: &Array) -> Result<Vec<Array>> {
+    if a.ndim() == 0 || a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let ndim = a.ndim();
+    let mut cols = vec![Vec::<usize>::new(); ndim];
+    a.for_each_scalar(|coord, val| {
+        if val.to_bool() {
+            for (col, &c) in cols.iter_mut().zip(coord) {
+                col.push(c);
+            }
+        }
+    })?;
+    let count = cols[0].len();
+    cols.into_iter()
+        .map(|c| intp_vec_to_array(c, &[count]))
+        .collect()
+}
+
+/// Returns the flat C-order indices of non-zero elements of `a`.
+pub fn flatnonzero(a: &Array) -> Result<Array> {
+    if a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let flat = a.ravel(Order::C)?;
+    let mut cols = nonzero(&flat)?;
+    Ok(cols.pop().expect("1-D nonzero returns one column"))
+}
+
+/// Counts occurrences of non-negative integer values in 1-D `x`.
+pub fn bincount(x: &Array, weights: Option<&Array>, minlength: usize) -> Result<Array> {
+    if x.ndim() != 1 || (!is_int_index_dtype(x.dtype()) && x.dtype() != DType::Bool) {
+        return Err(Error::InvalidValue);
+    }
+    if let Some(w) = weights
+        && (w.shape() != x.shape() || w.dtype().is_complex() || w.dtype().is_opaque())
+    {
+        return Err(Error::ShapeMismatch);
+    }
+    if x.is_empty() {
+        return match weights {
+            None => Array::zeros(INTP, &[minlength], Order::C),
+            Some(_) => Array::zeros(DType::F64, &[minlength], Order::C),
+        };
+    }
+
+    let mut vals = Vec::with_capacity(x.len());
+    let mut err: Option<Error> = None;
+    let mut push_signed = |v: i64| {
+        if err.is_some() {
+            return;
+        }
+        if v < 0 {
+            err = Some(Error::InvalidValue);
+        } else {
+            vals.push(v as usize);
+        }
+    };
+    match x.dtype() {
+        DType::Bool => x.for_each_strided::<RawBool>(|b| vals.push(usize::from(bool::from(b))))?,
+        DType::I8 => x.for_each_strided::<i8>(|v| push_signed(v as i64))?,
+        DType::I16 => x.for_each_strided::<i16>(|v| push_signed(v as i64))?,
+        DType::I32 => x.for_each_strided::<i32>(|v| push_signed(v as i64))?,
+        DType::I64 => x.for_each_strided::<i64>(push_signed)?,
+        DType::U8 => x.for_each_strided::<u8>(|v| vals.push(v as usize))?,
+        DType::U16 => x.for_each_strided::<u16>(|v| vals.push(v as usize))?,
+        DType::U32 => x.for_each_strided::<u32>(|v| vals.push(v as usize))?,
+        DType::U64 => x.for_each_strided::<u64>(|v| {
+            if err.is_none() {
+                match usize::try_from(v) {
+                    Ok(u) => vals.push(u),
+                    Err(_) => err = Some(Error::Overflow),
+                }
+            }
+        })?,
+        _ => return Err(Error::InvalidValue),
+    }
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let max_val = vals.iter().copied().max().unwrap_or(0);
+    let length = max_val
+        .checked_add(1)
+        .ok_or(Error::Overflow)?
+        .max(minlength);
+
+    match weights {
+        None => {
+            let mut counts = vec![0usize; length];
+            for v in vals {
+                counts[v] += 1;
+            }
+            intp_vec_to_array(counts, &[length])
+        }
+        Some(w) => {
+            let w_f64 = cast_array(w, DType::F64)?;
+            let mut sums = vec![0.0f64; length];
+            let mut idx = 0usize;
+            w_f64.for_each_strided::<f64>(|weight| {
+                sums[vals[idx]] += weight;
+                idx += 1;
+            })?;
+            Array::from_vec(sums, &[length])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dtype::Item;
+
+    fn arr<T: Item>(v: Vec<T>, shape: &[usize]) -> Array {
+        Array::from_vec(v, shape).unwrap()
+    }
+
+    fn bool_arr(v: Vec<bool>, shape: &[usize]) -> Array {
+        Array::from_vec(v.into_iter().map(RawBool::from).collect(), shape).unwrap()
+    }
+
+    #[test]
+    fn basic_indexing_0d_to_64d_and_scalar() {
+        let a = arr((0..12i64).collect(), &[3, 4]);
+        match a.get(&[IndexItem::Int(-1), IndexItem::Int(2)]).unwrap() {
+            IndexOutput::Scalar(s) => assert_eq!(s, Scalar::I64(10)),
+            IndexOutput::Array(_) => panic!("expected scalar"),
+        }
+
+        // With NewAxis it must stay an Array (1-D)
+        match a
+            .get(&[IndexItem::Int(1), IndexItem::NewAxis, IndexItem::Int(2)])
+            .unwrap()
+        {
+            IndexOutput::Array(v) => {
+                assert_eq!(v.shape(), &[1]);
+                assert_eq!(v.to_vec::<i64>().unwrap(), [6]);
+            }
+            IndexOutput::Scalar(_) => panic!("expected array"),
+        }
+
+        // Negative step slice + Ellipsis + NewAxis
+        match a
+            .get(&[
+                IndexItem::NewAxis,
+                IndexItem::Ellipsis,
+                IndexItem::Slice {
+                    start: None,
+                    stop: None,
+                    step: Some(-2),
+                },
+            ])
+            .unwrap()
+        {
+            IndexOutput::Array(v) => {
+                assert!(v.shares_storage(&a));
+                assert_eq!(v.shape(), &[1, 3, 2]);
+                assert_eq!(v.to_vec::<i64>().unwrap(), [3, 1, 7, 5, 11, 9]);
+            }
+            _ => panic!("expected array"),
+        }
+
+        // Multiple ellipsis error
+        assert_eq!(
+            a.get(&[IndexItem::Ellipsis, IndexItem::Ellipsis])
+                .unwrap_err(),
+            Error::InvalidValue
+        );
+        // Out of range Int
+        assert!(matches!(
+            a.get(&[IndexItem::Int(5)]).unwrap_err(),
+            Error::IndexOutOfRange { .. }
+        ));
+
+        // 0-D get
+        let s0 = Array::from_scalar(Scalar::F64(3.5)).unwrap();
+        match s0.get(&[IndexItem::Ellipsis]).unwrap() {
+            IndexOutput::Array(v) => assert_eq!(v.shape(), &[]),
+            _ => panic!("expected 0-D array"),
+        }
+
+        // 64-D get/set
+        let mut s64 = [1usize; MAX_NDIM];
+        s64[0] = 2;
+        s64[63] = 3;
+        let a64 = Array::from_vec((0..6i32).collect(), &s64).unwrap();
+        match a64
+            .get(&[
+                IndexItem::Int(1),
+                IndexItem::Ellipsis,
+                IndexItem::Slice {
+                    start: Some(1),
+                    stop: None,
+                    step: None,
+                },
+            ])
+            .unwrap()
+        {
+            IndexOutput::Array(v) => {
+                assert_eq!(v.ndim(), 63);
+                assert_eq!(v.to_vec::<i32>().unwrap(), [4, 5]);
+            }
+            _ => panic!("expected array"),
+        }
+        a64.set(
+            &[IndexItem::Int(0), IndexItem::Ellipsis, IndexItem::Int(-1)],
+            IndexValue::Scalar(Scalar::I32(99)),
+        )
+        .unwrap();
+        assert_eq!(a64.item_flat(2).unwrap(), Scalar::I32(99));
+    }
+
+    #[test]
+    fn boolean_mask_indexing_1d_2d_0d_and_empty() {
+        let a = arr((0..6i64).collect(), &[2, 3]);
+        let m2 = bool_arr(vec![true, false, true, false, true, false], &[2, 3]);
+        match a.get(&[IndexItem::BoolMask(m2)]).unwrap() {
+            IndexOutput::Array(v) => assert_eq!(v.to_vec::<i64>().unwrap(), [0, 2, 4]),
+            _ => panic!("expected array"),
+        }
+
+        // 1-D row mask
+        let m1 = bool_arr(vec![false, true], &[2]);
+        match a.get(&[IndexItem::BoolMask(m1)]).unwrap() {
+            IndexOutput::Array(v) => {
+                assert_eq!(v.shape(), &[1, 3]);
+                assert_eq!(v.to_vec::<i64>().unwrap(), [3, 4, 5]);
+            }
+            _ => panic!("expected array"),
+        }
+
+        // 0-D bool mask True and False
+        let bt = bool_arr(vec![true], &[]);
+        let bf = bool_arr(vec![false], &[]);
+        match a.get(&[IndexItem::BoolMask(bt)]).unwrap() {
+            IndexOutput::Array(v) => assert_eq!(v.shape(), &[1, 2, 3]),
+            _ => panic!("expected array"),
+        }
+        match a.get(&[IndexItem::BoolMask(bf)]).unwrap() {
+            IndexOutput::Array(v) => {
+                assert_eq!(v.shape(), &[0, 2, 3]);
+                assert!(v.is_empty());
+            }
+            _ => panic!("expected array"),
+        }
+
+        // Empty match from 2-D mask
+        let me = bool_arr(vec![false; 6], &[2, 3]);
+        match a.get(&[IndexItem::BoolMask(me)]).unwrap() {
+            IndexOutput::Array(v) => assert_eq!(v.shape(), &[0]),
+            _ => panic!("expected array"),
+        }
+    }
+
+    #[test]
+    fn fancy_int_array_adjacent_vs_separated_and_mixed() {
+        // Shape (2, 3, 4)
+        let a = arr((0..24i64).collect(), &[2, 3, 4]);
+        let i0 = arr(vec![0i64, 1], &[2]);
+        let i1 = arr(vec![2i64, 0], &[2]);
+
+        // Adjacent advanced indices at [0, 1], slice at 2 -> (2, 4)
+        match a
+            .get(&[
+                IndexItem::IntArray(i0.clone()),
+                IndexItem::IntArray(i1.clone()),
+                IndexItem::Slice {
+                    start: None,
+                    stop: None,
+                    step: None,
+                },
+            ])
+            .unwrap()
+        {
+            IndexOutput::Array(v) => {
+                assert_eq!(v.shape(), &[2, 4]);
+                assert_eq!(v.to_vec::<i64>().unwrap(), [8, 9, 10, 11, 12, 13, 14, 15]);
+            }
+            _ => panic!("expected array"),
+        }
+
+        // Separated by slice: [IntArray(0), Slice(:), IntArray(2)] -> broadcast shape goes to front: (2, 3)
+        let i2 = arr(vec![1i64, 3], &[2]);
+        match a
+            .get(&[
+                IndexItem::IntArray(i0.clone()),
+                IndexItem::Slice {
+                    start: None,
+                    stop: None,
+                    step: None,
+                },
+                IndexItem::IntArray(i2.clone()),
+            ])
+            .unwrap()
+        {
+            IndexOutput::Array(v) => {
+                assert_eq!(v.shape(), &[2, 3]);
+                // m=0: a[0, :, 1] = [1, 5, 9]; m=1: a[1, :, 3] = [15, 19, 23]
+                assert_eq!(v.to_vec::<i64>().unwrap(), [1, 5, 9, 15, 19, 23]);
+            }
+            _ => panic!("expected array"),
+        }
+
+        // Single fancy index in middle: [Slice(:), IntArray, Int(-1)] -> subspace at slot 1 -> (2, 2)
+        match a
+            .get(&[
+                IndexItem::Slice {
+                    start: None,
+                    stop: None,
+                    step: None,
+                },
+                IndexItem::IntArray(i1),
+                IndexItem::Int(-1),
+            ])
+            .unwrap()
+        {
+            IndexOutput::Array(v) => {
+                assert_eq!(v.shape(), &[2, 2]);
+                // row 0: a[0, [2, 0], 3] = [11, 3]; row 1: a[1, [2, 0], 3] = [23, 15]
+                assert_eq!(v.to_vec::<i64>().unwrap(), [11, 3, 23, 15]);
+            }
+            _ => panic!("expected array"),
+        }
+
+        // 2-D broadcast fancy indices
+        let r = arr(vec![0i64, 1], &[2, 1]);
+        let c = arr(vec![0i64, 2, 3], &[1, 3]);
+        let m = arr((0..8i64).collect(), &[2, 4]);
+        match m
+            .get(&[IndexItem::IntArray(r), IndexItem::IntArray(c)])
+            .unwrap()
+        {
+            IndexOutput::Array(v) => {
+                assert_eq!(v.shape(), &[2, 3]);
+                assert_eq!(v.to_vec::<i64>().unwrap(), [0, 2, 3, 4, 6, 7]);
+            }
+            _ => panic!("expected array"),
+        }
+    }
+
+    #[test]
+    fn set_overlap_readonly_and_duplicate_last_write_wins() {
+        // a[1:] = a[:-1]
+        let a = arr(vec![1i64, 2, 3, 4, 5], &[5]);
+        let lhs = [IndexItem::Slice {
+            start: Some(1),
+            stop: None,
+            step: None,
+        }];
+        let rhs_view = match a
+            .get(&[IndexItem::Slice {
+                start: None,
+                stop: Some(-1),
+                step: None,
+            }])
+            .unwrap()
+        {
+            IndexOutput::Array(v) => v,
+            _ => unreachable!(),
+        };
+        a.set(&lhs, IndexValue::Array(&rhs_view)).unwrap();
+        assert_eq!(a.to_vec::<i64>().unwrap(), [1, 1, 2, 3, 4]);
+
+        // a[::-1] = a
+        let b = arr(vec![1i64, 2, 3, 4], &[4]);
+        let b_clone = b.clone();
+        b.set(
+            &[IndexItem::Slice {
+                start: None,
+                stop: None,
+                step: Some(-1),
+            }],
+            IndexValue::Array(&b_clone),
+        )
+        .unwrap();
+        assert_eq!(b.to_vec::<i64>().unwrap(), [4, 3, 2, 1]);
+
+        // Read-only error
+        let mut ro = arr(vec![1i64, 2, 3], &[3]);
+        ro.set_read_only();
+        assert_eq!(
+            ro.set(&[IndexItem::Int(0)], IndexValue::Scalar(Scalar::I64(9)))
+                .unwrap_err(),
+            Error::ReadOnly
+        );
+
+        // Duplicate fancy indices: last write wins
+        let c = arr(vec![0i64; 4], &[4]);
+        let idx = arr(vec![1i64, 3, 1, 1], &[4]);
+        let vals = arr(vec![10i64, 20, 30, 40], &[4]);
+        c.set(&[IndexItem::IntArray(idx)], IndexValue::Array(&vals))
+            .unwrap();
+        assert_eq!(c.to_vec::<i64>().unwrap(), [0, 40, 0, 20]);
+
+        // Overlapping self-mask: mask[mask] = False
+        let mask = bool_arr(vec![true, false, true], &[3]);
+        let mask_key = mask.clone();
+        mask.set(
+            &[IndexItem::BoolMask(mask_key)],
+            IndexValue::Scalar(Scalar::Bool(false)),
+        )
+        .unwrap();
+        assert!(mask.to_vec::<RawBool>().unwrap() == [RawBool(0); 3]);
+
+        // Fancy self-swap: x[[0, 1]] = x[[1, 0]]
+        let x = arr(vec![10i64, 20, 30], &[3]);
+        let lhs_idx = arr(vec![0i64, 1], &[2]);
+        let rhs_idx = arr(vec![1i64, 0], &[2]);
+        let rhs_vals = match x.get(&[IndexItem::IntArray(rhs_idx)]).unwrap() {
+            IndexOutput::Array(v) => v,
+            _ => unreachable!(),
+        };
+        x.set(
+            &[IndexItem::IntArray(lhs_idx)],
+            IndexValue::Array(&rhs_vals),
+        )
+        .unwrap();
+        assert_eq!(x.to_vec::<i64>().unwrap(), [20, 10, 30]);
+
+        // Separated by NewAxis and separated by Int
+        let g = arr((0..24i64).collect(), &[2, 3, 4]);
+        let i0 = arr(vec![0i64, 1], &[2]);
+        let i1 = arr(vec![1i64, 2], &[2]);
+        match g
+            .get(&[
+                IndexItem::IntArray(i0.clone()),
+                IndexItem::NewAxis,
+                IndexItem::IntArray(i1.clone()),
+            ])
+            .unwrap()
+        {
+            IndexOutput::Array(v) => assert_eq!(v.shape(), &[2, 1, 4]),
+            _ => panic!("expected array"),
+        }
+        let g4 = arr((0..24i64).collect(), &[2, 3, 2, 2]);
+        let i3 = arr(vec![1i64, 0], &[2]);
+        match g4
+            .get(&[
+                IndexItem::Slice {
+                    start: None,
+                    stop: None,
+                    step: None,
+                },
+                IndexItem::IntArray(i0),
+                IndexItem::Int(1),
+                IndexItem::IntArray(i3),
+            ])
+            .unwrap()
+        {
+            IndexOutput::Array(v) => assert_eq!(v.shape(), &[2, 2]),
+            _ => panic!("expected array"),
+        }
+        // Out of range on non-empty dim with 0-len tail
+        let z = arr(Vec::<i64>::new(), &[3, 0]);
+        assert!(matches!(
+            z.get(&[IndexItem::IntArray(arr(vec![5i64], &[1]))])
+                .unwrap_err(),
+            Error::IndexOutOfRange { .. }
+        ));
+    }
+
+    #[test]
+    fn take_nonzero_flatnonzero_count_nonzero_and_bincount() {
+        let a = arr(vec![0i32, 5, 7, 0], &[2, 2]);
+        assert_eq!(a.count_nonzero().unwrap(), 2);
+        let cols = a.nonzero().unwrap();
+        assert_eq!(cols[0].to_vec::<i64>().unwrap(), [0, 1]);
+        assert_eq!(cols[1].to_vec::<i64>().unwrap(), [1, 0]);
+        assert_eq!(a.flatnonzero().unwrap().to_vec::<i64>().unwrap(), [1, 2]);
+
+        let idx = arr(vec![1i64, 0, 1], &[3]);
+        let tk = a.take(&idx, Some(1)).unwrap();
+        assert_eq!(tk.shape(), &[2, 3]);
+        assert_eq!(tk.to_vec::<i32>().unwrap(), [5, 0, 5, 0, 7, 0]);
+
+        let c = arr(
+            vec![
+                Complex::new(0.0f64, 0.0),
+                Complex::new(0.0, 2.0),
+                Complex::new(f64::NAN, 0.0),
+            ],
+            &[3],
+        );
+        assert_eq!(c.count_nonzero().unwrap(), 2);
+        assert_eq!(c.flatnonzero().unwrap().to_vec::<i64>().unwrap(), [1, 2]);
+
+        let bc = bincount(&arr(vec![1i32, 3, 1], &[3]), None, 5).unwrap();
+        assert_eq!(bc.to_vec::<i64>().unwrap(), [0, 2, 0, 1, 0]);
+        let w = arr(vec![0.5f64, 1.5, 2.0], &[3]);
+        let bcw = bincount(&arr(vec![1i32, 3, 1], &[3]), Some(&w), 4).unwrap();
+        assert_eq!(bcw.to_vec::<f64>().unwrap(), [0.0, 2.5, 0.0, 1.5]);
+    }
+}

@@ -858,3 +858,234 @@ pub unsafe fn tile_raw(
         }
     });
 }
+
+/// Safe wrapper copying `src` into `dst` (matching dtype and shape, guarding overlap).
+pub(crate) fn copy_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
+    if src.dtype() != dst.dtype() {
+        return Err(Error::IncompatibleDType {
+            expected: dst.dtype(),
+            got: src.dtype(),
+        });
+    }
+    if src.shape() != dst.shape() {
+        return Err(Error::ShapeMismatch);
+    }
+    if !dst.is_writeable() {
+        return Err(Error::ReadOnly);
+    }
+    if dst.has_internal_overlap() {
+        return Err(Error::InvalidValue);
+    }
+    if dst.is_empty() || dst.same_layout(src) {
+        return Ok(());
+    }
+    let owned;
+    let safe_src = if dst.may_overlap(src) {
+        owned = src.copy(crate::Order::C);
+        &owned
+    } else {
+        src
+    };
+    let sa = safe_src.element_strides();
+    let sd = dst.element_strides();
+    // SAFETY: shapes, dtypes, writeability, non-overlap, and bounds are all verified above.
+    unsafe {
+        copy_strided_to(
+            dst.shape(),
+            (safe_src.as_ptr().cast_const(), &sa),
+            (dst.as_ptr(), &sd),
+            dst.itemsize(),
+        );
+    }
+    Ok(())
+}
+
+/// Safe wrapper shifting `src` along multiple axes by `shifts` into `dst`.
+pub(crate) fn roll_into(src: &crate::Array, dst: &crate::Array, shifts: &[isize]) -> Result<()> {
+    if src.dtype() != dst.dtype() {
+        return Err(Error::IncompatibleDType {
+            expected: dst.dtype(),
+            got: src.dtype(),
+        });
+    }
+    if src.shape() != dst.shape() || shifts.len() != src.ndim() {
+        return Err(Error::ShapeMismatch);
+    }
+    if !dst.is_writeable() {
+        return Err(Error::ReadOnly);
+    }
+    if dst.has_internal_overlap() {
+        return Err(Error::InvalidValue);
+    }
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let owned;
+    let safe_src = if dst.may_overlap(src) {
+        owned = src.copy(crate::Order::C);
+        &owned
+    } else {
+        src
+    };
+    let sa = safe_src.element_strides();
+    let sd = dst.element_strides();
+    let shape = dst.shape();
+    let es = dst.itemsize();
+    if shape.is_empty() {
+        // SAFETY: 0-D non-overlapping valid element.
+        unsafe { dst.as_ptr().copy_from_nonoverlapping(safe_src.as_ptr(), es) };
+        return Ok(());
+    }
+    let ndim = shape.len();
+    let mut src_off = [0usize; MAX_NDIM];
+    for (ax, (&n, &sh)) in shape.iter().zip(shifts).enumerate() {
+        src_off[ax] = (-sh).rem_euclid(n as isize) as usize;
+    }
+    let es_i = es as isize;
+    let last = shape[ndim - 1];
+    let last_off = src_off[ndim - 1];
+    let last_rem = last - last_off;
+    let sd_last = sd[ndim - 1] * es_i;
+    let ss_last = sa[ndim - 1] * es_i;
+    let sp_base = safe_src.as_ptr().cast_const();
+    let dp_base = dst.as_ptr();
+    walk::lines(shape, [&sd], |idx, [od]| {
+        let mut os = 0isize;
+        for ax in 0..ndim - 1 {
+            let rem = shape[ax] - src_off[ax];
+            let c = if idx[ax] < rem {
+                idx[ax] + src_off[ax]
+            } else {
+                idx[ax] - rem
+            };
+            os += c as isize * sa[ax];
+        }
+        // SAFETY: `safe_src` and `dst` are valid, non-overlapping, and indices stay in `0..shape[ax]`.
+        unsafe {
+            let sp = sp_base.offset(os * es_i);
+            let dp = dp_base.offset(od * es_i);
+            for c in 0..last {
+                let sc = if c < last_rem {
+                    c + last_off
+                } else {
+                    c - last_rem
+                };
+                dp.offset(c as isize * sd_last)
+                    .copy_from_nonoverlapping(sp.offset(sc as isize * ss_last), es);
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Safe wrapper repeating `src` along `axis` according to `repeats` into `dst`.
+pub(crate) fn repeat_into(
+    src: &crate::Array,
+    dst: &crate::Array,
+    axis: usize,
+    repeats: &[usize],
+) -> Result<()> {
+    if src.dtype() != dst.dtype() {
+        return Err(Error::IncompatibleDType {
+            expected: dst.dtype(),
+            got: src.dtype(),
+        });
+    }
+    if axis >= src.ndim() || src.ndim() != dst.ndim() {
+        return Err(Error::ShapeMismatch);
+    }
+    if repeats.len() != 1 && repeats.len() != src.shape()[axis] {
+        return Err(Error::ShapeMismatch);
+    }
+    let expected_len: usize = if repeats.len() == 1 {
+        src.shape()[axis]
+            .checked_mul(repeats[0])
+            .ok_or(Error::InvalidValue)?
+    } else {
+        repeats.iter().sum()
+    };
+    for (i, (&s, &d)) in src.shape().iter().zip(dst.shape()).enumerate() {
+        if (i == axis && d != expected_len) || (i != axis && d != s) {
+            return Err(Error::ShapeMismatch);
+        }
+    }
+    if !dst.is_writeable() {
+        return Err(Error::ReadOnly);
+    }
+    if dst.has_internal_overlap() {
+        return Err(Error::InvalidValue);
+    }
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let owned;
+    let safe_src = if dst.may_overlap(src) {
+        owned = src.copy(crate::Order::C);
+        &owned
+    } else {
+        src
+    };
+    let sa = safe_src.element_strides();
+    let sd = dst.element_strides();
+    // SAFETY: shapes, axis, repeats, writeability, and non-overlap verified above.
+    unsafe {
+        repeat_raw(
+            safe_src.shape(),
+            axis,
+            repeats,
+            (safe_src.as_ptr().cast_const(), &sa),
+            (dst.as_ptr(), &sd),
+            dst.itemsize(),
+        );
+    }
+    Ok(())
+}
+
+/// Safe wrapper tiling `src` into `dst`.
+pub(crate) fn tile_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
+    if src.dtype() != dst.dtype() {
+        return Err(Error::IncompatibleDType {
+            expected: dst.dtype(),
+            got: src.dtype(),
+        });
+    }
+    if dst.ndim() < src.ndim() {
+        return Err(Error::ShapeMismatch);
+    }
+    let lead = dst.ndim() - src.ndim();
+    for (i, &s) in src.shape().iter().enumerate() {
+        let d = dst.shape()[lead + i];
+        if (s == 0 && d != 0) || (s > 0 && !d.is_multiple_of(s)) {
+            return Err(Error::ShapeMismatch);
+        }
+    }
+    if !dst.is_writeable() {
+        return Err(Error::ReadOnly);
+    }
+    if dst.has_internal_overlap() {
+        return Err(Error::InvalidValue);
+    }
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let owned;
+    let safe_src = if dst.may_overlap(src) {
+        owned = src.copy(crate::Order::C);
+        &owned
+    } else {
+        src
+    };
+    let sa = safe_src.element_strides();
+    let sd = dst.element_strides();
+    // SAFETY: shapes, writeability, and non-overlap verified above.
+    unsafe {
+        tile_raw(
+            safe_src.shape(),
+            (safe_src.as_ptr().cast_const(), &sa),
+            dst.shape(),
+            (dst.as_ptr(), &sd),
+            dst.itemsize(),
+        );
+    }
+    Ok(())
+}

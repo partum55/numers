@@ -16,6 +16,7 @@ pub mod error;
 pub mod io;
 pub mod layout;
 pub mod print;
+pub mod reduce;
 pub mod scalar;
 pub mod storage;
 

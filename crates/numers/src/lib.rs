@@ -13,10 +13,13 @@ pub mod array;
 pub mod dtype;
 pub mod err_state;
 pub mod error;
+pub mod index;
 pub mod io;
 pub mod layout;
 pub mod print;
 pub mod scalar;
+pub mod shape;
+pub mod sort;
 pub mod storage;
 
 mod kernels;

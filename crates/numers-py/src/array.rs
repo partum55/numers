@@ -30,7 +30,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyTuple};
 
 use numers::index::{IndexItem, IndexOutput};
-use numers::reduce::{ReduceOptions, Reduction};
+use numers::reduce::Reduction;
 use numers::ufunc::{Input, Ufunc};
 use numers::{Array, Casting, CopyOrder, DType, FpFlags, Order};
 
@@ -1054,31 +1054,6 @@ impl PyArray {
     }
 
     // Worked examples for Phase C: a reduction and a view, each forwarding to one core function.
-
-    #[pyo3(signature = (axis=None, dtype=None, out=None, keepdims=false))]
-    fn sum(
-        slf: &Bound<'_, Self>,
-        axis: Option<&Bound<'_, PyAny>>,
-        dtype: Option<&Bound<'_, PyAny>>,
-        out: Option<Bound<'_, PyArray>>,
-        keepdims: bool,
-    ) -> PyResult<Py<PyAny>> {
-        let (axes, dtype) = (axes_of(axis)?, dtype.map(to_dtype).transpose()?);
-        let (a, o) = (
-            slf.borrow().inner.clone(),
-            out.as_ref().map(|o| o.borrow().inner.clone()),
-        );
-        let opts = ReduceOptions {
-            keepdims,
-            dtype,
-            out: o.as_ref(),
-            ..Default::default()
-        };
-        let r = guard(slf.py(), "add", || {
-            numers::reduce::reduce_with(&a, Reduction::Sum, axes.as_deref(), opts)
-        })?;
-        result(slf.py(), r, out)
-    }
 
     #[pyo3(signature = (*axes))]
     fn transpose(slf: &Bound<'_, Self>, axes: &Bound<'_, PyTuple>) -> PyResult<Py<PyArray>> {

@@ -8,6 +8,7 @@ mod dtype;
 mod error;
 #[allow(unsafe_code)]
 mod ffi;
+mod methods;
 mod options;
 mod scalar;
 mod ufunc;

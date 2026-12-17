@@ -23,6 +23,10 @@ from ._create import (bartlett, blackman, diag, diag_indices, diag_indices_from,
 from ._stats import (average, count_nonzero, cumulative_prod, cumulative_sum, median, nanargmax, nanargmin, nancumprod,
                      nancumsum, nanmax, nanmean, nanmedian, nanmin, nanpercentile, nanprod, nanquantile, nanstd, nansum,
                      nanvar, percentile, ptp, quantile)
+from ._numeric import (allclose, angle, array_equal, array_equiv, convolve, corrcoef, correlate, cov, diff, digitize,
+                    ediff1d, fix, gradient, histogram, histogram2d, histogram_bin_edges, histogramdd, i0, imag, interp,
+                    isclose, iscomplex, iscomplexobj, isneginf, isposinf, isreal, isrealobj, nan_to_num, real,
+                    real_if_close, sinc, sort_complex, trapezoid, unwrap)
 from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
 from ._scalars import (bool, complex64, complex128, complexfloating, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,

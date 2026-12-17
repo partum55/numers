@@ -9,6 +9,7 @@ mod dtype;
 mod error;
 #[allow(unsafe_code)]
 mod ffi;
+mod math;
 mod methods;
 mod options;
 mod scalar;
@@ -88,5 +89,25 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stats::_median, m)?)?;
     m.add_function(wrap_pyfunction!(stats::_quantile, m)?)?;
     m.add_function(wrap_pyfunction!(stats::average, m)?)?;
+    m.add_function(wrap_pyfunction!(math::_compare, m)?)?;
+    m.add_function(wrap_pyfunction!(math::_unary, m)?)?;
+    m.add_function(wrap_pyfunction!(math::iscomplexobj, m)?)?;
+    m.add_function(wrap_pyfunction!(math::isrealobj, m)?)?;
+    m.add_function(wrap_pyfunction!(math::real_if_close, m)?)?;
+    m.add_function(wrap_pyfunction!(math::nan_to_num, m)?)?;
+    m.add_function(wrap_pyfunction!(math::unwrap, m)?)?;
+    m.add_function(wrap_pyfunction!(math::diff, m)?)?;
+    m.add_function(wrap_pyfunction!(math::ediff1d, m)?)?;
+    m.add_function(wrap_pyfunction!(math::gradient, m)?)?;
+    m.add_function(wrap_pyfunction!(math::trapezoid, m)?)?;
+    m.add_function(wrap_pyfunction!(math::convolve, m)?)?;
+    m.add_function(wrap_pyfunction!(math::correlate, m)?)?;
+    m.add_function(wrap_pyfunction!(math::interp, m)?)?;
+    m.add_function(wrap_pyfunction!(math::cov, m)?)?;
+    m.add_function(wrap_pyfunction!(math::corrcoef, m)?)?;
+    m.add_function(wrap_pyfunction!(math::digitize, m)?)?;
+    m.add_function(wrap_pyfunction!(math::histogram, m)?)?;
+    m.add_function(wrap_pyfunction!(math::histogram_bin_edges, m)?)?;
+    m.add_function(wrap_pyfunction!(math::_histogramdd, m)?)?;
     Ok(())
 }

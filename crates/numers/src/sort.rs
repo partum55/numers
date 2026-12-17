@@ -298,10 +298,6 @@ pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
 
 /// Sorts `a` in place along `axis`.
 pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
-    if a.is_empty() {
-        // Nothing to move; empty copies may carry zero strides that read as overlap.
-        return resolve_axis(axis, a.ndim()).map(drop);
-    }
     with_numeric!(a.dtype(), T => {
         a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind))
     })

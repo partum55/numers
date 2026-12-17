@@ -243,10 +243,13 @@ impl Array {
 
     /// True if any axis of length > 1 has a zero stride (so multiple indices alias one slot).
     pub fn has_internal_overlap(&self) -> bool {
-        self.shape()
-            .iter()
-            .zip(self.strides())
-            .any(|(&n, &s)| n > 1 && s == 0)
+        // An empty array has no elements to alias, whatever its strides.
+        !self.is_empty()
+            && self
+                .shape()
+                .iter()
+                .zip(self.strides())
+                .any(|(&n, &s)| n > 1 && s == 0)
     }
 
     /// Allocates a new array of `dtype` and `shape`, laid out in NumPy's `"K"` memory order

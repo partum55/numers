@@ -64,9 +64,7 @@ jobs:
       - run: cargo check --workspace
 
   # One abi3 wheel per platform serves Python 3.12 and every later version.
-  # Wheels and the sdist are off until Phase D.
   wheels:
-    if: false
     strategy:
       fail-fast: false
       matrix:
@@ -94,7 +92,6 @@ jobs:
           path: dist
 
   sdist:
-    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -108,7 +105,6 @@ jobs:
           path: dist
 
   sdist-install:
-    if: false
     needs: sdist
     runs-on: ubuntu-latest
     steps:
@@ -121,7 +117,7 @@ jobs:
           path: dist
       - run: pip install dist/*.tar.gz && python -c "import numers as np; assert np.exp(np.arange(3.0)).sum() > 10"
 
-  # The Python layer, built in place and tested against NumPy. Wheels stay off until Phase D.
+  # The Python layer, built in place and tested against NumPy.
   python:
     runs-on: ubuntu-latest
     env:
@@ -138,4 +134,4 @@ jobs:
       - name: Build
         run: uv venv && uv pip install maturin pytest "numpy>=2" && .venv/bin/maturin develop --release
       - name: Tests
-        run: .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_array.py
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider tests

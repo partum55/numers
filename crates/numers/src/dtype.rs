@@ -224,6 +224,12 @@ impl DType {
         Ok(DType::Opaque { size, align })
     }
 
+    /// Whether the integer `v` is a value of `self`: NumPy's bounds check for a Python integer
+    /// given to an array of this dtype. Never for `Bool`, always for floats and complex.
+    pub fn holds_int(self, v: i128) -> bool {
+        fits(v, self)
+    }
+
     /// Parses a dtype string name (`"float64"`, `"int"`) or type code (`"f8"`, `"<i4"`, `"?"`, `"l"`).
     pub fn parse(s: &str) -> Result<DType> {
         named(s).or_else(|| coded(s)).ok_or(Error::InvalidValue)
@@ -597,5 +603,13 @@ mod tests {
             DType::U8
         );
         assert!(result_type(&[Operand::Array(DType::I8), Operand::Int(200)]).is_err());
+    }
+
+    #[test]
+    fn holds_int_bounds() {
+        assert!(DType::U8.holds_int(255) && !DType::U8.holds_int(256) && !DType::U8.holds_int(-1));
+        assert!(DType::I64.holds_int(i64::MIN.into()) && !DType::I64.holds_int(1 << 63));
+        assert!(DType::U64.holds_int(u64::MAX.into()) && DType::F32.holds_int(1 << 100));
+        assert!(!DType::Bool.holds_int(0));
     }
 }

@@ -338,6 +338,29 @@ impl Array {
         )
     }
 
+    /// The same bytes seen as `dtype` (`ndarray.view(dtype)`). With another item size the last
+    /// axis must be contiguous; its length is rescaled, as in NumPy.
+    pub fn view_as(&self, dtype: DType) -> Result<Self> {
+        let (old, new) = (self.dtype.size(), dtype.size());
+        if old == new {
+            return self.view_with_dtype(dtype, 0, self.shape(), self.strides());
+        }
+        let n = self.ndim();
+        let last = n.checked_sub(1).ok_or(Error::InvalidValue)?;
+        let bytes = self.shape()[last] * old;
+        if (self.shape()[last] > 1 && self.strides()[last] != old as isize)
+            || new == 0
+            || !bytes.is_multiple_of(new)
+        {
+            return Err(Error::InvalidValue);
+        }
+        let mut shape = self.shape().to_vec();
+        let mut strides = self.strides().to_vec();
+        shape[last] = bytes / new;
+        strides[last] = new as isize;
+        self.view_with_dtype(dtype, 0, &shape, &strides)
+    }
+
     /// Permute axes in place without copying.
     pub fn permute(&self, perm: &[usize]) -> Result<Self> {
         let n = self.ndim();
@@ -1165,6 +1188,23 @@ mod tests {
         assert_eq!(
             Array::zeros(DType::U8, &too_many, Order::C).unwrap_err(),
             Error::TooManyDims(65)
+        );
+    }
+
+    #[test]
+    fn view_as_other_dtypes() {
+        let a = Array::zeros(DType::F64, &[2, 3], Order::C).unwrap();
+        let v = a.view_as(DType::I32).unwrap();
+        assert_eq!((v.shape(), v.strides()), (&[2, 6][..], &[24, 4][..]));
+        assert_eq!(v.view_as(DType::C64).unwrap().shape(), &[2, 3]);
+        assert!(v.view_as(DType::C128).is_err()); // 24 bytes are not whole complex128s
+        assert!(a.t().view_as(DType::I32).is_err());
+        assert!(a.view_as(DType::opaque(16, 8).unwrap()).is_err());
+        assert!(
+            Array::zeros(DType::F64, &[], Order::C)
+                .unwrap()
+                .view_as(DType::I32)
+                .is_err()
         );
     }
 

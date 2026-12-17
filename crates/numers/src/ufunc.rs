@@ -12,16 +12,21 @@
 //! # Ok::<(), numers::Error>(())
 //! ```
 
+#![forbid(unsafe_code)]
+
 use std::cmp::Ordering as CmpOrdering;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use crate::dtype::{Casting, DType, INTP, can_cast, promote_types};
+use crate::dtype::{Casting, DType, INTP, Item, can_cast, promote_types};
 use crate::err_state::{ErrAction, FpFlags, get_err, report};
 use crate::error::{Error, Result};
 use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
 use crate::kernels::element::{Bits, Cast, Element, Float, Integer, Number, RawBool};
-use crate::kernels::walk::{binary, binary2, simd, unary, unary2, walk_par};
+use crate::kernels::ufunc_loops::{
+    Loop, Operand, Slot, binary2_into, checked, one, one_fp, run_loop, slot_get, slot_put,
+    slot_put_scalar, two, two_fp, unary2_into, with_real,
+};
 use crate::layout::{
     Dims, MAX_NDIM, Order, axis_order, broadcast_many, broadcast_strides, resolve_axis,
 };
@@ -106,19 +111,6 @@ pub struct Done {
     pub array: Array,
     pub failed: bool,
 }
-
-/// What a loop gets. Strides count elements.
-struct Call<'a> {
-    shape: &'a [usize],
-    a: (*const u8, &'a [isize]),
-    b: (*const u8, &'a [isize]),
-    out: (*mut u8, &'a [isize]),
-    mask: Option<(*const RawBool, &'a [isize])>,
-    track_fp: bool,
-}
-
-/// Returns `(ok, fp_flag_bits)`.
-type Loop = unsafe fn(&Call) -> (bool, u8);
 
 #[derive(Clone, Copy)]
 enum Out {
@@ -288,199 +280,6 @@ fn check_binary_fp_complex<T: ComplexFloat + SubnormalCheck>(
     f
 }
 
-unsafe fn one<A: Copy, O: Copy>(c: &Call, f: impl Fn(A) -> O + Sync) -> (bool, u8) {
-    if let Some(m) = c.mask {
-        // SAFETY: `call` validated shapes, strides, mask, and output writability.
-        unsafe {
-            walk_par(c.shape, [c.out.1, c.a.1, m.1], |at, len, step| {
-                let (o, a, mp) = (
-                    c.out.0.cast::<O>().offset(at[0]),
-                    c.a.0.cast::<A>().offset(at[1]),
-                    m.0.offset(at[2]),
-                );
-                for i in 0..len as isize {
-                    if bool::from(*mp.offset(i * step[2])) {
-                        o.offset(i * step[0]).write(f(*a.offset(i * step[1])));
-                    }
-                }
-            });
-        }
-        return (true, 0);
-    }
-    // SAFETY: `call` checked arrays and strides.
-    unsafe {
-        unary(
-            c.shape,
-            (c.a.0.cast(), c.a.1),
-            (c.out.0.cast::<O>(), c.out.1),
-            f,
-        )
-    };
-    (true, 0)
-}
-
-unsafe fn two<A: Copy, O: Copy>(c: &Call, f: impl Fn(A, A) -> O + Sync) -> (bool, u8) {
-    if let Some(m) = c.mask {
-        // SAFETY: `call` validated shapes, strides, mask, and output writability.
-        unsafe {
-            walk_par(c.shape, [c.out.1, c.a.1, c.b.1, m.1], |at, len, step| {
-                let (o, a, b, mp) = (
-                    c.out.0.cast::<O>().offset(at[0]),
-                    c.a.0.cast::<A>().offset(at[1]),
-                    c.b.0.cast::<A>().offset(at[2]),
-                    m.0.offset(at[3]),
-                );
-                for i in 0..len as isize {
-                    if bool::from(*mp.offset(i * step[3])) {
-                        o.offset(i * step[0])
-                            .write(f(*a.offset(i * step[1]), *b.offset(i * step[2])));
-                    }
-                }
-            });
-        }
-        return (true, 0);
-    }
-    // SAFETY: `call` checked arrays and strides.
-    unsafe {
-        binary(
-            c.shape,
-            (c.a.0.cast(), c.a.1),
-            (c.b.0.cast(), c.b.1),
-            (c.out.0.cast::<O>(), c.out.1),
-            f,
-        )
-    };
-    (true, 0)
-}
-
-unsafe fn one_fp<A: Copy, O: Copy>(
-    c: &Call,
-    f: impl Fn(A) -> O + Sync,
-    fp: impl Fn(A, O) -> u8 + Sync,
-) -> (bool, u8) {
-    if !c.track_fp {
-        return unsafe { one::<A, O>(c, f) };
-    }
-    let flags = AtomicU8::new(0);
-    if let Some(m) = c.mask {
-        unsafe {
-            walk_par(c.shape, [c.out.1, c.a.1, m.1], |at, len, step| {
-                let (o, a, mp) = (
-                    c.out.0.cast::<O>().offset(at[0]),
-                    c.a.0.cast::<A>().offset(at[1]),
-                    m.0.offset(at[2]),
-                );
-                let mut local = 0u8;
-                for i in 0..len as isize {
-                    if bool::from(*mp.offset(i * step[2])) {
-                        let x = *a.offset(i * step[1]);
-                        let y = f(x);
-                        local |= fp(x, y);
-                        o.offset(i * step[0]).write(y);
-                    }
-                }
-                if local != 0 {
-                    flags.fetch_or(local, Ordering::Relaxed);
-                }
-            });
-        }
-        return (true, flags.into_inner());
-    }
-    unsafe {
-        unary::<A, O>(
-            c.shape,
-            (c.a.0.cast(), c.a.1),
-            (c.out.0.cast::<O>(), c.out.1),
-            |x| {
-                let y = f(x);
-                let fl = fp(x, y);
-                if fl != 0 {
-                    flags.fetch_or(fl, Ordering::Relaxed);
-                }
-                y
-            },
-        );
-    }
-    (true, flags.into_inner())
-}
-
-unsafe fn two_fp<A: Copy, O: Copy>(
-    c: &Call,
-    f: impl Fn(A, A) -> O + Sync,
-    fp: impl Fn(A, A, O) -> u8 + Sync,
-) -> (bool, u8) {
-    if !c.track_fp {
-        return unsafe { two::<A, O>(c, f) };
-    }
-    let flags = AtomicU8::new(0);
-    if let Some(m) = c.mask {
-        unsafe {
-            walk_par(c.shape, [c.out.1, c.a.1, c.b.1, m.1], |at, len, step| {
-                let (o, a, b, mp) = (
-                    c.out.0.cast::<O>().offset(at[0]),
-                    c.a.0.cast::<A>().offset(at[1]),
-                    c.b.0.cast::<A>().offset(at[2]),
-                    m.0.offset(at[3]),
-                );
-                let mut local = 0u8;
-                for i in 0..len as isize {
-                    if bool::from(*mp.offset(i * step[3])) {
-                        let av = *a.offset(i * step[1]);
-                        let bv = *b.offset(i * step[2]);
-                        let y = f(av, bv);
-                        local |= fp(av, bv, y);
-                        o.offset(i * step[0]).write(y);
-                    }
-                }
-                if local != 0 {
-                    flags.fetch_or(local, Ordering::Relaxed);
-                }
-            });
-        }
-        return (true, flags.into_inner());
-    }
-    unsafe {
-        binary::<A, A, O>(
-            c.shape,
-            (c.a.0.cast(), c.a.1),
-            (c.b.0.cast(), c.b.1),
-            (c.out.0.cast::<O>(), c.out.1),
-            |a, b| {
-                let y = f(a, b);
-                let fl = fp(a, b, y);
-                if fl != 0 {
-                    flags.fetch_or(fl, Ordering::Relaxed);
-                }
-                y
-            },
-        );
-    }
-    (true, flags.into_inner())
-}
-
-/// A binary loop that checks integer or float failure conditions and records FP flags.
-unsafe fn checked<A: Copy>(
-    c: &Call,
-    flag_fn: impl Fn(A, A, A) -> u8 + Sync,
-    f: impl Fn(A, A) -> A + Sync,
-) -> (bool, u8) {
-    let failed = AtomicBool::new(false);
-    let flags = AtomicU8::new(0);
-    // SAFETY: `call` validated shapes, strides, and buffers.
-    unsafe {
-        two::<A, A>(c, |a, b| {
-            let y = f(a, b);
-            let fl = flag_fn(a, b, y);
-            if fl != 0 {
-                failed.store(true, Ordering::Relaxed);
-                flags.fetch_or(fl, Ordering::Relaxed);
-            }
-            y
-        });
-    }
-    (!failed.into_inner(), flags.into_inner())
-}
-
 #[inline]
 fn int_div_flag<T: Number>(a: T, b: T, _out: T) -> u8 {
     if b == T::default() {
@@ -593,7 +392,7 @@ macro_rules! ufuncs {
             }
         }
 
-        $(fn $of<T: $trait>(op: Ufunc) -> Option<(Loop, Out)> {
+        $(fn $of<T: $trait + Item>(op: Ufunc) -> Option<(Loop, Out)> {
             Some(match op {
                 $(Ufunc::$op => (ufuncs!(@loop $op $arity $f), Out::$out),)*
                 _ => return None,
@@ -604,16 +403,16 @@ macro_rules! ufuncs {
     (@inputs one_fp) => { 1 };
     (@inputs one_num_fp) => { 1 };
     (@inputs $two:ident) => { 2 };
-    (@loop $op:ident one $f:expr) => { |c| unsafe { one::<T, _>(c, $f) } };
-    (@loop $op:ident two $f:expr) => { |c| unsafe { two::<T, _>(c, $f) } };
+    (@loop $op:ident one $f:expr) => { |c| one::<T, _>(c, $f) };
+    (@loop $op:ident two $f:expr) => { |c| two::<T, _>(c, $f) };
     (@loop $op:ident one_fp $f:expr) => {
-        |c| unsafe { one_fp::<T, _>(c, $f, |a, o| T::check_unary_fp(Ufunc::$op, a, o)) }
+        |c| one_fp::<T, _>(c, $f, |a, o| T::check_unary_fp(Ufunc::$op, a, o))
     };
     (@loop $op:ident two_fp $f:expr) => {
-        |c| unsafe { two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o)) }
+        |c| two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
     };
     (@loop $op:ident two_num_fp $f:expr) => {
-        |c| unsafe {
+        |c| {
             if T::IS_REAL_FLOAT {
                 two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
@@ -622,7 +421,7 @@ macro_rules! ufuncs {
         }
     };
     (@loop $op:ident one_num_fp $f:expr) => {
-        |c| unsafe {
+        |c| {
             if T::IS_REAL_FLOAT {
                 one_fp::<T, _>(c, $f, |a, o| T::check_unary_fp(Ufunc::$op, a, o))
             } else {
@@ -631,7 +430,7 @@ macro_rules! ufuncs {
         }
     };
     (@loop $op:ident division $f:expr) => {
-        |c| unsafe {
+        |c| {
             if T::IS_REAL_FLOAT {
                 two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
@@ -640,7 +439,7 @@ macro_rules! ufuncs {
         }
     };
     (@loop $op:ident fmod $f:expr) => {
-        |c| unsafe {
+        |c| {
             if T::IS_REAL_FLOAT {
                 two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
@@ -649,7 +448,7 @@ macro_rules! ufuncs {
         }
     };
     (@loop $op:ident power $f:expr) => {
-        |c| unsafe {
+        |c| {
             if T::IS_REAL_FLOAT {
                 two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
@@ -1071,12 +870,15 @@ fn c_extreme<T: ComplexFloat>(
     }
 }
 
-fn find_complex<T: ComplexFloat + SubnormalCheck>(op: Ufunc) -> Option<(Loop, Out)> {
+fn find_complex<T: ComplexFloat + SubnormalCheck + Item>(op: Ufunc) -> Option<(Loop, Out)>
+where
+    Complex<T>: Item,
+{
     use Ufunc::*;
     macro_rules! c1_fp {
         ($op_kind:ident, $f:expr) => {
             (
-                |c| unsafe {
+                |c| {
                     one_fp::<Complex<T>, Complex<T>>(c, $f, |a, o| {
                         check_unary_fp_complex(Ufunc::$op_kind, a, o)
                     })
@@ -1088,7 +890,7 @@ fn find_complex<T: ComplexFloat + SubnormalCheck>(op: Ufunc) -> Option<(Loop, Ou
     macro_rules! c2_fp {
         ($op_kind:ident, $f:expr) => {
             (
-                |c| unsafe {
+                |c| {
                     two_fp::<Complex<T>, Complex<T>>(c, $f, |a, b, o| {
                         check_binary_fp_complex(Ufunc::$op_kind, a, b, o)
                     })
@@ -1099,12 +901,12 @@ fn find_complex<T: ComplexFloat + SubnormalCheck>(op: Ufunc) -> Option<(Loop, Ou
     }
     macro_rules! c1_raw {
         ($out:ident, $o:ty, $f:expr) => {
-            (|c| unsafe { one::<Complex<T>, $o>(c, $f) }, Out::$out)
+            (|c| one::<Complex<T>, $o>(c, $f), Out::$out)
         };
     }
     macro_rules! c2_raw {
         ($out:ident, $o:ty, $f:expr) => {
-            (|c| unsafe { two::<Complex<T>, $o>(c, $f) }, Out::$out)
+            (|c| two::<Complex<T>, $o>(c, $f), Out::$out)
         };
     }
 
@@ -1213,59 +1015,6 @@ fn find_complex<T: ComplexFloat + SubnormalCheck>(op: Ufunc) -> Option<(Loop, Ou
         Arctanh => c1_fp!(Arctanh, |z| c_map(z, c64_arctanh)),
         _ => return None,
     })
-}
-
-/// Evaluates `$body` with `$t` as the Rust type of `$dtype`, one of the real types.
-macro_rules! with_real {
-    ($dtype:expr, $t:ident => $body:expr, $else:expr) => {
-        match $dtype {
-            DType::Bool => {
-                type $t = RawBool;
-                $body
-            }
-            DType::I8 => {
-                type $t = i8;
-                $body
-            }
-            DType::U8 => {
-                type $t = u8;
-                $body
-            }
-            DType::I16 => {
-                type $t = i16;
-                $body
-            }
-            DType::U16 => {
-                type $t = u16;
-                $body
-            }
-            DType::I32 => {
-                type $t = i32;
-                $body
-            }
-            DType::U32 => {
-                type $t = u32;
-                $body
-            }
-            DType::I64 => {
-                type $t = i64;
-                $body
-            }
-            DType::U64 => {
-                type $t = u64;
-                $body
-            }
-            DType::F32 => {
-                type $t = f32;
-                $body
-            }
-            DType::F64 => {
-                type $t = f64;
-                $body
-            }
-            _ => $else,
-        }
-    };
 }
 
 impl Ufunc {
@@ -2023,22 +1772,12 @@ pub(crate) fn common_inputs(op: Ufunc, args: &[Input]) -> Option<DType> {
     Some(dtype)
 }
 
-/// Writes a Python number into `slot` as `dtype` (real types only).
-pub(crate) fn write_scalar(arg: Arg, dtype: DType, slot: &mut u64) -> Result<()> {
-    let mut wide = [*slot, 0u64];
-    write_input_scalar(Input::from(arg), dtype, &mut wide)?;
-    *slot = wide[0];
-    Ok(())
-}
-
-fn write_input_scalar(arg: Input, dtype: DType, slot: &mut [u64; 2]) -> Result<()> {
-    let ptr = slot.as_mut_ptr().cast::<u8>();
+fn write_input_scalar(arg: Input, dtype: DType, slot: &mut Slot) -> Result<()> {
     match arg {
         Input::Array(_) => Err(Error::InvalidValue),
         Input::Scalar(s) => {
             let casted = s.cast_unsafe(dtype)?;
-            // SAFETY: `slot` is `[u64; 2]` (16 bytes, 8-byte aligned), wide enough for every DType.
-            unsafe { casted.write_to(ptr) };
+            slot_put_scalar(slot, casted);
             Ok(())
         }
         Input::Complex(z) => {
@@ -2050,8 +1789,7 @@ fn write_input_scalar(arg: Input, dtype: DType, slot: &mut [u64; 2]) -> Result<(
             } else {
                 Scalar::C128(z)
             };
-            // SAFETY: `slot` holds up to 16 aligned bytes.
-            unsafe { s.write_to(ptr) };
+            slot_put_scalar(slot, s);
             Ok(())
         }
         Input::Float(x) => {
@@ -2061,15 +1799,13 @@ fn write_input_scalar(arg: Input, dtype: DType, slot: &mut [u64; 2]) -> Result<(
                 } else {
                     Scalar::C128(Complex::new(x, 0.0))
                 };
-                // SAFETY: `slot` holds up to 16 aligned bytes.
-                unsafe { s.write_to(ptr) };
+                slot_put_scalar(slot, s);
                 return Ok(());
             }
             with_real!(
                 dtype,
                 T => {
-                    // SAFETY: `slot` is 8-byte aligned and at least as wide as every real `T`.
-                    unsafe { ptr.cast::<T>().write(Cast::<T>::cast(x)) };
+                    slot_put::<T>(slot, Cast::<T>::cast(x));
                     Ok(())
                 },
                 Err(Error::InvalidValue)
@@ -2082,8 +1818,7 @@ fn write_input_scalar(arg: Input, dtype: DType, slot: &mut [u64; 2]) -> Result<(
                 } else {
                     Scalar::C128(Complex::new(x as f64, 0.0))
                 };
-                // SAFETY: `slot` holds up to 16 aligned bytes.
-                unsafe { s.write_to(ptr) };
+                slot_put_scalar(slot, s);
                 return Ok(());
             }
             with_real!(
@@ -2094,52 +1829,11 @@ fn write_input_scalar(arg: Input, dtype: DType, slot: &mut [u64; 2]) -> Result<(
                     if !is_float(dtype) && (Cast::<i64>::cast(v) != x || (unsigned && x < 0)) {
                         return Err(Error::InvalidValue);
                     }
-                    // SAFETY: `slot` is 8-byte aligned and at least as wide as every real `T`.
-                    unsafe { ptr.cast::<T>().write(v) };
+                    slot_put(slot, v);
                     Ok(())
                 },
                 Err(Error::InvalidValue)
             )
-        }
-    }
-}
-
-/// Casts `len` elements of `src` (with element stride `step`) from `from` to `to` into `dst`.
-///
-/// # Safety
-/// `src` must be valid for `len` elements separated by `step`; `dst` must be writable for `len`
-/// contiguous elements of `to`.
-unsafe fn cast_1d(from: DType, to: DType, src: *const u8, step: isize, dst: *mut u8, len: usize) {
-    if !from.is_complex() && !to.is_complex() {
-        with_real!(to, O => with_real!(from, I => {
-            let src = src.cast::<I>();
-            let dst = dst.cast::<O>();
-            simd(#[inline(always)] || unsafe {
-                if step == 1 {
-                    for i in 0..len {
-                        dst.add(i).write(Cast::<O>::cast(*src.add(i)));
-                    }
-                } else if step == 0 {
-                    let v: O = Cast::<O>::cast(*src);
-                    for i in 0..len {
-                        dst.add(i).write(v);
-                    }
-                } else {
-                    for i in 0..len as isize {
-                        dst.offset(i).write(Cast::<O>::cast(*src.offset(i * step)));
-                    }
-                }
-            });
-        }, ()), ());
-        return;
-    }
-    // Complex conversions
-    for i in 0..len as isize {
-        unsafe {
-            let s = Scalar::read_from(from, src.offset(i * step * from.size() as isize))
-                .expect("valid numeric dtype");
-            let c = s.cast_unsafe(to).expect("valid numeric cast");
-            c.write_to(dst.offset(i * to.size() as isize));
         }
     }
 }
@@ -2383,8 +2077,7 @@ fn materialize_input(inp: Input<'_>, dtype: DType) -> Result<Array> {
         other => {
             let mut slot = [0u64; 2];
             write_input_scalar(other, dtype, &mut slot)?;
-            // SAFETY: `write_input_scalar` wrote a valid initialized element of `dtype`.
-            let s = unsafe { Scalar::read_from(dtype, slot.as_ptr().cast::<u8>()) }?;
+            let s = slot_get(&slot, dtype)?;
             Array::from_scalar(s)
         }
     }
@@ -2412,19 +2105,8 @@ pub fn assign(dst: &Array, src: &Array) -> Result<()> {
     let s_ref = src_detached.as_ref();
 
     if !dst.dtype().is_complex() && !s_ref.dtype().is_complex() {
-        let n = dst.ndim();
-        let (sd, ss) = (dst.element_strides(), s_ref.element_strides());
         return with_real!(dst.dtype(), O => with_real!(s_ref.dtype(), I => {
-            // SAFETY: `s_ref` was detached if it overlapped `dst` incompatibly; `dst` is writeable.
-            unsafe {
-                unary(
-                    dst.shape(),
-                    (s_ref.as_ptr().cast_const().cast::<I>(), &ss[..n]),
-                    (dst.as_ptr().cast::<O>(), &sd[..n]),
-                    |x: I| -> O { Cast::<O>::cast(x) },
-                )
-            };
-            Ok(())
+            s_ref.map_unary_into::<I, O>(dst, |x: I| -> O { Cast::<O>::cast(x) })
         }, Err(Error::InvalidValue)), Err(Error::InvalidValue));
     }
 
@@ -2538,26 +2220,13 @@ pub fn call_inputs(
         });
     }
 
-    let mut scalars = [[0u64; 2]; 2];
-    let mut ptrs = [std::ptr::null::<u8>(); 2];
-    let mut src_dtypes = [run; 2];
+    let mut scalars: [Slot; 2] = [[0u64; 2]; 2];
     let mut arg_shapes: [&[usize]; 2] = [&[], &[]];
-    let mut raw_strides = [[0isize; MAX_NDIM]; 2];
-    let mut needs_cast = [false; 2];
 
     for i in 0..args.len() {
         match args[i] {
-            Input::Array(a) => {
-                ptrs[i] = a.as_ptr().cast_const();
-                src_dtypes[i] = a.dtype();
-                arg_shapes[i] = a.shape();
-                raw_strides[i] = a.element_strides_buf();
-                needs_cast[i] = a.dtype() != run;
-            }
-            other => {
-                write_input_scalar(other, run, &mut scalars[i])?;
-                ptrs[i] = scalars[i].as_ptr().cast();
-            }
+            Input::Array(a) => arg_shapes[i] = a.shape(),
+            other => write_input_scalar(other, run, &mut scalars[i])?,
         }
     }
 
@@ -2569,13 +2238,6 @@ pub fn call_inputs(
         broadcast_many(&[arg_shapes[0], arg_shapes[last]])?
     };
     let shape = &*bcast_dims;
-    let ndim = shape.len();
-
-    let mut strides = [[0isize; MAX_NDIM]; 2];
-    for i in 0..args.len() {
-        let bs = broadcast_strides(arg_shapes[i], &raw_strides[i][..arg_shapes[i].len()], shape)?;
-        strides[i][..ndim].copy_from_slice(&bs);
-    }
 
     let mask_owned = if let Some(m) = where_mask {
         let mb = m.broadcast_to(shape)?;
@@ -2639,199 +2301,20 @@ pub fn call_inputs(
         Array::alloc_k_order(result, shape, &k_inputs)?
     };
 
-    let mask_strides = mask_owned.as_ref().map(|m| m.element_strides());
-    let mask_ptr = mask_owned.as_ref().map(|m| {
-        (
-            m.as_ptr().cast_const().cast::<RawBool>(),
-            &mask_strides.as_ref().unwrap()[..ndim],
-        )
+    let ops: [Operand<'_>; 2] = std::array::from_fn(|i| match args.get(i) {
+        Some(Input::Array(a)) => Operand::Array(a),
+        _ => Operand::Slot(&scalars[i]),
     });
     let track_fp = op.reports() && fp_tracking_enabled();
-
-    let so = target.element_strides();
-    let (ok, fp_bits) = if target.is_empty() {
-        (true, 0u8)
-    } else if !needs_cast[0] && !needs_cast[last] {
-        let c = Call {
-            shape,
-            a: (ptrs[0], &strides[0][..ndim]),
-            b: (ptrs[last], &strides[last][..ndim]),
-            out: (target.as_ptr(), &so[..ndim]),
-            mask: mask_ptr,
-            track_fp,
-        };
-        // SAFETY: dtypes and strides match `shape`; `target` has no incompatible overlap.
-        unsafe { f(&c) }
-    } else if mask_ptr.is_some() {
-        // Materialize cast inputs once when masked so mask filtering stays exact and simple.
-        let ca = if needs_cast[0] {
-            if let Input::Array(a) = args[0] {
-                Some(a.astype(run)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let cb = if args.len() == 2 && needs_cast[1] {
-            if let Input::Array(b) = args[1] {
-                Some(b.astype(run)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let pa = ca.as_ref().map_or(ptrs[0], |a| a.as_ptr().cast_const());
-        let pb = cb.as_ref().map_or(ptrs[last], |b| b.as_ptr().cast_const());
-        let sa_buf;
-        let sa = if let Some(a) = &ca {
-            sa_buf = broadcast_strides(a.shape(), &a.element_strides(), shape)?;
-            &*sa_buf
-        } else {
-            &strides[0][..ndim]
-        };
-        let sb_buf;
-        let sb = if let Some(b) = &cb {
-            sb_buf = broadcast_strides(b.shape(), &b.element_strides(), shape)?;
-            &*sb_buf
-        } else {
-            &strides[last][..ndim]
-        };
-        let c = Call {
-            shape,
-            a: (pa, sa),
-            b: (pb, sb),
-            out: (target.as_ptr(), &so[..ndim]),
-            mask: mask_ptr,
-            track_fp,
-        };
-        // SAFETY: cast inputs match `run` and do not alias `target`.
-        unsafe { f(&c) }
-    } else {
-        // Unmasked L1 chunked cast-on-the-fly path (supports up to 16-byte C128 via `[u64; 2]`).
-        const CHUNK: usize = 1024;
-        let out_size = result.size() as isize;
-        let in_size = run.size() as isize;
-        let ok = AtomicBool::new(true);
-        let fp_acc = AtomicU8::new(0);
-        if args.len() == 1 {
-            // SAFETY: `target` is non-overlapping (or identical with same dtype, excluded above).
-            unsafe {
-                walk_par(
-                    shape,
-                    [&so[..ndim], &strides[0][..ndim]],
-                    |at, len, step| {
-                        let mut buf = [[0u64; 2]; CHUNK];
-                        let buf_ptr = buf.as_mut_ptr().cast::<u8>();
-                        let mut done = 0usize;
-                        while done < len {
-                            let n = (len - done).min(CHUNK);
-                            let a_ptr = ptrs[0].offset(
-                                (at[1] + done as isize * step[1]) * src_dtypes[0].size() as isize,
-                            );
-                            let o_ptr = target
-                                .as_ptr()
-                                .offset((at[0] + done as isize * step[0]) * out_size);
-                            cast_1d(src_dtypes[0], run, a_ptr, step[1], buf_ptr, n);
-                            let c = Call {
-                                shape: &[n],
-                                a: (buf_ptr, &[1]),
-                                b: (buf_ptr, &[1]),
-                                out: (o_ptr, &[step[0]]),
-                                mask: None,
-                                track_fp,
-                            };
-                            let (step_ok, fl) = f(&c);
-                            if !step_ok {
-                                ok.store(false, Ordering::Relaxed);
-                            }
-                            if fl != 0 {
-                                fp_acc.fetch_or(fl, Ordering::Relaxed);
-                            }
-                            done += n;
-                        }
-                    },
-                );
-            }
-        } else {
-            // SAFETY: `target` does not alias any input needing cast (`direct` checked above).
-            unsafe {
-                walk_par(
-                    shape,
-                    [&so[..ndim], &strides[0][..ndim], &strides[1][..ndim]],
-                    |at, len, step| {
-                        let mut buf_a = [[0u64; 2]; CHUNK];
-                        let mut buf_b = [[0u64; 2]; CHUNK];
-                        let pa_buf = buf_a.as_mut_ptr().cast::<u8>();
-                        let pb_buf = buf_b.as_mut_ptr().cast::<u8>();
-                        if needs_cast[0] && step[1] == 0 {
-                            let a_ptr = ptrs[0].offset(at[1] * src_dtypes[0].size() as isize);
-                            cast_1d(src_dtypes[0], run, a_ptr, 0, pa_buf, 1);
-                        }
-                        if needs_cast[1] && step[2] == 0 {
-                            let b_ptr = ptrs[1].offset(at[2] * src_dtypes[1].size() as isize);
-                            cast_1d(src_dtypes[1], run, b_ptr, 0, pb_buf, 1);
-                        }
-                        let mut done = 0usize;
-                        while done < len {
-                            let n = (len - done).min(CHUNK);
-                            let (a_ptr, sa) = if !needs_cast[0] {
-                                (
-                                    ptrs[0].offset((at[1] + done as isize * step[1]) * in_size),
-                                    step[1],
-                                )
-                            } else if step[1] == 0 {
-                                (pa_buf.cast_const(), 0)
-                            } else {
-                                let src = ptrs[0].offset(
-                                    (at[1] + done as isize * step[1])
-                                        * src_dtypes[0].size() as isize,
-                                );
-                                cast_1d(src_dtypes[0], run, src, step[1], pa_buf, n);
-                                (pa_buf.cast_const(), 1)
-                            };
-                            let (b_ptr, sb) = if !needs_cast[1] {
-                                (
-                                    ptrs[1].offset((at[2] + done as isize * step[2]) * in_size),
-                                    step[2],
-                                )
-                            } else if step[2] == 0 {
-                                (pb_buf.cast_const(), 0)
-                            } else {
-                                let src = ptrs[1].offset(
-                                    (at[2] + done as isize * step[2])
-                                        * src_dtypes[1].size() as isize,
-                                );
-                                cast_1d(src_dtypes[1], run, src, step[2], pb_buf, n);
-                                (pb_buf.cast_const(), 1)
-                            };
-                            let o_ptr = target
-                                .as_ptr()
-                                .offset((at[0] + done as isize * step[0]) * out_size);
-                            let c = Call {
-                                shape: &[n],
-                                a: (a_ptr, &[sa]),
-                                b: (b_ptr, &[sb]),
-                                out: (o_ptr, &[step[0]]),
-                                mask: None,
-                                track_fp,
-                            };
-                            let (step_ok, fl) = f(&c);
-                            if !step_ok {
-                                ok.store(false, Ordering::Relaxed);
-                            }
-                            if fl != 0 {
-                                fp_acc.fetch_or(fl, Ordering::Relaxed);
-                            }
-                            done += n;
-                        }
-                    },
-                );
-            }
-        }
-        (ok.into_inner(), fp_acc.into_inner())
-    };
+    let (ok, fp_bits) = run_loop(
+        f,
+        run,
+        result,
+        &ops[..args.len()],
+        &target,
+        mask_owned.as_ref(),
+        track_fp,
+    )?;
 
     if fp_bits != 0 {
         report(
@@ -2874,34 +2357,6 @@ fn assign_masked(dst: &Array, src: &Array, mask: &Array) -> Result<()> {
         DType::C64 => go!(Complex<f32>),
         DType::C128 => go!(Complex<f64>),
         DType::Opaque { .. } => Err(Error::InvalidValue),
-    }
-}
-
-fn arg_shape_strides(
-    arg: Arg<'_>,
-    scalar_slot: &mut u64,
-    dtype: DType,
-) -> Result<(*const u8, [usize; MAX_NDIM], usize, [isize; MAX_NDIM])> {
-    match arg {
-        Arg::Array(a) => {
-            let mut s = [1; MAX_NDIM];
-            s[..a.ndim()].copy_from_slice(a.shape());
-            Ok((
-                a.as_ptr().cast_const(),
-                s,
-                a.ndim(),
-                a.element_strides_buf(),
-            ))
-        }
-        other => {
-            write_scalar(other, dtype, scalar_slot)?;
-            Ok((
-                (scalar_slot as *const u64).cast(),
-                [1; MAX_NDIM],
-                0,
-                [0; MAX_NDIM],
-            ))
-        }
     }
 }
 
@@ -2975,7 +2430,6 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
     };
     let bcast = broadcast_many(&[a_shape, b_shape])?;
     let shape = &*bcast;
-    let ndim = shape.len();
     let sa = broadcast_strides(a_shape, &sa_raw[..a_ndim], shape)?;
     let sb = broadcast_strides(b_shape, &sb_raw[..b_ndim], shape)?;
 
@@ -3002,63 +2456,31 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
         None => alloc_k_order(float_dtype, shape, &[&sa, &sb])?,
     };
 
-    let mut slot_a = 0u64;
-    let mut slot_b = 0u64;
-    let owned_a;
-    let (ptr_a, sa) = match args[0] {
-        Arg::Array(a) => {
-            owned_a = a.astype(float_dtype)?;
-            (
-                owned_a.as_ptr().cast_const(),
-                broadcast_strides(
-                    owned_a.shape(),
-                    &owned_a.element_strides()[..owned_a.ndim()],
-                    shape,
-                )?,
-            )
-        }
-        other => {
-            write_scalar(other, float_dtype, &mut slot_a)?;
-            (
-                (&raw const slot_a).cast(),
-                crate::layout::Strides::filled(ndim, 0)?,
-            )
-        }
-    };
-    let ptr_b = match args[1] {
-        Arg::Array(b) => b.as_ptr().cast_const(),
+    let a_arr = materialize_input(Input::from(args[0]), float_dtype)?;
+    let b_owned;
+    let b_arr = match args[1] {
+        Arg::Array(b) => b,
         Arg::Int(v) => {
-            // SAFETY: `slot_b` is aligned for `i32`.
-            unsafe { (&raw mut slot_b).cast::<i32>().write(v as i32) };
-            (&raw const slot_b).cast()
+            b_owned = Array::from_scalar(Scalar::I32(v as i32))?;
+            &b_owned
         }
         Arg::Float(_) => unreachable!(),
     };
-    let so = target.element_strides();
     let flags = AtomicU8::new(0);
     let track = fp_tracking_enabled();
     macro_rules! run_ldexp {
         ($flt:ty, $exp:ty, $conv:expr) => {
-            // SAFETY: `ptr_a` holds `$flt`, `ptr_b` holds `$exp`, `target` holds `$flt`, strides match `shape`.
-            unsafe {
-                binary::<$flt, $exp, $flt>(
-                    shape,
-                    (ptr_a.cast(), &sa),
-                    (ptr_b.cast(), &sb),
-                    (target.as_ptr().cast(), &so[..ndim]),
-                    |x, e| {
-                        let y = <$flt as Float>::ldexp(x, $conv(e));
-                        if track && x.is_finite() {
-                            if y.is_infinite() {
-                                flags.fetch_or(FpFlags::OVER.bits(), Ordering::Relaxed);
-                            } else if x != 0.0 && (y == 0.0 || y.is_subnormal()) {
-                                flags.fetch_or(FpFlags::UNDER.bits(), Ordering::Relaxed);
-                            }
-                        }
-                        y
-                    },
-                )
-            }
+            a_arr.map_binary_into::<$flt, $exp, $flt>(b_arr, &target, |x, e| {
+                let y = <$flt as Float>::ldexp(x, $conv(e));
+                if track && x.is_finite() {
+                    if y.is_infinite() {
+                        flags.fetch_or(FpFlags::OVER.bits(), Ordering::Relaxed);
+                    } else if x != 0.0 && (y == 0.0 || y.is_subnormal()) {
+                        flags.fetch_or(FpFlags::UNDER.bits(), Ordering::Relaxed);
+                    }
+                }
+                y
+            })?
         };
     }
     macro_rules! dispatch_exp {
@@ -3104,26 +2526,9 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
     if run == DType::Bool || run.is_complex() {
         return Err(Error::InvalidValue);
     }
-    let mut slot_a = 0u64;
-    let mut slot_b = 0u64;
-    let owned_a;
-    let owned_b;
-    let a = match args[0] {
-        Arg::Array(a) => {
-            owned_a = a.astype(run)?;
-            Arg::Array(&owned_a)
-        }
-        other => other,
-    };
-    let b = match args[1] {
-        Arg::Array(b) => {
-            owned_b = b.astype(run)?;
-            Arg::Array(&owned_b)
-        }
-        other => other,
-    };
-    let (pa, sa_buf, na, sa_raw) = arg_shape_strides(a, &mut slot_a, run)?;
-    let (pb, sb_buf, nb, sb_raw) = arg_shape_strides(b, &mut slot_b, run)?;
+    let a = materialize_input(Input::from(args[0]), run)?;
+    let b = materialize_input(Input::from(args[1]), run)?;
+    let (na, nb) = (a.ndim(), b.ndim());
     let orig_sa = match args[0] {
         Arg::Array(x) => x.element_strides_buf(),
         _ => [0; MAX_NDIM],
@@ -3132,13 +2537,10 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
         Arg::Array(x) => x.element_strides_buf(),
         _ => [0; MAX_NDIM],
     };
-    let bcast = broadcast_many(&[&sa_buf[..na], &sb_buf[..nb]])?;
+    let bcast = broadcast_many(&[a.shape(), b.shape()])?;
     let shape = &*bcast;
-    let ndim = shape.len();
-    let sa = broadcast_strides(&sa_buf[..na], &sa_raw[..na], shape)?;
-    let sb = broadcast_strides(&sb_buf[..nb], &sb_raw[..nb], shape)?;
-    let k_sa = broadcast_strides(&sa_buf[..na], &orig_sa[..na], shape)?;
-    let k_sb = broadcast_strides(&sb_buf[..nb], &orig_sb[..nb], shape)?;
+    let k_sa = broadcast_strides(a.shape(), &orig_sa[..na], shape)?;
+    let k_sb = broadcast_strides(b.shape(), &orig_sb[..nb], shape)?;
 
     if let Some((o1, o2)) = out {
         check_single_out(o1, shape, run)?;
@@ -3146,48 +2548,27 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
     }
     let q = alloc_k_order(run, shape, &[&k_sa, &k_sb])?;
     let r = alloc_k_order(run, shape, &[&k_sa, &k_sb])?;
-    let sq = q.element_strides();
-    let sr = r.element_strides();
     let failed = AtomicBool::new(false);
     let fp_flags = AtomicU8::new(0);
     let track = fp_tracking_enabled();
     macro_rules! run_divmod {
         ($t:ty, $is_flt:expr) => {
-            // SAFETY: `pa`/`pb` hold `$t`; `q`/`r` are fresh arrays of `$t`; strides fit `shape`.
-            unsafe {
-                binary2::<$t, $t, $t, $t>(
-                    shape,
-                    (pa.cast(), &sa),
-                    (pb.cast(), &sb),
-                    (q.as_ptr().cast(), &sq[..ndim]),
-                    (r.as_ptr().cast(), &sr[..ndim]),
-                    |x, y| {
-                        let qv = <$t as Number>::floor_divide(x, y);
-                        let rv = <$t as Number>::remainder(x, y);
-                        if !$is_flt && <$t as Number>::division_fails(x, y) {
-                            failed.store(true, Ordering::Relaxed);
-                            let fl = int_div_flag(x, y, qv);
-                            fp_flags.fetch_or(fl, Ordering::Relaxed);
-                        } else if $is_flt && track {
-                            let fl = <$t as RealLoopReport>::check_binary_fp(
-                                Ufunc::FloorDivide,
-                                x,
-                                y,
-                                qv,
-                            ) | <$t as RealLoopReport>::check_binary_fp(
-                                Ufunc::Remainder,
-                                x,
-                                y,
-                                rv,
-                            );
-                            if fl != 0 {
-                                fp_flags.fetch_or(fl, Ordering::Relaxed);
-                            }
-                        }
-                        (qv, rv)
-                    },
-                )
-            }
+            binary2_into::<$t, $t, $t, $t>(&a, &b, &q, &r, |x, y| {
+                let qv = <$t as Number>::floor_divide(x, y);
+                let rv = <$t as Number>::remainder(x, y);
+                if !$is_flt && <$t as Number>::division_fails(x, y) {
+                    failed.store(true, Ordering::Relaxed);
+                    let fl = int_div_flag(x, y, qv);
+                    fp_flags.fetch_or(fl, Ordering::Relaxed);
+                } else if $is_flt && track {
+                    let fl = <$t as RealLoopReport>::check_binary_fp(Ufunc::FloorDivide, x, y, qv)
+                        | <$t as RealLoopReport>::check_binary_fp(Ufunc::Remainder, x, y, rv);
+                    if fl != 0 {
+                        fp_flags.fetch_or(fl, Ordering::Relaxed);
+                    }
+                }
+                (qv, rv)
+            })?
         };
     }
     match run {
@@ -3271,42 +2652,12 @@ fn two_out_unary(
         ),
     };
     let src = a.astype(float_dtype)?;
-    let sa = src.element_strides();
-    let s1 = r1.element_strides();
-    let s2 = r2.element_strides();
-    // SAFETY: `src` holds `float_dtype`; `r1`/`r2` hold output dtypes; strides fit `shape`.
-    unsafe {
-        match (is_frexp, float_dtype) {
-            (true, DType::F32) => unary2::<f32, f32, i32>(
-                shape,
-                (src.as_ptr().cast(), &sa[..ndim]),
-                (r1.as_ptr().cast(), &s1[..ndim]),
-                (r2.as_ptr().cast(), &s2[..ndim]),
-                Float::frexp,
-            ),
-            (true, DType::F64) => unary2::<f64, f64, i32>(
-                shape,
-                (src.as_ptr().cast(), &sa[..ndim]),
-                (r1.as_ptr().cast(), &s1[..ndim]),
-                (r2.as_ptr().cast(), &s2[..ndim]),
-                Float::frexp,
-            ),
-            (false, DType::F32) => unary2::<f32, f32, f32>(
-                shape,
-                (src.as_ptr().cast(), &sa[..ndim]),
-                (r1.as_ptr().cast(), &s1[..ndim]),
-                (r2.as_ptr().cast(), &s2[..ndim]),
-                Float::modf,
-            ),
-            (false, DType::F64) => unary2::<f64, f64, f64>(
-                shape,
-                (src.as_ptr().cast(), &sa[..ndim]),
-                (r1.as_ptr().cast(), &s1[..ndim]),
-                (r2.as_ptr().cast(), &s2[..ndim]),
-                Float::modf,
-            ),
-            _ => unreachable!(),
-        }
+    match (is_frexp, float_dtype) {
+        (true, DType::F32) => unary2_into::<f32, f32, i32>(&src, &r1, &r2, Float::frexp)?,
+        (true, DType::F64) => unary2_into::<f64, f64, i32>(&src, &r1, &r2, Float::frexp)?,
+        (false, DType::F32) => unary2_into::<f32, f32, f32>(&src, &r1, &r2, Float::modf)?,
+        (false, DType::F64) => unary2_into::<f64, f64, f64>(&src, &r1, &r2, Float::modf)?,
+        _ => unreachable!(),
     }
     Ok((r1, r2))
 }

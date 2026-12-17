@@ -25,4 +25,5 @@ pub(crate) mod reduce;
 pub(crate) mod shape;
 pub(crate) mod sort;
 pub(crate) mod typed;
+pub(crate) mod ufunc_loops;
 pub(crate) mod walk;

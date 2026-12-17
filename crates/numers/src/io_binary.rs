@@ -23,10 +23,7 @@ fn decode_as<T: crate::dtype::Item, const N: usize>(
     bytes: &[u8],
     f: fn([u8; N]) -> T,
 ) -> Result<Array> {
-    let v: Vec<T> = bytes
-        .chunks_exact(N)
-        .map(|c| f(c.try_into().expect("chunks of N")))
-        .collect();
+    let v: Vec<T> = bytes.as_chunks::<N>().0.iter().map(|&c| f(c)).collect();
     let n = v.len();
     Array::from_vec(v, &[n])
 }
@@ -41,7 +38,7 @@ pub(crate) fn decode(bytes: &[u8], dtype: DType) -> Result<Array> {
     if dtype.is_opaque() {
         return Err(Error::NotImplemented("opaque elements from bytes"));
     }
-    if bytes.len() % dtype.size() != 0 {
+    if !bytes.len().is_multiple_of(dtype.size()) {
         return Err(Error::InvalidValue);
     }
     match dtype {
@@ -112,7 +109,7 @@ fn span(len: usize, dtype: DType, count: Option<usize>, offset: usize) -> Result
     }
     let avail = len - offset;
     let n = match count {
-        None if avail % size != 0 => return Err(Error::InvalidValue),
+        None if !avail.is_multiple_of(size) => return Err(Error::InvalidValue),
         None => avail / size,
         Some(n) => n,
     };
@@ -141,7 +138,7 @@ pub fn frombuffer_owned(
     offset: usize,
 ) -> Result<Array> {
     let range = span(buf.len(), dtype, count, offset)?;
-    let aligned = (buf.as_ptr() as usize + offset) % dtype.align() == 0;
+    let aligned = (buf.as_ptr() as usize + offset).is_multiple_of(dtype.align());
     if !aligned || range.is_empty() || dtype.is_opaque() {
         return decode(&buf[range], dtype);
     }

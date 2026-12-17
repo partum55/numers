@@ -62,7 +62,8 @@ pub struct Mismatch {
 pub struct AssertionDiff {
     /// The first line: what was asserted, such as `Arrays are not equal`.
     pub header: String,
-    pub reason: Reason,
+    /// Boxed to keep `Result<(), AssertionDiff>` small.
+    pub reason: Box<Reason>,
     /// Each operand's name (`ACTUAL`, `x`, ...) and representation.
     pub operands: Vec<(&'static str, String)>,
 }
@@ -73,7 +74,7 @@ impl fmt::Display for AssertionDiff {
             let a = Array::from_scalar(x).expect("a scalar");
             array2string(&a, &get_printoptions(), " ", "")
         };
-        match &self.reason {
+        match &*self.reason {
             Reason::Ulp { .. } => return write!(f, "{}", self.header),
             Reason::Digits => write!(f, "\n{}", self.header)?,
             reason => {
@@ -243,7 +244,7 @@ impl Check<'_> {
         let o = get_printoptions();
         AssertionDiff {
             header: self.header.clone(),
-            reason,
+            reason: Box::new(reason),
             operands: vec![
                 (self.names[0], array_repr(self.x, &o)),
                 (self.names[1], array_repr(self.y, &o)),
@@ -448,7 +449,7 @@ pub fn assert_approx_equal(
     }
     let fail = || AssertionDiff {
         header: format!("Items are not equal to {significant} significant digits:"),
-        reason: Reason::Digits,
+        reason: Box::new(Reason::Digits),
         operands: vec![
             ("ACTUAL", scalar_str(Scalar::F64(actual))),
             ("DESIRED", scalar_str(Scalar::F64(desired))),
@@ -489,7 +490,7 @@ pub fn assert_array_max_ulp(
 ) -> Result<(), AssertionDiff> {
     let invalid = |e: Error| AssertionDiff {
         header: "Arrays cannot be compared in ULP".into(),
-        reason: Reason::Invalid(e),
+        reason: Box::new(Reason::Invalid(e)),
         operands: Vec::new(),
     };
     let dtype = dtype.unwrap_or(if a.dtype() == DType::F32 && b.dtype() == DType::F32 {
@@ -539,7 +540,7 @@ pub fn assert_array_max_ulp(
             g(maxulp),
             g(max)
         ),
-        reason: Reason::Ulp { maxulp, max },
+        reason: Box::new(Reason::Ulp { maxulp, max }),
         operands: Vec::new(),
     })
 }
@@ -570,7 +571,7 @@ mod tests {
         assert!(assert_allclose(&a, &a, 1e-7, 0.0, false, false).is_err());
         let d =
             assert_array_equal(&arr(&[1.0, 2.0, 3.0]), &arr(&[1.0, 5.0, 3.0]), false).unwrap_err();
-        let Reason::Mismatch(m) = d.reason else {
+        let Reason::Mismatch(m) = *d.reason else {
             panic!()
         };
         assert_eq!((m.mismatched, m.first_index), (1, vec![1]));

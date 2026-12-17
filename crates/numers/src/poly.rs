@@ -18,7 +18,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
-use std::ops::{Add, Div, Mul, Neg, Sub};
+use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
 use crate::array::Array;
 use crate::dtype::{DType, Item};
@@ -35,6 +35,8 @@ trait Num:
     + PartialEq
     + Add<Output = Self>
     + Sub<Output = Self>
+    + AddAssign
+    + SubAssign
     + Mul<Output = Self>
     + Div<Output = Self>
     + Neg<Output = Self>
@@ -180,7 +182,7 @@ fn convolve<T: Num>(a: &[T], b: &[T]) -> Vec<T> {
     let mut out = vec![T::real(0.0); a.len() + b.len() - 1];
     for (i, &x) in a.iter().enumerate() {
         for (j, &y) in b.iter().enumerate() {
-            out[i + j] = out[i + j] + x * y;
+            out[i + j] += x * y;
         }
     }
     out
@@ -317,7 +319,7 @@ pub fn polydiv(u: &Array, v: &Array) -> Result<(Array, Array)> {
             let d = scale * r[k];
             q[k] = d;
             for (j, &vj) in v.iter().enumerate() {
-                r[k + j] = r[k + j] - d * vj;
+                r[k + j] -= d * vj;
             }
         }
         while r.len() > 1 && Num::abs(r[0]) <= 1e-8 {
@@ -613,7 +615,8 @@ fn der_once<T: Num>(basis: Basis, mut c: Vec<T>) -> Vec<T> {
         Basis::Chebyshev => {
             for j in (3..=n).rev() {
                 d[j - 1] = c[j] * r(2.0 * j as f64);
-                c[j - 2] = c[j - 2] + c[j] * r(j as f64 / (j as f64 - 2.0));
+                let t = c[j] * r(j as f64 / (j as f64 - 2.0));
+                c[j - 2] += t;
             }
             if n > 1 {
                 d[1] = c[2] * r(4.0);
@@ -623,7 +626,8 @@ fn der_once<T: Num>(basis: Basis, mut c: Vec<T>) -> Vec<T> {
         Basis::Legendre => {
             for j in (3..=n).rev() {
                 d[j - 1] = c[j] * r(2.0 * j as f64 - 1.0);
-                c[j - 2] = c[j - 2] + c[j];
+                let t = c[j];
+                c[j - 2] += t;
             }
             if n > 1 {
                 d[1] = c[2] * r(3.0);
@@ -633,7 +637,8 @@ fn der_once<T: Num>(basis: Basis, mut c: Vec<T>) -> Vec<T> {
         Basis::Laguerre => {
             for j in (2..=n).rev() {
                 d[j - 1] = -c[j];
-                c[j - 1] = c[j - 1] + c[j];
+                let t = c[j];
+                c[j - 1] += t;
             }
             d[0] = -c[1];
         }

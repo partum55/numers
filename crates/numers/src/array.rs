@@ -934,6 +934,87 @@ impl Array {
         });
         Ok(())
     }
+    /// Runs `f` on every 1-D lane along `axis`: the lane of `self` as `&[I]` and the lane of
+    /// `out` at the same outer index as `&mut [O]`. Lane lengths may differ; all other axes must
+    /// match. Strided lanes go through buffers. Lanes run in parallel, in pieces of at least
+    /// `(1 << 15) / lane_work` lanes, each piece with its own state from `init` (scratch space).
+    pub fn zip_lanes_into<I: Item, O: Item, S>(
+        &self,
+        out: &Array,
+        axis: usize,
+        lane_work: usize,
+        init: impl Fn() -> S + Sync,
+        f: impl Fn(&mut S, &[I], &mut [O]) + Sync,
+    ) -> Result<()> {
+        out.check_write_target(O::DTYPE)?;
+        self.check_dtype(I::DTYPE)?;
+        let nd = out.ndim();
+        if axis >= nd {
+            return Err(Error::AxisOutOfRange { axis, ndim: nd });
+        }
+        if self.ndim() != nd || (0..nd).any(|d| d != axis && self.shape()[d] != out.shape()[d]) {
+            return Err(Error::ShapeMismatch);
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        let src = detach_if_overlaps(self, out, false);
+        let src = src.move_axis_to_back(axis)?;
+        let dst = out.move_axis_to_back(axis)?;
+        let outer = &dst.shape()[..nd - 1];
+        let (in_len, out_len) = (src.shape()[nd - 1], dst.shape()[nd - 1]);
+        let (si, so) = (src.element_strides(), dst.element_strides());
+        let (in_step, out_step) = (si[nd - 1], so[nd - 1]);
+        let (in_base, out_base) = (src.as_ptr() as usize, dst.as_ptr() as usize);
+        let run = |from: usize, to: usize| {
+            let mut state = init();
+            let mut ibuf: Vec<I> = Vec::with_capacity(if in_step == 1 { 0 } else { in_len });
+            let mut obuf: Vec<O> = Vec::with_capacity(if out_step == 1 { 0 } else { out_len });
+            for lane in from..to {
+                let (mut rem, mut io, mut oo) = (lane, 0isize, 0isize);
+                for d in (0..nd - 1).rev() {
+                    let c = (rem % outer[d]) as isize;
+                    rem /= outer[d];
+                    io += c * si[d];
+                    oo += c * so[d];
+                }
+                // SAFETY: `lane < out.len() / out_len`, so `io`/`oo` and every `i < in_len`/
+                // `i < out_len` step from them address elements of `src`/`dst`, whose dtypes
+                // were checked. `dst` has no internal overlap, so the lanes of different calls
+                // are disjoint; `src` was detached if it could overlap `dst`, so it is only read.
+                unsafe {
+                    let input: &[I] = if in_len == 0 {
+                        &[]
+                    } else {
+                        let ip = (in_base as *const I).offset(io);
+                        if in_step == 1 {
+                            std::slice::from_raw_parts(ip, in_len)
+                        } else {
+                            ibuf.clear();
+                            ibuf.extend((0..in_len as isize).map(|i| *ip.offset(i * in_step)));
+                            &ibuf
+                        }
+                    };
+                    let op = (out_base as *mut O).offset(oo);
+                    if out_step == 1 {
+                        f(&mut state, input, std::slice::from_raw_parts_mut(op, out_len));
+                    } else {
+                        obuf.clear();
+                        obuf.extend((0..out_len as isize).map(|i| *op.offset(i * out_step)));
+                        f(&mut state, input, &mut obuf);
+                        for (i, &v) in obuf.iter().enumerate() {
+                            op.offset(i as isize * out_step).write(v);
+                        }
+                    }
+                }
+            }
+        };
+        let grain = ((1usize << 15) / lane_work.max(1)).max(1);
+        // SAFETY: `run` only reads shared data and writes disjoint lanes (see above); `init` and
+        // `f` are `Sync`, and `I`/`O` are `Send + Sync`.
+        unsafe { crate::kernels::par::pieces(out.len() / out_len, grain, run) };
+        Ok(())
+    }
 }
 
 fn detach_if_overlaps<'a>(
@@ -1285,5 +1366,60 @@ mod tests {
                 .unwrap_err(),
             Error::InvalidValue
         );
+    }
+    #[test]
+    fn zip_lanes_into_strides_lengths_and_guards() {
+        // Transposed input, lanes along axis 0 of a [3, 2] view; output lanes of length 2.
+        let a = arange(6).reshape(&[2, 3]).unwrap().t();
+        let out = Array::zeros(DType::I64, &[2, 2], Order::C).unwrap();
+        a.zip_lanes_into::<i64, i64, _>(&out, 0, 1, || (), |_, src, dst| {
+            dst[0] = src.iter().sum();
+            dst[1] = src[0];
+        })
+        .unwrap();
+        // Columns of a are [0, 1, 2] and [3, 4, 5]; output lanes run down axis 0 of out.
+        assert_eq!(out.to_vec::<i64>().unwrap(), [3, 12, 0, 3]);
+
+        // Negative-stride input and a strided (F-order) output lane that grows.
+        let rev = arange(4).slice(0, 3, -1, 4).unwrap();
+        let rev_t = rev.view(0, &[4, 1], &[rev.strides()[0], 0]).unwrap();
+        let wide = Array::zeros(DType::I64, &[1, 6], Order::F).unwrap();
+        let wide_t = wide.t();
+        rev_t
+            .zip_lanes_into::<i64, i64, _>(&wide_t, 0, 1, Vec::new, |seen, src, dst| {
+                seen.push(src.len());
+                dst[..4].copy_from_slice(src);
+                dst[4] = 7;
+                dst[5] = seen.len() as i64;
+            })
+            .unwrap();
+        assert_eq!(wide.to_vec::<i64>().unwrap(), [3, 2, 1, 0, 7, 1]);
+
+        // An input that overlaps the output is read before any lane is written.
+        let x = arange(4).reshape(&[1, 4]).unwrap();
+        let x_rev = x.slice(1, 3, -1, 4).unwrap();
+        x_rev
+            .zip_lanes_into::<i64, i64, _>(&x, 1, 1, || (), |_, src, dst| {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d = s * 10;
+                }
+            })
+            .unwrap();
+        assert_eq!(x.to_vec::<i64>().unwrap(), [30, 20, 10, 0]);
+
+        // Guards: read-only and internally overlapping outputs, dtype and shape mismatches.
+        let mut ro = Array::zeros(DType::I64, &[1, 4], Order::C).unwrap();
+        ro.set_read_only();
+        let noop = |_: &mut (), _: &[i64], _: &mut [i64]| {};
+        assert_eq!(x.zip_lanes_into(&ro, 1, 1, || (), noop).unwrap_err(), Error::ReadOnly);
+        let bcast = Array::zeros(DType::I64, &[4], Order::C)
+            .unwrap()
+            .broadcast_to(&[2, 4])
+            .unwrap();
+        let two = arange(8).reshape(&[2, 4]).unwrap();
+        assert_eq!(two.zip_lanes_into(&bcast, 1, 1, || (), noop).unwrap_err(), Error::InvalidValue);
+        let wrong = Array::zeros(DType::I64, &[3, 4], Order::C).unwrap();
+        assert_eq!(two.zip_lanes_into(&wrong, 1, 1, || (), noop).unwrap_err(), Error::ShapeMismatch);
+        assert!(two.zip_lanes_into::<f64, i64, _>(&wrong, 1, 1, || (), |_, _, _| {}).is_err());
     }
 }

@@ -839,7 +839,7 @@ pub fn cond(a: &impl AsView<f64>, p: Option<MatrixNormOrd>) -> Result<Array<f64>
 pub fn eig(a: &impl AsView<f64>) -> Result<Eig> {
     // SAFETY: inputs are only read inside `par::faer`.
     unsafe {
-        crate::kernels::par::faer(big(a), || {
+        crate::kernels::par::faer_unchecked(big(a), || {
             let va = a.as_view();
             let shape = va.shape();
             let nd = shape.len();
@@ -923,7 +923,7 @@ pub fn eig(a: &impl AsView<f64>) -> Result<Eig> {
 pub fn eigvals(a: &impl AsView<f64>) -> Result<EigVals> {
     // SAFETY: inputs are only read inside `par::faer`.
     unsafe {
-        crate::kernels::par::faer(big(a), || {
+        crate::kernels::par::faer_unchecked(big(a), || {
             let va = a.as_view();
             let shape = va.shape();
             let nd = shape.len();

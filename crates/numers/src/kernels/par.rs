@@ -160,10 +160,20 @@ pub(crate) const GEMM_THREADS: usize = 1 << 30;
 /// `f()` on the pool, with faer's parallelism set to it, or on one thread where there is none
 /// or the work is too small to share. Errors raised on any thread of the pool meanwhile are
 /// raised here.
+pub(crate) fn faer<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
+    faer_on(threads, f)
+}
+
+/// [`faer`] for closures over the typed views of `kernels::typed`, which are not `Send`.
 ///
 /// # Safety
-/// `f` runs on another thread.
-pub(crate) unsafe fn faer<R>(threads: bool, f: impl FnOnce() -> R) -> R {
+/// `f` runs on another thread: what it captures must be safe to use there.
+pub(crate) unsafe fn faer_unchecked<R>(threads: bool, f: impl FnOnce() -> R) -> R {
+    let f = Shared(f);
+    faer_on(threads, move || Shared(f.into_inner()())).into_inner()
+}
+
+fn faer_on<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
     let Some(pool) = pool().filter(|_| threads) else {
         // Not faer's own default: that would start rayon's global pool.
         faer::set_global_parallelism(faer::Par::Seq);
@@ -174,17 +184,16 @@ pub(crate) unsafe fn faer<R>(threads: bool, f: impl FnOnce() -> R) -> R {
     }
     faer::set_global_parallelism(faer::Par::rayon(pool.current_num_threads()));
     let mine = take_errors();
-    let f = Shared(f);
     let r = pool.install(move || {
         take_errors();
-        let r = black_box(f.into_inner()());
-        Shared((r, take_errors()))
+        let r = black_box(f());
+        (r, take_errors())
     });
     let others = pool
         .broadcast(|_| take_errors())
         .into_iter()
         .fold(0, |a, b| a | b);
-    let (r, errors) = r.into_inner();
+    let (r, errors) = r;
     raise(mine | errors | others);
     r
 }

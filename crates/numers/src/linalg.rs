@@ -3,15 +3,16 @@
 //! Supports all numeric [`DType`]s including `C64`/`C128` via `faer`, with arbitrary N-D
 //! batching up to [`MAX_NDIM`] (64D).
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 use std::mem::size_of;
 
 use faer::linalg::solvers::{DenseSolveCore, Solve};
-use faer::{Accum, Mat, Side, c64, get_global_parallelism};
+use faer::{Accum, Mat, MatMut, MatRef, Side, c64, get_global_parallelism};
 
 use crate::complex::Complex;
-use crate::kernels::element::{Cast, Element, RawBool};
-use crate::kernels::linalg::{cross_raw, matmul_raw};
+use crate::kernels::element::{Cast, Element, Number, RawBool};
 use crate::kernels::linalg_extra::einsum_path as kernel_einsum_path;
 pub use crate::kernels::linalg_extra::{
     EinsumOptimize, EinsumPath, EinsumSpec, MatrixNormOrd, parse_subscripts,
@@ -192,6 +193,19 @@ fn c_copy_if_needed(a: &Array) -> Array {
     }
 }
 
+/// The elements of an array that is C-contiguous and of dtype `T`, as the copies above make it.
+fn c_slice<T: Item>(a: &Array) -> Result<&[T]> {
+    a.as_slice().ok_or(Error::InvalidValue)
+}
+
+/// Where label `l` is in `labels`.
+fn pos<T: PartialEq>(labels: &[T], l: &T) -> Result<usize> {
+    labels
+        .iter()
+        .position(|x| x == l)
+        .ok_or(Error::InvalidValue)
+}
+
 fn reshape_c(a: &Array, shape: &[usize]) -> Result<Array> {
     let c = c_copy_if_needed(a);
     c.reshape(shape).ok_or(Error::ShapeMismatch)
@@ -280,106 +294,104 @@ impl FaerComplexScalar for f64 {
     }
 }
 
-fn matmul_complex_batch<F: FaerComplexScalar>(
-    batch: &[usize],
-    [m, k, n]: [usize; 3],
-    a: &Array,
-    b: &Array,
-    out: &Array,
-) -> Result<()>
-where
-    Complex<F>: Item,
-{
-    let stack = batch.len();
-    let batch_count: usize = batch.iter().product();
-    let sa = a.element_strides();
-    let sb = b.element_strides();
-    let so = out.element_strides();
-    let a_base = a.as_ptr().cast::<Complex<F>>().cast_const();
-    let b_base = b.as_ptr().cast::<Complex<F>>().cast_const();
-    let o_base = out.as_ptr().cast::<Complex<F>>();
-    let (sa_r, sa_c) = (sa[stack], sa[stack + 1]);
-    let (sb_r, sb_c) = (sb[stack], sb[stack + 1]);
-    let (so_r, so_c) = (so[stack], so[stack + 1]);
-
-    let use_faer = m.min(k).min(n) > 1 && m.saturating_mul(k).saturating_mul(n) >= 216;
-    let total_work = batch_count
-        .saturating_mul(m)
-        .saturating_mul(k)
-        .saturating_mul(n);
-
-    // SAFETY: `a`, `b`, and `out` are validated `Complex<F>` arrays with shape `batch + [m, k]` /
-    // `batch + [k, n]` / `batch + [m, n]`, and `out` is uniquely allocated.
-    let run_all = || {
-        for b_idx in 0..batch_count {
-            let mut rem = b_idx;
-            let (mut oa, mut ob, mut oo) = (0isize, 0isize, 0isize);
-            for d in (0..stack).rev() {
-                let dim = batch[d];
-                let coord = (rem % dim) as isize;
-                rem /= dim;
-                oa += coord * sa[d];
-                ob += coord * sb[d];
-                oo += coord * so[d];
+/// Start, in C-order elements, of each matrix (of `size` elements) of an operand whose own stack
+/// `stack` broadcasts to `batch`, in the C order of `batch`.
+fn batch_starts(batch: &[usize], stack: &[usize], size: usize) -> Vec<usize> {
+    let lead = batch.len() - stack.len();
+    let mut strides = vec![0usize; batch.len()];
+    let mut step = size;
+    for (d, &len) in stack.iter().enumerate().rev() {
+        if len != 1 {
+            strides[lead + d] = step;
+        }
+        step *= len;
+    }
+    (0..batch.iter().product())
+        .map(|mut rem: usize| {
+            let mut at = 0;
+            for (&len, &stride) in batch.iter().zip(&strides).rev() {
+                at += (rem % len) * stride;
+                rem /= len;
             }
-            if !use_faer {
-                for i in 0..m as isize {
-                    for j in 0..n as isize {
-                        let mut acc = Complex::<F>::zero();
-                        for p in 0..k as isize {
-                            // SAFETY: coordinates are within bounds of `a` and `b`.
-                            let av = unsafe { *a_base.offset(oa + i * sa_r + p * sa_c) };
-                            let bv = unsafe { *b_base.offset(ob + p * sb_r + j * sb_c) };
-                            acc += av * bv;
-                        }
-                        // SAFETY: `(i, j)` is within bounds of uniquely owned `out`.
-                        unsafe {
-                            o_base.offset(oo + i * so_r + j * so_c).write(acc);
-                        }
-                    }
-                }
-            } else {
-                let ma = Mat::<F::Faer>::from_fn(m, k, |i, p| {
-                    // SAFETY: within bounds of `a`.
-                    let z = unsafe { *a_base.offset(oa + i as isize * sa_r + p as isize * sa_c) };
-                    F::to_faer(z)
-                });
-                let mb = Mat::<F::Faer>::from_fn(k, n, |p, j| {
-                    // SAFETY: within bounds of `b`.
-                    let z = unsafe { *b_base.offset(ob + p as isize * sb_r + j as isize * sb_c) };
-                    F::to_faer(z)
-                });
-                let mut mc = Mat::<F::Faer>::zeros(m, n);
-                faer::linalg::matmul::matmul(
-                    mc.as_mut(),
-                    Accum::Replace,
-                    ma.as_ref(),
-                    mb.as_ref(),
-                    F::to_faer(Complex::new(F::ONE, F::ZERO)),
-                    get_global_parallelism(),
-                );
-                for i in 0..m {
-                    for j in 0..n {
-                        // SAFETY: within bounds of uniquely owned `out`.
-                        unsafe {
-                            o_base
-                                .offset(oo + i as isize * so_r + j as isize * so_c)
-                                .write(F::from_faer(mc[(i, j)]));
-                        }
-                    }
+            at
+        })
+        .collect()
+}
+
+/// `[m, k] @ [k, n]` for the C-order matrices of `a` and `b` at each pair of `starts`, summing
+/// over `k` in order. `m * n` must not be 0.
+fn matmul_loop<T: Copy>(
+    a: &[T],
+    b: &[T],
+    starts: &[(usize, usize)],
+    [m, k, n]: [usize; 3],
+    zero: T,
+    mul_add: impl Fn(T, T, T) -> T,
+) -> Vec<T> {
+    let mut out = vec![zero; starts.len() * m * n];
+    for (o, &(sa, sb)) in out.chunks_exact_mut(m * n).zip(starts) {
+        for (i, row) in o.chunks_exact_mut(n).enumerate() {
+            for l in 0..k {
+                let x = a[sa + i * k + l];
+                for (r, &y) in row.iter_mut().zip(&b[sb + l * n..sb + (l + 1) * n]) {
+                    *r = mul_add(*r, x, y);
                 }
             }
         }
-    };
-
-    if use_faer {
-        // SAFETY: `a` and `b` are read-only while `out` is uniquely owned.
-        unsafe { par::faer(total_work >= par::GEMM_THREADS, run_all) };
-    } else {
-        run_all();
     }
-    Ok(())
+    out
 }
+
+/// [`matmul_loop`] with faer's matrix product, for float and complex elements.
+fn matmul_faer<E: faer::traits::ComplexField + Copy + Send + Sync>(
+    a: &[E],
+    b: &[E],
+    starts: &[(usize, usize)],
+    [m, k, n]: [usize; 3],
+    zero: E,
+    one: E,
+) -> Vec<E> {
+    let mut out = vec![zero; starts.len() * m * n];
+    let threads = m.saturating_mul(k).saturating_mul(n) >= par::GEMM_THREADS;
+    par::faer(threads, || {
+        for (o, &(sa, sb)) in out.chunks_exact_mut(m * n).zip(starts) {
+            faer::linalg::matmul::matmul(
+                MatMut::from_row_major_slice_mut(o, m, n),
+                Accum::Replace,
+                MatRef::from_row_major_slice(&a[sa..sa + m * k], m, k),
+                MatRef::from_row_major_slice(&b[sb..sb + k * n], k, n),
+                one,
+                get_global_parallelism(),
+            );
+        }
+    });
+    out
+}
+
+fn matmul_complex<F: FaerComplexScalar>(
+    a: &[Complex<F>],
+    b: &[Complex<F>],
+    starts: &[(usize, usize)],
+    dims: [usize; 3],
+    big: bool,
+) -> Vec<Complex<F>>
+where
+    F::Faer: Send + Sync,
+{
+    if !big {
+        return matmul_loop(a, b, starts, dims, Complex::zero(), |o, x, y| o + x * y);
+    }
+    let to_faer = |s: &[Complex<F>]| s.iter().map(|&z| F::to_faer(z)).collect::<Vec<_>>();
+    let zero = F::to_faer(Complex::zero());
+    let one = F::to_faer(Complex::new(F::ONE, F::ZERO));
+    matmul_faer(&to_faer(a), &to_faer(b), starts, dims, zero, one)
+        .into_iter()
+        .map(F::from_faer)
+        .collect()
+}
+
+/// Multiplications from which faer's matrix product beats the plain loop.
+const GEMM_FROM: usize = 6 * 6 * 6;
 
 /// `numpy.matmul`: matrix product of two arrays with stacked broadcasting up to 64D.
 pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
@@ -392,35 +404,28 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
 
     let a_1d = a.ndim() == 1;
     let b_1d = b.ndim() == 1;
-    let a_mat = if a_1d {
-        a.view(0, &[1, a.shape()[0]], &[0, a.strides()[0]])?
+    // A vector is a row on the left and a column on the right; its C order is that of the matrix.
+    let a_shape = if a_1d {
+        vec![1, a.shape()[0]]
     } else {
-        a.clone()
+        a.shape().to_vec()
     };
-    let b_mat = if b_1d {
-        b.view(0, &[b.shape()[0], 1], &[b.strides()[0], 0])?
+    let b_shape = if b_1d {
+        vec![b.shape()[0], 1]
     } else {
-        b.clone()
+        b.shape().to_vec()
     };
-
-    let (am, ak) = (
-        a_mat.shape()[a_mat.ndim() - 2],
-        a_mat.shape()[a_mat.ndim() - 1],
-    );
-    let (bk, bn) = (
-        b_mat.shape()[b_mat.ndim() - 2],
-        b_mat.shape()[b_mat.ndim() - 1],
-    );
+    let (Some((stack_a, &[am, ak])), Some((stack_b, &[bk, bn]))) =
+        (a_shape.split_last_chunk(), b_shape.split_last_chunk())
+    else {
+        return Err(Error::ShapeMismatch);
+    };
     if ak != bk {
         return Err(Error::ShapeMismatch);
     }
-    let stack_a = &a_mat.shape()[..a_mat.ndim() - 2];
-    let stack_b = &b_mat.shape()[..b_mat.ndim() - 2];
     let batch = broadcast_shapes(stack_a, stack_b)?;
-    let stack = batch.len();
 
-    let mut out_shape = Vec::with_capacity(stack + 2);
-    out_shape.extend_from_slice(&batch);
+    let mut out_shape = batch.to_vec();
     if !a_1d {
         out_shape.push(am);
     }
@@ -430,85 +435,57 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
     if out_shape.len() > MAX_NDIM {
         return Err(Error::TooManyDims(out_shape.len()));
     }
-
-    let out = Array::zeros(run, &out_shape, Order::C)?;
-    if out.is_empty() || ak == 0 {
-        return Ok(out);
+    if out_shape.contains(&0) || ak == 0 {
+        return Array::zeros(run, &out_shape, Order::C);
     }
 
-    let mut a_bshape = Vec::with_capacity(stack + 2);
-    a_bshape.extend_from_slice(&batch);
-    a_bshape.extend_from_slice(&[am, ak]);
-    let mut b_bshape = Vec::with_capacity(stack + 2);
-    b_bshape.extend_from_slice(&batch);
-    b_bshape.extend_from_slice(&[ak, bn]);
+    let (a_c, b_c) = (c_copy_if_needed(&a), c_copy_if_needed(&b));
+    let starts: Vec<(usize, usize)> = batch_starts(&batch, stack_a, am * ak)
+        .into_iter()
+        .zip(batch_starts(&batch, stack_b, ak * bn))
+        .collect();
+    let dims = [am, ak, bn];
+    let big = am.saturating_mul(ak).saturating_mul(bn) >= GEMM_FROM;
 
-    let a_b = a_mat.broadcast_to(&a_bshape)?;
-    let b_b = b_mat.broadcast_to(&b_bshape)?;
-
-    let mut out_bshape = Vec::with_capacity(stack + 2);
-    out_bshape.extend_from_slice(&batch);
-    out_bshape.extend_from_slice(&[am, bn]);
-    let out_view = if out_shape.len() == stack + 2 {
-        out.clone()
-    } else {
-        let mut strides = Dims::filled(stack + 2, 0)?;
-        let mut ost = vec![0isize; stack + 2];
-        let mut step = run.size() as isize;
-        for idx in (0..stack + 2).rev() {
-            if out_bshape[idx] > 0 {
-                ost[idx] = step;
-                step *= out_bshape[idx] as isize;
-            }
-            strides[idx] = out_bshape[idx];
-        }
-        let _ = strides;
-        out.view(0, &out_bshape, &ost)?
-    };
-
-    if run == DType::C64 {
-        matmul_complex_batch::<f32>(&batch, [am, ak, bn], &a_b, &b_b, &out_view)?;
-        return Ok(out);
-    }
-    if run == DType::C128 {
-        matmul_complex_batch::<f64>(&batch, [am, ak, bn], &a_b, &b_b, &out_view)?;
-        return Ok(out);
-    }
-
-    let sa = a_b.element_strides();
-    let sb = b_b.element_strides();
-    let so = out_view.element_strides();
-
-    macro_rules! run_real {
+    macro_rules! exact {
         ($t:ty) => {{
-            // SAFETY: `a_b`, `b_b`, and `out_view` have matching broadcasted batch/matrix shapes
-            // and `out_view` is uniquely owned.
-            unsafe {
-                matmul_raw::<$t>(
-                    &batch,
-                    [am, ak, bn],
-                    (a_b.as_ptr().cast(), &sa),
-                    (b_b.as_ptr().cast(), &sb),
-                    (out_view.as_ptr().cast(), &so),
-                );
+            let (x, y) = (c_slice::<$t>(&a_c)?, c_slice::<$t>(&b_c)?);
+            let mul_add = |o: $t, x: $t, y: $t| o.add(x.multiply(y));
+            matmul_loop(x, y, &starts, dims, <$t>::default(), mul_add)
+        }};
+    }
+    macro_rules! float {
+        ($t:ty) => {{
+            let (x, y) = (c_slice::<$t>(&a_c)?, c_slice::<$t>(&b_c)?);
+            if big {
+                matmul_faer(x, y, &starts, dims, 0.0, 1.0)
+            } else {
+                matmul_loop(x, y, &starts, dims, 0.0, |o: $t, x: $t, y: $t| o + x * y)
             }
         }};
     }
-    match run {
-        DType::Bool => run_real!(RawBool),
-        DType::I8 => run_real!(i8),
-        DType::U8 => run_real!(u8),
-        DType::I16 => run_real!(i16),
-        DType::U16 => run_real!(u16),
-        DType::I32 => run_real!(i32),
-        DType::U32 => run_real!(u32),
-        DType::I64 => run_real!(i64),
-        DType::U64 => run_real!(u64),
-        DType::F32 => run_real!(f32),
-        DType::F64 => run_real!(f64),
-        DType::C64 | DType::C128 | DType::Opaque { .. } => unreachable!(),
+    macro_rules! complex {
+        ($t:ty) => {{
+            let (x, y) = (c_slice::<Complex<$t>>(&a_c)?, c_slice::<Complex<$t>>(&b_c)?);
+            matmul_complex::<$t>(x, y, &starts, dims, big)
+        }};
     }
-    Ok(out)
+    match run {
+        DType::Bool => Array::from_vec(exact!(RawBool), &out_shape),
+        DType::I8 => Array::from_vec(exact!(i8), &out_shape),
+        DType::U8 => Array::from_vec(exact!(u8), &out_shape),
+        DType::I16 => Array::from_vec(exact!(i16), &out_shape),
+        DType::U16 => Array::from_vec(exact!(u16), &out_shape),
+        DType::I32 => Array::from_vec(exact!(i32), &out_shape),
+        DType::U32 => Array::from_vec(exact!(u32), &out_shape),
+        DType::I64 => Array::from_vec(exact!(i64), &out_shape),
+        DType::U64 => Array::from_vec(exact!(u64), &out_shape),
+        DType::F32 => Array::from_vec(float!(f32), &out_shape),
+        DType::F64 => Array::from_vec(float!(f64), &out_shape),
+        DType::C64 => Array::from_vec(complex!(f32), &out_shape),
+        DType::C128 => Array::from_vec(complex!(f64), &out_shape),
+        DType::Opaque { .. } => Err(Error::InvalidValue),
+    }
 }
 
 fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<Array> {
@@ -522,8 +499,8 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
     let b_c = c_copy_if_needed(&b);
     macro_rules! sum_t {
         ($t:ty) => {{
-            let sa = a_c.as_slice::<$t>().expect("C-contiguous");
-            let sb = b_c.as_slice::<$t>().expect("C-contiguous");
+            let sa = c_slice::<$t>(&a_c)?;
+            let sb = c_slice::<$t>(&b_c)?;
             let mut acc = <$t>::default();
             for (&x, &y) in sa.iter().zip(sb.iter()) {
                 acc = acc.add(x.multiply(y));
@@ -544,8 +521,8 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
         DType::F32 => sum_t!(f32),
         DType::F64 => sum_t!(f64),
         DType::C64 => {
-            let sa = a_c.as_slice::<Complex<f32>>().expect("C-contiguous");
-            let sb = b_c.as_slice::<Complex<f32>>().expect("C-contiguous");
+            let sa = c_slice::<Complex<f32>>(&a_c)?;
+            let sb = c_slice::<Complex<f32>>(&b_c)?;
             let mut acc = Complex::<f32>::zero();
             for (&x, &y) in sa.iter().zip(sb.iter()) {
                 let lhs = if conjugate_a { x.conj() } else { x };
@@ -554,8 +531,8 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
             out.set_scalar(&[], Scalar::C64(acc))?;
         }
         DType::C128 => {
-            let sa = a_c.as_slice::<Complex<f64>>().expect("C-contiguous");
-            let sb = b_c.as_slice::<Complex<f64>>().expect("C-contiguous");
+            let sa = c_slice::<Complex<f64>>(&a_c)?;
+            let sb = c_slice::<Complex<f64>>(&b_c)?;
             let mut acc = Complex::<f64>::zero();
             for (&x, &y) in sa.iter().zip(sb.iter()) {
                 let lhs = if conjugate_a { x.conj() } else { x };
@@ -714,97 +691,55 @@ pub fn cross(a: &Array, b: &Array, axis: isize) -> Result<Array> {
     let out_ax = resolve_axis(axis, ndim)?;
     let mut final_shape = moved_shape[..ndim - 1].to_vec();
     final_shape.insert(out_ax, 3);
-    let out = Array::zeros(run, &final_shape, Order::C)?;
-    if out.is_empty() {
-        return Ok(out);
+    if final_shape.contains(&0) {
+        return Array::zeros(run, &final_shape, Order::C);
     }
-    let out_m = move_last(&out, out_ax)?;
-    let sa = a_b.element_strides();
-    let sb = b_b.element_strides();
-    let so = out_m.element_strides();
-
-    if run == DType::C64 || run == DType::C128 {
-        let batch = &moved_shape[..ndim - 1];
-        let batch_count: usize = batch.iter().product();
-        let (sa3, sb3, so3) = (sa[ndim - 1], sb[ndim - 1], so[ndim - 1]);
-        let run_c = |mut f: Box<dyn FnMut(isize, isize, isize)>| {
-            for b_idx in 0..batch_count {
-                let mut rem = b_idx;
-                let (mut oa, mut ob, mut oo) = (0isize, 0isize, 0isize);
-                for d in (0..ndim - 1).rev() {
-                    let dim = batch[d];
-                    let coord = (rem % dim) as isize;
-                    rem /= dim;
-                    oa += coord * sa[d];
-                    ob += coord * sb[d];
-                    oo += coord * so[d];
+    // Rows of 3, in the order of `moved_shape`; the vector axis then moves to `out_ax`.
+    let (a_c, b_c) = (a_b.copy(Order::C), b_b.copy(Order::C));
+    macro_rules! rows {
+        ($t:ty, $f:expr) => {{
+            let (x, y) = (c_slice::<$t>(&a_c)?, c_slice::<$t>(&b_c)?);
+            let mut v = Vec::with_capacity(x.len());
+            for (p, q) in x.chunks_exact(3).zip(y.chunks_exact(3)) {
+                for (k, l) in [(1, 2), (2, 0), (0, 1)] {
+                    v.push($f(p[k], q[l], p[l], q[k]));
                 }
-                f(oa, ob, oo);
             }
-        };
-        if run == DType::C64 {
-            let pa = a_b.as_ptr().cast::<Complex<f32>>().cast_const();
-            let pb = b_b.as_ptr().cast::<Complex<f32>>().cast_const();
-            let po = out_m.as_ptr().cast::<Complex<f32>>();
-            run_c(Box::new(move |oa, ob, oo| {
-                for (j, k, l) in [(0isize, 1isize, 2isize), (1, 2, 0), (2, 0, 1)] {
-                    // SAFETY: indices `0..3` along the vector axis and `oa/ob/oo` are in bounds.
-                    unsafe {
-                        let ak = *pa.offset(oa + k * sa3);
-                        let al = *pa.offset(oa + l * sa3);
-                        let bk = *pb.offset(ob + k * sb3);
-                        let bl = *pb.offset(ob + l * sb3);
-                        po.offset(oo + j * so3).write(ak * bl - al * bk);
-                    }
-                }
-            }));
-        } else {
-            let pa = a_b.as_ptr().cast::<Complex<f64>>().cast_const();
-            let pb = b_b.as_ptr().cast::<Complex<f64>>().cast_const();
-            let po = out_m.as_ptr().cast::<Complex<f64>>();
-            run_c(Box::new(move |oa, ob, oo| {
-                for (j, k, l) in [(0isize, 1isize, 2isize), (1, 2, 0), (2, 0, 1)] {
-                    // SAFETY: indices `0..3` along the vector axis and `oa/ob/oo` are in bounds.
-                    unsafe {
-                        let ak = *pa.offset(oa + k * sa3);
-                        let al = *pa.offset(oa + l * sa3);
-                        let bk = *pb.offset(ob + k * sb3);
-                        let bl = *pb.offset(ob + l * sb3);
-                        po.offset(oo + j * so3).write(ak * bl - al * bk);
-                    }
-                }
-            }));
-        }
-        return Ok(out);
-    }
-
-    macro_rules! run_cross {
-        ($t:ty) => {{
-            // SAFETY: `a_b`, `b_b`, and `out_m` have matching broadcasted shapes and valid strides.
-            unsafe {
-                cross_raw::<$t>(
-                    &moved_shape[..ndim - 1],
-                    (a_b.as_ptr().cast(), &sa),
-                    (b_b.as_ptr().cast(), &sb),
-                    (out_m.as_ptr().cast(), &so),
-                );
-            }
+            Array::from_vec(v, &moved_shape)?
         }};
     }
-    match run {
-        DType::I8 => run_cross!(i8),
-        DType::U8 => run_cross!(u8),
-        DType::I16 => run_cross!(i16),
-        DType::U16 => run_cross!(u16),
-        DType::I32 => run_cross!(i32),
-        DType::U32 => run_cross!(u32),
-        DType::I64 => run_cross!(i64),
-        DType::U64 => run_cross!(u64),
-        DType::F32 => run_cross!(f32),
-        DType::F64 => run_cross!(f64),
-        _ => unreachable!(),
+    macro_rules! real {
+        ($t:ty) => {
+            rows!($t, |ak: $t, bl: $t, al: $t, bk: $t| ak
+                .multiply(bl)
+                .subtract(al.multiply(bk)))
+        };
     }
-    Ok(out)
+    macro_rules! complex {
+        ($t:ty) => {
+            rows!(Complex<$t>, |ak: Complex<$t>, bl, al, bk| ak * bl - al * bk)
+        };
+    }
+    let moved = match run {
+        DType::I8 => real!(i8),
+        DType::U8 => real!(u8),
+        DType::I16 => real!(i16),
+        DType::U16 => real!(u16),
+        DType::I32 => real!(i32),
+        DType::U32 => real!(u32),
+        DType::I64 => real!(i64),
+        DType::U64 => real!(u64),
+        DType::F32 => real!(f32),
+        DType::F64 => real!(f64),
+        DType::C64 => complex!(f32),
+        DType::C128 => complex!(f64),
+        _ => return Err(Error::InvalidValue),
+    };
+    let perm: Vec<usize> = (0..out_ax)
+        .chain([ndim - 1])
+        .chain(out_ax..ndim - 1)
+        .collect();
+    Ok(moved.permute(&perm)?.copy(Order::C))
 }
 
 /// `numpy.linalg.matvec`: matrix-vector product `(..., m, n) @ (..., n) -> (..., m)`.
@@ -869,45 +804,21 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
     )?;
     let mut bcast_shape = batch.to_vec();
     bcast_shape.push(k);
-    let a_b = a_m.broadcast_to(&bcast_shape)?;
-    let b_b = b_m.broadcast_to(&bcast_shape)?;
-
-    let out = Array::zeros(run, &batch, Order::C)?;
-    if out.is_empty() || k == 0 {
-        return Ok(out);
+    if batch.contains(&0) || k == 0 {
+        return Array::zeros(run, &batch, Order::C);
     }
-
-    let sa = a_b.element_strides();
-    let sb = b_b.element_strides();
-    let batch_count: usize = batch.iter().product();
-    let nd = bcast_shape.len();
-    let (sa_k, sb_k) = (sa[nd - 1], sb[nd - 1]);
+    let (a_c, b_c) = (c_copy_if_needed(&a_m), c_copy_if_needed(&b_m));
+    let sa = batch_starts(&batch, &a_m.shape()[..a_m.ndim() - 1], k);
+    let sb = batch_starts(&batch, &b_m.shape()[..b_m.ndim() - 1], k);
 
     macro_rules! sum_lanes {
-        ($t:ty, $conj:expr) => {{
-            let pa = a_b.as_ptr().cast::<$t>().cast_const();
-            let pb = b_b.as_ptr().cast::<$t>().cast_const();
-            let po = out.as_ptr().cast::<$t>();
-            for idx in 0..batch_count {
-                let mut rem = idx;
-                let (mut oa, mut ob) = (0isize, 0isize);
-                for d in (0..nd - 1).rev() {
-                    let dim = batch[d];
-                    let c = (rem % dim) as isize;
-                    rem /= dim;
-                    oa += c * sa[d];
-                    ob += c * sb[d];
-                }
-                let mut acc = <$t>::default();
-                for p in 0..k as isize {
-                    // SAFETY: `oa + p * sa_k` and `ob + p * sb_k` are in bounds of `a_b`/`b_b`.
-                    let av = unsafe { *pa.offset(oa + p * sa_k) };
-                    let bv = unsafe { *pb.offset(ob + p * sb_k) };
-                    acc = ($conj)(acc, av, bv);
-                }
-                // SAFETY: `idx < out.len()` and `out` is contiguous & uniquely owned.
-                unsafe { po.add(idx).write(acc) };
-            }
+        ($t:ty, $f:expr) => {{
+            let (x, y) = (c_slice::<$t>(&a_c)?, c_slice::<$t>(&b_c)?);
+            let sums = sa.iter().zip(&sb).map(|(&i, &j)| {
+                let pairs = x[i..i + k].iter().zip(&y[j..j + k]);
+                pairs.fold(<$t>::default(), |acc, (&p, &q)| $f(acc, p, q))
+            });
+            Array::from_vec(sums.collect(), &batch)
         }};
     }
     match run {
@@ -931,9 +842,8 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
             Complex<f64>,
             |acc: Complex<f64>, x: Complex<f64>, y: Complex<f64>| acc + x.conj() * y
         ),
-        DType::Opaque { .. } => unreachable!(),
+        DType::Opaque { .. } => Err(Error::InvalidValue),
     }
-    Ok(out)
 }
 
 /// `numpy.kron`: Kronecker product of two arrays.
@@ -1190,19 +1100,22 @@ fn einsum_keep_order(spec: &EinsumSpec, ops: &[&Array]) -> Vec<usize> {
     if labels.len() > MAX_NDIM {
         return (0..n_out).collect();
     }
-    let strides: Vec<Vec<isize>> = ops
+    let strides: Result<Vec<Vec<isize>>> = ops
         .iter()
         .zip(&spec.inputs)
         .map(|(op, input)| {
             let mut s = vec![0isize; labels.len()];
             for ((l, &n), &stride) in input.iter().zip(op.shape()).zip(op.strides()) {
                 if n != 1 {
-                    s[labels.iter().position(|x| x == l).expect("label")] += stride;
+                    s[pos(&labels, l)?] += stride;
                 }
             }
-            s
+            Ok(s)
         })
         .collect();
+    let Ok(strides) = strides else {
+        return (0..n_out).collect();
+    };
     let stride_refs: Vec<&[isize]> = strides.iter().map(Vec::as_slice).collect();
     let Ok(order) = axis_order(labels.len(), &stride_refs) else {
         return (0..n_out).collect();
@@ -1294,7 +1207,7 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
 
     macro_rules! sum_t {
         ($t:ty, $add:expr) => {{
-            let src = ordered.as_slice::<$t>().expect("C-contiguous");
+            let src = c_slice::<$t>(&ordered)?;
             let mut accs = vec![<$t>::default(); out_count];
             for b in 0..out_count {
                 let chunk = &src[b * red_count..(b + 1) * red_count];
@@ -1379,50 +1292,45 @@ fn contract_pair_arrays(
         }
     }
 
-    let ax_of = |lbls: &[usize], targets: &[usize]| -> Vec<usize> {
-        targets
-            .iter()
-            .map(|t| lbls.iter().position(|x| x == t).unwrap())
-            .collect()
+    let ax_of = |lbls: &[usize], targets: &[usize]| -> Result<Vec<usize>> {
+        targets.iter().map(|t| pos(lbls, t)).collect()
     };
     let perm_a = [
-        ax_of(&la, &batch_lbls),
-        ax_of(&la, &free_a_lbls),
-        ax_of(&la, &contract_lbls),
+        ax_of(&la, &batch_lbls)?,
+        ax_of(&la, &free_a_lbls)?,
+        ax_of(&la, &contract_lbls)?,
     ]
     .concat();
     let perm_b = [
-        ax_of(&lb, &batch_lbls),
-        ax_of(&lb, &contract_lbls),
-        ax_of(&lb, &free_b_lbls),
+        ax_of(&lb, &batch_lbls)?,
+        ax_of(&lb, &contract_lbls)?,
+        ax_of(&lb, &free_b_lbls)?,
     ]
     .concat();
 
     let pa = a.permute(&perm_a)?;
     let pb = b.permute(&perm_b)?;
-    let dim_of = |lbls: &[usize], arr: &Array, set: &[usize]| -> usize {
-        set.iter()
-            .map(|t| arr.shape()[lbls.iter().position(|x| x == t).unwrap()])
-            .product()
+    let dim_of = |lbls: &[usize], arr: &Array, set: &[usize]| -> Result<usize> {
+        set.iter().map(|t| Ok(arr.shape()[pos(lbls, t)?])).product()
     };
-    let batch_sz = dim_of(&la, &a, &batch_lbls);
-    let m = dim_of(&la, &a, &free_a_lbls);
-    let k = dim_of(&la, &a, &contract_lbls);
-    let n = dim_of(&lb, &b, &free_b_lbls);
+    let batch_sz = dim_of(&la, &a, &batch_lbls)?;
+    let m = dim_of(&la, &a, &free_a_lbls)?;
+    let k = dim_of(&la, &a, &contract_lbls)?;
+    let n = dim_of(&lb, &b, &free_b_lbls)?;
 
     let mut out_lbls = Vec::with_capacity(batch_lbls.len() + free_a_lbls.len() + free_b_lbls.len());
     let mut out_shape = Vec::with_capacity(out_lbls.capacity());
     for &lbl in &batch_lbls {
         out_lbls.push(lbl);
-        out_shape.push(a.shape()[la.iter().position(|x| x == &lbl).unwrap()]);
+        out_shape.push(a.shape()[pos(&la, &lbl)?]);
     }
     for &lbl in &free_a_lbls {
         out_lbls.push(lbl);
-        out_shape.push(a.shape()[la.iter().position(|x| x == &lbl).unwrap()]);
+        out_shape.push(a.shape()[pos(&la, &lbl)?]);
     }
     for &lbl in &free_b_lbls {
         out_lbls.push(lbl);
-        out_shape.push(b.shape()[lb.iter().position(|x| x == &lbl).unwrap()]);
+        out_shape.push(b.shape()[pos(&lb, &lbl)?]);
     }
     if out_shape.len() > MAX_NDIM {
         return Err(Error::TooManyDims(out_shape.len()));
@@ -1496,14 +1404,14 @@ pub fn einsum_with_spec(
         active.extend(group);
     }
 
-    let (arr, labels) = active.pop().expect("non-empty operands");
+    let (arr, labels) = active.pop().ok_or(Error::Empty)?;
     let keep: BTreeSet<usize> = spec.output.iter().copied().collect();
     let (summed, kept_lbls) = sum_unused_labels(arr, &labels, &keep)?;
     let perm: Vec<usize> = spec
         .output
         .iter()
-        .map(|l| kept_lbls.iter().position(|x| x == l).unwrap())
-        .collect();
+        .map(|l| pos(&kept_lbls, l))
+        .collect::<Result<_>>()?;
     let permuted = summed.permute(&perm)?;
 
     let out = match order {
@@ -1644,7 +1552,7 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
     let mut mags = vec![0.0f64; red_count];
     match work_dt {
         DType::F32 => {
-            let s = xc.as_slice::<f32>().expect("C-contiguous");
+            let s = c_slice::<f32>(&xc)?;
             for b in 0..out_count {
                 if red_count > 0 {
                     for (dst, &v) in mags.iter_mut().zip(&s[b * red_count..(b + 1) * red_count]) {
@@ -1657,7 +1565,7 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
             }
         }
         DType::F64 => {
-            let s = xc.as_slice::<f64>().expect("C-contiguous");
+            let s = c_slice::<f64>(&xc)?;
             for b in 0..out_count {
                 if red_count > 0 {
                     for (dst, &v) in mags.iter_mut().zip(&s[b * red_count..(b + 1) * red_count]) {
@@ -1670,7 +1578,7 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
             }
         }
         DType::C64 => {
-            let s = xc.as_slice::<Complex<f32>>().expect("C-contiguous");
+            let s = c_slice::<Complex<f32>>(&xc)?;
             for b in 0..out_count {
                 if red_count > 0 {
                     for (dst, &z) in mags.iter_mut().zip(&s[b * red_count..(b + 1) * red_count]) {
@@ -1683,7 +1591,7 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
             }
         }
         DType::C128 => {
-            let s = xc.as_slice::<Complex<f64>>().expect("C-contiguous");
+            let s = c_slice::<Complex<f64>>(&xc)?;
             for b in 0..out_count {
                 if red_count > 0 {
                     for (dst, &z) in mags.iter_mut().zip(&s[b * red_count..(b + 1) * red_count]) {
@@ -1739,7 +1647,7 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
         let sv = svdvals(x)?;
         let k = m.min(n);
         let sv64 = cast_array(&sv, DType::F64)?;
-        let slice = sv64.as_slice::<f64>().expect("C-contiguous");
+        let slice = c_slice::<f64>(&sv64)?;
         let mut vals = Vec::with_capacity(batch_count);
         for b in 0..batch_count {
             let s = &slice[b * k..(b + 1) * k];
@@ -1768,9 +1676,10 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
             s[idx].abs()
         } else if let Some(s) = slice_c64 {
             (s[idx].re as f64).hypot(s[idx].im as f64)
+        } else if let Some(s) = slice_c128 {
+            s[idx].re.hypot(s[idx].im)
         } else {
-            let z = slice_c128.unwrap()[idx];
-            z.re.hypot(z.im)
+            f64::NAN // `work_dt` is one of the four above
         }
     };
     let s32 = xc.as_slice::<f32>();
@@ -1932,7 +1841,7 @@ pub fn cond(x: &Array, p: Option<MatrixNormOrd>) -> Result<Array> {
         MatrixNormOrd::P2 | MatrixNormOrd::Neg2 => {
             let sv = svdvals(x)?;
             let sv64 = cast_array(&sv, DType::F64)?;
-            let slice = sv64.as_slice::<f64>().expect("C-contiguous");
+            let slice = c_slice::<f64>(&sv64)?;
             let k = m.min(n);
             let mut vals = Vec::with_capacity(batch_count);
             for b in 0..batch_count {
@@ -1957,7 +1866,7 @@ pub fn cond(x: &Array, p: Option<MatrixNormOrd>) -> Result<Array> {
             // Evaluate per-matrix so singular elements in a batch produce `inf` without aborting the batch.
             let n1 = matrix_norm(x, other, false)?;
             let n1_64 = cast_array(&n1, DType::F64)?;
-            let n1_s = n1_64.as_slice::<f64>().expect("C-contiguous");
+            let n1_s = c_slice::<f64>(&n1_64)?;
             let xc = c_copy_if_needed(&cast_array(x, work_dt)?);
             let mat_len = m * n;
             let mut vals = Vec::with_capacity(batch_count);
@@ -1967,20 +1876,20 @@ pub fn cond(x: &Array, p: Option<MatrixNormOrd>) -> Result<Array> {
                     if let Some(s) = s {
                         Array::from_vec(s[b * mat_len..(b + 1) * mat_len].to_vec(), &[m, n])?
                     } else {
-                        let s32 = xc.as_slice::<Complex<f32>>().unwrap();
+                        let s32 = c_slice::<Complex<f32>>(&xc)?;
                         Array::from_vec(s32[b * mat_len..(b + 1) * mat_len].to_vec(), &[m, n])?
                     }
                 } else if work_dt == DType::F32 {
-                    let s32 = xc.as_slice::<f32>().unwrap();
+                    let s32 = c_slice::<f32>(&xc)?;
                     Array::from_vec(s32[b * mat_len..(b + 1) * mat_len].to_vec(), &[m, n])?
                 } else {
-                    let s64 = xc.as_slice::<f64>().unwrap();
+                    let s64 = c_slice::<f64>(&xc)?;
                     Array::from_vec(s64[b * mat_len..(b + 1) * mat_len].to_vec(), &[m, n])?
                 };
                 let val = match inv(&sub) {
                     Ok(a_inv) => {
                         let n2 = cast_array(&matrix_norm(&a_inv, other, false)?, DType::F64)?;
-                        n1_s[b] * n2.as_slice::<f64>().unwrap()[0]
+                        n1_s[b] * c_slice::<f64>(&n2)?[0]
                     }
                     Err(Error::Singular) => f64::INFINITY,
                     Err(e) => return Err(e),
@@ -2054,7 +1963,7 @@ pub fn matrix_power(a: &Array, n: i64) -> Result<Array> {
             base = matmul(&base, &base)?;
         }
     }
-    Ok(acc.unwrap())
+    acc.ok_or(Error::InvalidValue)
 }
 
 /// `numpy.linalg.matrix_rank`: numerical rank using SVD (or EVD when `hermitian = true`).
@@ -2113,7 +2022,7 @@ pub fn matrix_rank(a: &Array, tol: Option<f64>, hermitian: bool) -> Result<Array
         svdvals(a)?
     };
     let vals64 = cast_array(&vals, DType::F64)?;
-    let slice = vals64.as_slice::<f64>().expect("C-contiguous");
+    let slice = c_slice::<f64>(&vals64)?;
     let side = m.max(n) as f64;
     let eps = if real_dt == DType::F32 {
         f32::EPSILON as f64
@@ -2452,7 +2361,7 @@ fn store_real_vec(
 }
 
 fn mat_from_row_major<T: SolverScalar>(slice: &[T], m: usize, n: usize) -> Mat<T> {
-    Mat::from_fn(m, n, |i, j| slice[i * n + j])
+    MatRef::from_row_major_slice(slice, m, n).to_owned()
 }
 
 fn push_mat_row_major<T: SolverScalar>(out: &mut Vec<T>, m: faer::MatRef<'_, T>) {
@@ -2554,22 +2463,20 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
         let vb = load_solver_vec::<T>(b_b, solver_dt)?;
         let a_len = m * m;
         let b_len = m * nrhs;
-        let out = unsafe {
-            par::faer(big, || -> Result<Vec<T>> {
-                let mut res = Vec::with_capacity(batch_count * b_len);
-                for idx in 0..batch_count {
-                    let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
-                    let lu = am.as_ref().partial_piv_lu();
-                    if near_singular_lu(&lu) {
-                        return Err(Error::Singular);
-                    }
-                    let bm = mat_from_row_major(&vb[idx * b_len..(idx + 1) * b_len], m, nrhs);
-                    let xm = Solve::solve(&lu, &bm);
-                    push_mat_row_major(&mut res, xm.as_ref());
+        let out = par::faer(big, || -> Result<Vec<T>> {
+            let mut res = Vec::with_capacity(batch_count * b_len);
+            for idx in 0..batch_count {
+                let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
+                let lu = am.as_ref().partial_piv_lu();
+                if near_singular_lu(&lu) {
+                    return Err(Error::Singular);
                 }
-                Ok(res)
-            })
-        }?;
+                let bm = mat_from_row_major(&vb[idx * b_len..(idx + 1) * b_len], m, nrhs);
+                let xm = Solve::solve(&lu, &bm);
+                push_mat_row_major(&mut res, xm.as_ref());
+            }
+            Ok(res)
+        })?;
         store_solver_vec(out, out_shape, work_dt, false)
     }
 
@@ -2625,21 +2532,19 @@ pub fn inv(a: &Array) -> Result<Array> {
     ) -> Result<Array> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let a_len = m * m;
-        let out = unsafe {
-            par::faer(big, || -> Result<Vec<T>> {
-                let mut res = Vec::with_capacity(batch_count * a_len);
-                for idx in 0..batch_count {
-                    let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
-                    let lu = am.as_ref().partial_piv_lu();
-                    if near_singular_lu(&lu) {
-                        return Err(Error::Singular);
-                    }
-                    let inv_m = lu.inverse();
-                    push_mat_row_major(&mut res, inv_m.as_ref());
+        let out = par::faer(big, || -> Result<Vec<T>> {
+            let mut res = Vec::with_capacity(batch_count * a_len);
+            for idx in 0..batch_count {
+                let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
+                let lu = am.as_ref().partial_piv_lu();
+                if near_singular_lu(&lu) {
+                    return Err(Error::Singular);
                 }
-                Ok(res)
-            })
-        }?;
+                let inv_m = lu.inverse();
+                push_mat_row_major(&mut res, inv_m.as_ref());
+            }
+            Ok(res)
+        })?;
         store_solver_vec(out, a.shape(), work_dt, false)
     }
 
@@ -2697,50 +2602,48 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
     ) -> Result<(Array, Array)> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let a_len = m * m;
-        let (signs, logs) = unsafe {
-            par::faer(big, || -> (Vec<T>, Vec<f64>) {
-                let mut signs = Vec::with_capacity(batch_count);
-                let mut logs = Vec::with_capacity(batch_count);
-                for idx in 0..batch_count {
-                    let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
-                    let lu = am.as_ref().partial_piv_lu();
-                    let (forward, _) = lu.P().arrays();
-                    let mut seen = vec![false; forward.len()];
-                    let mut p_sign = 1.0f64;
-                    for start in 0..forward.len() {
-                        let mut i = start;
-                        while !seen[i] {
-                            seen[i] = true;
-                            i = forward[i];
-                            if i != start && !seen[i] {
-                                p_sign = -p_sign;
-                            }
+        let (signs, logs) = par::faer(big, || -> (Vec<T>, Vec<f64>) {
+            let mut signs = Vec::with_capacity(batch_count);
+            let mut logs = Vec::with_capacity(batch_count);
+            for idx in 0..batch_count {
+                let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
+                let lu = am.as_ref().partial_piv_lu();
+                let (forward, _) = lu.P().arrays();
+                let mut seen = vec![false; forward.len()];
+                let mut p_sign = 1.0f64;
+                for start in 0..forward.len() {
+                    let mut i = start;
+                    while !seen[i] {
+                        seen[i] = true;
+                        i = forward[i];
+                        if i != start && !seen[i] {
+                            p_sign = -p_sign;
                         }
-                    }
-                    let mut sign = T::from_real(p_sign);
-                    let mut log = 0.0f64;
-                    let mut zero_pivot = false;
-                    for i in 0..m {
-                        let x = lu.U()[(i, i)];
-                        let mag = x.abs_val();
-                        if mag == 0.0 {
-                            zero_pivot = true;
-                            break;
-                        }
-                        sign *= x.unit_phase();
-                        log += mag.ln();
-                    }
-                    if zero_pivot || near_singular_lu(&lu) && log == f64::NEG_INFINITY {
-                        signs.push(T::from_real(0.0));
-                        logs.push(f64::NEG_INFINITY);
-                    } else {
-                        signs.push(sign);
-                        logs.push(log);
                     }
                 }
-                (signs, logs)
-            })
-        };
+                let mut sign = T::from_real(p_sign);
+                let mut log = 0.0f64;
+                let mut zero_pivot = false;
+                for i in 0..m {
+                    let x = lu.U()[(i, i)];
+                    let mag = x.abs_val();
+                    if mag == 0.0 {
+                        zero_pivot = true;
+                        break;
+                    }
+                    sign *= x.unit_phase();
+                    log += mag.ln();
+                }
+                if zero_pivot || near_singular_lu(&lu) && log == f64::NEG_INFINITY {
+                    signs.push(T::from_real(0.0));
+                    logs.push(f64::NEG_INFINITY);
+                } else {
+                    signs.push(sign);
+                    logs.push(log);
+                }
+            }
+            (signs, logs)
+        });
         Ok((
             store_solver_vec(signs, batch, work_dt, false)?,
             store_real_vec(logs, batch, real_dt, true)?,
@@ -2763,10 +2666,10 @@ pub fn det(a: &Array) -> Result<Array> {
     let work_dt = sign.dtype();
     let shape = sign.shape().to_vec();
     let log64 = cast_array(&logd, DType::F64)?;
-    let logs = log64.as_slice::<f64>().expect("C-contiguous");
+    let logs = c_slice::<f64>(&log64)?;
     if work_dt.is_complex() {
         let sc = cast_array(&sign, DType::C128)?;
-        let ss = sc.as_slice::<Complex<f64>>().expect("C-contiguous");
+        let ss = c_slice::<Complex<f64>>(&sc)?;
         let vals: Vec<c64> = ss
             .iter()
             .zip(logs)
@@ -2782,7 +2685,7 @@ pub fn det(a: &Array) -> Result<Array> {
         store_solver_vec(vals, &shape, work_dt, true)
     } else {
         let sf = cast_array(&sign, DType::F64)?;
-        let ss = sf.as_slice::<f64>().expect("C-contiguous");
+        let ss = c_slice::<f64>(&sf)?;
         let vals: Vec<f64> = ss
             .iter()
             .zip(logs)
@@ -2825,33 +2728,31 @@ pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let a_len = m * m;
         let side = if upper { Side::Upper } else { Side::Lower };
-        let out = unsafe {
-            par::faer(big, || -> Result<Vec<T>> {
-                let mut res = Vec::with_capacity(batch_count * a_len);
-                for idx in 0..batch_count {
-                    let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
-                    let chol = am
-                        .as_ref()
-                        .llt(side)
-                        .map_err(|_| Error::NotPositiveDefinite)?;
-                    let l = chol.L();
-                    let (low, high) = (0..m)
-                        .map(|i| l[(i, i)].real_part().powi(2))
-                        .fold((f64::INFINITY, 0.0f64), |(lo, hi), x| {
-                            (lo.min(x), hi.max(x))
-                        });
-                    if low <= m as f64 * f64::EPSILON * high {
-                        return Err(Error::NotPositiveDefinite);
-                    }
-                    if upper {
-                        push_adjoint_row_major(&mut res, l);
-                    } else {
-                        push_mat_row_major(&mut res, l);
-                    }
+        let out = par::faer(big, || -> Result<Vec<T>> {
+            let mut res = Vec::with_capacity(batch_count * a_len);
+            for idx in 0..batch_count {
+                let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
+                let chol = am
+                    .as_ref()
+                    .llt(side)
+                    .map_err(|_| Error::NotPositiveDefinite)?;
+                let l = chol.L();
+                let (low, high) = (0..m)
+                    .map(|i| l[(i, i)].real_part().powi(2))
+                    .fold((f64::INFINITY, 0.0f64), |(lo, hi), x| {
+                        (lo.min(x), hi.max(x))
+                    });
+                if low <= m as f64 * f64::EPSILON * high {
+                    return Err(Error::NotPositiveDefinite);
                 }
-                Ok(res)
-            })
-        }?;
+                if upper {
+                    push_adjoint_row_major(&mut res, l);
+                } else {
+                    push_mat_row_major(&mut res, l);
+                }
+            }
+            Ok(res)
+        })?;
         store_solver_vec(out, a.shape(), work_dt, false)
     }
 
@@ -2902,38 +2803,36 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
     ) -> Result<(Array, Array)> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let a_len = m * n;
-        let (qs, rs) = unsafe {
-            par::faer(big, || -> (Vec<T>, Vec<T>) {
-                let mut qs = Vec::with_capacity(batch_count * m * k);
-                let mut rs = Vec::with_capacity(batch_count * k * n);
-                for idx in 0..batch_count {
-                    let (am, e) = balanced_mat(mat_from_row_major(
-                        &va[idx * a_len..(idx + 1) * a_len],
-                        m,
-                        n,
-                    ));
-                    let qr = am.as_ref().qr();
-                    let q = if complete {
-                        qr.compute_Q()
-                    } else {
-                        qr.compute_thin_Q()
-                    };
-                    let r_ref = if complete { qr.R() } else { qr.thin_R() };
-                    push_mat_row_major(&mut qs, q.as_ref());
-                    for i in 0..k {
-                        for j in 0..n {
-                            let val = if i < r_ref.nrows() {
-                                r_ref[(i, j)].scale_pow2(e)
-                            } else {
-                                T::from_real(0.0)
-                            };
-                            rs.push(val);
-                        }
+        let (qs, rs) = par::faer(big, || -> (Vec<T>, Vec<T>) {
+            let mut qs = Vec::with_capacity(batch_count * m * k);
+            let mut rs = Vec::with_capacity(batch_count * k * n);
+            for idx in 0..batch_count {
+                let (am, e) = balanced_mat(mat_from_row_major(
+                    &va[idx * a_len..(idx + 1) * a_len],
+                    m,
+                    n,
+                ));
+                let qr = am.as_ref().qr();
+                let q = if complete {
+                    qr.compute_Q()
+                } else {
+                    qr.compute_thin_Q()
+                };
+                let r_ref = if complete { qr.R() } else { qr.thin_R() };
+                push_mat_row_major(&mut qs, q.as_ref());
+                for i in 0..k {
+                    for j in 0..n {
+                        let val = if i < r_ref.nrows() {
+                            r_ref[(i, j)].scale_pow2(e)
+                        } else {
+                            T::from_real(0.0)
+                        };
+                        rs.push(val);
                     }
                 }
-                (qs, rs)
-            })
-        };
+            }
+            (qs, rs)
+        });
         Ok((
             store_solver_vec(qs, q_shape, work_dt, false)?,
             store_solver_vec(rs, r_shape, work_dt, false)?,
@@ -3022,32 +2921,30 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
     ) -> Result<(Array, Array, Array)> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let a_len = m * n;
-        let (us, ss, vhs) = unsafe {
-            par::faer(big, || -> Result<(Vec<T>, Vec<f64>, Vec<T>)> {
-                let mut us = Vec::with_capacity(batch_count * m * u_cols);
-                let mut ss = Vec::with_capacity(batch_count * k);
-                let mut vhs = Vec::with_capacity(batch_count * vh_rows * n);
-                for idx in 0..batch_count {
-                    let (am, e) = balanced_mat(mat_from_row_major(
-                        &va[idx * a_len..(idx + 1) * a_len],
-                        m,
-                        n,
-                    ));
-                    let dec = if full_matrices {
-                        am.as_ref().svd()
-                    } else {
-                        am.as_ref().thin_svd()
-                    }
-                    .map_err(|_| Error::NoConvergence)?;
-                    push_mat_row_major(&mut us, dec.U());
-                    for &sv in dec.S().column_vector().iter() {
-                        ss.push(times_pow2_f64(sv.real_part(), e));
-                    }
-                    push_adjoint_row_major(&mut vhs, dec.V());
+        let (us, ss, vhs) = par::faer(big, || -> Result<(Vec<T>, Vec<f64>, Vec<T>)> {
+            let mut us = Vec::with_capacity(batch_count * m * u_cols);
+            let mut ss = Vec::with_capacity(batch_count * k);
+            let mut vhs = Vec::with_capacity(batch_count * vh_rows * n);
+            for idx in 0..batch_count {
+                let (am, e) = balanced_mat(mat_from_row_major(
+                    &va[idx * a_len..(idx + 1) * a_len],
+                    m,
+                    n,
+                ));
+                let dec = if full_matrices {
+                    am.as_ref().svd()
+                } else {
+                    am.as_ref().thin_svd()
                 }
-                Ok((us, ss, vhs))
-            })
-        }?;
+                .map_err(|_| Error::NoConvergence)?;
+                push_mat_row_major(&mut us, dec.U());
+                for &sv in dec.S().column_vector().iter() {
+                    ss.push(times_pow2_f64(sv.real_part(), e));
+                }
+                push_adjoint_row_major(&mut vhs, dec.V());
+            }
+            Ok((us, ss, vhs))
+        })?;
         Ok((
             store_solver_vec(us, u_shape, work_dt, false)?,
             store_real_vec(ss, s_shape, real_dt, false)?,
@@ -3128,23 +3025,21 @@ pub fn svdvals(a: &Array) -> Result<Array> {
     ) -> Result<Array> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let a_len = m * n;
-        let ss = unsafe {
-            par::faer(big, || -> Result<Vec<f64>> {
-                let mut ss = Vec::with_capacity(batch_count * k);
-                for idx in 0..batch_count {
-                    let (am, e) = balanced_mat(mat_from_row_major(
-                        &va[idx * a_len..(idx + 1) * a_len],
-                        m,
-                        n,
-                    ));
-                    let s = T::singular_values_from_mat(&am)?;
-                    for sv in s {
-                        ss.push(times_pow2_f64(sv, e));
-                    }
+        let ss = par::faer(big, || -> Result<Vec<f64>> {
+            let mut ss = Vec::with_capacity(batch_count * k);
+            for idx in 0..batch_count {
+                let (am, e) = balanced_mat(mat_from_row_major(
+                    &va[idx * a_len..(idx + 1) * a_len],
+                    m,
+                    n,
+                ));
+                let s = T::singular_values_from_mat(&am)?;
+                for sv in s {
+                    ss.push(times_pow2_f64(sv, e));
                 }
-                Ok(ss)
-            })
-        }?;
+            }
+            Ok(ss)
+        })?;
         store_real_vec(ss, s_shape, real_dt, false)
     }
 
@@ -3192,28 +3087,26 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let a_len = m * m;
         let side = if upper { Side::Upper } else { Side::Lower };
-        let (ws, vs) = unsafe {
-            par::faer(big, || -> Result<(Vec<f64>, Vec<T>)> {
-                let mut ws = Vec::with_capacity(batch_count * m);
-                let mut vs = Vec::with_capacity(batch_count * a_len);
-                for idx in 0..batch_count {
-                    let (am, e) = balanced_mat(mat_from_row_major(
-                        &va[idx * a_len..(idx + 1) * a_len],
-                        m,
-                        m,
-                    ));
-                    let dec = am
-                        .as_ref()
-                        .self_adjoint_eigen(side)
-                        .map_err(|_| Error::NoConvergence)?;
-                    for &w in dec.S().column_vector().iter() {
-                        ws.push(times_pow2_f64(w.real_part(), e));
-                    }
-                    push_mat_row_major(&mut vs, dec.U());
+        let (ws, vs) = par::faer(big, || -> Result<(Vec<f64>, Vec<T>)> {
+            let mut ws = Vec::with_capacity(batch_count * m);
+            let mut vs = Vec::with_capacity(batch_count * a_len);
+            for idx in 0..batch_count {
+                let (am, e) = balanced_mat(mat_from_row_major(
+                    &va[idx * a_len..(idx + 1) * a_len],
+                    m,
+                    m,
+                ));
+                let dec = am
+                    .as_ref()
+                    .self_adjoint_eigen(side)
+                    .map_err(|_| Error::NoConvergence)?;
+                for &w in dec.S().column_vector().iter() {
+                    ws.push(times_pow2_f64(w.real_part(), e));
                 }
-                Ok((ws, vs))
-            })
-        }?;
+                push_mat_row_major(&mut vs, dec.U());
+            }
+            Ok((ws, vs))
+        })?;
         Ok((
             store_real_vec(ws, w_shape, real_dt, false)?,
             store_solver_vec(vs, a.shape(), work_dt, false)?,
@@ -3279,22 +3172,20 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
     ) -> Result<Array> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let a_len = m * m;
-        let ws = unsafe {
-            par::faer(big, || -> Result<Vec<f64>> {
-                let mut ws = Vec::with_capacity(batch_count * m);
-                for idx in 0..batch_count {
-                    let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
-                    // Work around faer 0.24.4 `self_adjoint_eigenvalues(Side::Upper)` using `.transpose()` instead of `.adjoint()`.
-                    let am = if upper { am.adjoint().to_owned() } else { am };
-                    let (am, e) = balanced_mat(am);
-                    let w = T::self_adjoint_eigenvalues_lower(&am)?;
-                    for wi in w {
-                        ws.push(times_pow2_f64(wi, e));
-                    }
+        let ws = par::faer(big, || -> Result<Vec<f64>> {
+            let mut ws = Vec::with_capacity(batch_count * m);
+            for idx in 0..batch_count {
+                let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
+                // Work around faer 0.24.4 `self_adjoint_eigenvalues(Side::Upper)` using `.transpose()` instead of `.adjoint()`.
+                let am = if upper { am.adjoint().to_owned() } else { am };
+                let (am, e) = balanced_mat(am);
+                let w = T::self_adjoint_eigenvalues_lower(&am)?;
+                for wi in w {
+                    ws.push(times_pow2_f64(wi, e));
                 }
-                Ok(ws)
-            })
-        }?;
+            }
+            Ok(ws)
+        })?;
         store_real_vec(ws, w_shape, real_dt, false)
     }
 
@@ -3343,7 +3234,7 @@ pub fn eig(a: &Array) -> Result<Eig> {
     ) -> Result<Eig> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let a_len = m * m;
-        let (vals, vecs, any_complex_eig) = unsafe {
+        let (vals, vecs, any_complex_eig) =
             par::faer(big, || -> Result<(Vec<c64>, Vec<c64>, bool)> {
                 let mut vals = Vec::with_capacity(batch_count * m);
                 let mut vecs = Vec::with_capacity(batch_count * a_len);
@@ -3382,8 +3273,7 @@ pub fn eig(a: &Array) -> Result<Eig> {
                     }
                 }
                 Ok((vals, vecs, has_imag))
-            })
-        }?;
+            })?;
         if !work_dt.is_complex() && !any_complex_eig {
             let rvals: Vec<f64> = vals.into_iter().map(|z| z.re).collect();
             let rvecs: Vec<f64> = vecs.into_iter().map(|z| z.re).collect();
@@ -3461,28 +3351,26 @@ pub fn eigvals(a: &Array) -> Result<EigVals> {
     ) -> Result<EigVals> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let a_len = m * m;
-        let (vals, any_complex_eig) = unsafe {
-            par::faer(big, || -> Result<(Vec<c64>, bool)> {
-                let mut vals = Vec::with_capacity(batch_count * m);
-                let mut has_imag = false;
-                for idx in 0..batch_count {
-                    let (am, e) = balanced_mat(mat_from_row_major(
-                        &va[idx * a_len..(idx + 1) * a_len],
-                        m,
-                        m,
-                    ));
-                    let w = T::eigenvalues_from_mat(&am)?;
-                    for wi in w {
-                        let scaled = wi.scale_pow2(e);
-                        if scaled.im != 0.0 {
-                            has_imag = true;
-                        }
-                        vals.push(scaled);
+        let (vals, any_complex_eig) = par::faer(big, || -> Result<(Vec<c64>, bool)> {
+            let mut vals = Vec::with_capacity(batch_count * m);
+            let mut has_imag = false;
+            for idx in 0..batch_count {
+                let (am, e) = balanced_mat(mat_from_row_major(
+                    &va[idx * a_len..(idx + 1) * a_len],
+                    m,
+                    m,
+                ));
+                let w = T::eigenvalues_from_mat(&am)?;
+                for wi in w {
+                    let scaled = wi.scale_pow2(e);
+                    if scaled.im != 0.0 {
+                        has_imag = true;
                     }
+                    vals.push(scaled);
                 }
-                Ok((vals, has_imag))
-            })
-        }?;
+            }
+            Ok((vals, has_imag))
+        })?;
         if !work_dt.is_complex() && !any_complex_eig {
             let rvals: Vec<f64> = vals.into_iter().map(|z| z.re).collect();
             store_real_vec(rvals, val_shape, real_dt, false)
@@ -3570,48 +3458,46 @@ pub fn lstsq(a: &Array, b: &Array, rcond: Option<f64>) -> Result<Lstsq> {
     ) -> Result<Lstsq> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let vb = load_solver_vec::<T>(b, solver_dt)?;
-        let (x_vec, res_vec, rank, s_vec) = unsafe {
-            par::faer(big, || -> Result<LstsqRaw<T>> {
-                let am = mat_from_row_major(&va, m, n);
-                let bm = mat_from_row_major(&vb, m, nrhs);
-                let (bal, e) = balanced_mat(am.clone());
-                let dec = bal.as_ref().thin_svd().map_err(|_| Error::NoConvergence)?;
-                let sv: Vec<f64> = dec
-                    .S()
-                    .column_vector()
-                    .iter()
-                    .map(|s| times_pow2_f64(s.real_part(), e))
-                    .collect();
-                let cutoff = rcond_val * sv.first().copied().unwrap_or(0.0);
-                let rank = sv.iter().filter(|&&s| s > cutoff).count();
-                let mut c = dec.U().adjoint() * &bm;
-                for (i, &s) in sv.iter().enumerate() {
-                    let scale = if s > cutoff { 1.0 / s } else { 0.0 };
-                    for j in 0..nrhs {
-                        c[(i, j)] *= T::from_real(scale);
-                    }
+        let (x_vec, res_vec, rank, s_vec) = par::faer(big, || -> Result<LstsqRaw<T>> {
+            let am = mat_from_row_major(&va, m, n);
+            let bm = mat_from_row_major(&vb, m, nrhs);
+            let (bal, e) = balanced_mat(am.clone());
+            let dec = bal.as_ref().thin_svd().map_err(|_| Error::NoConvergence)?;
+            let sv: Vec<f64> = dec
+                .S()
+                .column_vector()
+                .iter()
+                .map(|s| times_pow2_f64(s.real_part(), e))
+                .collect();
+            let cutoff = rcond_val * sv.first().copied().unwrap_or(0.0);
+            let rank = sv.iter().filter(|&&s| s > cutoff).count();
+            let mut c = dec.U().adjoint() * &bm;
+            for (i, &s) in sv.iter().enumerate() {
+                let scale = if s > cutoff { 1.0 / s } else { 0.0 };
+                for j in 0..nrhs {
+                    c[(i, j)] *= T::from_real(scale);
                 }
-                let xm = dec.V() * &c;
-                let residuals = if rank == n && m > n {
-                    let r = &bm - &am * &xm;
-                    (0..nrhs)
-                        .map(|j| {
-                            (0..m)
-                                .map(|i| {
-                                    let mag = r[(i, j)].abs_val();
-                                    mag * mag
-                                })
-                                .sum()
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let mut xv = Vec::with_capacity(n * nrhs);
-                push_mat_row_major(&mut xv, xm.as_ref());
-                Ok((xv, residuals, rank, sv))
-            })
-        }?;
+            }
+            let xm = dec.V() * &c;
+            let residuals = if rank == n && m > n {
+                let r = &bm - &am * &xm;
+                (0..nrhs)
+                    .map(|j| {
+                        (0..m)
+                            .map(|i| {
+                                let mag = r[(i, j)].abs_val();
+                                mag * mag
+                            })
+                            .sum()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut xv = Vec::with_capacity(n * nrhs);
+            push_mat_row_major(&mut xv, xm.as_ref());
+            Ok((xv, residuals, rank, sv))
+        })?;
         let res_len = res_vec.len();
         let s_len = s_vec.len();
         Ok(Lstsq {
@@ -3679,60 +3565,58 @@ pub fn pinv(a: &Array, rcond: Option<f64>, hermitian: bool) -> Result<Array> {
     ) -> Result<Array> {
         let va = load_solver_vec::<T>(a, solver_dt)?;
         let a_len = m * n;
-        let out = unsafe {
-            par::faer(big, || -> Result<Vec<T>> {
-                let mut res = Vec::with_capacity(batch_count * n * m);
-                for idx in 0..batch_count {
-                    let (am, e) = balanced_mat(mat_from_row_major(
-                        &va[idx * a_len..(idx + 1) * a_len],
-                        m,
-                        n,
-                    ));
-                    if hermitian {
-                        let eig = am
-                            .as_ref()
-                            .self_adjoint_eigen(Side::Lower)
-                            .map_err(|_| Error::NoConvergence)?;
-                        let w: Vec<f64> = eig
-                            .S()
-                            .column_vector()
-                            .iter()
-                            .map(|x| times_pow2_f64(x.real_part(), e))
-                            .collect();
-                        let max_w = w.iter().map(|x| x.abs()).fold(0.0, f64::max);
-                        let cutoff = rcond_val * max_w;
-                        let mut v_scaled = eig.U().to_owned();
-                        for (j, &wj) in w.iter().enumerate() {
-                            let scale = if wj.abs() > cutoff { 1.0 / wj } else { 0.0 };
-                            for i in 0..m {
-                                v_scaled[(i, j)] *= T::from_real(scale);
-                            }
+        let out = par::faer(big, || -> Result<Vec<T>> {
+            let mut res = Vec::with_capacity(batch_count * n * m);
+            for idx in 0..batch_count {
+                let (am, e) = balanced_mat(mat_from_row_major(
+                    &va[idx * a_len..(idx + 1) * a_len],
+                    m,
+                    n,
+                ));
+                if hermitian {
+                    let eig = am
+                        .as_ref()
+                        .self_adjoint_eigen(Side::Lower)
+                        .map_err(|_| Error::NoConvergence)?;
+                    let w: Vec<f64> = eig
+                        .S()
+                        .column_vector()
+                        .iter()
+                        .map(|x| times_pow2_f64(x.real_part(), e))
+                        .collect();
+                    let max_w = w.iter().map(|x| x.abs()).fold(0.0, f64::max);
+                    let cutoff = rcond_val * max_w;
+                    let mut v_scaled = eig.U().to_owned();
+                    for (j, &wj) in w.iter().enumerate() {
+                        let scale = if wj.abs() > cutoff { 1.0 / wj } else { 0.0 };
+                        for i in 0..m {
+                            v_scaled[(i, j)] *= T::from_real(scale);
                         }
-                        let pm = &v_scaled * eig.U().adjoint();
-                        push_mat_row_major(&mut res, pm.as_ref());
-                    } else {
-                        let svd = am.as_ref().thin_svd().map_err(|_| Error::NoConvergence)?;
-                        let s: Vec<f64> = svd
-                            .S()
-                            .column_vector()
-                            .iter()
-                            .map(|x| times_pow2_f64(x.real_part(), e))
-                            .collect();
-                        let cutoff = rcond_val * s.iter().copied().fold(0.0, f64::max);
-                        let mut v = svd.V().to_owned();
-                        for (j, &sj) in s.iter().enumerate() {
-                            let scale = if sj > cutoff { 1.0 / sj } else { 0.0 };
-                            for i in 0..n {
-                                v[(i, j)] *= T::from_real(scale);
-                            }
-                        }
-                        let pm = &v * svd.U().adjoint();
-                        push_mat_row_major(&mut res, pm.as_ref());
                     }
+                    let pm = &v_scaled * eig.U().adjoint();
+                    push_mat_row_major(&mut res, pm.as_ref());
+                } else {
+                    let svd = am.as_ref().thin_svd().map_err(|_| Error::NoConvergence)?;
+                    let s: Vec<f64> = svd
+                        .S()
+                        .column_vector()
+                        .iter()
+                        .map(|x| times_pow2_f64(x.real_part(), e))
+                        .collect();
+                    let cutoff = rcond_val * s.iter().copied().fold(0.0, f64::max);
+                    let mut v = svd.V().to_owned();
+                    for (j, &sj) in s.iter().enumerate() {
+                        let scale = if sj > cutoff { 1.0 / sj } else { 0.0 };
+                        for i in 0..n {
+                            v[(i, j)] *= T::from_real(scale);
+                        }
+                    }
+                    let pm = &v * svd.U().adjoint();
+                    push_mat_row_major(&mut res, pm.as_ref());
                 }
-                Ok(res)
-            })
-        }?;
+            }
+            Ok(res)
+        })?;
         store_solver_vec(out, out_shape, work_dt, false)
     }
 

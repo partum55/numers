@@ -175,7 +175,6 @@ fn discrete_distributions_match_numpy() {
 }
 
 #[test]
-#[ignore = "numers bug: binomial BTPE path (n*p >= 30) diverges from NumPy's stream"]
 fn binomial_btpe_matches_numpy() {
     let a = rng()
         .binomial(100_i64.into(), 0.3.into(), Some(&[3]))
@@ -184,10 +183,24 @@ fn binomial_btpe_matches_numpy() {
     let n = Array::from_vec(vec![10_i64, 100], &[2]).unwrap();
     let a = rng().binomial((&n).into(), 0.3.into(), None).unwrap();
     assert_eq!(a.to_vec::<i64>().unwrap(), [4, 29]);
+    // p > 0.5 flip and a p near 0.5
+    let a = rng()
+        .binomial(1000_i64.into(), 0.7.into(), Some(&[8]))
+        .unwrap();
+    assert_eq!(
+        a.to_vec::<i64>().unwrap(),
+        [705, 724, 707, 711, 696, 688, 678, 694]
+    );
+    let a = rng()
+        .binomial(500_i64.into(), 0.45.into(), Some(&[8]))
+        .unwrap();
+    assert_eq!(
+        a.to_vec::<i64>().unwrap(),
+        [207, 220, 217, 235, 242, 221, 247, 240]
+    );
 }
 
 #[test]
-#[ignore = "numers bug: choice without replacement diverges from NumPy's stream"]
 fn choice_without_replacement_matches_numpy() {
     let c = rng().choice_range(10, &[4], false, None, true).unwrap();
     assert_eq!(c.to_vec::<i64>().unwrap(), [4, 0, 5, 6]);
@@ -195,6 +208,14 @@ fn choice_without_replacement_matches_numpy() {
     assert_eq!(c.to_vec::<i64>().unwrap(), [0, 6, 5, 4]);
     let c = rng().choice_range(1000, &[4], false, None, true).unwrap();
     assert_eq!(c.to_vec::<i64>().unwrap(), [438, 88, 653, 772]);
+    // pop_size > 10000: Floyd below the cutoff, tail shuffle above it
+    let head = |n: usize, k: usize, shuffle: bool| {
+        let c = rng().choice_range(n, &[k], false, None, shuffle).unwrap();
+        c.to_vec::<i64>().unwrap()[..5].to_vec()
+    };
+    assert_eq!(head(20000, 500, true), [8305, 18068, 7297, 2318, 8047]);
+    assert_eq!(head(20000, 1500, false), [19404, 8644, 14443, 10198, 7981]);
+    assert_eq!(head(20000, 20000, true), [12883, 15339, 496, 9351, 2525]);
 }
 
 #[test]

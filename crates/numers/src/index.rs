@@ -518,7 +518,8 @@ impl Array {
         let (expanded, is_advanced) = expand_ellipsis(self.ndim(), key)?;
         if !is_advanced {
             let (view, used_int) = basic_view(self, &expanded)?;
-            if view.ndim() == 0 && used_int && !self.dtype().is_opaque() {
+            // NumPy: `a[()]` on a 0-d array (empty key) yields a scalar too; `a[...]` stays an array.
+            if view.ndim() == 0 && (used_int || key.is_empty()) && !self.dtype().is_opaque() {
                 return Ok(IndexOutput::Scalar(view.get_scalar(&[])?));
             }
             return Ok(IndexOutput::Array(view));

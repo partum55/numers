@@ -3853,16 +3853,6 @@ impl Generator {
     // Permutations, shuffling, and choice
     // ---------------------------------------------------------------------
 
-    /// Partial Fisher-Yates / permutation of `0..n` into `out` indices of length `k <= n`.
-    pub fn permute_indices(&mut self, n: usize, k: usize, out: &mut [usize]) {
-        let mut pool: Vec<usize> = (0..n).collect();
-        for (i, dst) in out.iter_mut().enumerate().take(k) {
-            let j = i + self.rng.bounded_u64((n - 1 - i) as u64) as usize;
-            pool.swap(i, j);
-            *dst = pool[i];
-        }
-    }
-
     /// Generates `k` sampled indices from `0..n` without or with replacement and optional weights.
     pub fn choice_indices(
         &mut self,
@@ -3870,6 +3860,7 @@ impl Generator {
         k: usize,
         replace: bool,
         p: Option<&[f64]>,
+        shuffle: bool,
     ) -> Result<Vec<usize>> {
         if n == 0 || (!replace && k > n) {
             return Err(Error::InvalidValue);
@@ -3935,19 +3926,27 @@ impl Generator {
                 out.push(self.rng.bounded_u64((n - 1) as u64) as usize);
             }
         } else {
-            out.resize(k, 0);
-            if k <= n / 4 && n > 128 {
-                let mut used = HashSet::with_capacity(k);
-                let mut picked = Vec::with_capacity(k);
-                while picked.len() < k {
-                    let cand = self.rng.bounded_u64((n - 1) as u64) as usize;
-                    if used.insert(cand) {
-                        picked.push(cand);
-                    }
+            // NumPy Generator.choice: tail shuffle for large samples, else Floyd's algorithm.
+            let cutoff = if shuffle { 50 } else { 20 };
+            if n > 10000 && k > n / cutoff {
+                let mut idx: Vec<usize> = (0..n).collect();
+                for i in (n.saturating_sub(k).max(1)..n).rev() {
+                    idx.swap(i, self.rng.bounded_u64(i as u64) as usize);
                 }
-                return Ok(picked);
+                return Ok(idx.split_off(n - k));
             }
-            self.permute_indices(n, k, &mut out);
+            let mut seen = HashSet::with_capacity(k);
+            for j in n - k..n {
+                let val = self.rng.bounded_u64(j as u64) as usize;
+                let v = if seen.insert(val) { val } else { j };
+                seen.insert(v);
+                out.push(v);
+            }
+            if shuffle {
+                for i in (1..k).rev() {
+                    out.swap(i, self.rng.bounded_u64(i as u64) as usize);
+                }
+            }
         }
         Ok(out)
     }
@@ -4098,10 +4097,7 @@ impl Generator {
             None => None,
         };
         let k: usize = size.iter().product();
-        let mut idxs = self.choice_indices(n, k, replace, p_vec.as_deref())?;
-        if !replace && !shuffle_result {
-            idxs.sort_unstable();
-        }
+        let idxs = self.choice_indices(n, k, replace, p_vec.as_deref(), shuffle_result)?;
 
         let outer: usize = a.shape()[..ax].iter().product();
         let inner: usize = a.shape()[ax + 1..].iter().product();
@@ -4145,10 +4141,7 @@ impl Generator {
             None => None,
         };
         let k: usize = size.iter().product();
-        let mut idxs = self.choice_indices(n, k, replace, p_vec.as_deref())?;
-        if !replace && !shuffle_result {
-            idxs.sort_unstable();
-        }
+        let idxs = self.choice_indices(n, k, replace, p_vec.as_deref(), shuffle_result)?;
         let vals: Vec<i64> = idxs.into_iter().map(|i| i as i64).collect();
         Array::from_vec(vals, size)
     }
@@ -4506,7 +4499,7 @@ impl Generator {
         Ok(self.rng.next_f64() < p)
     }
 
-    /// Binomial(`n`, `p`) using direct summation for small `n * p` and BTPE for large means.
+    /// Binomial(`n`, `p`): NumPy's `random_binomial` (inversion for `n * min(p, q) <= 30`, else BTPE).
     pub fn binomial_scalar(&mut self, n: i64, p: f64) -> Result<i64> {
         if n < 0 || !p.is_finite() || !(0.0..=1.0).contains(&p) {
             return Err(Error::InvalidValue);
@@ -4514,116 +4507,158 @@ impl Generator {
         if n == 0 || p == 0.0 {
             return Ok(0);
         }
-        if p == 1.0 {
-            return Ok(n);
-        }
-        let flipped = p > 0.5;
-        let pp = if flipped { 1.0 - p } else { p };
-        let res = if (n as f64) * pp < 30.0 {
-            let q = 1.0 - pp;
-            let mut s = 0.0;
-            let mut a = q.powf(n as f64);
-            let u = self.rng.next_f64();
-            let mut x = 0i64;
-            let r = pp / q;
-            while u > s && x < n {
-                s += a;
-                if u <= s {
-                    break;
-                }
-                x += 1;
-                a *= r * ((n - x + 1) as f64) / (x as f64);
-            }
-            x
+        // ponytail: NumPy caches the setup in binomial_t; recomputing is bit-identical, only slower.
+        if p <= 0.5 {
+            Ok(if p * n as f64 <= 30.0 {
+                self.binomial_inversion(n, p)
+            } else {
+                self.binomial_btpe(n, p)
+            })
         } else {
-            let n_f = n as f64;
-            let q = 1.0 - pp;
-            let fm = n_f * pp + pp;
-            let m = fm.floor() as i64;
-            let p1 = (2.195 * (n_f * pp * q).sqrt() - 4.6 * q).floor() + 0.5;
-            let xm = m as f64 + 0.5;
-            let xl = xm - p1;
-            let xr = xm + p1;
-            let c = 0.134 + 20.5 / (15.3 + m as f64);
-            let a = (fm - xl) / (fm - xl * pp);
-            let laml = a * (1.0 + 0.5 * a);
-            let a = (xr - fm) / (xr * q);
-            let lamr = a * (1.0 + 0.5 * a);
-            let p2 = p1 * (1.0 + 2.0 * c);
-            let p3 = p2 + c / laml;
-            let p4 = p3 + c / lamr;
-            let npq = n_f * pp * q;
-            loop {
-                let u = self.rng.next_f64() * p4;
-                let mut v = self.rng.next_f64();
-                let y: i64;
-                if u <= p1 {
-                    y = (xm - p1 * v + u).floor() as i64;
-                    break y;
-                } else if u <= p2 {
-                    let x = xl + (u - p1) / c;
-                    v = v * c + 1.0 - (m as f64 - x + 0.5).abs() / p1;
-                    if v > 1.0 || v <= 0.0 {
-                        continue;
-                    }
-                    y = x.floor() as i64;
-                } else if u <= p3 {
-                    let y_cand = (xl + v.ln() / laml).floor() as i64;
-                    if y_cand < 0 {
-                        continue;
-                    }
-                    v = v * (u - p2) * laml;
-                    y = y_cand;
-                } else {
-                    let y_cand = (xr - v.ln() / lamr).floor() as i64;
-                    if y_cand > n {
-                        continue;
-                    }
-                    v = v * (u - p3) * lamr;
-                    y = y_cand;
-                }
-                let k = (y - m).abs();
-                if k <= 20 || (k as f64) >= 0.5 * npq - 1.0 {
-                    let mut f = 1.0;
-                    if m < y {
-                        for i in (m + 1)..=y {
-                            f *= (n_f - i as f64 + 1.0) * pp / ((i as f64) * q);
-                        }
-                    } else if m > y {
-                        for i in (y + 1)..=m {
-                            f /= (n_f - i as f64 + 1.0) * pp / ((i as f64) * q);
-                        }
-                    }
-                    if v <= f {
-                        break y;
-                    }
-                } else {
-                    let rho = (k as f64 / npq)
-                        * ((k as f64 * (k as f64 / 3.0 + 0.625) + 1.0 / 6.0) / npq + 0.5);
-                    let t = -((k * k) as f64) / (2.0 * npq);
-                    let log_v = v.ln();
-                    if log_v < t - rho {
-                        break y;
-                    }
-                    if log_v <= t + rho {
-                        let y1 = y as f64 + 1.0;
-                        let r1 = n_f - m as f64 + 1.0;
-                        let g1 = n_f - y as f64 + 1.0;
-                        let log_accept = xm * (fm / xm).ln()
-                            + (n_f - m as f64 + 0.5) * ((n_f - fm) / r1).ln()
-                            + (y as f64 - m as f64) * (pp * r1 / (q * fm)).ln()
-                            + stirling(m as f64 + 1.0)
-                            + stirling(r1)
-                            - stirling(y1)
-                            - stirling(g1);
-                        if log_v <= log_accept {
-                            break y;
-                        }
-                    }
-                }
+            let q = 1.0 - p;
+            Ok(n - if q * n as f64 <= 30.0 {
+                self.binomial_inversion(n, q)
+            } else {
+                self.binomial_btpe(n, q)
+            })
+        }
+    }
+
+    /// NumPy's `random_binomial_inversion`.
+    fn binomial_inversion(&mut self, n: i64, p: f64) -> i64 {
+        let q = 1.0 - p;
+        let qn = (n as f64 * q.ln()).exp();
+        let np = n as f64 * p;
+        let bound = (n as f64).min(np + 10.0 * (np * q + 1.0).sqrt()) as i64;
+        let mut x = 0i64;
+        let mut px = qn;
+        let mut u = self.rng.next_f64();
+        while u > px {
+            x += 1;
+            if x > bound {
+                x = 0;
+                px = qn;
+                u = self.rng.next_f64();
+            } else {
+                u -= px;
+                px = ((n - x + 1) as f64 * p * px) / (x as f64 * q);
             }
+        }
+        x
+    }
+
+    /// NumPy's `random_binomial_btpe` (Kachitvichyanukul & Schmeiser), `p <= 0.5`.
+    fn binomial_btpe(&mut self, n: i64, p: f64) -> i64 {
+        let nf = n as f64;
+        let r = p.min(1.0 - p);
+        let q = 1.0 - r;
+        let fm = nf * r + r;
+        let m = fm.floor() as i64;
+        let mf = m as f64;
+        let p1 = (2.195 * (nf * r * q).sqrt() - 4.6 * q).floor() + 0.5;
+        let xm = mf + 0.5;
+        let xl = xm - p1;
+        let xr = xm + p1;
+        let c = 0.134 + 20.5 / (15.3 + mf);
+        let a = (fm - xl) / (fm - xl * r);
+        let laml = a * (1.0 + a / 2.0);
+        let a = (xr - fm) / (xr * q);
+        let lamr = a * (1.0 + a / 2.0);
+        let p2 = p1 * (1.0 + 2.0 * c);
+        let p3 = p2 + c / laml;
+        let p4 = p3 + c / lamr;
+        let nrq = nf * r * q;
+        // NumPy's correction term; note its 13680 (not 13860) constant, kept for bit-exactness.
+        let corr = |x: f64| {
+            let x2 = x * x;
+            (13680. - (462. - (132. - (99. - 140. / x2) / x2) / x2) / x2) / x / 166320.
         };
-        Ok(if flipped { n - res } else { res })
+        let y = loop {
+            // Step 10
+            let u = self.rng.next_f64() * p4;
+            let mut v = self.rng.next_f64();
+            let y;
+            if u <= p1 {
+                break (xm - p1 * v + u).floor() as i64;
+            } else if u <= p2 {
+                // Step 20
+                let x = xl + (u - p1) / c;
+                v = v * c + 1.0 - (mf - x + 0.5).abs() / p1;
+                if v > 1.0 {
+                    continue;
+                }
+                y = x.floor() as i64;
+            } else if u <= p3 {
+                // Step 30
+                if v == 0.0 {
+                    continue;
+                }
+                y = (xl + v.ln() / laml).floor() as i64;
+                if y < 0 {
+                    continue;
+                }
+                v = v * (u - p2) * laml;
+            } else {
+                // Step 40
+                if v == 0.0 {
+                    continue;
+                }
+                y = (xr - v.ln() / lamr).floor() as i64;
+                if y > n {
+                    continue;
+                }
+                v = v * (u - p3) * lamr;
+            }
+            // Step 50
+            let k = (y - m).abs();
+            if !(k > 20 && (k as f64) < nrq / 2.0 - 1.0) {
+                let s = r / q;
+                let a = s * (nf + 1.0);
+                let mut f = 1.0;
+                if m < y {
+                    for i in (m + 1)..=y {
+                        f *= a / i as f64 - s;
+                    }
+                } else if m > y {
+                    for i in (y + 1)..=m {
+                        f /= a / i as f64 - s;
+                    }
+                }
+                if v > f {
+                    continue;
+                }
+                break y;
+            }
+            // Step 52
+            let kf = k as f64;
+            let rho =
+                (kf / nrq) * ((kf * (kf / 3.0 + 0.625) + 0.166_666_666_666_666_66) / nrq + 0.5);
+            let t = (-k * k) as f64 / (2.0 * nrq);
+            let big_a = v.ln();
+            if big_a < t - rho {
+                break y;
+            }
+            if big_a > t + rho {
+                continue;
+            }
+            let x1 = y as f64 + 1.0;
+            let f1 = mf + 1.0;
+            let z = nf + 1.0 - mf;
+            let w = nf - y as f64 + 1.0;
+            if big_a
+                > xm * (f1 / x1).ln()
+                    + (nf - mf + 0.5) * (z / w).ln()
+                    + (y - m) as f64 * (w * r / (x1 * q)).ln()
+                    + corr(f1)
+                    + corr(z)
+                    + corr(x1)
+                    + corr(w)
+            {
+                continue;
+            }
+            break y;
+        };
+        if p > 0.5 { n - y } else { y }
     }
 
     pub fn geometric_scalar(&mut self, p: f64) -> Result<i64> {
@@ -5623,12 +5658,9 @@ fn log_gamma(x: f64) -> f64 {
     0.5 * (2.0 * PI).ln() + (z + 0.5) * t.ln() - t + sum.ln()
 }
 
-fn stirling(x: f64) -> f64 {
-    let x2 = x * x;
-    (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / x2) / x2) / x2) / x2) / (166_320.0 * x)
-}
-
 #[cfg(test)]
+// Reference values are NumPy outputs copied verbatim.
+#[allow(clippy::excessive_precision)]
 mod tests {
     use super::*;
 
@@ -6098,7 +6130,7 @@ mod tests {
         let alpha = Array::from_vec(vec![1.0_f64, 2.0, 3.0], &[3]).unwrap();
         let dir = g.dirichlet(&alpha, Some(&[4])).unwrap();
         assert_eq!(dir.shape(), &[4, 3]);
-        for row in dir.to_vec::<f64>().unwrap().chunks_exact(3) {
+        for row in dir.to_vec::<f64>().unwrap().as_chunks::<3>().0 {
             assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12);
         }
 
@@ -6136,7 +6168,7 @@ mod tests {
         let pvals = Array::from_vec(vec![0.2_f64, 0.3, 0.5, 0.1, 0.2, 0.7], &[2, 3]).unwrap();
         let multi = g.multinomial(10i64.into(), &pvals, None).unwrap();
         assert_eq!(multi.shape(), &[2, 3]);
-        for row in multi.to_vec::<i64>().unwrap().chunks_exact(3) {
+        for row in multi.to_vec::<i64>().unwrap().as_chunks::<3>().0 {
             assert_eq!(row.iter().sum::<i64>(), 10);
         }
 
@@ -6145,7 +6177,7 @@ mod tests {
             .multivariate_hypergeometric(&colors, 6, Some(&[3]))
             .unwrap();
         assert_eq!(mh.shape(), &[3, 3]);
-        for row in mh.to_vec::<i64>().unwrap().chunks_exact(3) {
+        for row in mh.to_vec::<i64>().unwrap().as_chunks::<3>().0 {
             assert_eq!(row.iter().sum::<i64>(), 6);
         }
 

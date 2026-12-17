@@ -99,9 +99,9 @@ pub fn round(a: &Array, decimals: i32) -> Result<Array> {
         DType::Bool => decimals < 0,
         DType::F32 | DType::C64 => decimals.abs() > 35,
         DType::F64 | DType::C128 => decimals.abs() > 300,
-        DType::I64 | DType::U64 => decimals < 0,
         DType::Opaque { .. } => true,
-        _ => decimals < -15,
+        // Integers round through f64 and wrap back like NumPy, for any `decimals`.
+        _ => false,
     };
     if refused {
         return Err(Error::InvalidValue);

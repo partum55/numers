@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use crate::array::Array;
 use crate::dtype::{DType, INTP, Item, promote_types};
 use crate::error::{Error, Result};
-use crate::kernels::complex::Complex;
+use crate::kernels::complex::{Complex, cmp_complex};
 use crate::kernels::element::RawBool;
 use crate::layout::{CopyOrder, MAX_NDIM, Order, resolve_axis};
 use crate::shape::cast_array;
@@ -84,26 +84,6 @@ fn cmp_f64(a: f64, b: f64) -> Ordering {
 }
 
 #[inline]
-fn cmp_c64(a: Complex<f32>, b: Complex<f32>) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => cmp_f32(a.re, b.re).then_with(|| cmp_f32(a.im, b.im)),
-    }
-}
-
-#[inline]
-fn cmp_c128(a: Complex<f64>, b: Complex<f64>) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => cmp_f64(a.re, b.re).then_with(|| cmp_f64(a.im, b.im)),
-    }
-}
-
-#[inline]
 fn cmp_bool(a: RawBool, b: RawBool) -> Ordering {
     bool::from(a).cmp(&bool::from(b))
 }
@@ -176,7 +156,7 @@ impl Sortable for f64 {
 impl Sortable for Complex<f32> {
     #[inline]
     fn numpy_cmp(a: Self, b: Self) -> Ordering {
-        cmp_c64(a, b)
+        cmp_complex(&a, &b)
     }
     #[inline]
     fn is_nan_val(self) -> bool {
@@ -187,7 +167,7 @@ impl Sortable for Complex<f32> {
 impl Sortable for Complex<f64> {
     #[inline]
     fn numpy_cmp(a: Self, b: Self) -> Ordering {
-        cmp_c128(a, b)
+        cmp_complex(&a, &b)
     }
     #[inline]
     fn is_nan_val(self) -> bool {
@@ -318,6 +298,10 @@ pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
 
 /// Sorts `a` in place along `axis`.
 pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
+    if a.is_empty() {
+        // Nothing to move; empty copies may carry zero strides that read as overlap.
+        return resolve_axis(axis, a.ndim()).map(drop);
+    }
     with_numeric!(a.dtype(), T => {
         a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind))
     })
@@ -560,6 +544,9 @@ fn eval_quantile_f64(sorted: &[f64], q: f64, method: QuantileMethod) -> f64 {
     if n == 1 {
         return sorted[0];
     }
+    if let Some(i) = discrete_index(n, q, method) {
+        return sorted[i];
+    }
     let v_idx = (n - 1) as f64 * q;
     let lo_f = v_idx.floor();
     let hi_f = v_idx.ceil();
@@ -580,14 +567,23 @@ fn eval_quantile_f64(sorted: &[f64], q: f64, method: QuantileMethod) -> f64 {
                 a + (b - a) * g
             }
         }
-        QuantileMethod::Lower => sorted[lo],
-        QuantileMethod::Higher => sorted[hi],
         QuantileMethod::Midpoint => 0.5 * (sorted[lo] + sorted[hi]),
-        QuantileMethod::Nearest => {
-            let idx = (v_idx.round_ties_even() as usize).min(n - 1);
-            sorted[idx]
+        QuantileMethod::Lower | QuantileMethod::Higher | QuantileMethod::Nearest => {
+            unreachable!("handled by discrete_index")
         }
     }
+}
+
+/// Sorted-row index picked by the discrete methods, which keep the input dtype in NumPy.
+fn discrete_index(n: usize, q: f64, method: QuantileMethod) -> Option<usize> {
+    let v_idx = (n - 1) as f64 * q;
+    let i = match method {
+        QuantileMethod::Lower => v_idx.floor(),
+        QuantileMethod::Higher => v_idx.ceil(),
+        QuantileMethod::Nearest => v_idx.round_ties_even(),
+        _ => return None,
+    };
+    Some((i as usize).min(n - 1))
 }
 
 /// Computes the median along `axis` (or flattened when `None`).
@@ -684,6 +680,28 @@ fn quantiles_impl(
     let n = src.shape()[ax];
     if n == 0 {
         return Err(Error::Empty);
+    }
+    if discrete_index(1, 0.0, method).is_some() {
+        // Pick from the typed row so integers keep their dtype and full 64-bit precision.
+        return with_numeric!(src.dtype(), T => {
+            let mut rows: Vec<T> = Vec::with_capacity(qs.len() * outer_len);
+            let mut work: Vec<T> = Vec::with_capacity(n);
+            src.for_each_row::<T>(ax as isize, |_, row| {
+                work.clear();
+                work.extend_from_slice(row);
+                work.sort_unstable_by(|&x, &y| T::numpy_cmp(x, y));
+                // NaN sorts last, so a NaN row yields NaN like NumPy.
+                let nan = work[n - 1].is_nan_val();
+                rows.extend(qs.iter().map(|&q| {
+                    if nan { work[n - 1] } else { work[discrete_index(n, q, method).expect("discrete")] }
+                }));
+            })?;
+            let q_len = qs.len();
+            let out: Vec<T> = (0..q_len * outer_len)
+                .map(|k| rows[(k % outer_len) * q_len + k / outer_len])
+                .collect();
+            Array::from_vec(out, &out_shape)
+        });
     }
     let out_dtype = if a.dtype() == DType::F32 {
         DType::F32
@@ -798,7 +816,11 @@ pub fn unique(
         for (idx, val) in pairs {
             let is_new = match last {
                 None => true,
-                Some(prev) => T::numpy_cmp(prev, val) != Ordering::Equal,
+                // NumPy's equal_nan: every NaN (complex: either part) collapses into one entry.
+                Some(prev) => {
+                    T::numpy_cmp(prev, val) != Ordering::Equal
+                        && !(prev.is_nan_val() && val.is_nan_val())
+                }
             };
             if is_new {
                 last = Some(val);
@@ -1032,9 +1054,9 @@ mod tests {
         assert_eq!(cv[1], Complex::new(1.0, 5.0));
         assert_eq!(cv[2], Complex::new(2.0, 1.0));
         assert!(cv[3].is_nan() && cv[4].is_nan() && cv[5].is_nan());
-        // Stable preserves relative order among equal NaN elements: (nan,1), (1,nan), (nan,nan)
-        assert!(cv[3].re.is_nan() && cv[3].im == 1.0);
-        assert!(cv[4].re == 1.0 && cv[4].im.is_nan());
+        // NumPy order: R+nanj < nan+Rj < nan+nanj
+        assert!(cv[3].re == 1.0 && cv[3].im.is_nan());
+        assert!(cv[4].re.is_nan() && cv[4].im == 1.0);
         assert!(cv[5].re.is_nan() && cv[5].im.is_nan());
 
         let c32 = arr(
@@ -1214,6 +1236,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(uc.values.len(), 3);
+        assert_eq!(uc.indices.unwrap().to_vec::<i64>().unwrap(), [1, 0, 4]);
         assert_eq!(uc.counts.unwrap().to_vec::<i64>().unwrap(), [1, 2, 2]);
     }
 }

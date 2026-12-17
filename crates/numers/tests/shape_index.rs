@@ -182,7 +182,6 @@ fn zero_d_and_empty_shapes() {
 }
 
 #[test]
-#[ignore = "numers bug: 0-d a[()] returns a 0-d Array, NumPy returns a scalar"]
 fn zero_d_empty_key_returns_scalar() {
     let z = Array::from_scalar(Scalar::F32(2.5)).unwrap();
     assert!(matches!(z.get(&[]).unwrap(), IndexOutput::Scalar(Scalar::F32(x)) if x == 2.5));

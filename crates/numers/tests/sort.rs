@@ -114,7 +114,6 @@ fn ten_dim_sort_and_zero_d() {
 }
 
 #[test]
-#[ignore = "numers bug: sort of an empty (0, 4) array along axis 0 returns InvalidValue"]
 fn sort_empty() {
     let e = Array::zeros(DType::F32, &[0, 4], Order::C).unwrap();
     assert_eq!(
@@ -129,7 +128,6 @@ fn sort_empty() {
 }
 
 #[test]
-#[ignore = "numers bug: complex sort puts nan+Rj before R+nanj (NumPy: R+nanj < nan+Rj)"]
 fn complex_nan_order() {
     let z = Array::from_vec(
         vec![
@@ -187,17 +185,9 @@ fn median_and_percentile_dtypes() {
         &[1.6, 5.0, 13.799999999999997],
     );
     close(&v::<f64>(&pct(QuantileMethod::Midpoint)), &[2.0, 5.0, 11.0]);
-    for (m, want) in [
-        (QuantileMethod::Lower, [1.0, 3.0, 7.0]),
-        (QuantileMethod::Higher, [3.0, 7.0, 15.0]),
-        (QuantileMethod::Nearest, [1.0, 7.0, 15.0]),
-    ] {
-        close(&v::<f64>(&pct(m)), &want);
-    }
 }
 
 #[test]
-#[ignore = "numers bug: percentile lower/higher/nearest on int64 returns float64, NumPy keeps int64"]
 fn percentile_discrete_methods_keep_int_dtype() {
     let x = i64s(&[1, 3, 7, 15], &[4]);
     let q = Array::from_vec(vec![10.0, 50.0, 95.0], &[3]).unwrap();

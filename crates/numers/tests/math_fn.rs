@@ -468,7 +468,6 @@ fn axis_errors() {
 }
 
 #[test]
-#[ignore = "numers bug: round() refuses negative decimals for I64/U64, NumPy rounds them"]
 fn round_64bit_ints_negative_decimals() {
     let u = round(&arr(vec![1u64, 15, 25], &[3]), -1).unwrap();
     assert_eq!(u.to_vec::<u64>(), Some(vec![0, 20, 20]));

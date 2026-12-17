@@ -5524,9 +5524,10 @@ impl Generator {
             }
             let row = &mut out[s * d..(s + 1) * d];
             for (i, dst) in row.iter_mut().enumerate() {
-                let mut acc = 0.0;
-                for j in 0..d {
-                    acc += z[j] * transform[i * d + j];
+                // `x @ factor.T` as NumPy's BLAS kernel sums it: a product, then FMAs.
+                let mut acc = z[0] * transform[i * d];
+                for j in 1..d {
+                    acc = z[j].mul_add(transform[i * d + j], acc);
                 }
                 *dst = mean_vec[i] + acc;
             }
@@ -6416,7 +6417,7 @@ mod tests {
                 true
             )
             .unwrap_err(),
-            Error::InvalidValue
+            Error::NotPositiveDefinite
         );
         assert_eq!(
             g.multivariate_normal(&mean, &non_psd, Some(&[2]), 1e-8, MvNormMethod::Eigh, true)

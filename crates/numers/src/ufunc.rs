@@ -2609,6 +2609,57 @@ pub fn modf(a: &Array, out: Option<(&Array, &Array)>) -> Result<(Array, Array)> 
     two_out_unary(a, out, false)
 }
 
+/// `op(*args, dtype=dtype)`, NumPy's `dtype=`: array and typed-scalar inputs are cast to `dtype`
+/// under `casting` first, so the loop runs in `dtype`; Python numbers stay weak.
+///
+/// ```
+/// use numers::ufunc::{Input, Ufunc, call_dtype};
+/// use numers::{Array, Casting, DType};
+///
+/// let a = Array::from_vec(vec![1i32, 2], &[2])?;
+/// let args = [Input::Array(&a), Input::Int(1)];
+/// let done = call_dtype(Ufunc::Add, &args, DType::F32, None, None, Casting::SameKind)?;
+/// assert_eq!(done.array.to_vec::<f32>(), Some(vec![2.0, 3.0]));
+/// assert!(call_dtype(Ufunc::Add, &args, DType::I8, None, None, Casting::Safe).is_err());
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn call_dtype(
+    op: Ufunc,
+    args: &[Input],
+    dtype: DType,
+    out: Option<&Array>,
+    where_mask: Option<&Array>,
+    casting: Casting,
+) -> Result<Done> {
+    let check = |from: DType| {
+        if can_cast(from, dtype, casting) {
+            Ok(())
+        } else {
+            Err(Error::CastError { from, to: dtype })
+        }
+    };
+    let mut held = Vec::with_capacity(args.len());
+    for a in args {
+        if let Input::Array(x) = a {
+            check(x.dtype())?;
+            held.push(x.astype(dtype)?);
+        }
+    }
+    let mut held = held.iter();
+    let mut inputs = Vec::with_capacity(args.len());
+    for a in args {
+        inputs.push(match *a {
+            Input::Array(_) => Input::Array(held.next().expect("one per array")),
+            Input::Scalar(s) => {
+                check(s.dtype())?;
+                Input::Scalar(s.cast_unsafe(dtype)?)
+            }
+            weak => weak,
+        });
+    }
+    call_inputs(op, &inputs, out, where_mask, casting)
+}
+
 fn two_out_unary(
     a: &Array,
     out: Option<(&Array, &Array)>,

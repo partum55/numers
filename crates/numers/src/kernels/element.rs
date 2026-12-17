@@ -121,121 +121,43 @@ pub trait Reduce: Element + Cast<Self::Sum> + Cast<Self::Mean> + Cast<f64> {
     const FLOAT: bool;
     /// An unsigned integer of the same size: loops over conditions are fastest in that type.
     type Mask: Bits + Ord + Into<u64>;
-    fn mask(condition: bool) -> Self::Mask;
-    /// Numbers with the order of the elements, NaN last. Every element has its own, also -0.0.
-    fn key(self) -> Self::Mask;
-    fn from_key(key: Self::Mask) -> Self;
-    /// Like `key`, but the same for -0.0 and 0.0, and for all NaN.
-    #[inline(always)]
-    fn rank(self) -> Self::Mask {
-        self.key()
-    }
     /// Whether this element is NaN (always false for non-floats).
     #[inline(always)]
     fn is_nan(self) -> bool {
         false
     }
-    /// Quiet NaN for float types, `Self::default()` otherwise.
-    #[inline(always)]
-    fn quiet_nan() -> Self {
-        Self::default()
-    }
-    /// No element is smaller.
-    const LOWEST: Self;
-    /// No element is larger.
-    const HIGHEST: Self;
     /// `sum / count`
     fn average(sum: Self::Mean, count: f64) -> Self::Mean;
-    /// Multiplies large matrices. `None` if a plain loop has to do.
-    #[doc(hidden)]
-    const GEMM: Option<Gemm<Self>> = None;
 }
 
-/// `([m, k, n], a, b, out)`, the matrices with the strides of their rows and columns.
-#[doc(hidden)]
-pub type Gemm<T> =
-    unsafe fn([usize; 3], (*const T, [isize; 2]), (*const T, [isize; 2]), (*mut T, [isize; 2]));
-
 macro_rules! reduce {
-    ($($order:ident $t:ident $mask:ident: $sum:ident $mean:ident $low:expr, $high:expr $(, $gemm:ident)?;)*) => {$(
+    ($($order:ident $t:ident $mask:ident: $sum:ident $mean:ident;)*) => {$(
         impl Reduce for $t {
             type Sum = $sum;
             type Mean = $mean;
             type Mask = $mask;
-            #[inline(always)]
-            fn mask(condition: bool) -> $mask { condition as $mask }
-            reduce!(@$order $t $mask);
+            reduce!(@$order $t);
             const ONE: $sum = 1 as $sum;
             const FLOAT: bool = !matches!(stringify!($sum).as_bytes()[0], b'i' | b'u');
-            const LOWEST: $t = $low;
-            const HIGHEST: $t = $high;
             fn average(sum: $mean, count: f64) -> $mean {
                 (sum as f64 / count) as $mean
             }
-            $(const GEMM: Option<Gemm<$t>> = Some(|[m, k, n], (a, sa), (b, sb), (out, so)| unsafe {
-                let _ = stringify!($gemm); // only marks the types that have it
-                let a = faer::MatRef::from_raw_parts(a, m, k, sa[0], sa[1]);
-                let b = faer::MatRef::from_raw_parts(b, k, n, sb[0], sb[1]);
-                let out = faer::MatMut::from_raw_parts_mut(out, m, n, so[0], so[1]);
-                let product = || {
-                    let par = faer::get_global_parallelism();
-                    faer::linalg::matmul::matmul(out, faer::Accum::Replace, a, b, 1.0, par)
-                };
-                crate::kernels::par::faer(m * k * n >= crate::kernels::par::GEMM_THREADS, product)
-            });)?
         }
     )*};
-    (@int $t:ident $mask:ident) => {
-        // For signed types this flips the sign bit, so that negative numbers come first.
-        #[inline(always)]
-        fn key(self) -> $mask { self as $mask ^ Self::LOWEST as $mask }
-        #[inline(always)]
-        fn from_key(key: $mask) -> $t { (key ^ Self::LOWEST as $mask) as $t }
-    };
-    (@bool $t:ident $mask:ident) => {
-        #[inline(always)]
-        fn key(self) -> $mask { self.truthy() as $mask }
-        #[inline(always)]
-        fn from_key(key: $mask) -> $t { (key != 0).into() }
-    };
-    (@float $t:ident $mask:ident) => {
-        // With the sign bit flipped, and all bits for negative numbers, the bits have the order of
-        // the numbers. Only NaN with a sign comes first; the subtraction wraps it around to the end.
-        #[inline(always)]
-        fn key(self) -> $mask {
-            const SIGN: $mask = !($mask::MAX >> 1);
-            let bits = self.to_bits();
-            let ordered = if bits & SIGN == 0 { bits | SIGN } else { !bits };
-            ordered.wrapping_sub(!$t::NEG_INFINITY.to_bits())
-        }
-        #[inline(always)]
-        fn from_key(key: $mask) -> $t {
-            const SIGN: $mask = !($mask::MAX >> 1);
-            let ordered = key.wrapping_add(!$t::NEG_INFINITY.to_bits());
-            $t::from_bits(if ordered & SIGN == 0 { !ordered } else { ordered ^ SIGN })
-        }
-        #[inline(always)]
-        fn rank(self) -> $mask {
-            (if self.is_nan() { $t::NAN } else { self + 0.0 }).key()
-        }
+    (@int $t:ident) => {};
+    (@bool $t:ident) => {};
+    (@float $t:ident) => {
         #[inline(always)]
         fn is_nan(self) -> bool {
             <$t>::is_nan(self)
         }
-        #[inline(always)]
-        fn quiet_nan() -> $t {
-            <$t>::NAN
-        }
     };
 }
 reduce! {
-    int i8 u8: i64 f64 i8::MIN, i8::MAX; int i16 u16: i64 f64 i16::MIN, i16::MAX;
-    int i32 u32: i64 f64 i32::MIN, i32::MAX; int i64 u64: i64 f64 i64::MIN, i64::MAX;
-    int u8 u8: u64 f64 0, u8::MAX; int u16 u16: u64 f64 0, u16::MAX;
-    int u32 u32: u64 f64 0, u32::MAX; int u64 u64: u64 f64 0, u64::MAX;
-    float f32 u32: f32 f32 f32::NEG_INFINITY, f32::INFINITY, sgemm;
-    float f64 u64: f64 f64 f64::NEG_INFINITY, f64::INFINITY, dgemm;
-    bool bool u8: i64 f64 false, true; bool RawBool u8: i64 f64 RawBool(0), RawBool(1);
+    int i8 u8: i64 f64; int i16 u16: i64 f64; int i32 u32: i64 f64; int i64 u64: i64 f64;
+    int u8 u8: u64 f64; int u16 u16: u64 f64; int u32 u32: u64 f64; int u64 u64: u64 f64;
+    float f32 u32: f32 f32; float f64 u64: f64 f64;
+    bool bool u8: i64 f64; bool RawBool u8: i64 f64;
 }
 
 /// Conversion between element types, with the rules of `as`. Anything but zero is `true`.

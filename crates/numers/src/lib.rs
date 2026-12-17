@@ -52,8 +52,8 @@ pub use err_state::{
 pub use error::{Error, Result};
 pub use io::{NpyError, read_npy, write_npy};
 pub use kernels::complex::Complex;
-pub use kernels::element::{Bits, Cast, Element, Float, Integer, Number, RawBool, Reduce};
-pub use kernels::manip::{BitOrder, IndexError, IndexMode, PadMode};
+pub use kernels::element::RawBool;
+pub use kernels::manip::{BitOrder, IndexMode, PadMode};
 pub use layout::{
     CopyOrder, Dims, INLINE_NDIM, Layout, MAX_NDIM, Order, Strides, axis_order, broadcast_many,
     broadcast_shapes, broadcast_strides, checked_count, contiguous_strides, is_contiguous,

@@ -90,9 +90,6 @@ impl<T> Shared<T> {
     fn get(&self) -> &T {
         &self.0
     }
-    pub(crate) fn into_inner(self) -> T {
-        self.0
-    }
 }
 
 /// Calls `run(from, to)` for pieces of `0..n` that cover it, of at least `grain` each, on
@@ -122,35 +119,6 @@ pub(crate) unsafe fn pieces(n: usize, grain: usize, run: impl Fn(usize, usize)) 
     raise(mine | errors.into_inner());
 }
 
-/// `(a(), b())`, on two threads if there are. Errors they raise are raised here.
-///
-/// # Safety
-/// `a` and `b` may run on other threads than this one, at the same time.
-pub(crate) unsafe fn join<A, B>(a: impl FnOnce() -> A, b: impl FnOnce() -> B) -> (A, B) {
-    let Some(pool) = pool() else {
-        return (a(), b());
-    };
-    let mine = take_errors();
-    let (a, b) = (Shared(a), Shared(b));
-    let (a, b) = pool.install(move || {
-        rayon::join(
-            move || {
-                take_errors();
-                let r = black_box(a.into_inner()());
-                Shared((r, take_errors()))
-            },
-            move || {
-                take_errors();
-                let r = black_box(b.into_inner()());
-                Shared((r, take_errors()))
-            },
-        )
-    });
-    let ((a, ea), (b, eb)) = (a.into_inner(), b.into_inner());
-    raise(mine | ea | eb);
-    (a, b)
-}
-
 /// Multiplications in a matrix product from which threads pay off: 1024 x 1024 x 1024. Below,
 /// waking every thread of the pool (see `faer`) can cost a time slice of the system's scheduler
 /// on a busy machine, more than the work saves, the more so with NumPy's BLAS threads beside.
@@ -162,15 +130,6 @@ pub(crate) const GEMM_THREADS: usize = 1 << 30;
 /// raised here.
 pub(crate) fn faer<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
     faer_on(threads, f)
-}
-
-/// [`faer`] for closures over the typed views of `kernels::typed`, which are not `Send`.
-///
-/// # Safety
-/// `f` runs on another thread: what it captures must be safe to use there.
-pub(crate) unsafe fn faer_unchecked<R>(threads: bool, f: impl FnOnce() -> R) -> R {
-    let f = Shared(f);
-    faer_on(threads, move || Shared(f.into_inner()())).into_inner()
 }
 
 fn faer_on<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
@@ -229,8 +188,5 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         assert_eq!(errors & 0x04, 0x04);
         let _ = errors;
-        let (a, b) = unsafe { super::join(|| std::hint::black_box(0.0f64) / 0.0, || 2) };
-        assert!(a.is_nan() && b == 2);
-        assert_ne!(super::take_errors() & 1, 0); // invalid
     }
 }

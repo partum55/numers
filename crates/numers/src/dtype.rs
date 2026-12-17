@@ -8,7 +8,11 @@ use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
 
 /// Element dtype of an [`crate::Array`].
+///
+/// Non-exhaustive: Wave C6 adds `F16`, string, datetime and structured dtypes, all staying
+/// `Copy` (structured layouts are interned and referred to by id).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DType {
     Bool,
     I8,

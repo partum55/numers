@@ -8,6 +8,7 @@ use crate::err_state::FpFlags;
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// More than [`crate::MAX_NDIM`] dimensions.
     TooManyDims(usize),

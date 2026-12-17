@@ -9,6 +9,7 @@ use crate::kernels::element::{Cast, RawBool};
 
 /// A typed scalar element stored inline by value (zero heap/Arc allocation).
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Scalar {
     Bool(bool),
     I8(i8),

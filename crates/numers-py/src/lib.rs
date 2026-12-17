@@ -18,6 +18,7 @@ mod methods;
 mod misc;
 mod options;
 mod poly;
+mod random;
 mod scalar;
 mod shape;
 mod stats;
@@ -182,5 +183,6 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(io::fromstring, m)?)?;
     m.add_function(wrap_pyfunction!(io::_fromfile, m)?)?;
     m.add_function(wrap_pyfunction!(io::frombuffer, m)?)?;
+    random::register(m)?;
     Ok(())
 }

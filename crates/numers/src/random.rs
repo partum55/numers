@@ -2713,6 +2713,8 @@ const XSHIFT: u32 = 16;
 const DEFAULT_POOL_SIZE: usize = 4;
 
 const PCG_MULT: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
+/// NumPy's `PCG64.jumped` step: about `2**128` times the golden ratio.
+const PCG_JUMP: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
 
 fn hashmix(value: u32, hash_const: &mut u32) -> u32 {
     let mut v = value ^ *hash_const;
@@ -2971,6 +2973,35 @@ impl Pcg64 {
         self.state = acc_mult.wrapping_mul(self.state).wrapping_add(acc_plus);
         self.has_uint32 = false;
         self.uinteger = 0;
+    }
+
+    /// `PCG64.jumped(jumps)`: a copy advanced by `jumps` times NumPy's jump step (modulo `2**128`),
+    /// for streams that do not overlap.
+    ///
+    /// ```
+    /// use numers::Pcg64;
+    /// let a = Pcg64::from_u64(1);
+    /// let mut b = a.clone();
+    /// b.advance(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+    /// assert_eq!(a.jumped(1).state, b.state);
+    /// ```
+    pub fn jumped(&self, jumps: u128) -> Pcg64 {
+        let mut next = self.clone();
+        next.advance(PCG_JUMP.wrapping_mul(jumps));
+        next
+    }
+
+    /// `PCG64.random_raw(size)`: raw 64-bit outputs in a `uint64` array of shape `size`.
+    ///
+    /// ```
+    /// use numers::Pcg64;
+    /// let raw = Pcg64::from_u64(42).random_raw(&[2]).unwrap();
+    /// assert_eq!(raw.to_vec::<u64>().unwrap(), [14276969152011380360, 8095878257575067585]);
+    /// ```
+    pub fn random_raw(&mut self, size: &[usize]) -> Result<Array> {
+        let n = size.iter().product();
+        let v: Vec<u64> = (0..n).map(|_| self.next_u64()).collect();
+        Array::from_vec(v, size)
     }
 
     /// Fills `dst` with little-endian bytes from successive `next_u64()` calls (matching `rng.bytes`).
@@ -4174,15 +4205,29 @@ impl Generator {
         if !shape.is_finite() || shape < 0.0 {
             return Err(Error::InvalidValue);
         }
+        if shape == 1.0 {
+            return Ok(self.standard_exponential_f64());
+        }
         if shape == 0.0 {
             return Ok(0.0);
         }
         if shape < 1.0 {
-            let mut u = self.rng.next_f64();
-            while u == 0.0 {
-                u = self.rng.next_f64();
+            loop {
+                let u = self.rng.next_f64();
+                let v = self.standard_exponential_f64();
+                if u <= 1.0 - shape {
+                    let x = u.powf(1.0 / shape);
+                    if x <= v {
+                        return Ok(x);
+                    }
+                } else {
+                    let y = -((1.0 - u) / shape).ln();
+                    let x = (1.0 - shape + shape * y).powf(1.0 / shape);
+                    if x <= v + y {
+                        return Ok(x);
+                    }
+                }
             }
-            return Ok(self.standard_gamma_scalar(shape + 1.0)? * u.powf(1.0 / shape));
         }
         let d = shape - 1.0 / 3.0;
         let c = 1.0 / (9.0 * d).sqrt();
@@ -4214,30 +4259,35 @@ impl Generator {
         if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
             return Err(Error::InvalidValue);
         }
-        if a <= 1.0 && b <= 1.0 {
-            loop {
-                let u = self.rng.next_f64();
-                let v = self.rng.next_f64();
-                let x = u.powf(1.0 / a);
-                let y = v.powf(1.0 / b);
-                let sum = x + y;
-                if sum > 0.0 && sum <= 1.0 {
-                    return Ok(x / sum);
+        if a > 1.0 || b > 1.0 {
+            let ga = self.standard_gamma_scalar(a)?;
+            let gb = self.standard_gamma_scalar(b)?;
+            return Ok(ga / (ga + gb));
+        }
+        if a < 3e-103 && b < 3e-103 {
+            let u = self.rng.next_f64();
+            return Ok(if (a + b) * u < a { 1.0 } else { 0.0 });
+        }
+        // Johnk's algorithm.
+        loop {
+            let u = self.rng.next_f64();
+            let v = self.rng.next_f64();
+            let x = u.powf(1.0 / a);
+            let y = v.powf(1.0 / b);
+            let xpy = x + y;
+            if xpy <= 1.0 && u + v > 0.0 {
+                if x > 0.0 && y > 0.0 {
+                    return Ok(x / xpy);
                 }
-                if x + y == 0.0 {
-                    let logx = u.ln() / a;
-                    let logy = v.ln() / b;
-                    let logm = logx.max(logy);
-                    let lx = logx - logm;
-                    let ly = logy - logm;
-                    return Ok((lx - (lx.exp() + ly.exp()).ln()).exp());
-                }
+                // X or Y underflowed: work with logarithms.
+                let delta = u.ln() / a - v.ln() / b;
+                return Ok(if delta > 0.0 {
+                    (-(-delta).exp().ln_1p()).exp()
+                } else {
+                    (delta - delta.exp().ln_1p()).exp()
+                });
             }
         }
-        let ga = self.standard_gamma_scalar(a)?;
-        let gb = self.standard_gamma_scalar(b)?;
-        let s = ga + gb;
-        if s == 0.0 { Ok(0.0) } else { Ok(ga / s) }
     }
 
     pub fn chisquare_scalar(&mut self, df: f64) -> Result<f64> {
@@ -4256,26 +4306,35 @@ impl Generator {
                 return Err(Error::InvalidValue);
             }
         }
-        let mut draws = Vec::with_capacity(alpha.len());
-        let mut sum = 0.0;
+        let k = alpha.len();
+        if alpha.iter().all(|&a| a < 0.1) {
+            // NumPy's stick-breaking on betas for small alphas.
+            let mut csum = vec![0.0; k];
+            let mut acc = 0.0;
+            for j in (0..k).rev() {
+                acc += alpha[j];
+                csum[j] = acc;
+            }
+            let mut out = vec![0.0; k];
+            let mut acc = 1.0;
+            for j in 0..k - 1 {
+                let v = self.beta_scalar(alpha[j], csum[j + 1])?;
+                out[j] = acc * v;
+                acc *= 1.0 - v;
+            }
+            out[k - 1] = acc;
+            return Ok(out);
+        }
+        let mut draws = Vec::with_capacity(k);
+        let mut acc = 0.0;
         for &a in alpha {
             let g = self.standard_gamma_scalar(a)?;
-            sum += g;
+            acc += g;
             draws.push(g);
         }
-        if sum == 0.0 {
-            let mut max_idx = 0usize;
-            for i in 1..alpha.len() {
-                if self.rng.next_f64() < 0.5 {
-                    max_idx = i;
-                }
-            }
-            draws.fill(0.0);
-            draws[max_idx] = 1.0;
-        } else {
-            for x in &mut draws {
-                *x /= sum;
-            }
+        let inv = 1.0 / acc;
+        for x in &mut draws {
+            *x *= inv;
         }
         Ok(draws)
     }
@@ -4308,9 +4367,9 @@ impl Generator {
             let u = self.rng.next_f64();
             if u > 0.0 {
                 if u >= 0.5 {
-                    return Ok(loc - scale * (2.0 * (1.0 - u)).ln());
+                    return Ok(loc - scale * (2.0 - u - u).ln());
                 } else {
-                    return Ok(loc + scale * (2.0 * u).ln());
+                    return Ok(loc + scale * (u + u).ln());
                 }
             }
         }
@@ -4404,8 +4463,8 @@ impl Generator {
             return Err(Error::InvalidValue);
         }
         let n = self.standard_normal_f64();
-        let g = self.standard_gamma_scalar(0.5 * df)?;
-        Ok(n / (2.0 * g / df).sqrt())
+        let g = self.standard_gamma_scalar(df / 2.0)?;
+        Ok((df / 2.0).sqrt() * n / g.sqrt())
     }
 
     pub fn triangular_scalar(&mut self, left: f64, mode: f64, right: f64) -> Result<f64> {
@@ -4446,44 +4505,55 @@ impl Generator {
         }
         let s = if kappa < 1e-5 {
             1.0 / kappa + kappa
-        } else {
+        } else if kappa <= 1e6 {
             let r = 1.0 + (1.0 + 4.0 * kappa * kappa).sqrt();
             let rho = (r - (2.0 * r).sqrt()) / (2.0 * kappa);
             (1.0 + rho * rho) / (2.0 * rho)
+        } else {
+            // A wrapped normal for very large kappa, as NumPy.
+            let mut result = mu + (1.0 / kappa).sqrt() * self.standard_normal_f64();
+            if result < -PI {
+                result += 2.0 * PI;
+            }
+            if result > PI {
+                result -= 2.0 * PI;
+            }
+            return Ok(result);
         };
-        let f = loop {
+        let w = loop {
             let u = self.rng.next_f64();
             let z = (PI * u).cos();
-            let f = (1.0 + s * z) / (s + z);
-            let c = kappa * (s - f);
+            let w = (1.0 + s * z) / (s + z);
+            let y = kappa * (s - w);
             let v = self.rng.next_f64();
-            if v <= c * (2.0 - c) || v <= c * (1.0 - c).exp() {
-                break f;
+            if y * (2.0 - y) - v >= 0.0 || (y / v).ln() + 1.0 - y >= 0.0 {
+                break w;
             }
         };
-        let u3 = self.rng.next_f64();
-        let ang = if u3 > 0.5 {
-            mu + f.clamp(-1.0, 1.0).acos()
-        } else {
-            mu - f.clamp(-1.0, 1.0).acos()
-        };
-        Ok((ang + PI).rem_euclid(2.0 * PI) - PI)
+        let u = self.rng.next_f64();
+        let mut result = w.acos();
+        if u < 0.5 {
+            result = -result;
+        }
+        result += mu;
+        let m = (result.abs() + PI) % (2.0 * PI) - PI;
+        Ok(if result < 0.0 { -m } else { m })
     }
 
     pub fn wald_scalar(&mut self, mean: f64, scale: f64) -> Result<f64> {
         if !mean.is_finite() || !scale.is_finite() || mean <= 0.0 || scale <= 0.0 {
             return Err(Error::InvalidValue);
         }
-        let mu_2l = mean / (2.0 * scale);
-        let z = self.standard_normal_f64();
-        let y = mean * z * z;
-        let x = mean + mu_2l * (y - (4.0 * scale * y + y * y).sqrt());
+        let y = self.standard_normal_f64();
+        let y = mean * y * y;
+        let d = 1.0 + (1.0 + 4.0 * scale / y).sqrt();
+        let x = mean * (1.0 - 2.0 / d);
         let u = self.rng.next_f64();
-        if u <= mean / (mean + x) {
-            Ok(x)
+        Ok(if u <= mean / (mean + x) {
+            x
         } else {
-            Ok((mean * mean) / x)
-        }
+            mean * mean / x
+        })
     }
 
     pub fn weibull_scalar(&mut self, a: f64) -> Result<f64> {
@@ -4669,82 +4739,105 @@ impl Generator {
         if !p.is_finite() || p <= 0.0 || p > 1.0 {
             return Err(Error::InvalidValue);
         }
-        if p == 1.0 {
-            return Ok(1);
+        if p >= 1.0 / 3.0 {
+            let (mut x, mut sum, mut prod, q) = (1, p, p, 1.0 - p);
+            let u = self.rng.next_f64();
+            while u > sum {
+                prod *= q;
+                sum += prod;
+                x += 1;
+            }
+            return Ok(x);
         }
-        let log_q = (-p).ln_1p();
-        let u = 1.0 - self.rng.next_f64();
-        Ok((u.ln() / log_q).floor() as i64 + 1)
+        let z = (-self.standard_exponential_f64() / (-p).ln_1p()).ceil();
+        Ok(if z >= 9.223_372_036_854_776e18 {
+            i64::MAX
+        } else {
+            z as i64
+        })
     }
 
     pub fn hypergeometric_scalar(&mut self, ngood: i64, nbad: i64, nsample: i64) -> Result<i64> {
         if ngood < 0 || nbad < 0 || nsample < 0 || nsample > ngood + nbad {
             return Err(Error::InvalidValue);
         }
-        let tot = ngood + nbad;
-        if nsample == 0 || ngood == 0 {
-            return Ok(0);
+        let (good, bad, sample) = (ngood, nbad, nsample);
+        let total = good + bad;
+        if sample >= 10 && sample <= total - 10 {
+            return Ok(self.hypergeometric_hrua(good, bad, sample));
         }
-        if nsample == tot || nbad == 0 {
-            return Ok(nsample.min(ngood));
-        }
-        let mut good = ngood;
-        let mut total = tot;
-        let mut rem = nsample;
-        let mut hits = 0i64;
-        if rem > total / 2 {
-            let comp = self.hypergeometric_scalar(ngood, nbad, total - rem)?;
-            return Ok(ngood - comp);
-        }
-        if rem <= 10_000 {
-            while rem > 0 && good > 0 && good < total {
-                let u = self.rng.bounded_u64((total - 1) as u64) as i64;
-                if u < good {
-                    hits += 1;
-                    good -= 1;
-                }
-                total -= 1;
-                rem -= 1;
+        // NumPy's `hypergeometric_sample`: draw one at a time from the smaller side.
+        let mut computed = if sample > total / 2 {
+            total - sample
+        } else {
+            sample
+        };
+        let (mut rem_total, mut rem_good) = (total, good);
+        while computed > 0 && rem_good > 0 && rem_total > rem_good {
+            rem_total -= 1;
+            if (self.rng.random_interval(rem_total as u64) as i64) < rem_good {
+                rem_good -= 1;
             }
-            if rem > 0 && good == total {
-                hits += rem;
-            }
-            return Ok(hits);
+            computed -= 1;
         }
-        let m = good.min(rem);
-        let p = good as f64 / total as f64;
-        let q = 1.0 - p;
-        let mean = rem as f64 * p;
-        let fak = 1.0 - rem as f64 / total as f64;
-        let u_lim = p * rem as f64 * q * fak;
-        let c = 2.0 * (u_lim + 0.5).sqrt();
-        let h = log_gamma(good as f64 + 1.0)
-            + log_gamma(nbad as f64 + 1.0)
-            + log_gamma(rem as f64 + 1.0)
-            + log_gamma((total - rem) as f64 + 1.0)
-            - log_gamma(total as f64 + 1.0);
-        loop {
+        if rem_total == rem_good {
+            rem_good -= computed;
+        }
+        Ok(if sample > total / 2 {
+            rem_good
+        } else {
+            good - rem_good
+        })
+    }
+
+    /// NumPy's `hypergeometric_hrua`: Stadlober's ratio-of-uniforms method.
+    fn hypergeometric_hrua(&mut self, good: i64, bad: i64, sample: i64) -> i64 {
+        const D1: f64 = 1.715_527_769_921_413_5;
+        const D2: f64 = 0.898_916_162_058_898_8;
+        let popsize = good + bad;
+        let computed = sample.min(popsize - sample);
+        let (mingb, maxgb) = (good.min(bad), good.max(bad));
+        let p = mingb as f64 / popsize as f64;
+        let q = maxgb as f64 / popsize as f64;
+        let a = computed as f64 * p + 0.5;
+        let var = (popsize - computed) as f64 * computed as f64 * p * q / (popsize - 1) as f64;
+        let c = (var + 0.5).sqrt();
+        let h = D1 * c + D2;
+        let m = ((computed + 1) as f64 * (mingb + 1) as f64 / (popsize + 2) as f64).floor() as i64;
+        let lf = |k: i64| {
+            logfactorial(k)
+                + logfactorial(mingb - k)
+                + logfactorial(computed - k)
+                + logfactorial(maxgb - computed + k)
+        };
+        let g = lf(m);
+        let b = ((computed.min(mingb) + 1) as f64).min((a + 16.0 * c).floor());
+        let mut k = loop {
             let u = self.rng.next_f64();
-            if u == 0.0 {
+            let v = self.rng.next_f64();
+            let x = a + h * (v - 0.5) / u;
+            if !(0.0..b).contains(&x) {
                 continue;
             }
-            let z = (self.rng.next_f64() - 0.5) * c / u + mean;
-            if z < 0.0 || z > (m as f64 + 1.0) {
+            let k = x.floor() as i64;
+            let t = g - lf(k);
+            if u * (4.0 - u) - 3.0 <= t {
+                break k;
+            }
+            if u * (u - t) >= 1.0 {
                 continue;
             }
-            let k = z.floor() as i64;
-            if k < 0 || k > m || (rem - k) > nbad {
-                continue;
+            if 2.0 * u.ln() <= t {
+                break k;
             }
-            let t = h
-                - log_gamma(k as f64 + 1.0)
-                - log_gamma((good - k) as f64 + 1.0)
-                - log_gamma((rem - k) as f64 + 1.0)
-                - log_gamma((nbad - rem + k) as f64 + 1.0);
-            if u.ln() <= t {
-                return Ok(k);
-            }
+        };
+        if good > bad {
+            k = computed - k;
         }
+        if computed < sample {
+            k = good - k;
+        }
+        k
     }
 
     pub fn logseries_scalar(&mut self, p: f64) -> Result<i64> {
@@ -4826,23 +4919,34 @@ impl Generator {
             return Err(Error::InvalidValue);
         }
         let mut out = vec![0i64; colors.len()];
-        if colors.is_empty() || nsample == 0 {
+        if total == 0 || nsample == 0 {
             return Ok(out);
         }
-        let mut rem_sample = nsample;
-        let mut rem_total = total;
-        for (i, &c) in colors.iter().enumerate() {
-            if rem_sample == 0 {
+        // NumPy's marginals method: draw the smaller of nsample and its complement.
+        let more_than_half = nsample > total / 2;
+        let mut to_sample = if more_than_half {
+            total - nsample
+        } else {
+            nsample
+        };
+        let mut remaining = total;
+        let k = colors.len();
+        for j in 0..k - 1 {
+            if to_sample == 0 {
                 break;
             }
-            if i + 1 == colors.len() {
-                out[i] = rem_sample;
-                break;
+            remaining -= colors[j];
+            let r = self.hypergeometric_scalar(colors[j], remaining, to_sample)?;
+            out[j] = r;
+            to_sample -= r;
+        }
+        if to_sample > 0 {
+            out[k - 1] = to_sample;
+        }
+        if more_than_half {
+            for (o, &c) in out.iter_mut().zip(colors) {
+                *o = c - *o;
             }
-            let drew = self.hypergeometric_scalar(c, rem_total - c, rem_sample)?;
-            out[i] = drew;
-            rem_sample -= drew;
-            rem_total -= c;
         }
         Ok(out)
     }
@@ -5340,14 +5444,24 @@ impl Generator {
         let mut transform = vec![0.0f64; d * d];
         match method {
             MvNormMethod::Cholesky => {
-                let chol = mat
-                    .as_ref()
-                    .llt(Side::Lower)
-                    .map_err(|_| Error::InvalidValue)?;
-                let l = chol.L();
-                for i in 0..d {
-                    for j in 0..=i {
-                        transform[i * d + j] = l[(i, j)];
+                // LAPACK's unblocked `potf2` order (as NumPy's `cholesky` runs for small
+                // matrices), so the factor and thus the draws match NumPy's bit for bit.
+                for j in 0..d {
+                    let dot: f64 = (0..j)
+                        .map(|k| transform[j * d + k] * transform[j * d + k])
+                        .sum();
+                    let ajj = cov_vec[j * d + j] - dot;
+                    if ajj <= 0.0 || ajj.is_nan() {
+                        return Err(Error::NotPositiveDefinite);
+                    }
+                    let ajj = ajj.sqrt();
+                    transform[j * d + j] = ajj;
+                    let inv = 1.0 / ajj;
+                    for i in j + 1..d {
+                        let dot: f64 = (0..j)
+                            .map(|k| transform[i * d + k] * transform[j * d + k])
+                            .sum();
+                        transform[i * d + j] = (cov_vec[i * d + j] - dot) * inv;
                     }
                 }
             }
@@ -5363,7 +5477,7 @@ impl Generator {
                     if check_psd && lam < -tol {
                         return Err(Error::InvalidValue);
                     }
-                    let rt = lam.max(0.0).sqrt();
+                    let rt = lam.abs().sqrt();
                     for r in 0..d {
                         transform[r * d + i] = u[(r, i)] * rt;
                     }
@@ -5410,11 +5524,12 @@ impl Generator {
             }
             let row = &mut out[s * d..(s + 1) * d];
             for (i, dst) in row.iter_mut().enumerate() {
-                let mut acc = mean_vec[i];
-                for j in 0..d {
-                    acc += transform[i * d + j] * z[j];
+                // `x @ factor.T` as NumPy's BLAS kernel sums it: a product, then FMAs.
+                let mut acc = z[0] * transform[i * d];
+                for j in 1..d {
+                    acc = z[j].mul_add(transform[i * d + j], acc);
                 }
-                *dst = acc;
+                *dst = mean_vec[i] + acc;
             }
         }
         Array::from_vec(out, &out_shape)
@@ -5635,6 +5750,147 @@ impl Generator {
         }
         Array::from_vec(out, &out_shape)
     }
+}
+
+/// `log(k!)` for `k < 126`, NumPy's `logfactorial.c` table (same digits, so the same doubles).
+#[allow(clippy::excessive_precision, clippy::approx_constant)]
+const LOGFACT: [f64; 126] = [
+    0.0,
+    0.0,
+    0.69314718055994529,
+    1.791759469228055,
+    3.1780538303479458,
+    4.7874917427820458,
+    6.5792512120101012,
+    8.5251613610654147,
+    10.604602902745251,
+    12.801827480081469,
+    15.104412573075516,
+    17.502307845873887,
+    19.987214495661885,
+    22.552163853123425,
+    25.19122118273868,
+    27.89927138384089,
+    30.671860106080672,
+    33.505073450136891,
+    36.395445208033053,
+    39.339884187199495,
+    42.335616460753485,
+    45.380138898476908,
+    48.471181351835227,
+    51.606675567764377,
+    54.784729398112319,
+    58.003605222980518,
+    61.261701761002001,
+    64.557538627006338,
+    67.88974313718154,
+    71.257038967168015,
+    74.658236348830158,
+    78.092223553315307,
+    81.557959456115043,
+    85.054467017581516,
+    88.580827542197682,
+    92.136175603687093,
+    95.719694542143202,
+    99.330612454787428,
+    102.96819861451381,
+    106.63176026064346,
+    110.32063971475739,
+    114.03421178146171,
+    117.77188139974507,
+    121.53308151543864,
+    125.3172711493569,
+    129.12393363912722,
+    132.95257503561632,
+    136.80272263732635,
+    140.67392364823425,
+    144.5657439463449,
+    148.47776695177302,
+    152.40959258449735,
+    156.3608363030788,
+    160.3311282166309,
+    164.32011226319517,
+    168.32744544842765,
+    172.35279713916279,
+    176.39584840699735,
+    180.45629141754378,
+    184.53382886144948,
+    188.6281734236716,
+    192.7390472878449,
+    196.86618167289001,
+    201.00931639928152,
+    205.1681994826412,
+    209.34258675253685,
+    213.53224149456327,
+    217.73693411395422,
+    221.95644181913033,
+    226.1905483237276,
+    230.43904356577696,
+    234.70172344281826,
+    238.97838956183432,
+    243.26884900298271,
+    247.57291409618688,
+    251.89040220972319,
+    256.22113555000954,
+    260.56494097186322,
+    264.92164979855278,
+    269.29109765101981,
+    273.67312428569369,
+    278.06757344036612,
+    282.4742926876304,
+    286.89313329542699,
+    291.32395009427029,
+    295.76660135076065,
+    300.22094864701415,
+    304.68685676566872,
+    309.1641935801469,
+    313.65282994987905,
+    318.1526396202093,
+    322.66349912672615,
+    327.1852877037752,
+    331.71788719692847,
+    336.26118197919845,
+    340.81505887079902,
+    345.37940706226686,
+    349.95411804077025,
+    354.53908551944079,
+    359.1342053695754,
+    363.73937555556347,
+    368.35449607240474,
+    372.97946888568902,
+    377.61419787391867,
+    382.25858877306001,
+    386.91254912321756,
+    391.57598821732961,
+    396.24881705179155,
+    400.93094827891576,
+    405.6222961611449,
+    410.32277652693733,
+    415.03230672824964,
+    419.75080559954472,
+    424.47819341825709,
+    429.21439186665157,
+    433.95932399501481,
+    438.71291418612117,
+    443.47508812091894,
+    448.24577274538461,
+    453.02489623849613,
+    457.81238798127816,
+    462.60817852687489,
+    467.4121995716082,
+    472.22438392698058,
+    477.04466549258564,
+    481.87297922988796,
+];
+
+/// NumPy's `logfactorial`: the table, then Stirling's series truncated at `1/k**3`.
+fn logfactorial(k: i64) -> f64 {
+    if let Some(&v) = usize::try_from(k).ok().and_then(|i| LOGFACT.get(i)) {
+        return v;
+    }
+    let kf = k as f64;
+    (kf + 0.5) * kf.ln() - kf
+        + (0.918_938_533_204_672_8 + (1.0 / kf) * (1.0 / 12.0 - 1.0 / (360.0 * kf * kf)))
 }
 
 /// Lanczos log-gamma approximation accurate to ~1e-15 for `x > 0`.
@@ -6161,7 +6417,7 @@ mod tests {
                 true
             )
             .unwrap_err(),
-            Error::InvalidValue
+            Error::NotPositiveDefinite
         );
         assert_eq!(
             g.multivariate_normal(&mean, &non_psd, Some(&[2]), 1e-8, MvNormMethod::Eigh, true)

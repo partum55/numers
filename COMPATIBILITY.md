@@ -80,6 +80,12 @@ How these are checked:
 - **`isscalar` is not in Rust.** A Rust `Array` is never a scalar, so `isscalar` is a type check in the Python layer.
 - **`fix` follows the `trunc` ufunc**, so it has the same dtype rules.
 
+### numpy.random
+- **Only `PCG64`.** `Generator`, `PCG64`, `SeedSequence`, `BitGenerator` and `default_rng` give NumPy's streams for the same seed. Core has no MT19937, so there is no `RandomState` and no module-level `seed`/`rand`/`randn`/`random_sample`/...; `PCG64DXSM`, `Philox` and `SFC64` are not ported either (`AttributeError`).
+- **`multivariate_normal` with `method='svd'` (the default) or `'eigh'` draws differently from NumPy.** The factor's singular/eigen-vector signs come from faer, not LAPACK. The distribution is the same; `method='cholesky'` matches NumPy exactly for 2-d covariances; from 3-d on, NumPy's BLAS `x @ L.T` can round the last bit differently. The `svd` positive-semidefinite check is not NumPy's `allclose` test.
+- **Not ported:** `standard_gamma` with `dtype=float32` or `out=`, `standard_exponential(method='inv')`, `multivariate_hypergeometric(method='count')`, `integers` with a `high` of `2**64` for `uint64`, `BitGenerator.lock`/`capsule`/`ctypes`/`cffi`, pickling of generators, and `SeedSequence` objects other than numers' own (`ISeedSequence`).
+- **`PCG64.seed_seq` is shared with `spawn`, as in NumPy, but `dirichlet` rejects an `alpha` of `0`** (NumPy allows it). Parameter errors are `ValueError`s with the core's generic message, not NumPy's text.
+
 ## Not yet implemented
 
 The following need new `DType` variants and a separate design decision:

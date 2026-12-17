@@ -12,6 +12,7 @@ mod ffi;
 mod indexing;
 mod math;
 mod methods;
+mod misc;
 mod options;
 mod scalar;
 mod shape;
@@ -131,5 +132,15 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(indexing::packbits, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::unpackbits, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::_pad, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::_assert, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::base_repr, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::binary_repr, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::format_float_positional, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::format_float_scientific, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::isfortran, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::_isdtype, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::promote_types, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::can_cast, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::result_type, m)?)?;
     Ok(())
 }

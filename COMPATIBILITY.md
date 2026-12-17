@@ -47,6 +47,7 @@ How these are checked:
 - **`linspace`/`logspace`/`geomspace` take scalar `start`/`stop` only** (no array endpoints, no `axis=`).
 - **`nan*` functions, `median`, `percentile`, `quantile` and `ptp` take no `dtype=`/`out=`/`where=`/`weights=`** (`NotImplementedError`); the `nan` quantiles support `method='linear'` only, the others `linear`, `lower`, `higher`, `midpoint`, `nearest`. `median([])` raises instead of returning NaN with a warning.
 - **`unique` has no `axis=`; `pad` supports the `constant`, `edge`, `reflect`, `symmetric` and `wrap` modes with one constant value.**
+- **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `vectorize` has no `signature=`, and `frompyfunc` is `vectorize` (no object dtype).
 - **`set_printoptions` has no `formatter=`, `override_repr=` or `legacy=`.**
 
 ### I/O

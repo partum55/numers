@@ -6,7 +6,7 @@ Arrays are ``numers.Array``; nothing here imports NumPy. What is not ported yet 
 
 import math as _math
 
-from . import _numers, exceptions, linalg
+from . import _numers, exceptions, linalg, testing
 from ._config import (array2string, array_repr, array_str, errstate, geterr, geterrcall, get_printoptions,
                       printoptions, seterr, seterrcall, set_printoptions)
 from ._methods import (all, amax, amin, any, argmax, argmin, argpartition, argsort, around, choose, clip, compress,
@@ -31,6 +31,9 @@ from ._indexing import (argwhere, copyto, extract, fill_diagonal, flatnonzero, i
                        pad, place, put_along_axis, putmask, ravel_multi_index, select, setdiff1d, setxor1d,
                        take_along_axis, union1d, unique, unique_all, unique_counts, unique_inverse, unique_values,
                        unpackbits, unravel_index)
+from ._misc import (apply_along_axis, apply_over_axes, base_repr, binary_repr, can_cast, format_float_positional,
+                    format_float_scientific, frompyfunc, isdtype, isfortran, isscalar, issubdtype, iterable, ndenumerate,
+                    ndindex, promote_types, result_type, vectorize)
 from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
 from ._scalars import (bool, complex64, complex128, complexfloating, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,

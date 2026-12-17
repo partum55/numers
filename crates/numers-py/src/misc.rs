@@ -1,0 +1,235 @@
+//! `numpy.testing` assertions and small utilities: `base_repr`, `format_float_*`, dtype queries
+//! (`result_type`, `can_cast`, `promote_types`, `isdtype`).
+#![forbid(unsafe_code)]
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyComplex, PyFloat, PyInt};
+
+use numers::misc::{self, FloatPos, FloatSci, Kind, Trim};
+use numers::{Array, Casting, DType, testing};
+
+use crate::array::PyArray;
+use crate::convert::to_array;
+use crate::dtype::{PyDType, to_dtype};
+use crate::scalar::infer;
+
+type Obj<'py> = Bound<'py, PyAny>;
+
+fn arr(o: &Obj<'_>) -> PyResult<Array> {
+    Ok(to_array(o, None)?.0)
+}
+
+/// Runs a `numpy.testing` assertion; NumPy's message if it fails, `None` if it holds.
+#[pyfunction]
+#[pyo3(signature = (kind, actual, desired, rtol=1e-7, atol=0.0, equal_nan=true, strict=false, decimal=6, dtype=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn _assert(
+    kind: &str,
+    actual: &Obj<'_>,
+    desired: &Obj<'_>,
+    rtol: f64,
+    atol: f64,
+    equal_nan: bool,
+    strict: bool,
+    decimal: i32,
+    dtype: Option<&Obj<'_>>,
+) -> PyResult<Option<String>> {
+    let r = if kind == "approx_equal" {
+        testing::assert_approx_equal(actual.extract()?, desired.extract()?, decimal)
+    } else {
+        let (x, y) = (arr(actual)?, arr(desired)?);
+        match kind {
+            "array_equal" => testing::assert_array_equal(&x, &y, strict),
+            "allclose" => testing::assert_allclose(&x, &y, rtol, atol, equal_nan, strict),
+            "almost_equal" => testing::assert_almost_equal(&x, &y, decimal),
+            "array_less" => testing::assert_array_less(&x, &y, strict),
+            _ => {
+                let d = dtype.filter(|d| !d.is_none()).map(to_dtype).transpose()?;
+                testing::assert_array_max_ulp(&x, &y, rtol, d)
+            }
+        }
+    };
+    Ok(r.err().map(|e| e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (number, base=2, padding=0))]
+pub fn base_repr(number: i64, base: u32, padding: usize) -> PyResult<String> {
+    misc::base_repr(number, base, padding)
+        .map_err(|_| PyValueError::new_err("Bases greater than 36 not handled in base_repr."))
+}
+
+#[pyfunction]
+#[pyo3(signature = (num, width=None))]
+pub fn binary_repr(num: i64, width: Option<usize>) -> PyResult<String> {
+    misc::binary_repr(num, width)
+        .map_err(|_| PyValueError::new_err("Insufficient bit width provided"))
+}
+
+fn trim(t: &str) -> PyResult<Trim> {
+    Ok(match t {
+        "k" => Trim::Keep,
+        "." => Trim::Dot,
+        "0" => Trim::Zero,
+        "-" => Trim::Minus,
+        _ => {
+            return Err(PyValueError::new_err(
+                "trim must be one of 'k', '.', '0' or '-'",
+            ));
+        }
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, precision=None, unique=true, fractional=true, trim="k", sign=false, pad_left=None, pad_right=None, min_digits=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn format_float_positional(
+    py: Python<'_>,
+    x: &Obj<'_>,
+    precision: Option<usize>,
+    unique: bool,
+    fractional: bool,
+    trim: &str,
+    sign: bool,
+    pad_left: Option<usize>,
+    pad_right: Option<usize>,
+    min_digits: Option<usize>,
+) -> PyResult<String> {
+    let s = infer(x)?.ok_or_else(|| PyValueError::new_err("x must be a number"))?;
+    let o = FloatPos {
+        precision,
+        unique,
+        fractional,
+        trim: self::trim(trim)?,
+        sign,
+        pad_left,
+        pad_right,
+        min_digits,
+    };
+    crate::error::guard(py, "format_float_positional", || {
+        misc::format_float_positional(s, &o)
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, precision=None, unique=true, trim="k", sign=false, pad_left=None, exp_digits=None, min_digits=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn format_float_scientific(
+    py: Python<'_>,
+    x: &Obj<'_>,
+    precision: Option<usize>,
+    unique: bool,
+    trim: &str,
+    sign: bool,
+    pad_left: Option<usize>,
+    exp_digits: Option<usize>,
+    min_digits: Option<usize>,
+) -> PyResult<String> {
+    let s = infer(x)?.ok_or_else(|| PyValueError::new_err("x must be a number"))?;
+    let o = FloatSci {
+        precision,
+        unique,
+        trim: self::trim(trim)?,
+        sign,
+        pad_left,
+        exp_digits,
+        min_digits,
+    };
+    crate::error::guard(py, "format_float_scientific", || {
+        misc::format_float_scientific(s, &o)
+    })
+}
+
+#[pyfunction]
+pub fn isfortran(a: &Bound<'_, PyArray>) -> bool {
+    misc::isfortran(&a.borrow().inner)
+}
+
+/// A dtype argument: a dtype, an array or a scalar (its dtype).
+fn dtype_arg(o: &Obj<'_>) -> PyResult<DType> {
+    if let Ok(a) = o.cast::<PyArray>() {
+        return Ok(a.borrow().inner.dtype());
+    }
+    if let Ok(Some(s)) = infer(o)
+        && crate::scalar::is_scalar(o)?
+    {
+        return Ok(s.dtype());
+    }
+    to_dtype(o)
+}
+
+/// `isdtype(dtype, kinds)` / `issubdtype`, kinds named as NumPy's (`'integral'`, ...) or dtypes.
+#[pyfunction]
+pub fn _isdtype(dtype: &Obj<'_>, kinds: Vec<Bound<'_, PyAny>>) -> PyResult<bool> {
+    let d = dtype_arg(dtype)?;
+    let mut ks = Vec::with_capacity(kinds.len());
+    for k in &kinds {
+        ks.push(match k.extract::<String>().as_deref() {
+            Ok("bool") => Kind::Bool,
+            Ok("signed integer") => Kind::SignedInteger,
+            Ok("unsigned integer") => Kind::UnsignedInteger,
+            Ok("integral") => Kind::Integral,
+            Ok("real floating") => Kind::RealFloating,
+            Ok("complex floating") => Kind::ComplexFloating,
+            Ok("numeric") => Kind::Numeric,
+            _ => Kind::Exact(to_dtype(k)?),
+        });
+    }
+    Ok(misc::isdtype(d, &ks))
+}
+
+#[pyfunction]
+pub fn promote_types(type1: &Obj<'_>, type2: &Obj<'_>) -> PyResult<PyDType> {
+    let (a, b) = (to_dtype(type1)?, to_dtype(type2)?);
+    numers::promote_types(a, b).map(PyDType).map_err(|_| {
+        pyo3::exceptions::PyTypeError::new_err(format!(
+            "The DTypes <{}> and <{}> do not have a common DType.",
+            a.name(),
+            b.name()
+        ))
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (from_, to, casting="safe"))]
+pub fn can_cast(from_: &Obj<'_>, to: &Obj<'_>, casting: &str) -> PyResult<bool> {
+    if from_.is_exact_instance_of::<PyInt>()
+        || from_.is_exact_instance_of::<PyFloat>()
+        || from_.is_exact_instance_of::<PyComplex>()
+    {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "can_cast() does not support Python ints, floats, and complex because the result used to depend on the value.",
+        ));
+    }
+    let rule = Casting::parse(casting).map_err(|_| {
+        PyValueError::new_err(
+            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', or 'unsafe'",
+        )
+    })?;
+    Ok(numers::can_cast(dtype_arg(from_)?, to_dtype(to)?, rule))
+}
+
+/// `result_type(*arrays_and_dtypes)`, with Python numbers weak (NEP 50).
+#[pyfunction]
+#[pyo3(signature = (*args))]
+pub fn result_type(args: Vec<Bound<'_, PyAny>>) -> PyResult<PyDType> {
+    use numers::dtype::Operand;
+    let mut ops = Vec::with_capacity(args.len());
+    for a in &args {
+        ops.push(if a.is_exact_instance_of::<PyBool>() {
+            Operand::Bool
+        } else if a.is_exact_instance_of::<PyInt>() {
+            Operand::Int(a.extract()?)
+        } else if a.is_exact_instance_of::<PyFloat>() {
+            Operand::Float(a.extract()?)
+        } else if a.is_exact_instance_of::<PyComplex>() {
+            Operand::Complex
+        } else {
+            Operand::Array(dtype_arg(a)?)
+        });
+    }
+    numers::dtype::result_type(&ops)
+        .map(PyDType)
+        .map_err(|e| crate::error::to_py(args[0].py(), e, "result_type"))
+}

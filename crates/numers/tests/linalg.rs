@@ -8,20 +8,9 @@ use numers::{Array, Casting, Complex, CopyOrder, DType, Error, Order, RawBool, S
 /// Every element (C order) as `(re, im)`; ints and bools widen to f64.
 fn cz(a: &Array) -> Vec<(f64, f64)> {
     (0..a.len())
-        .map(|i| match a.item_flat(i).unwrap() {
-            Scalar::C64(c) => (f64::from(c.re), f64::from(c.im)),
-            Scalar::C128(c) => (c.re, c.im),
-            Scalar::F32(x) => (f64::from(x), 0.0),
-            Scalar::F64(x) => (x, 0.0),
-            Scalar::Bool(b) => (f64::from(u8::from(b)), 0.0),
-            Scalar::I8(x) => (f64::from(x), 0.0),
-            Scalar::I16(x) => (f64::from(x), 0.0),
-            Scalar::I32(x) => (f64::from(x), 0.0),
-            Scalar::I64(x) => (x as f64, 0.0),
-            Scalar::U8(x) => (f64::from(x), 0.0),
-            Scalar::U16(x) => (f64::from(x), 0.0),
-            Scalar::U32(x) => (f64::from(x), 0.0),
-            Scalar::U64(x) => (x as f64, 0.0),
+        .map(|i| {
+            let c = a.item_flat(i).unwrap().to_c128();
+            (c.re, c.im)
         })
         .collect()
 }

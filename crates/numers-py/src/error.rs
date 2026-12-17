@@ -64,9 +64,14 @@ pub fn to_py(py: Python<'_>, e: Error, op: &str) -> PyErr {
         }
         Error::NotAPermutation => PyValueError::new_err("axes don't match array"),
         Error::ReadOnly => PyValueError::new_err("assignment destination is read-only"),
-        Error::Singular | Error::NotPositiveDefinite | Error::NoConvergence => {
-            numers_error(py, "linalg", "LinAlgError", msg)
-        }
+        Error::Singular => numers_error(py, "linalg", "LinAlgError", "Singular matrix".into()),
+        Error::NotPositiveDefinite => numers_error(
+            py,
+            "linalg",
+            "LinAlgError",
+            "Matrix is not positive definite".into(),
+        ),
+        Error::NoConvergence => numers_error(py, "linalg", "LinAlgError", msg),
         Error::IncompatibleDType { .. } | Error::CastError { .. } => PyTypeError::new_err(msg),
         Error::Overflow => PyOverflowError::new_err(msg),
         Error::FloatingPointError(flags) => {

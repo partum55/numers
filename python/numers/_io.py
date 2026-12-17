@@ -1,0 +1,124 @@
+"""File I/O: Python opens files and moves bytes; the formats are parsed and written by the Rust core."""
+
+import os as _os
+
+from . import _numers as _n
+from ._numers import frombuffer, fromstring
+
+
+def _read(file, encoding="utf-8"):
+    if hasattr(file, "read"):
+        data = file.read()
+    elif isinstance(file, (list, tuple)) or (hasattr(file, "__iter__") and not isinstance(file, (str, bytes)) and
+                                             not hasattr(file, "__fspath__")):
+        data = "\n".join(line.rstrip("\n") if isinstance(line, str) else line.decode(encoding).rstrip("\n")
+                         for line in file)
+    else:
+        with open(_os.fspath(file), "rb") as f:
+            data = f.read()
+    return data.encode(encoding if encoding not in (None, "bytes") else "utf-8") if isinstance(data, str) else data
+
+
+def _write(file, data, suffix=None, text=False):
+    if hasattr(file, "write"):
+        try:
+            file.write(data)
+        except TypeError:  # a text-mode file
+            file.write(data.decode("latin1" if text else "utf-8"))
+        return
+    path = _os.fspath(file)
+    if suffix and not path.endswith(suffix):
+        path += suffix
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+class NpzFile(dict):
+    """The arrays of an ``.npz`` archive by name (read at once); ``files`` lists the names."""
+
+    @property
+    def files(self):
+        return list(self)
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def load(file, mmap_mode=None, allow_pickle=False, fix_imports=True, encoding="ASCII", *, max_header_size=10000):
+    if mmap_mode is not None:
+        raise NotImplementedError("numers: load takes no mmap_mode=")
+    data = _read(file)
+    if data.startswith(b"PK\x03\x04") or data.startswith(b"PK\x05\x06"):
+        return NpzFile(_n._load_npz(data))
+    if data.startswith(b"\x93NUMPY"):
+        return _n._load_npy(data)
+    if not allow_pickle:
+        raise ValueError("This file contains pickled (object) data. Use allow_pickle=True to load it.")
+    import pickle
+    return pickle.loads(data)
+
+
+def save(file, arr, allow_pickle=True, fix_imports=True):
+    _write(file, _n._save_npy(arr), ".npy")
+
+
+def _names(args, kwds):
+    named = [(f"arr_{i}", a) for i, a in enumerate(args)]
+    for k, v in kwds.items():
+        if any(k == n for n, _ in named):
+            raise ValueError(f"Cannot use un-named variables and keyword {k}")
+        named.append((k, v))
+    return named
+
+
+def savez(file, *args, allow_pickle=True, **kwds):
+    _write(file, _n._savez(_names(args, kwds), False), ".npz")
+
+
+def savez_compressed(file, *args, allow_pickle=True, **kwds):
+    _write(file, _n._savez(_names(args, kwds), True), ".npz")
+
+
+def _cols(usecols):
+    if usecols is None:
+        return None
+    return [usecols] if isinstance(usecols, int) else list(usecols)
+
+
+def loadtxt(fname, dtype=float, comments="#", delimiter=None, converters=None, skiprows=0, usecols=None,
+            unpack=False, ndmin=0, encoding=None, max_rows=None, *, quotechar=None, like=None):
+    if converters is not None or quotechar is not None:
+        raise NotImplementedError("numers: loadtxt takes no converters= or quotechar=")
+    comments = [] if comments is None else [comments] if isinstance(comments, str) else list(comments)
+    return _n._loadtxt(_read(fname, encoding or "utf-8"), dtype, comments, delimiter, skiprows, _cols(usecols),
+                       unpack, ndmin, encoding, max_rows)
+
+
+def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, skip_footer=0, converters=None,
+               missing_values=None, filling_values=None, usecols=None, names=None, ndmin=0, encoding=None, **kw):
+    if converters is not None or names is not None or any(v not in (None, False) for v in kw.values()):
+        raise NotImplementedError("numers: genfromtxt takes no converters=, names= or structured options")
+    if missing_values is None:
+        missing = []
+    elif isinstance(missing_values, str):
+        missing = missing_values.split(",")
+    else:
+        missing = [str(m) for m in missing_values]
+    return _n._genfromtxt(_read(fname, encoding or "utf-8"), dtype, comments or "", delimiter, skip_header,
+                          skip_footer, _cols(usecols), missing, filling_values, ndmin, encoding)
+
+
+def savetxt(fname, X, fmt="%.18e", delimiter=" ", newline="\n", header="", footer="", comments="# ",
+            encoding=None):
+    data = _n._savetxt(X, fmt if isinstance(fmt, str) else list(fmt), delimiter, newline, header, footer, comments)
+    _write(fname, data, text=True)
+
+
+def fromfile(file, dtype=float, count=-1, sep="", offset=0, *, like=None):
+    return _n._fromfile(_read(file), dtype, count, sep, offset)

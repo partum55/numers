@@ -6,9 +6,40 @@ Arrays are ``numers.Array``; nothing here imports NumPy. What is not ported yet 
 
 import math as _math
 
-from . import _numers, exceptions, linalg
-from ._numers import Array, arange, dtype, empty, full, ones, zeros
-from ._scalars import (bool, complex64, complex128, complexfloating, float32, float64, floating, generic, inexact,
+from . import _numers, exceptions, fft, linalg, polynomial, testing
+from ._config import (array2string, array_repr, array_str, errstate, geterr, geterrcall, get_printoptions,
+                      printoptions, seterr, seterrcall, set_printoptions)
+from ._methods import (all, amax, amin, any, argmax, argmin, argpartition, argsort, around, choose, clip, compress,
+                       copy, cumprod, cumsum, diagonal, matrix_transpose, max, mean, min, ndim, nonzero, partition,
+                       permute_dims, prod, put, ravel, repeat, reshape, round, searchsorted, shape, size, sort, squeeze,
+                       std, sum, swapaxes, take, trace, transpose, var)
+from ._shape import (append, array_split, atleast_1d, atleast_2d, atleast_3d, broadcast_arrays, broadcast_to, column_stack,
+                     concat, concatenate, delete, dsplit, dstack, expand_dims, flip, fliplr, flipud, hsplit, hstack, insert,
+                     moveaxis, resize, roll, rollaxis, rot90, split, stack, tile, trim_zeros, unstack, vsplit, vstack, where)
+from ._create import (bartlett, blackman, diag, diag_indices, diag_indices_from, diagflat, empty_like, eye, fromfunction,
+                      fromiter, full_like, geomspace, hamming, hanning, identity, indices, kaiser, linspace, logspace,
+                      meshgrid, ones_like, tri, tril, tril_indices, tril_indices_from, triu, triu_indices,
+                      triu_indices_from, vander, zeros_like)
+from ._stats import (average, count_nonzero, cumulative_prod, cumulative_sum, median, nanargmax, nanargmin, nancumprod,
+                     nancumsum, nanmax, nanmean, nanmedian, nanmin, nanpercentile, nanprod, nanquantile, nanstd, nansum,
+                     nanvar, percentile, ptp, quantile)
+from ._numeric import (allclose, angle, array_equal, array_equiv, convolve, corrcoef, correlate, cov, diff, digitize,
+                    ediff1d, fix, gradient, histogram, histogram2d, histogram_bin_edges, histogramdd, i0, imag, interp,
+                    isclose, iscomplex, iscomplexobj, isneginf, isposinf, isreal, isrealobj, nan_to_num, real,
+                    real_if_close, sinc, sort_complex, trapezoid, unwrap)
+from ._indexing import (argwhere, copyto, extract, fill_diagonal, flatnonzero, intersect1d, isin, ix_, lexsort, packbits,
+                       pad, place, put_along_axis, putmask, ravel_multi_index, select, setdiff1d, setxor1d,
+                       take_along_axis, union1d, unique, unique_all, unique_counts, unique_inverse, unique_values,
+                       unpackbits, unravel_index)
+from ._misc import (apply_along_axis, apply_over_axes, base_repr, binary_repr, can_cast, format_float_positional,
+                    format_float_scientific, frompyfunc, isdtype, isfortran, isscalar, issubdtype, iterable, ndenumerate,
+                    ndindex, promote_types, result_type, vectorize)
+from ._poly import poly, polyadd, polyder, polydiv, polyfit, polyint, polymul, polysub, polyval, roots
+from ._products import cross, dot, einsum, einsum_path, inner, kron, matvec, outer, tensordot, vdot, vecdot, vecmat
+from ._io import (frombuffer, fromfile, fromstring, genfromtxt, load, loadtxt, save, savetxt, savez,
+                  savez_compressed)
+from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
+from ._scalars import (bool, complex64, complex128, complexfloating, float16, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,
                        unsignedinteger)
 
@@ -19,8 +50,16 @@ intc, uintc = int32, uint32
 long, ulong = (int64, uint64) if dtype("long").itemsize == 8 else (int32, uint32)
 longlong, ulonglong = int64, uint64
 intp, uintp = int64, uint64
-single, double = float32, float64
+half, single, double = float16, float32, float64
 csingle, cdouble = complex64, complex128
+
+globals().update(_numers._ufuncs())
+abs, conj, bitwise_not, mod = absolute, conjugate, invert, remainder
+acos, acosh, asin, asinh, atan, atanh, atan2, pow = arccos, arccosh, arcsin, arcsinh, arctan, arctanh, arctan2, power
+bitwise_invert, bitwise_left_shift, bitwise_right_shift = invert, left_shift, right_shift
+divmod = _numers._divmod
+matmul = _numers._matmul
+_errcall = None
 
 newaxis = None
 nan = _math.nan

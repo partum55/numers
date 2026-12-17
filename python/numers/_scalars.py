@@ -11,7 +11,7 @@ from . import _numers as _n
 
 __all__ = ["generic", "number", "integer", "signedinteger", "unsignedinteger", "inexact", "floating",
            "complexfloating", "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32",
-           "uint64", "float32", "float64", "complex64", "complex128"]
+           "uint64", "float16", "float32", "float64", "complex64", "complex128"]
 
 
 def _binary(name):
@@ -168,6 +168,7 @@ uint8 = _concrete("uint8", unsignedinteger)
 uint16 = _concrete("uint16", unsignedinteger)
 uint32 = _concrete("uint32", unsignedinteger)
 uint64 = _concrete("uint64", unsignedinteger)
+float16 = _concrete("float16", floating)
 float32 = _concrete("float32", floating)
 float64 = _concrete("float64", floating, float)
 complex64 = _concrete("complex64", complexfloating)
@@ -177,4 +178,5 @@ for _cls in (generic, number, integer, signedinteger, unsignedinteger, inexact, 
     _cls.__module__ = "numers"
 
 _n._register_scalars(generic, {c.__name__: c for c in (bool, int8, int16, int32, int64, uint8, uint16, uint32,
-                                                       uint64, float32, float64, complex64, complex128)})
+                                                       uint64, float16, float32, float64, complex64,
+                                                       complex128)})

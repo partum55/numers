@@ -27,9 +27,9 @@ skeleton. Branch from `v2/clean-core`; work in your own worktree; commit per dom
 - Functions: plain Python in `python/numers/__init__.py` (or submodule files) delegating to the
   method, or `#[pyfunction]`s using `convert::to_array` for array-likes. Ufuncs via `array::_ufunc`.
 - Group Rust code by domain in new files (`reduce.rs`, `manip.rs`, `linalg.rs`, `fft.rs`,
-  `random.rs`, `io.rs`, ...), each `#![forbid(unsafe_code)]`. Size is not a goal: the py layer is as big as
-  PyO3 bindings need. The test is what a binding does: argument conversion and result/error mapping
-  only; any NumPy semantics in it belong in core.
+  `random.rs`, `io.rs`, ...), each `#![forbid(unsafe_code)]`. The py layer has no line budget: it
+  is as large as the bindings need, but a binding that carries NumPy semantics (rules, checks,
+  computation) means that logic belongs in core.
 
 ## Scope, in this order (one commit or more per item)
 1. Ufunc objects: `numers.add`, `sin`, ... as callable objects with `out=`, `where=`, `dtype=`,

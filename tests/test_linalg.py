@@ -1,0 +1,58 @@
+"""Products and numers.linalg (expected values checked against NumPy 2.x)."""
+
+import pytest
+
+import numers as nr
+
+LA = nr.linalg
+
+
+def A():
+    return nr.array([[4.0, 1.0], [1.0, 3.0]])
+
+
+def test_products():
+    assert nr.dot([1, 2], [3, 4]) == 11 and nr.dot(A(), [1, 1]).tolist() == [5.0, 4.0]
+    assert nr.vdot([1j, 2], [1, 1j]) == 1j and nr.inner([[1, 2]], [[3, 4]]).tolist() == [[11]]
+    assert nr.outer([1, 2], [3, 4]).tolist() == [[3, 4], [6, 8]] and nr.kron([1, 2], [1, 10]).tolist() == [1, 10, 2, 20]
+    assert nr.matvec(A(), [1, 0]).tolist() == [4.0, 1.0] and nr.vecmat([1, 0], A()).tolist() == [4.0, 1.0]
+    assert nr.vecdot([[1, 2]], [[3, 4]]).tolist() == [11] and nr.cross([1, 0, 0], [0, 1, 0]).tolist() == [0, 0, 1]
+    assert nr.tensordot(nr.ones((2, 3)), nr.ones((3, 2)), 1).tolist() == [[3.0, 3.0], [3.0, 3.0]]
+    assert nr.tensordot(nr.ones((2, 3, 4)), nr.ones((3, 4, 2))).tolist() == [[12.0, 12.0], [12.0, 12.0]]
+    t = nr.tensordot(nr.ones((2, 3)), nr.ones((2, 3)), axes=([0, 1], [0, 1]))
+    assert isinstance(t, nr.Array) and float(t) == 6.0
+    assert nr.einsum("ij,j->i", A(), [1, 2]).tolist() == [6.0, 7.0] and nr.einsum("ii", A()) == 7.0
+    assert nr.einsum("ij->ji", A()).tolist() == [[4.0, 1.0], [1.0, 3.0]]
+    path, report = nr.einsum_path("ij,jk,kl->il", nr.ones((2, 3)), nr.ones((3, 4)), nr.ones((4, 5)))
+    assert path == ["einsum_path", (1, 2), (0, 1)] and isinstance(report, str)
+
+
+def test_linalg():
+    assert LA.solve(A(), [1, 2]).tolist() == pytest.approx([0.09090909090909091, 0.6363636363636364])
+    assert LA.inv(A()).ravel().tolist() == pytest.approx([3 / 11, -1 / 11, -1 / 11, 4 / 11])
+    assert LA.det(A()) == pytest.approx(11.0)
+    sign, logdet = LA.slogdet(A())
+    assert sign == 1.0 and logdet == pytest.approx(2.3978952727983707)
+    L = LA.cholesky(A())
+    assert (L @ L.T).ravel().tolist() == pytest.approx([4.0, 1.0, 1.0, 3.0])
+    q, r = LA.qr(A())
+    assert (q @ r).ravel().tolist() == pytest.approx([4.0, 1.0, 1.0, 3.0])
+    assert LA.svd(A(), compute_uv=False).tolist() == pytest.approx([4.618033988749895, 2.381966011250105])
+    u, s, vh = LA.svd(A())
+    assert u.shape == vh.shape == (2, 2)
+    assert LA.eigvalsh(A()).tolist() == pytest.approx([2.381966011250105, 4.618033988749895])
+    assert LA.eigh(A()).eigenvalues.tolist() == pytest.approx([2.381966011250105, 4.618033988749895])
+    assert sorted(LA.eig(A()).eigenvalues.tolist()) == pytest.approx([2.381966011250105, 4.618033988749895])
+    assert LA.pinv(A()).ravel().tolist() == pytest.approx([3 / 11, -1 / 11, -1 / 11, 4 / 11])
+    x, res, rank, s = LA.lstsq(A(), [1, 2])
+    assert rank == 2 and x.tolist() == pytest.approx([0.09090909090909091, 0.6363636363636364])
+    assert LA.norm([3, 4]) == 5.0 and LA.norm(A()) == pytest.approx(5.196152422706632)
+    assert LA.norm(A(), "nuc") == pytest.approx(7.0) and LA.norm(A(), nr.inf) == 5.0
+    assert LA.norm(A(), axis=1).tolist() == pytest.approx([4.123105625617661, 3.1622776601683795])
+    assert LA.vector_norm([3, 4], ord=1) == 7.0 and LA.matrix_norm(A(), ord=1) == 5.0
+    assert LA.cond(A()) == pytest.approx(1.938748901931751)
+    assert LA.matrix_power(A(), 2).tolist() == [[17.0, 7.0], [7.0, 10.0]] and LA.matrix_rank(A()) == 2
+    assert LA.multi_dot([A(), A(), [1, 1]]).tolist() == [24.0, 17.0]
+    assert LA.tensorinv(nr.eye(4).reshape(4, 2, 2), 1).shape == (2, 2, 4)
+    with pytest.raises(LA.LinAlgError, match="Singular matrix"):
+        LA.inv(nr.zeros((2, 2)))

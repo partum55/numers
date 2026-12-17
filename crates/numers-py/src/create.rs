@@ -1,0 +1,323 @@
+//! Creation functions: `*_like`, `linspace`/`logspace`/`geomspace`, `eye`, `tri*`, `diag`,
+//! `vander`, `meshgrid`, `indices` and the `*_indices` helpers, windows.
+#![forbid(unsafe_code)]
+
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyTuple;
+
+use numers::create::{self, Indexing};
+use numers::{Array, DType, Order, Scalar};
+
+use crate::array::{PyArray, result};
+use crate::convert::{parse_order, to_array};
+use crate::dtype::to_dtype;
+use crate::error::guard;
+use crate::scalar::{coerce, infer};
+
+type Obj<'py> = Bound<'py, PyAny>;
+
+fn dt(d: Option<&Obj<'_>>) -> PyResult<Option<DType>> {
+    d.filter(|d| !d.is_none()).map(to_dtype).transpose()
+}
+
+fn dims(shape: Option<&Obj<'_>>) -> PyResult<Option<Vec<usize>>> {
+    match shape.filter(|s| !s.is_none()) {
+        None => Ok(None),
+        Some(s) => Ok(Some(
+            s.extract::<usize>()
+                .map(|n| vec![n])
+                .or_else(|_| s.extract())?,
+        )),
+    }
+}
+
+fn number(o: &Obj<'_>) -> PyResult<Scalar> {
+    infer(o)?.ok_or_else(|| {
+        PyTypeError::new_err(format!(
+            "numers: expected a number, got {}",
+            crate::error::repr(o)
+        ))
+    })
+}
+
+fn new(py: Python<'_>, a: Array) -> PyResult<Py<PyAny>> {
+    Ok(Py::new(py, PyArray::new(a))?.into_any())
+}
+
+fn pair(py: Python<'_>, (x, y): (Array, Array)) -> PyResult<Py<PyAny>> {
+    Ok(PyTuple::new(py, [new(py, x)?, new(py, y)?])?
+        .into_any()
+        .unbind())
+}
+
+fn tuple(py: Python<'_>, parts: Vec<Array>) -> PyResult<Py<PyAny>> {
+    let items = parts
+        .into_iter()
+        .map(|p| new(py, p))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(PyTuple::new(py, items)?.into_any().unbind())
+}
+
+/// `zeros_like`/`ones_like`/`empty_like`/`full_like` (`kind` is the name's first word).
+#[pyfunction]
+#[pyo3(signature = (kind, a, dtype=None, order="K", shape=None, fill_value=None))]
+pub fn _like(
+    py: Python<'_>,
+    kind: &str,
+    a: &Obj<'_>,
+    dtype: Option<&Obj<'_>>,
+    order: &str,
+    shape: Option<&Obj<'_>>,
+    fill_value: Option<&Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    let x = to_array(a, None)?.0;
+    let (dtype, order, shape) = (dt(dtype)?, parse_order(Some(order))?, dims(shape)?);
+    let fill = match fill_value {
+        Some(v) => Some(coerce(v, dtype.unwrap_or(x.dtype()))?),
+        None => None,
+    };
+    let r = guard(py, kind, || match (kind, fill) {
+        ("ones", _) => create::ones_like(&x, dtype, order, shape.as_deref()),
+        ("full", Some(v)) => create::full_like(&x, v, dtype, order, shape.as_deref()),
+        _ => create::zeros_like(&x, dtype, order, shape.as_deref()),
+    })?;
+    new(py, r)
+}
+
+/// `linspace`/`logspace`/`geomspace` between two numbers.
+#[pyfunction]
+#[pyo3(signature = (kind, start, stop, num=50, endpoint=true, retstep=false, dtype=None, base=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn _space(
+    py: Python<'_>,
+    kind: &str,
+    start: &Obj<'_>,
+    stop: &Obj<'_>,
+    num: i64,
+    endpoint: bool,
+    retstep: bool,
+    dtype: Option<&Obj<'_>>,
+    base: Option<&Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    let num = usize::try_from(num).map_err(|_| {
+        PyValueError::new_err(format!("Number of samples, {num}, must be non-negative."))
+    })?;
+    let (a, b, dtype) = (number(start)?, number(stop)?, dt(dtype)?);
+    let base = base.map(number).transpose()?.unwrap_or(Scalar::F64(10.0));
+    if kind == "linspace" {
+        let (r, step) = guard(py, kind, || {
+            create::linspace_with(a, b, num, endpoint, dtype)
+        })?;
+        let r = new(py, r)?;
+        if retstep {
+            let step = crate::scalar::to_py(py, step)?;
+            return Ok(PyTuple::new(py, [r, step])?.into_any().unbind());
+        }
+        return Ok(r);
+    }
+    let r = guard(py, kind, || match kind {
+        "logspace" => create::logspace(a, b, num, endpoint, base, dtype),
+        _ => create::geomspace(a, b, num, endpoint, dtype),
+    })
+    .map_err(|e| {
+        if kind == "geomspace" && e.is_instance_of::<PyValueError>(py) {
+            PyValueError::new_err("Geometric sequence cannot include zero")
+        } else {
+            e
+        }
+    })?;
+    new(py, r)
+}
+
+#[pyfunction]
+#[pyo3(signature = (N, M=None, k=0, dtype=None, order="C"))]
+#[allow(non_snake_case)]
+pub fn eye(
+    py: Python<'_>,
+    N: usize,
+    M: Option<usize>,
+    k: isize,
+    dtype: Option<&Obj<'_>>,
+    order: &str,
+) -> PyResult<Py<PyAny>> {
+    let dtype = dt(dtype)?.unwrap_or(DType::F64);
+    let order = if matches!(parse_order(Some(order))?, numers::CopyOrder::F) {
+        Order::F
+    } else {
+        Order::C
+    };
+    new(py, guard(py, "eye", || create::eye(N, M, k, dtype, order))?)
+}
+
+#[pyfunction]
+#[pyo3(signature = (n, dtype=None))]
+pub fn identity(py: Python<'_>, n: usize, dtype: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
+    let dtype = dt(dtype)?.unwrap_or(DType::F64);
+    new(py, guard(py, "identity", || create::identity(n, dtype))?)
+}
+
+#[pyfunction]
+#[pyo3(signature = (N, M=None, k=0, dtype=None))]
+#[allow(non_snake_case)]
+pub fn tri(
+    py: Python<'_>,
+    N: usize,
+    M: Option<usize>,
+    k: isize,
+    dtype: Option<&Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    let dtype = dt(dtype)?.unwrap_or(DType::F64);
+    new(py, guard(py, "tri", || create::tri(N, M, k, dtype))?)
+}
+
+/// `tril`, `triu`, `diag`, `diagflat`: an array and an offset `k`.
+#[pyfunction]
+pub fn _offset(py: Python<'_>, kind: &str, m: &Obj<'_>, k: isize) -> PyResult<Py<PyAny>> {
+    let a = to_array(m, None)?.0;
+    let r = guard(py, kind, || match kind {
+        "tril" => create::tril(&a, k),
+        "triu" => create::triu(&a, k),
+        "diag" => create::diag(&a, k),
+        _ => create::diagflat(&a, k),
+    })?;
+    result(py, r, None)
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, N=None, increasing=false))]
+#[allow(non_snake_case)]
+pub fn vander(
+    py: Python<'_>,
+    x: &Obj<'_>,
+    N: Option<usize>,
+    increasing: bool,
+) -> PyResult<Py<PyAny>> {
+    let a = to_array(x, None)?.0;
+    new(
+        py,
+        guard(py, "vander", || create::vander(&a, N, increasing))?,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (*xi, copy=true, sparse=false, indexing="xy"))]
+pub fn meshgrid(
+    py: Python<'_>,
+    xi: &Bound<'_, PyTuple>,
+    copy: bool,
+    sparse: bool,
+    indexing: &str,
+) -> PyResult<Py<PyAny>> {
+    let _ = copy;
+    let indexing = match indexing {
+        "xy" => Indexing::Xy,
+        "ij" => Indexing::Ij,
+        _ => {
+            return Err(PyValueError::new_err(
+                "Valid values for `indexing` are 'xy' and 'ij'.",
+            ));
+        }
+    };
+    let all = xi
+        .iter()
+        .map(|x| to_array(&x, None).map(|a| a.0))
+        .collect::<PyResult<Vec<_>>>()?;
+    let refs: Vec<&Array> = all.iter().collect();
+    tuple(
+        py,
+        guard(py, "meshgrid", || create::meshgrid(&refs, indexing, sparse))?,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (dimensions, dtype=None, sparse=false))]
+pub fn indices(
+    py: Python<'_>,
+    dimensions: Vec<usize>,
+    dtype: Option<&Obj<'_>>,
+    sparse: bool,
+) -> PyResult<Py<PyAny>> {
+    let dtype = dt(dtype)?.unwrap_or(numers::INTP);
+    if sparse {
+        return tuple(
+            py,
+            guard(py, "indices", || create::indices_sparse(&dimensions, dtype))?,
+        );
+    }
+    new(
+        py,
+        guard(py, "indices", || create::indices(&dimensions, dtype))?,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (n, k=0, m=None))]
+pub fn tril_indices(py: Python<'_>, n: usize, k: isize, m: Option<usize>) -> PyResult<Py<PyAny>> {
+    pair(
+        py,
+        guard(py, "tril_indices", || create::tril_indices(n, k, m))?,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (n, k=0, m=None))]
+pub fn triu_indices(py: Python<'_>, n: usize, k: isize, m: Option<usize>) -> PyResult<Py<PyAny>> {
+    pair(
+        py,
+        guard(py, "triu_indices", || create::triu_indices(n, k, m))?,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (arr, k=0))]
+pub fn tril_indices_from(py: Python<'_>, arr: &Obj<'_>, k: isize) -> PyResult<Py<PyAny>> {
+    let a = to_array(arr, None)?.0;
+    pair(
+        py,
+        guard(py, "tril_indices_from", || create::tril_indices_from(&a, k))?,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (arr, k=0))]
+pub fn triu_indices_from(py: Python<'_>, arr: &Obj<'_>, k: isize) -> PyResult<Py<PyAny>> {
+    let a = to_array(arr, None)?.0;
+    pair(
+        py,
+        guard(py, "triu_indices_from", || create::triu_indices_from(&a, k))?,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (n, ndim=2))]
+pub fn diag_indices(py: Python<'_>, n: usize, ndim: usize) -> PyResult<Py<PyAny>> {
+    tuple(
+        py,
+        guard(py, "diag_indices", || create::diag_indices(n, ndim))?,
+    )
+}
+
+#[pyfunction]
+pub fn diag_indices_from(py: Python<'_>, arr: &Obj<'_>) -> PyResult<Py<PyAny>> {
+    let a = to_array(arr, None)?.0;
+    tuple(
+        py,
+        guard(py, "diag_indices_from", || create::diag_indices_from(&a))?,
+    )
+}
+
+/// `bartlett`, `blackman`, `hamming`, `hanning`, `kaiser` windows of `m` points.
+#[pyfunction]
+#[pyo3(signature = (kind, m, beta=0.0))]
+pub fn _window(py: Python<'_>, kind: &str, m: i64, beta: f64) -> PyResult<Py<PyAny>> {
+    let m = usize::try_from(m).unwrap_or(0);
+    let r = guard(py, kind, || match kind {
+        "bartlett" => create::bartlett(m),
+        "blackman" => create::blackman(m),
+        "hamming" => create::hamming(m),
+        "hanning" => create::hanning(m),
+        _ => create::kaiser(m, beta),
+    })?;
+    new(py, r)
+}

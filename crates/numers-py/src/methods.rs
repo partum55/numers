@@ -1,0 +1,711 @@
+//! `numers.Array` methods: reductions, sorting, shape and indexing helpers. Each forwards to one
+//! core function (see the top of `array.rs`).
+#![forbid(unsafe_code)]
+
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyTuple;
+
+use numers::reduce::{ReduceOptions, Reduction};
+use numers::sort::{SearchSide, SortKind};
+use numers::{Array, DType, IndexMode, Order};
+
+use crate::array::{PyArray, axes_of, result};
+use crate::convert::{parse_order, to_array};
+use crate::dtype::to_dtype;
+use crate::error::guard;
+use crate::scalar::{Operand, infer};
+
+type Obj<'py> = Bound<'py, PyAny>;
+
+fn inner(slf: &Bound<'_, PyArray>) -> Array {
+    slf.borrow().inner.clone()
+}
+
+fn view(slf: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
+    Ok(Py::new(slf.py(), PyArray::derived(slf, a))?.into_any())
+}
+
+fn out_inner(out: &Option<Bound<'_, PyArray>>) -> Option<Array> {
+    out.as_ref().map(|o| o.borrow().inner.clone())
+}
+
+/// `r` copied into `out` when one is given (for core functions without an `out`).
+fn into_out(py: Python<'_>, r: Array, out: Option<Bound<'_, PyArray>>) -> PyResult<Py<PyAny>> {
+    if let Some(o) = &out {
+        let dst = o.borrow().inner.clone();
+        guard(py, "out", || numers::ufunc::assign(&dst, &r))?;
+    }
+    result(py, r, out)
+}
+
+pub fn dtype_opt(d: Option<&Obj<'_>>) -> PyResult<Option<DType>> {
+    d.filter(|d| !d.is_none()).map(to_dtype).transpose()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reduce(
+    slf: &Bound<'_, PyArray>,
+    what: Reduction,
+    op: &str,
+    axis: Option<&Obj<'_>>,
+    dtype: Option<&Obj<'_>>,
+    out: Option<Bound<'_, PyArray>>,
+    keepdims: bool,
+    ddof: i64,
+    initial: Option<&Obj<'_>>,
+    where_: Option<&Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    let py = slf.py();
+    let a = inner(slf);
+    let axes = axes_of(axis)?;
+    let initial = match initial.filter(|i| !i.is_none()) {
+        Some(i) => Some(infer(i)?.ok_or_else(|| PyTypeError::new_err("initial must be a number"))?),
+        None => None,
+    };
+    let mask = match where_.filter(|w| !w.is_none()) {
+        Some(w) => Some(to_array(w, Some(DType::Bool))?.0),
+        None => None,
+    };
+    let o = out_inner(&out);
+    let opts = ReduceOptions {
+        keepdims,
+        ddof,
+        dtype: dtype_opt(dtype)?,
+        out: o.as_ref(),
+        initial,
+        where_: mask.as_ref(),
+    };
+    let r = guard(py, op, || {
+        numers::reduce::reduce_with(&a, what, axes.as_deref(), opts)
+    })
+    .map_err(|e| no_identity(py, e, op))?;
+    result(py, r, out)
+}
+
+fn no_identity(py: Python<'_>, e: PyErr, op: &str) -> PyErr {
+    if e.is_instance_of::<PyValueError>(py) && e.to_string().contains("nothing is given") {
+        return PyValueError::new_err(format!(
+            "zero-size array to reduction operation {op} which has no identity"
+        ));
+    }
+    e
+}
+
+fn sort_kind(kind: Option<&str>, order: Option<&Obj<'_>>) -> PyResult<SortKind> {
+    if order.is_some_and(|o| !o.is_none()) {
+        return Err(PyValueError::new_err(
+            "Cannot specify order when the array has no fields.",
+        ));
+    }
+    Ok(match kind.unwrap_or("quicksort") {
+        "quicksort" | "q" => SortKind::Quicksort,
+        "mergesort" | "m" => SortKind::Mergesort,
+        "heapsort" | "h" => SortKind::Heapsort,
+        "stable" | "s" => SortKind::Stable,
+        k => {
+            return Err(PyValueError::new_err(format!(
+                "sort kind must be one of 'quick', 'heap', or 'stable' (got '{k}')"
+            )));
+        }
+    })
+}
+
+pub fn index_mode(mode: &str) -> PyResult<IndexMode> {
+    Ok(match mode {
+        "raise" => IndexMode::Raise,
+        "wrap" => IndexMode::Wrap,
+        "clip" => IndexMode::Clip,
+        m => {
+            return Err(PyValueError::new_err(format!(
+                "clipmode must be one of 'clip', 'raise', or 'wrap' (got '{m}')"
+            )));
+        }
+    })
+}
+
+fn kth_of(kth: &Obj<'_>) -> PyResult<Vec<isize>> {
+    kth.extract::<isize>()
+        .map(|k| vec![k])
+        .or_else(|_| kth.extract())
+}
+
+fn layout_order(a: &Array, order: &str) -> PyResult<Order> {
+    Ok(match parse_order(Some(order))? {
+        numers::CopyOrder::F => Order::F,
+        numers::CopyOrder::A if a.is_f_contiguous() && !a.is_c_contiguous() => Order::F,
+        numers::CopyOrder::K => numers::shape::memory_order(a).unwrap_or(Order::C),
+        _ => Order::C,
+    })
+}
+
+macro_rules! reduction {
+    ($name:ident, $what:expr, $op:literal) => {
+        #[pymethods]
+        impl PyArray {
+            #[pyo3(signature = (axis=None, dtype=None, out=None, keepdims=false, initial=None, r#where=None))]
+            #[allow(clippy::too_many_arguments)]
+            fn $name(
+                slf: &Bound<'_, Self>,
+                axis: Option<&Obj<'_>>,
+                dtype: Option<&Obj<'_>>,
+                out: Option<Bound<'_, PyArray>>,
+                keepdims: bool,
+                initial: Option<&Obj<'_>>,
+                r#where: Option<&Obj<'_>>,
+            ) -> PyResult<Py<PyAny>> {
+                reduce(slf, $what, $op, axis, dtype, out, keepdims, 0, initial, r#where)
+            }
+        }
+    };
+}
+
+reduction!(sum, Reduction::Sum, "add");
+reduction!(prod, Reduction::Prod, "multiply");
+
+macro_rules! extreme {
+    ($name:ident, $what:expr, $op:literal) => {
+        #[pymethods]
+        impl PyArray {
+            #[pyo3(signature = (axis=None, out=None, keepdims=false, initial=None, r#where=None))]
+            fn $name(
+                slf: &Bound<'_, Self>,
+                axis: Option<&Obj<'_>>,
+                out: Option<Bound<'_, PyArray>>,
+                keepdims: bool,
+                initial: Option<&Obj<'_>>,
+                r#where: Option<&Obj<'_>>,
+            ) -> PyResult<Py<PyAny>> {
+                reduce(
+                    slf, $what, $op, axis, None, out, keepdims, 0, initial, r#where,
+                )
+            }
+        }
+    };
+}
+
+extreme!(max, Reduction::Max, "maximum");
+extreme!(min, Reduction::Min, "minimum");
+
+macro_rules! logical {
+    ($name:ident, $what:expr, $op:literal) => {
+        #[pymethods]
+        impl PyArray {
+            #[pyo3(signature = (axis=None, out=None, keepdims=false, *, r#where=None))]
+            fn $name(
+                slf: &Bound<'_, Self>,
+                axis: Option<&Obj<'_>>,
+                out: Option<Bound<'_, PyArray>>,
+                keepdims: bool,
+                r#where: Option<&Obj<'_>>,
+            ) -> PyResult<Py<PyAny>> {
+                reduce(slf, $what, $op, axis, None, out, keepdims, 0, None, r#where)
+            }
+        }
+    };
+}
+
+logical!(any, Reduction::Any, "logical_or");
+logical!(all, Reduction::All, "logical_and");
+
+macro_rules! moment {
+    ($name:ident, $what:expr) => {
+        #[pymethods]
+        impl PyArray {
+            #[pyo3(signature = (axis=None, dtype=None, out=None, ddof=0, keepdims=false, *, r#where=None))]
+            #[allow(clippy::too_many_arguments)]
+            fn $name(
+                slf: &Bound<'_, Self>,
+                axis: Option<&Obj<'_>>,
+                dtype: Option<&Obj<'_>>,
+                out: Option<Bound<'_, PyArray>>,
+                ddof: i64,
+                keepdims: bool,
+                r#where: Option<&Obj<'_>>,
+            ) -> PyResult<Py<PyAny>> {
+                reduce(slf, $what, "divide", axis, dtype, out, keepdims, ddof, None, r#where)
+            }
+        }
+    };
+}
+
+moment!(var, Reduction::Var);
+moment!(std, Reduction::Std);
+
+macro_rules! arg_extreme {
+    ($name:ident, $what:expr, $op:literal) => {
+        #[pymethods]
+        impl PyArray {
+            #[pyo3(signature = (axis=None, out=None, *, keepdims=false))]
+            fn $name(
+                slf: &Bound<'_, Self>,
+                axis: Option<isize>,
+                out: Option<Bound<'_, PyArray>>,
+                keepdims: bool,
+            ) -> PyResult<Py<PyAny>> {
+                let a = inner(slf);
+                let o = out_inner(&out);
+                let opts = ReduceOptions {
+                    keepdims,
+                    out: o.as_ref(),
+                    ..Default::default()
+                };
+                let ndim = a.ndim();
+                let r = guard(slf.py(), $op, || match axis {
+                    Some(ax) => numers::reduce::reduce_with(&a, $what, Some(&[ax]), opts),
+                    // The flat index: over the C-order ravel, kept as ndim ones.
+                    None => {
+                        let opts = ReduceOptions {
+                            keepdims: false,
+                            ..opts
+                        };
+                        let r = numers::reduce::reduce_with(
+                            &a.ravel(Order::C)?,
+                            $what,
+                            Some(&[0]),
+                            opts,
+                        )?;
+                        if keepdims {
+                            r.expand_dims(&(0..ndim as isize).collect::<Vec<_>>())
+                        } else {
+                            Ok(r)
+                        }
+                    }
+                })
+                .map_err(|e| no_identity(slf.py(), e, $op))?;
+                result(slf.py(), r, out)
+            }
+        }
+    };
+}
+
+arg_extreme!(argmax, Reduction::Argmax, "argmax");
+arg_extreme!(argmin, Reduction::Argmin, "argmin");
+
+macro_rules! cumulative {
+    ($name:ident, $f:path, $op:literal) => {
+        #[pymethods]
+        impl PyArray {
+            #[pyo3(signature = (axis=None, dtype=None, out=None))]
+            fn $name(
+                slf: &Bound<'_, Self>,
+                axis: Option<isize>,
+                dtype: Option<&Obj<'_>>,
+                out: Option<Bound<'_, PyArray>>,
+            ) -> PyResult<Py<PyAny>> {
+                let (a, dtype, o) = (inner(slf), dtype_opt(dtype)?, out_inner(&out));
+                let r = guard(slf.py(), $op, || $f(&a, axis, dtype, o.as_ref()))?;
+                result(slf.py(), r, out)
+            }
+        }
+    };
+}
+
+cumulative!(cumsum, numers::reduce::cumsum, "add");
+cumulative!(cumprod, numers::reduce::cumprod, "multiply");
+
+#[pymethods]
+impl PyArray {
+    #[pyo3(signature = (axis=None, dtype=None, out=None, keepdims=false, *, r#where=None))]
+    fn mean(
+        slf: &Bound<'_, Self>,
+        axis: Option<&Obj<'_>>,
+        dtype: Option<&Obj<'_>>,
+        out: Option<Bound<'_, PyArray>>,
+        keepdims: bool,
+        r#where: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        reduce(
+            slf,
+            Reduction::Mean,
+            "divide",
+            axis,
+            dtype,
+            out,
+            keepdims,
+            0,
+            None,
+            r#where,
+        )
+    }
+
+    #[pyo3(signature = (axis=-1, kind=None, order=None))]
+    fn sort(
+        slf: &Bound<'_, Self>,
+        axis: isize,
+        kind: Option<&str>,
+        order: Option<&Obj<'_>>,
+    ) -> PyResult<()> {
+        let (a, kind) = (inner(slf), sort_kind(kind, order)?);
+        guard(slf.py(), "sort", || a.sort_in_place(axis, kind))
+    }
+
+    #[pyo3(signature = (axis=Some(-1), kind=None, order=None))]
+    fn argsort(
+        slf: &Bound<'_, Self>,
+        axis: Option<isize>,
+        kind: Option<&str>,
+        order: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (a, kind) = (inner(slf), sort_kind(kind, order)?);
+        let r = guard(slf.py(), "argsort", || a.argsort(axis, kind))?;
+        result(slf.py(), r, None)
+    }
+
+    #[pyo3(signature = (kth, axis=-1, kind="introselect", order=None))]
+    fn partition(
+        slf: &Bound<'_, Self>,
+        kth: &Obj<'_>,
+        axis: isize,
+        kind: &str,
+        order: Option<&Obj<'_>>,
+    ) -> PyResult<()> {
+        let _ = (kind, sort_kind(None, order)?);
+        let (a, kth) = (inner(slf), kth_of(kth)?);
+        guard(slf.py(), "partition", || a.partition_in_place(&kth, axis))
+    }
+
+    #[pyo3(signature = (kth, axis=Some(-1), kind="introselect", order=None))]
+    fn argpartition(
+        slf: &Bound<'_, Self>,
+        kth: &Obj<'_>,
+        axis: Option<isize>,
+        kind: &str,
+        order: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let _ = (kind, sort_kind(None, order)?);
+        let (a, kth) = (inner(slf), kth_of(kth)?);
+        let r = guard(slf.py(), "argpartition", || a.argpartition(&kth, axis))?;
+        result(slf.py(), r, None)
+    }
+
+    #[pyo3(signature = (v, side="left", sorter=None))]
+    fn searchsorted(
+        slf: &Bound<'_, Self>,
+        v: &Obj<'_>,
+        side: &str,
+        sorter: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let side = match side {
+            "left" | "l" => SearchSide::Left,
+            "right" | "r" => SearchSide::Right,
+            s => {
+                return Err(PyValueError::new_err(format!(
+                    "side must be 'left' or 'right' (got '{s}')"
+                )));
+            }
+        };
+        let (a, v) = (inner(slf), to_array(v, None)?.0);
+        let sorter = sorter
+            .filter(|s| !s.is_none())
+            .map(|s| to_array(s, None).map(|x| x.0))
+            .transpose()?;
+        let r = guard(slf.py(), "searchsorted", || {
+            numers::sort::searchsorted_with_sorter(&a, &v, side, sorter.as_ref())
+        })?;
+        result(slf.py(), r, None)
+    }
+
+    #[pyo3(signature = (min=None, max=None, out=None))]
+    fn clip(
+        slf: &Bound<'_, Self>,
+        min: Option<&Obj<'_>>,
+        max: Option<&Obj<'_>>,
+        out: Option<Bound<'_, PyArray>>,
+    ) -> PyResult<Py<PyAny>> {
+        let bound = |b: Option<&Obj<'_>>| match b.filter(|b| !b.is_none()) {
+            Some(b) => Operand::of(b)?
+                .ok_or_else(|| PyTypeError::new_err("clip bounds must be numbers or arrays"))
+                .map(Some),
+            None => Ok(None),
+        };
+        let (lo, hi) = (bound(min)?, bound(max)?);
+        if lo.is_none() && hi.is_none() {
+            return Err(PyValueError::new_err("One of max or min must be given"));
+        }
+        let (a, o) = (inner(slf), out_inner(&out));
+        let r = guard(slf.py(), "clip", || {
+            a.clip(
+                lo.as_ref().map(|l| l.input(None)),
+                hi.as_ref().map(|h| h.input(None)),
+                o.as_ref(),
+            )
+        })?;
+        result(slf.py(), r, out)
+    }
+
+    #[pyo3(signature = (decimals=0, out=None))]
+    fn round(
+        slf: &Bound<'_, Self>,
+        decimals: i32,
+        out: Option<Bound<'_, PyArray>>,
+    ) -> PyResult<Py<PyAny>> {
+        let a = inner(slf);
+        let r = guard(slf.py(), "round", || numers::math_fn::round(&a, decimals))?;
+        into_out(slf.py(), r, out)
+    }
+
+    #[pyo3(signature = (order="C"))]
+    fn ravel(slf: &Bound<'_, Self>, order: &str) -> PyResult<Py<PyAny>> {
+        let a = inner(slf);
+        let order = layout_order(&a, order)?;
+        view(slf, guard(slf.py(), "ravel", || a.ravel(order))?)
+    }
+
+    #[pyo3(signature = (order="C"))]
+    fn flatten(slf: &Bound<'_, Self>, order: &str) -> PyResult<Py<PyAny>> {
+        let a = inner(slf);
+        let order = layout_order(&a, order)?;
+        result(slf.py(), a.flatten(order), None)
+    }
+
+    #[pyo3(signature = (axis=None))]
+    fn squeeze(slf: &Bound<'_, Self>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
+        let (a, axes) = (inner(slf), axes_of(axis)?);
+        view(
+            slf,
+            guard(slf.py(), "squeeze", || a.squeeze(axes.as_deref()))?,
+        )
+    }
+
+    fn swapaxes(slf: &Bound<'_, Self>, axis1: isize, axis2: isize) -> PyResult<Py<PyAny>> {
+        let a = inner(slf);
+        view(
+            slf,
+            guard(slf.py(), "swapaxes", || a.swapaxes(axis1, axis2))?,
+        )
+    }
+
+    #[pyo3(signature = (offset=0, axis1=0, axis2=1))]
+    fn diagonal(
+        slf: &Bound<'_, Self>,
+        offset: isize,
+        axis1: isize,
+        axis2: isize,
+    ) -> PyResult<Py<PyAny>> {
+        let a = inner(slf);
+        view(
+            slf,
+            guard(slf.py(), "diagonal", || {
+                numers::linalg::diagonal(&a, offset, axis1, axis2)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (offset=0, axis1=0, axis2=1, dtype=None, out=None))]
+    fn trace(
+        slf: &Bound<'_, Self>,
+        offset: isize,
+        axis1: isize,
+        axis2: isize,
+        dtype: Option<&Obj<'_>>,
+        out: Option<Bound<'_, PyArray>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (a, dtype) = (inner(slf), dtype_opt(dtype)?);
+        let r = guard(slf.py(), "trace", || {
+            numers::linalg::trace(&a, offset, axis1, axis2, dtype)
+        })?;
+        into_out(slf.py(), r, out)
+    }
+
+    #[pyo3(signature = (b, out=None))]
+    fn dot(
+        slf: &Bound<'_, Self>,
+        b: &Obj<'_>,
+        out: Option<Bound<'_, PyArray>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (a, b) = (inner(slf), to_array(b, None)?.0);
+        let r = guard(slf.py(), "dot", || numers::linalg::dot(&a, &b))?;
+        into_out(slf.py(), r, out)
+    }
+
+    fn conj(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        let a = inner(slf);
+        let r = guard(slf.py(), "conjugate", || numers::complex::conj(&a, None))?;
+        result(slf.py(), r, None)
+    }
+
+    fn conjugate(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        Self::conj(slf)
+    }
+
+    #[pyo3(signature = (indices, axis=None, out=None, mode="raise"))]
+    fn take(
+        slf: &Bound<'_, Self>,
+        indices: &Obj<'_>,
+        axis: Option<isize>,
+        out: Option<Bound<'_, PyArray>>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let a = inner(slf);
+        let idx = to_array(indices, None)?.0;
+        if index_mode(mode)? != IndexMode::Raise {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "numers: take supports only mode='raise'",
+            ));
+        }
+        let r = guard(slf.py(), "take", || a.take(&idx, axis))?;
+        into_out(slf.py(), r, out)
+    }
+
+    #[pyo3(signature = (indices, values, mode="raise"))]
+    fn put(slf: &Bound<'_, Self>, indices: &Obj<'_>, values: &Obj<'_>, mode: &str) -> PyResult<()> {
+        let a = inner(slf);
+        let idx = to_array(indices, None)?.0;
+        let vals = to_array(values, Some(a.dtype()))?.0;
+        let mode = index_mode(mode)?;
+        guard(slf.py(), "put", || {
+            numers::manip::put(&a, &idx, &vals, mode)
+        })
+    }
+
+    #[pyo3(signature = (repeats, axis=None))]
+    fn repeat(
+        slf: &Bound<'_, Self>,
+        repeats: &Obj<'_>,
+        axis: Option<isize>,
+    ) -> PyResult<Py<PyAny>> {
+        let a = inner(slf);
+        let reps: Vec<i64> = repeats
+            .extract::<i64>()
+            .map(|r| vec![r])
+            .or_else(|_| repeats.extract())?;
+        let reps = reps
+            .into_iter()
+            .map(|r| {
+                usize::try_from(r)
+                    .map_err(|_| PyValueError::new_err("repeats may not contain negative values."))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let r = guard(slf.py(), "repeat", || a.repeat(&reps, axis))?;
+        result(slf.py(), r, None)
+    }
+
+    #[pyo3(signature = (choices, out=None, mode="raise"))]
+    fn choose(
+        slf: &Bound<'_, Self>,
+        choices: &Obj<'_>,
+        out: Option<Bound<'_, PyArray>>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let a = inner(slf);
+        let choices = choices
+            .try_iter()?
+            .map(|c| to_array(&c?, None).map(|x| x.0))
+            .collect::<PyResult<Vec<_>>>()?;
+        let mode = index_mode(mode)?;
+        let r = guard(slf.py(), "choose", || {
+            numers::manip::choose(&a, &choices, mode)
+        })?;
+        into_out(slf.py(), r, out)
+    }
+
+    #[pyo3(signature = (condition, axis=None, out=None))]
+    fn compress(
+        slf: &Bound<'_, Self>,
+        condition: &Obj<'_>,
+        axis: Option<isize>,
+        out: Option<Bound<'_, PyArray>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (a, cond) = (inner(slf), to_array(condition, None)?.0);
+        let r = guard(slf.py(), "compress", || {
+            numers::manip::compress(&cond, &a, axis)
+        })?;
+        into_out(slf.py(), r, out)
+    }
+
+    fn nonzero<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+        let a = inner(slf);
+        let parts = guard(slf.py(), "nonzero", || a.nonzero())?;
+        let items = parts
+            .into_iter()
+            .map(|p| Py::new(slf.py(), PyArray::new(p)))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyTuple::new(slf.py(), items)
+    }
+}
+
+#[pymethods]
+impl PyArray {
+    #[pyo3(signature = (write=None, align=None, uic=None))]
+    fn setflags(
+        slf: &Bound<'_, Self>,
+        write: Option<bool>,
+        align: Option<bool>,
+        uic: Option<bool>,
+    ) -> PyResult<()> {
+        if uic == Some(true) {
+            return Err(PyValueError::new_err(
+                "cannot set WRITEBACKIFCOPY flag to True",
+            ));
+        }
+        if align == Some(false) {
+            return Err(PyValueError::new_err("numers arrays are always aligned"));
+        }
+        match write {
+            Some(w) => slf.borrow_mut().set_writeable(slf.py(), w),
+            None => Ok(()),
+        }
+    }
+
+    fn __imatmul__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<()> {
+        let r = crate::array::_matmul(slf.as_any(), other)?;
+        let r = r.bind(slf.py());
+        let r = to_array(r, None)?.0;
+        let a = inner(slf);
+        guard(slf.py(), "matmul", || numers::ufunc::assign(&a, &r))
+    }
+
+    #[setter(real)]
+    fn set_real(slf: &Bound<'_, Self>, value: &Obj<'_>) -> PyResult<()> {
+        let a = inner(slf);
+        let v = guard(slf.py(), "real", || numers::complex::real(&a))?;
+        crate::convert::set(slf.py(), &v, &[numers::index::IndexItem::Ellipsis], value)
+    }
+
+    #[setter(imag)]
+    fn set_imag(slf: &Bound<'_, Self>, value: &Obj<'_>) -> PyResult<()> {
+        let a = inner(slf);
+        if !a.dtype().is_complex() {
+            return Err(PyTypeError::new_err(
+                "array does not have imaginary part to set",
+            ));
+        }
+        let v = guard(slf.py(), "imag", || numers::complex::imag(&a))?;
+        crate::convert::set(slf.py(), &v, &[numers::index::IndexItem::Ellipsis], value)
+    }
+
+    /// Writes the elements to `fid` (a path or a file object): raw bytes, or text if `sep`.
+    #[pyo3(signature = (fid, sep="", format="%s"))]
+    fn tofile(slf: &Bound<'_, Self>, fid: &Obj<'_>, sep: &str, format: &str) -> PyResult<()> {
+        let py = slf.py();
+        let a = inner(slf);
+        if fid.hasattr("write")? {
+            let mut buf = Vec::new();
+            guard(py, "tofile", || {
+                numers::io_binary::tofile(&mut buf, &a, sep, format)
+            })?;
+            fid.call_method1("write", (pyo3::types::PyBytes::new(py, &buf),))?;
+            return Ok(());
+        }
+        let path: std::path::PathBuf = fid.extract()?;
+        let file = std::fs::File::create(&path)
+            .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
+        guard(py, "tofile", || {
+            numers::io_binary::tofile(std::io::BufWriter::new(file), &a, sep, format)
+        })
+    }
+}
+
+#[pymethods]
+impl PyArray {
+    /// The array API namespace: the `numers` module.
+    #[pyo3(signature = (*, api_version=None))]
+    fn __array_namespace__<'py>(
+        slf: &Bound<'py, Self>,
+        api_version: Option<&str>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let _ = api_version;
+        Ok(slf.py().import("numers")?.into_any())
+    }
+}

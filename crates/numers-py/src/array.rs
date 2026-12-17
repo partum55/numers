@@ -30,7 +30,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyTuple};
 
 use numers::index::{IndexItem, IndexOutput};
-use numers::reduce::{ReduceOptions, Reduction};
+use numers::reduce::Reduction;
 use numers::ufunc::{Input, Ufunc};
 use numers::{Array, Casting, CopyOrder, DType, FpFlags, Order};
 
@@ -70,7 +70,7 @@ impl PyArray {
         Py::new(slf.py(), PyArray::derived(slf, inner))
     }
 
-    fn set_writeable(&mut self, py: Python<'_>, on: bool) -> PyResult<()> {
+    pub fn set_writeable(&mut self, py: Python<'_>, on: bool) -> PyResult<()> {
         if !on {
             self.inner.set_read_only();
             return Ok(());
@@ -140,6 +140,19 @@ pub fn ufunc(
     args: &[&Bound<'_, PyAny>],
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Option<Py<PyAny>>> {
+    ufunc_with(py, op, args, out, None, Casting::SameKind, None)
+}
+
+/// [`ufunc`] with the keywords of a ufunc call: `where=`, `casting=` and `dtype=`.
+pub fn ufunc_with(
+    py: Python<'_>,
+    op: Ufunc,
+    args: &[&Bound<'_, PyAny>],
+    out: Option<Bound<'_, PyArray>>,
+    where_: Option<&Array>,
+    casting: Casting,
+    dtype: Option<DType>,
+) -> PyResult<Option<Py<PyAny>>> {
     let mut ops = Vec::with_capacity(args.len());
     for a in args {
         match Operand::of(a)? {
@@ -147,16 +160,29 @@ pub fn ufunc(
             None => return Ok(None),
         }
     }
+    if ops
+        .iter()
+        .all(|o| matches!(o, Operand::Int(_) | Operand::Float(_) | Operand::Complex(_)))
+    {
+        ops = ops.into_iter().map(Operand::strong).collect();
+    }
     let name = ufunc_name(op);
     let probe: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
     let Some((run, res)) = op.types_inputs(&probe) else {
         return Err(no_loop(op, &ops));
     };
+    let mut run = dtype.unwrap_or(run);
+    let mut dtype = dtype;
     for o in &ops {
         if let Operand::Int(v) = *o
             && run.is_integer()
             && !run.holds_int(v)
         {
+            if op.compares() && dtype.is_none() {
+                run = numers::ufunc::compare_dtype(run, v);
+                dtype = Some(run);
+                continue;
+            }
             return Err(PyOverflowError::new_err(format!(
                 "Python integer {v} out of bounds for {}",
                 run.name()
@@ -165,12 +191,13 @@ pub fn ufunc(
     }
     let out_arr = out.as_ref().map(|o| o.borrow().inner.clone());
     if let Some(o) = &out_arr
-        && !numers::can_cast(res, o.dtype(), Casting::SameKind)
+        && !numers::can_cast(out_dtype(op, dtype, res), o.dtype(), casting)
     {
         return Err(PyTypeError::new_err(format!(
-            "Cannot cast ufunc '{name}' output from dtype('{}') to dtype('{}') with casting rule 'same_kind'",
-            res.name(),
-            o.dtype().name()
+            "Cannot cast ufunc '{name}' output from dtype('{}') to dtype('{}') with casting rule '{}'",
+            out_dtype(op, dtype, res).name(),
+            o.dtype().name(),
+            casting_name(casting)
         )));
     }
     let inputs: Vec<Input<'_>> = ops.iter().map(|o| o.input(Some(run))).collect();
@@ -181,8 +208,11 @@ pub fn ufunc(
     };
     let mut negative_power = false;
     let done = guard(py, &what, || {
-        let done =
-            numers::ufunc::call_inputs(op, &inputs, out_arr.as_ref(), None, Casting::SameKind)?;
+        let o = out_arr.as_ref();
+        let done = match dtype {
+            Some(d) => numers::ufunc::call_dtype(op, &inputs, d, o, where_, casting)?,
+            None => numers::ufunc::call_inputs(op, &inputs, o, where_, casting)?,
+        };
         if done.failed && matches!(op, Ufunc::FloorDivide | Ufunc::Remainder | Ufunc::Fmod) {
             numers::report_fp(FpFlags::DIVIDE, name)?;
         }
@@ -200,7 +230,25 @@ pub fn ufunc(
     result(py, done?.array, out).map(Some)
 }
 
-fn no_loop(op: Ufunc, ops: &[Operand]) -> PyErr {
+/// The result dtype of `op` run in `dtype` (comparisons give `bool` whatever the loop).
+fn out_dtype(op: Ufunc, dtype: Option<DType>, res: DType) -> DType {
+    match dtype {
+        Some(d) if !op.compares() => d,
+        _ => res,
+    }
+}
+
+pub fn casting_name(c: Casting) -> &'static str {
+    match c {
+        Casting::No => "no",
+        Casting::Equiv => "equiv",
+        Casting::Safe => "safe",
+        Casting::SameKind => "same_kind",
+        _ => "unsafe",
+    }
+}
+
+pub fn no_loop(op: Ufunc, ops: &[Operand]) -> PyErr {
     let is_bool = |o: &Operand| {
         matches!(o, Operand::Array(a) if a.dtype() == DType::Bool)
             || matches!(o, Operand::Scalar(s) if s.dtype() == DType::Bool)
@@ -555,16 +603,38 @@ impl PyArray {
 #[pymethods]
 impl PyArray {
     /// `numers.Array(shape, dtype=float, order='C')`: a new array of zeros, like `numpy.ndarray`.
+    /// With `buffer`, an array on its memory from byte `offset` (C or `strides` layout).
     #[new]
-    #[pyo3(signature = (shape, dtype=None, order="C"))]
+    #[pyo3(signature = (shape, dtype=None, buffer=None, offset=0, strides=None, order="C"))]
     fn py_new(
         py: Python<'_>,
         shape: &Bound<'_, PyAny>,
         dtype: Option<&Bound<'_, PyAny>>,
+        buffer: Option<&Bound<'_, PyAny>>,
+        offset: isize,
+        strides: Option<Vec<isize>>,
         order: &str,
     ) -> PyResult<Self> {
         let a = crate::convert::empty(py, shape, dtype, order)?;
-        Ok(PyArray::new(a.borrow(py).inner.clone()))
+        let a = a.borrow(py).inner.clone();
+        let Some(buffer) = buffer.filter(|b| !b.is_none()) else {
+            return Ok(PyArray::new(a));
+        };
+        let raw = crate::ffi::from_buffer(buffer)?
+            .ok_or_else(|| PyTypeError::new_err("buffer must support the buffer protocol"))?;
+        if !raw.is_c_contiguous() {
+            return Err(PyValueError::new_err("buffer is not contiguous"));
+        }
+        let strides = strides.unwrap_or_else(|| a.strides().to_vec());
+        let inner = guard(py, "ndarray", || {
+            let bytes = raw.view_with_dtype(DType::U8, 0, &[raw.nbytes()], &[1])?;
+            bytes.view_with_dtype(a.dtype(), offset, a.shape(), &strides)
+        })
+        .map_err(|_| PyTypeError::new_err("buffer is too small for requested array"))?;
+        Ok(PyArray {
+            inner,
+            base: Some(buffer.clone().unbind()),
+        })
     }
 
     #[getter]
@@ -1020,31 +1090,6 @@ impl PyArray {
     }
 
     // Worked examples for Phase C: a reduction and a view, each forwarding to one core function.
-
-    #[pyo3(signature = (axis=None, dtype=None, out=None, keepdims=false))]
-    fn sum(
-        slf: &Bound<'_, Self>,
-        axis: Option<&Bound<'_, PyAny>>,
-        dtype: Option<&Bound<'_, PyAny>>,
-        out: Option<Bound<'_, PyArray>>,
-        keepdims: bool,
-    ) -> PyResult<Py<PyAny>> {
-        let (axes, dtype) = (axes_of(axis)?, dtype.map(to_dtype).transpose()?);
-        let (a, o) = (
-            slf.borrow().inner.clone(),
-            out.as_ref().map(|o| o.borrow().inner.clone()),
-        );
-        let opts = ReduceOptions {
-            keepdims,
-            dtype,
-            out: o.as_ref(),
-            ..Default::default()
-        };
-        let r = guard(slf.py(), "add", || {
-            numers::reduce::reduce_with(&a, Reduction::Sum, axes.as_deref(), opts)
-        })?;
-        result(slf.py(), r, out)
-    }
 
     #[pyo3(signature = (*axes))]
     fn transpose(slf: &Bound<'_, Self>, axes: &Bound<'_, PyTuple>) -> PyResult<Py<PyArray>> {

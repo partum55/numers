@@ -76,7 +76,7 @@ pub fn from_buffer_format(format: &str, itemsize: usize) -> Option<DType> {
         "?" => 'b',
         "b" | "h" | "i" | "l" | "q" | "n" => 'i',
         "B" | "H" | "I" | "L" | "Q" | "N" => 'u',
-        "f" | "d" | "g" => 'f',
+        "e" | "f" | "d" | "g" => 'f',
         "Zf" | "Zd" | "Zg" => 'c',
         _ => return None,
     };

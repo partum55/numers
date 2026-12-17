@@ -44,6 +44,7 @@ pub fn builtin(py: Python<'_>, s: Scalar) -> PyResult<Bound<'_, PyAny>> {
         Scalar::Bool(v) => PyBool::new(py, v).to_owned().into_any(),
         Scalar::U64(v) => v.into_pyobject(py)?.into_any(),
         Scalar::F32(v) => PyFloat::new(py, v.into()).into_any(),
+        Scalar::F16(v) => PyFloat::new(py, v.to_f64()).into_any(),
         Scalar::F64(v) => PyFloat::new(py, v).into_any(),
         Scalar::C64(_) | Scalar::C128(_) => {
             let c = s.to_c128();
@@ -140,7 +141,9 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
             .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"))?
     };
     match s {
-        Scalar::F32(_) | Scalar::F64(_) if dtype.is_integer() && !s.is_finite() => {
+        Scalar::F16(_) | Scalar::F32(_) | Scalar::F64(_)
+            if dtype.is_integer() && !s.is_finite() =>
+        {
             Err(if s.is_nan() {
                 PyValueError::new_err("cannot convert float NaN to integer")
             } else {

@@ -36,7 +36,7 @@ from ._misc import (apply_along_axis, apply_over_axes, base_repr, binary_repr, c
                     ndindex, promote_types, result_type, vectorize)
 from ._poly import poly, polyadd, polyder, polydiv, polyfit, polyint, polymul, polysub, polyval, roots
 from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
-from ._scalars import (bool, complex64, complex128, complexfloating, float32, float64, floating, generic, inexact,
+from ._scalars import (bool, complex64, complex128, complexfloating, float16, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,
                        unsignedinteger)
 
@@ -47,7 +47,7 @@ intc, uintc = int32, uint32
 long, ulong = (int64, uint64) if dtype("long").itemsize == 8 else (int32, uint32)
 longlong, ulonglong = int64, uint64
 intp, uintp = int64, uint64
-single, double = float32, float64
+half, single, double = float16, float32, float64
 csingle, cdouble = complex64, complex128
 
 globals().update(_numers._ufuncs())

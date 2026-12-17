@@ -10,6 +10,7 @@ mod error;
 #[allow(unsafe_code)]
 mod ffi;
 mod indexing;
+mod linalg;
 mod math;
 mod methods;
 mod misc;
@@ -148,5 +149,22 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(poly::polyint, m)?)?;
     m.add_function(wrap_pyfunction!(poly::_fit, m)?)?;
     m.add_function(wrap_pyfunction!(poly::_series, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::_product, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::_vecdot, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::_cross, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::tensordot, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::einsum, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::einsum_path, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::multi_dot, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::norm, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::vector_norm, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::matrix_norm, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::cond, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::matrix_power, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::matrix_rank, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::_decomp, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::lstsq, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::tensorsolve, m)?)?;
+    m.add_function(wrap_pyfunction!(linalg::tensorinv, m)?)?;
     Ok(())
 }

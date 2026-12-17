@@ -171,12 +171,18 @@ pub fn ufunc_with(
     let Some((run, res)) = op.types_inputs(&probe) else {
         return Err(no_loop(op, &ops));
     };
-    let run = dtype.unwrap_or(run);
+    let mut run = dtype.unwrap_or(run);
+    let mut dtype = dtype;
     for o in &ops {
         if let Operand::Int(v) = *o
             && run.is_integer()
             && !run.holds_int(v)
         {
+            if op.compares() && dtype.is_none() {
+                run = numers::ufunc::compare_dtype(run, v);
+                dtype = Some(run);
+                continue;
+            }
             return Err(PyOverflowError::new_err(format!(
                 "Python integer {v} out of bounds for {}",
                 run.name()
@@ -185,11 +191,11 @@ pub fn ufunc_with(
     }
     let out_arr = out.as_ref().map(|o| o.borrow().inner.clone());
     if let Some(o) = &out_arr
-        && !numers::can_cast(dtype.unwrap_or(res), o.dtype(), casting)
+        && !numers::can_cast(out_dtype(op, dtype, res), o.dtype(), casting)
     {
         return Err(PyTypeError::new_err(format!(
             "Cannot cast ufunc '{name}' output from dtype('{}') to dtype('{}') with casting rule '{}'",
-            dtype.unwrap_or(res).name(),
+            out_dtype(op, dtype, res).name(),
             o.dtype().name(),
             casting_name(casting)
         )));
@@ -222,6 +228,14 @@ pub fn ufunc_with(
         ));
     }
     result(py, done?.array, out).map(Some)
+}
+
+/// The result dtype of `op` run in `dtype` (comparisons give `bool` whatever the loop).
+fn out_dtype(op: Ufunc, dtype: Option<DType>, res: DType) -> DType {
+    match dtype {
+        Some(d) if !op.compares() => d,
+        _ => res,
+    }
 }
 
 pub fn casting_name(c: Casting) -> &'static str {

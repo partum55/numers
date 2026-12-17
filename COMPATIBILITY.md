@@ -50,6 +50,8 @@ How these are checked:
 - **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `vectorize` has no `signature=`, and `frompyfunc` is `vectorize` (no object dtype).
 - **`linalg`:** `eigvals`/`eig` of a real matrix with real eigenvalues give real arrays (NumPy 2.5 gives complex); `qr` has no `mode='raw'`; `svd(hermitian=True)` is the plain SVD; `cross` takes `axis=` only; `matrix_rank` has no `rtol=`.
 - **I/O:** `load` reads whole files (no `mmap_mode=`) and `NpzFile` loads every entry at once; `loadtxt` has no `converters=`/`quotechar=`; text encodings are UTF-8 and Latin-1.
+- **NumPy interop:** `numers.Array` has no `__array_ufunc__`/`__array_function__`: NumPy functions called on numers arrays convert them with `__array__` (zero-copy) and return NumPy arrays. `__array_namespace__` returns `numers`. DLPack export is versioned (1.0, with the read-only flag) when the consumer asks for it, else legacy.
+- **Known gaps:** `IndexError` messages lack the axis number (the core does not report it); Python-int scalar arithmetic does not warn on overflow beyond what the core reports.
 - **`set_printoptions` has no `formatter=`, `override_repr=` or `legacy=`.**
 
 ### I/O

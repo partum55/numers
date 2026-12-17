@@ -696,3 +696,16 @@ impl PyArray {
         })
     }
 }
+
+#[pymethods]
+impl PyArray {
+    /// The array API namespace: the `numers` module.
+    #[pyo3(signature = (*, api_version=None))]
+    fn __array_namespace__<'py>(
+        slf: &Bound<'py, Self>,
+        api_version: Option<&str>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let _ = api_version;
+        Ok(slf.py().import("numers")?.into_any())
+    }
+}

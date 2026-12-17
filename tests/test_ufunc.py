@@ -119,3 +119,12 @@ def test_printoptions():
         nr.set_printoptions(legacy="1.13")
     with pytest.raises(ValueError):
         nr.set_printoptions(sign="x")
+
+
+def test_out_of_range_python_int_comparisons():
+    a = nr.array([1, 2], dtype="int8")
+    assert (a < 300).tolist() == [True, True] and (a == -300).tolist() == [False, False]
+    assert (300 > a).tolist() == [True, True] and bool(nr.int8(5) < 1000)
+    assert (nr.array([0, 2**64 - 1], dtype="uint64") > -1).tolist() == [True, True]
+    with pytest.raises(OverflowError, match="out of bounds for int8"):
+        a + 300

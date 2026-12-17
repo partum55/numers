@@ -103,7 +103,8 @@ impl PyArray {
         exported.array.storage().release();
     }
 
-    /// DLPack export, CPU only: a legacy `"dltensor"` capsule, which every consumer takes.
+    /// DLPack export, CPU only: a versioned `"dltensor_versioned"` capsule (with the read-only
+    /// flag) for consumers that ask with `max_version >= (1, 0)`, else a legacy `"dltensor"`.
     #[pyo3(signature = (*, stream=None, max_version=None, dl_device=None, copy=None))]
     fn __dlpack__<'py>(
         slf: &Bound<'py, Self>,
@@ -112,7 +113,10 @@ impl PyArray {
         dl_device: Option<(i32, i32)>,
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
-        let _ = max_version;
+        let versioned = match max_version.filter(|v| !v.is_none()) {
+            Some(v) => v.extract::<(u32, u32)>()?.0 >= 1,
+            None => false,
+        };
         if stream.is_some_and(|s| !s.is_none()) {
             return Err(PyValueError::new_err("stream must be None for CPU arrays"));
         }
@@ -125,7 +129,7 @@ impl PyArray {
         } else {
             a
         };
-        if !array.is_writeable() {
+        if !versioned && !array.is_writeable() {
             return Err(PyBufferError::new_err(
                 "Cannot export readonly array since signalling readonly is unsupported by DLPack.",
             ));
@@ -143,6 +147,9 @@ impl PyArray {
             return Err(PyBufferError::new_err(
                 "DLPack only supports strides which are a multiple of itemsize.",
             ));
+        }
+        if versioned {
+            return export_versioned(slf.py(), array, code, bits as u8, copy == Some(true));
         }
         let mut dl = Box::new(DlPack {
             managed: DLManagedTensor {
@@ -252,6 +259,110 @@ unsafe extern "C" fn dl_capsule_destructor(capsule: *mut ffi::PyObject) {
     }
 }
 
+#[repr(C)]
+struct DLPackVersion {
+    major: u32,
+    minor: u32,
+}
+
+#[repr(C)]
+struct DLManagedTensorVersioned {
+    version: DLPackVersion,
+    manager_ctx: *mut c_void,
+    deleter: Option<unsafe extern "C" fn(*mut DLManagedTensorVersioned)>,
+    flags: u64,
+    dl_tensor: DLTensor,
+}
+
+const DLPACK_FLAG_READ_ONLY: u64 = 1;
+const DLPACK_FLAG_IS_COPIED: u64 = 2;
+
+/// A DLPack 1.x export: unlike the legacy one, it can say that the tensor is read-only.
+struct DlPackV {
+    managed: DLManagedTensorVersioned,
+    shape: Vec<i64>,
+    strides: Vec<i64>,
+    array: Array,
+}
+
+fn export_versioned(
+    py: Python<'_>,
+    array: Array,
+    code: u8,
+    bits: u8,
+    copied: bool,
+) -> PyResult<Bound<'_, PyCapsule>> {
+    let item = array.itemsize() as isize;
+    let mut flags = if array.is_writeable() {
+        0
+    } else {
+        DLPACK_FLAG_READ_ONLY
+    };
+    if copied {
+        flags |= DLPACK_FLAG_IS_COPIED;
+    }
+    let mut dl = Box::new(DlPackV {
+        managed: DLManagedTensorVersioned {
+            version: DLPackVersion { major: 1, minor: 0 },
+            manager_ctx: ptr::null_mut(),
+            deleter: Some(dlv_delete),
+            flags,
+            dl_tensor: DLTensor {
+                data: array.as_ptr().cast(),
+                device: DLDevice {
+                    device_type: KDL_CPU,
+                    device_id: 0,
+                },
+                ndim: array.ndim() as i32,
+                dtype: DLDataType {
+                    code,
+                    bits,
+                    lanes: 1,
+                },
+                shape: ptr::null_mut(),
+                strides: ptr::null_mut(),
+                byte_offset: 0,
+            },
+        },
+        shape: array.shape().iter().map(|&n| n as i64).collect(),
+        strides: array.strides().iter().map(|&s| (s / item) as i64).collect(),
+        array,
+    });
+    dl.managed.dl_tensor.shape = dl.shape.as_mut_ptr();
+    dl.managed.dl_tensor.strides = dl.strides.as_mut_ptr();
+    dl.array.storage().retain_export();
+    let raw = Box::into_raw(dl);
+    // SAFETY: as in `__dlpack__`: `raw` is a live box that the capsule owns until a consumer
+    // takes it (renaming the capsule) or the capsule's destructor deletes it.
+    unsafe {
+        (*raw).managed.manager_ctx = raw.cast();
+        let tensor = NonNull::new_unchecked(ptr::addr_of_mut!((*raw).managed).cast::<c_void>());
+        PyCapsule::new_with_pointer_and_destructor(
+            py,
+            tensor,
+            c"dltensor_versioned",
+            Some(dlv_capsule_destructor),
+        )
+        .inspect_err(|_| dlv_delete(ptr::addr_of_mut!((*raw).managed)))
+    }
+}
+
+unsafe extern "C" fn dlv_delete(managed: *mut DLManagedTensorVersioned) {
+    // SAFETY: `manager_ctx` is the `DlPackV` box that export_versioned made; called once.
+    let dl = unsafe { Box::from_raw((*managed).manager_ctx.cast::<DlPackV>()) };
+    dl.array.storage().release();
+}
+
+unsafe extern "C" fn dlv_capsule_destructor(capsule: *mut ffi::PyObject) {
+    // SAFETY: CPython calls this with our capsule; a consumer that took the tensor renamed it.
+    unsafe {
+        if ffi::PyCapsule_IsValid(capsule, c"dltensor_versioned".as_ptr()) == 1 {
+            let managed = ffi::PyCapsule_GetPointer(capsule, c"dltensor_versioned".as_ptr());
+            dlv_delete(managed.cast());
+        }
+    }
+}
+
 /// A zero-copy array on the PEP 3118 buffer of `obj`; `None` if it has none.
 pub fn from_buffer(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
     let Ok(buf) = PyUntypedBuffer::get(obj) else {
@@ -299,8 +410,9 @@ pub fn from_interface(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
             .to_vec(),
     };
     let (addr, readonly): (usize, bool) = get("data")?.extract()?;
-    let offset: usize = iface.get_item("offset")?.map_or(Ok(0), |o| o.extract())?;
-    let ptr = ptr::with_exposed_provenance_mut::<u8>(addr.wrapping_add(offset));
+    // `offset` applies only when `data` is `None` or a buffer, which numers does not take: an
+    // address in `data` already points at element 0.
+    let ptr = ptr::with_exposed_provenance_mut::<u8>(addr);
     let owner = Box::new(obj.clone().unbind());
     on_memory(obj.py(), ptr, dtype, &shape, &strides, !readonly, owner).map(Some)
 }

@@ -331,7 +331,7 @@ fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
     }
 }
 
-fn shape_of(shape: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+pub fn shape_of(shape: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     let dims: Vec<i64> = match shape.extract::<i64>() {
         Ok(n) => vec![n],
         Err(_) => shape.extract()?,

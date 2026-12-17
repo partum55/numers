@@ -50,6 +50,8 @@ pub enum Error {
     Io(String),
     /// An argument value is outside the valid domain.
     InvalidValue,
+    /// The same, with NumPy's message saying which and why.
+    Value(String),
 }
 
 impl fmt::Display for Error {
@@ -95,6 +97,7 @@ impl fmt::Display for Error {
             }
             Error::Io(msg) => write!(f, "I/O error: {msg}"),
             Error::InvalidValue => write!(f, "invalid value"),
+            Error::Value(msg) => f.write_str(msg),
         }
     }
 }

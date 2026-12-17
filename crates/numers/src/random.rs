@@ -1,11 +1,12 @@
-//! Modern NumPy random number generator: `SeedSequence`, `PCG64`, `Generator`,
+//! Modern NumPy random number generator: `SeedSequence`, `PCG64`, `MT19937`, `Generator`,
 //! Ziggurat bit-exact normal/exponential samplers, permutations/sampling, and all 29 distributions.
+//! The legacy `numpy.random.RandomState` and its frozen streams are [`RandomState`].
 //!
 //! Uses `crate::Array`, `crate::DType`, `crate::Error`, and `faer` with zero `unsafe` code.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashSet, hash_map::RandomState};
+use std::collections::HashSet;
 use std::f64::consts::PI;
 use std::hash::{BuildHasher, Hasher};
 
@@ -16,6 +17,9 @@ use crate::{
     Array, DType, Error, INTP, Item, MAX_NDIM, Order, RawBool, Result, broadcast_many,
     broadcast_shapes, resolve_axis,
 };
+
+pub use crate::random_legacy::RandomState;
+pub use crate::random_mt19937::Mt19937;
 
 // Ziggurat constants and lookup tables adapted from NumPy (`distributions.c` /
 // `ziggurat_constants.h`), Marsaglia & Tsang (2000), and Doornik (2005), BSD-3-Clause:
@@ -2745,7 +2749,7 @@ pub fn os_entropy_u32(n_words: usize) -> Vec<u32> {
         }
     }
     for slot in &mut out {
-        let mut h = RandomState::new().build_hasher();
+        let mut h = std::hash::RandomState::new().build_hasher();
         h.write_u64((*slot as u64) ^ 0x9e37_79b9_7f4a_7c15);
         *slot = h.finish() as u32;
     }
@@ -2949,10 +2953,9 @@ impl Pcg64 {
         (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
     }
 
-    /// Standard `[0.0, 1.0)` `f32` draw matching NumPy (`(next_u32() >> 8) * 2^-24`).
     #[inline]
-    pub fn next_f32(&mut self) -> f32 {
-        (self.next_u32() >> 8) as f32 * (1.0 / ((1u32 << 24) as f32))
+    fn next_raw(&mut self) -> u64 {
+        self.next_u64()
     }
 
     /// Advances the internal 128-bit LCG state by `delta` steps in `O(log delta)` time.
@@ -2990,145 +2993,238 @@ impl Pcg64 {
         next.advance(PCG_JUMP.wrapping_mul(jumps));
         next
     }
+}
 
-    /// `PCG64.random_raw(size)`: raw 64-bit outputs in a `uint64` array of shape `size`.
-    ///
-    /// ```
-    /// use numers::Pcg64;
-    /// let raw = Pcg64::from_u64(42).random_raw(&[2]).unwrap();
-    /// assert_eq!(raw.to_vec::<u64>().unwrap(), [14276969152011380360, 8095878257575067585]);
-    /// ```
-    pub fn random_raw(&mut self, size: &[usize]) -> Result<Array> {
-        let n = size.iter().product();
-        let v: Vec<u64> = (0..n).map(|_| self.next_u64()).collect();
-        Array::from_vec(v, size)
+/// The bit generator of a [`Generator`] or a [`RandomState`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BitGenerator {
+    Pcg64(Pcg64),
+    Mt19937(Box<Mt19937>),
+}
+
+impl From<Pcg64> for BitGenerator {
+    fn from(rng: Pcg64) -> Self {
+        Self::Pcg64(rng)
     }
+}
 
-    /// Fills `dst` with little-endian bytes from successive `next_u64()` calls (matching `rng.bytes`).
-    pub fn fill_bytes(&mut self, dst: &mut [u8]) {
-        let (chunks, rem) = dst.as_chunks_mut::<8>();
-        for chunk in chunks {
-            *chunk = self.next_u64().to_le_bytes();
-        }
-        if !rem.is_empty() {
-            let tail = self.next_u64().to_le_bytes();
-            rem.copy_from_slice(&tail[..rem.len()]);
-        }
+impl From<Mt19937> for BitGenerator {
+    fn from(rng: Mt19937) -> Self {
+        Self::Mt19937(Box::new(rng))
     }
+}
 
-    /// Lemire's rejection-free bounded 32-bit sampler (`0..=rng`, matching NumPy's `bounded_uint32`).
+impl BitGenerator {
     #[inline]
-    pub fn bounded_u32(&mut self, rng: u32) -> u32 {
-        if rng == u32::MAX {
-            return self.next_u32();
+    pub fn next_u64(&mut self) -> u64 {
+        match self {
+            Self::Pcg64(r) => r.next_u64(),
+            Self::Mt19937(r) => r.next_u64(),
         }
-        let r = (rng as u64) + 1;
-        let mut m = (self.next_u32() as u64) * r;
-        let mut leftover = m as u32 as u64;
-        if leftover < r {
-            let threshold = (u32::MAX as u64 + 1 - r) % r;
-            while leftover < threshold {
-                m = (self.next_u32() as u64) * r;
-                leftover = m as u32 as u64;
-            }
-        }
-        (m >> 32) as u32
     }
 
-    /// Lemire's bounded 64-bit sampler (`0..=rng`, matching NumPy's `bounded_uint64`).
     #[inline]
-    pub fn bounded_u64(&mut self, rng: u64) -> u64 {
-        if rng <= u32::MAX as u64 {
-            return self.bounded_u32(rng as u32) as u64;
+    pub fn next_u32(&mut self) -> u32 {
+        match self {
+            Self::Pcg64(r) => r.next_u32(),
+            Self::Mt19937(r) => r.next_u32(),
         }
-        if rng == u64::MAX {
-            return self.next_u64();
-        }
-        let r = (rng as u128) + 1;
-        let mut m = (self.next_u64() as u128) * r;
-        let mut leftover = m as u64 as u128;
-        if leftover < r {
-            let threshold = ((1u128 << 64) - r) % r;
-            while leftover < threshold {
-                m = (self.next_u64() as u128) * r;
-                leftover = m as u64 as u128;
-            }
-        }
-        (m >> 64) as u64
     }
 
-    /// Masked rejection sampler (`0..=max`) matching NumPy's `random_interval` used by
-    /// `shuffle`, `permuted`, and `permutation`.
+    /// `[0.0, 1.0)` with 53 bits.
     #[inline]
-    pub fn random_interval(&mut self, max: u64) -> u64 {
-        if max == 0 {
-            return 0;
-        }
-        let mut mask = max;
-        mask |= mask >> 1;
-        mask |= mask >> 2;
-        mask |= mask >> 4;
-        mask |= mask >> 8;
-        mask |= mask >> 16;
-        mask |= mask >> 32;
-        if max <= u32::MAX as u64 {
-            let mask32 = mask as u32;
-            let max32 = max as u32;
-            loop {
-                let v = self.next_u32() & mask32;
-                if v <= max32 {
-                    return v as u64;
-                }
-            }
-        } else {
-            loop {
-                let v = self.next_u64() & mask;
-                if v <= max {
-                    return v;
-                }
-            }
+    pub fn next_f64(&mut self) -> f64 {
+        match self {
+            Self::Pcg64(r) => r.next_f64(),
+            Self::Mt19937(r) => r.next_f64(),
         }
     }
 
-    fn buffered(&mut self, buf: &mut BitBuffer, bits: u32) -> u32 {
-        if buf.left == 0 {
-            buf.bits = self.next_u32();
-            buf.left = 32 / bits - 1;
-        } else {
-            buf.bits >>= bits;
-            buf.left -= 1;
+    #[inline]
+    fn next_raw(&mut self) -> u64 {
+        match self {
+            Self::Pcg64(r) => r.next_raw(),
+            Self::Mt19937(r) => r.next_raw(),
         }
-        buf.bits
     }
 
-    /// A bool, as NumPy's `buffered_bounded_bool` for a range of two values.
-    pub fn buffered_bool(&mut self, buf: &mut BitBuffer) -> bool {
-        self.buffered(buf, 1) & 1 != 0
-    }
-
-    /// `0..=rng` from integers of `bits` (8 or 16) bits, matching NumPy's
-    /// `buffered_bounded_lemire_uint8`/`uint16`.
-    pub fn buffered_bounded(&mut self, rng: u32, bits: u32, buf: &mut BitBuffer) -> u32 {
-        let max = (1u32 << bits) - 1;
+    /// `buffered_bounded` by masked rejection, as the legacy `randint` draws.
+    pub(crate) fn buffered_masked(&mut self, rng: u32, bits: u32, buf: &mut BitBuffer) -> u32 {
         if rng == 0 {
             return 0;
         }
-        if rng >= max {
-            return self.buffered(buf, bits) & max;
-        }
-        let r = rng + 1;
-        let mut m = (self.buffered(buf, bits) & max) * r;
-        let mut leftover = m & max;
-        if leftover < r {
-            let threshold = (max - rng) % r;
-            while leftover < threshold {
-                m = (self.buffered(buf, bits) & max) * r;
-                leftover = m & max;
+        let mask = u32::MAX >> rng.leading_zeros();
+        loop {
+            let v = self.buffered(buf, bits) & mask;
+            if v <= rng {
+                return v;
             }
         }
-        m >> bits
+    }
+
+    /// What it was seeded from; `None` after legacy seeding.
+    pub fn seed_seq(&self) -> Option<&SeedSequence> {
+        match self {
+            Self::Pcg64(r) => Some(&r.seed_seq),
+            Self::Mt19937(r) => r.seed_seq.as_ref(),
+        }
     }
 }
+
+/// The draws NumPy builds on `next_uint32` and `next_uint64` of any bit generator.
+macro_rules! bit_draws {
+    ($($bit_generator:ty),*) => {$(
+        impl $bit_generator {
+            /// Standard `[0.0, 1.0)` `f32` draw matching NumPy (`(next_u32() >> 8) * 2^-24`).
+            #[inline]
+            pub fn next_f32(&mut self) -> f32 {
+                (self.next_u32() >> 8) as f32 * (1.0 / ((1u32 << 24) as f32))
+            }
+
+            /// `random_raw(size)`: raw outputs (64 bits of PCG64, 32 of MT19937) in a `uint64` array of
+            /// shape `size`.
+            ///
+            /// ```
+            /// use numers::Pcg64;
+            /// let raw = Pcg64::from_u64(42).random_raw(&[2]).unwrap();
+            /// assert_eq!(raw.to_vec::<u64>().unwrap(), [14276969152011380360, 8095878257575067585]);
+            /// ```
+            pub fn random_raw(&mut self, size: &[usize]) -> Result<Array> {
+                let n = size.iter().product();
+                let v: Vec<u64> = (0..n).map(|_| self.next_raw()).collect();
+                Array::from_vec(v, size)
+            }
+
+            /// Fills `dst` from little-endian 32-bit draws, as NumPy's `bytes`: an empty `dst` takes one too.
+            pub fn fill_bytes(&mut self, dst: &mut [u8]) {
+                if dst.is_empty() {
+                    self.next_u32();
+                }
+                for chunk in dst.chunks_mut(4) {
+                    chunk.copy_from_slice(&self.next_u32().to_le_bytes()[..chunk.len()]);
+                }
+            }
+
+            /// Lemire's rejection-free bounded 32-bit sampler (`0..=rng`, matching NumPy's `bounded_uint32`).
+            #[inline]
+            pub fn bounded_u32(&mut self, rng: u32) -> u32 {
+                if rng == 0 {
+                    return 0; // without a draw, as NumPy
+                }
+                if rng == u32::MAX {
+                    return self.next_u32();
+                }
+                let r = (rng as u64) + 1;
+                let mut m = (self.next_u32() as u64) * r;
+                let mut leftover = m as u32 as u64;
+                if leftover < r {
+                    let threshold = (u32::MAX as u64 + 1 - r) % r;
+                    while leftover < threshold {
+                        m = (self.next_u32() as u64) * r;
+                        leftover = m as u32 as u64;
+                    }
+                }
+                (m >> 32) as u32
+            }
+
+            /// Lemire's bounded 64-bit sampler (`0..=rng`, matching NumPy's `bounded_uint64`).
+            #[inline]
+            pub fn bounded_u64(&mut self, rng: u64) -> u64 {
+                if rng <= u32::MAX as u64 {
+                    return self.bounded_u32(rng as u32) as u64;
+                }
+                if rng == u64::MAX {
+                    return self.next_u64();
+                }
+                let r = (rng as u128) + 1;
+                let mut m = (self.next_u64() as u128) * r;
+                let mut leftover = m as u64 as u128;
+                if leftover < r {
+                    let threshold = ((1u128 << 64) - r) % r;
+                    while leftover < threshold {
+                        m = (self.next_u64() as u128) * r;
+                        leftover = m as u64 as u128;
+                    }
+                }
+                (m >> 64) as u64
+            }
+
+            /// Masked rejection sampler (`0..=max`) matching NumPy's `random_interval` used by
+            /// `shuffle`, `permuted`, and `permutation`.
+            #[inline]
+            pub fn random_interval(&mut self, max: u64) -> u64 {
+                if max == 0 {
+                    return 0;
+                }
+                let mut mask = max;
+                mask |= mask >> 1;
+                mask |= mask >> 2;
+                mask |= mask >> 4;
+                mask |= mask >> 8;
+                mask |= mask >> 16;
+                mask |= mask >> 32;
+                if max <= u32::MAX as u64 {
+                    let mask32 = mask as u32;
+                    let max32 = max as u32;
+                    loop {
+                        let v = self.next_u32() & mask32;
+                        if v <= max32 {
+                            return v as u64;
+                        }
+                    }
+                } else {
+                    loop {
+                        let v = self.next_u64() & mask;
+                        if v <= max {
+                            return v;
+                        }
+                    }
+                }
+            }
+
+            fn buffered(&mut self, buf: &mut BitBuffer, bits: u32) -> u32 {
+                if buf.left == 0 {
+                    buf.bits = self.next_u32();
+                    buf.left = 32 / bits - 1;
+                } else {
+                    buf.bits >>= bits;
+                    buf.left -= 1;
+                }
+                buf.bits
+            }
+
+            /// A bool, as NumPy's `buffered_bounded_bool` for a range of two values.
+            pub fn buffered_bool(&mut self, buf: &mut BitBuffer) -> bool {
+                self.buffered(buf, 1) & 1 != 0
+            }
+
+            /// `0..=rng` from integers of `bits` (8 or 16) bits, matching NumPy's
+            /// `buffered_bounded_lemire_uint8`/`uint16`.
+            pub fn buffered_bounded(&mut self, rng: u32, bits: u32, buf: &mut BitBuffer) -> u32 {
+                let max = (1u32 << bits) - 1;
+                if rng == 0 {
+                    return 0;
+                }
+                if rng >= max {
+                    return self.buffered(buf, bits) & max;
+                }
+                let r = rng + 1;
+                let mut m = (self.buffered(buf, bits) & max) * r;
+                let mut leftover = m & max;
+                if leftover < r {
+                    let threshold = (max - rng) % r;
+                    while leftover < threshold {
+                        m = (self.buffered(buf, bits) & max) * r;
+                        leftover = m & max;
+                    }
+                }
+                m >> bits
+            }
+        }
+    )*};
+}
+
+bit_draws!(Pcg64, Mt19937, BitGenerator);
 
 /// Strategy for decomposing covariance matrix in [`Generator::multivariate_normal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3167,6 +3263,8 @@ impl<'a> From<&'a Array> for Param<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum IntParam<'a> {
     Scalar(i64),
+    /// A number past `i64`: `2**64` is a valid open upper bound for `uint64`.
+    Wide(i128),
     Array(&'a Array),
 }
 
@@ -3188,14 +3286,14 @@ impl<'a> From<&'a Array> for IntParam<'a> {
     }
 }
 
-enum ResolvedF64 {
+pub(crate) enum ResolvedF64 {
     Scalar(f64),
     Vec(Vec<f64>),
 }
 
 impl ResolvedF64 {
     #[inline]
-    fn get(&self, idx: usize) -> f64 {
+    pub(crate) fn get(&self, idx: usize) -> f64 {
         match self {
             Self::Scalar(v) => *v,
             Self::Vec(vs) => vs[idx],
@@ -3203,14 +3301,14 @@ impl ResolvedF64 {
     }
 }
 
-enum ResolvedI128 {
+pub(crate) enum ResolvedI128 {
     Scalar(i128),
     Vec(Vec<i128>),
 }
 
 impl ResolvedI128 {
     #[inline]
-    fn get(&self, idx: usize) -> i128 {
+    pub(crate) fn get(&self, idx: usize) -> i128 {
         match self {
             Self::Scalar(v) => *v,
             Self::Vec(vs) => vs[idx],
@@ -3218,21 +3316,32 @@ impl ResolvedI128 {
     }
 }
 
-fn param_shape<'a>(p: &'a Param<'a>) -> &'a [usize] {
+pub(crate) fn param_shape<'a>(p: &'a Param<'a>) -> &'a [usize] {
     match p {
         Param::Scalar(_) => &[],
         Param::Array(a) => a.shape(),
     }
 }
 
-fn int_param_shape<'a>(p: &'a IntParam<'a>) -> &'a [usize] {
+pub(crate) fn int_param_shape<'a>(p: &'a IntParam<'a>) -> &'a [usize] {
     match p {
-        IntParam::Scalar(_) => &[],
+        IntParam::Scalar(_) | IntParam::Wide(_) => &[],
         IntParam::Array(a) => a.shape(),
     }
 }
 
-fn resolve_sample_shape(param_shapes: &[&[usize]], size: Option<&[usize]>) -> Result<Vec<usize>> {
+/// A shape as Python writes it.
+fn tuple(shape: &[usize]) -> String {
+    match shape {
+        [n] => format!("({n},)"),
+        _ => format!("{shape:?}").replace('[', "(").replace(']', ")"),
+    }
+}
+
+pub(crate) fn resolve_sample_shape(
+    param_shapes: &[&[usize]],
+    size: Option<&[usize]>,
+) -> Result<Vec<usize>> {
     let bshape = if param_shapes.is_empty() {
         Vec::new()
     } else {
@@ -3242,8 +3351,13 @@ fn resolve_sample_shape(param_shapes: &[&[usize]], size: Option<&[usize]>) -> Re
         if sz.len() > MAX_NDIM {
             return Err(Error::TooManyDims(sz.len()));
         }
-        if bshape.len() > sz.len() || broadcast_shapes(&bshape, sz)?.as_slice() != sz {
-            return Err(Error::ShapeMismatch);
+        let all = broadcast_shapes(&bshape, sz)?;
+        if all.as_slice() != sz {
+            return Err(Error::Value(format!(
+                "Output size {} is not compatible with broadcast dimensions of inputs {}.",
+                tuple(sz),
+                tuple(&all)
+            )));
         }
         Ok(sz.to_vec())
     } else {
@@ -3258,7 +3372,7 @@ fn to_vec_req<T: Item>(a: &Array) -> Result<Vec<T>> {
     })
 }
 
-fn extract_array_as_f64(a: &Array) -> Result<Vec<f64>> {
+pub(crate) fn extract_array_as_f64(a: &Array) -> Result<Vec<f64>> {
     match a.dtype() {
         DType::Bool => Ok(to_vec_req::<RawBool>(a)?
             .into_iter()
@@ -3277,6 +3391,10 @@ fn extract_array_as_f64(a: &Array) -> Result<Vec<f64>> {
         DType::U64 => Ok(to_vec_req::<u64>(a)?
             .into_iter()
             .map(|v| v as f64)
+            .collect()),
+        DType::F16 => Ok(to_vec_req::<crate::half::f16>(a)?
+            .into_iter()
+            .map(|v| v.to_f64())
             .collect()),
         DType::F32 => Ok(to_vec_req::<f32>(a)?.into_iter().map(f64::from).collect()),
         DType::F64 => to_vec_req::<f64>(a),
@@ -3308,7 +3426,7 @@ fn extract_array_as_i128(a: &Array) -> Result<Vec<i128>> {
     }
 }
 
-fn resolve_f64_param(
+pub(crate) fn resolve_f64_param(
     p: Param<'_>,
     out_shape: &[usize],
     check: impl Fn(f64) -> bool,
@@ -3338,18 +3456,22 @@ fn resolve_f64_param(
     }
 }
 
-fn resolve_i128_param(
+pub(crate) fn resolve_i128_param(
     p: IntParam<'_>,
     out_shape: &[usize],
     check: impl Fn(i128) -> bool,
 ) -> Result<ResolvedI128> {
+    let p = match p {
+        IntParam::Scalar(v) => IntParam::Wide(v.into()),
+        p => p,
+    };
     match p {
-        IntParam::Scalar(v) => {
-            let v128 = i128::from(v);
-            if !check(v128) {
+        IntParam::Scalar(_) => unreachable!("widened above"),
+        IntParam::Wide(v) => {
+            if !check(v) {
                 return Err(Error::InvalidValue);
             }
-            Ok(ResolvedI128::Scalar(v128))
+            Ok(ResolvedI128::Scalar(v))
         }
         IntParam::Array(a) => {
             let raw = extract_array_as_i128(a)?;
@@ -3436,15 +3558,29 @@ macro_rules! dispatch_item {
     };
 }
 
-/// High-level random `Generator` matching `numpy.random.Generator` backed by [`Pcg64`].
+/// High-level random `Generator` matching `numpy.random.Generator`, on [`Pcg64`] unless made with
+/// [`Generator::new`].
 #[derive(Clone, Debug)]
 pub struct Generator {
-    pub rng: Pcg64,
+    pub rng: BitGenerator,
 }
 
 impl Generator {
+    /// `numpy.random.Generator(bit_generator)`.
+    ///
+    /// ```
+    /// use numers::Generator;
+    /// use numers::random::Mt19937;
+    /// // np.random.Generator(np.random.MT19937(42)).standard_normal()
+    /// let mut g = Generator::new(Mt19937::from_u64(42));
+    /// assert_eq!(g.standard_normal_f64(), -0.2965179310498389);
+    /// ```
+    pub fn new(rng: impl Into<BitGenerator>) -> Self {
+        Self { rng: rng.into() }
+    }
+
     pub fn from_pcg64(rng: Pcg64) -> Self {
-        Self { rng }
+        Self::new(rng)
     }
 
     pub fn from_u64(seed: u64) -> Self {
@@ -3467,13 +3603,22 @@ impl Generator {
         )))
     }
 
+    /// `Generator.spawn(n_children)`: independent generators of the same kind.
+    ///
+    /// # Panics
+    /// After legacy seeding ([`Mt19937::from_seed`]), which leaves no `SeedSequence` to spawn from.
     pub fn spawn(&mut self, n_children: usize) -> Vec<Generator> {
-        self.rng
-            .seed_seq
-            .spawn(n_children)
-            .into_iter()
-            .map(|ss| Generator::from_pcg64(Pcg64::from_seed_sequence(ss)))
-            .collect()
+        match &mut self.rng {
+            BitGenerator::Pcg64(r) => (r.seed_seq.spawn(n_children).into_iter())
+                .map(|ss| Generator::new(Pcg64::from_seed_sequence(ss)))
+                .collect(),
+            BitGenerator::Mt19937(r) => (r.seed_seq.as_mut())
+                .expect("a SeedSequence to spawn from")
+                .spawn(n_children)
+                .into_iter()
+                .map(|ss| Generator::new(Mt19937::from_seed_sequence(ss)))
+                .collect(),
+        }
     }
 
     pub fn bytes(&mut self, len: usize) -> Vec<u8> {
@@ -3729,6 +3874,19 @@ impl Generator {
         dtype: DType,
         endpoint: bool,
     ) -> Result<Array> {
+        self.bounded_integers(low, high, size, dtype, endpoint, false)
+    }
+
+    /// NumPy's `_rand_int64` and siblings: Lemire's method, or masked rejection for `RandomState`.
+    pub(crate) fn bounded_integers(
+        &mut self,
+        low: IntParam<'_>,
+        high: Option<IntParam<'_>>,
+        size: Option<&[usize]>,
+        dtype: DType,
+        endpoint: bool,
+        masked: bool,
+    ) -> Result<Array> {
         let (lo_param, hi_param) = match high {
             Some(hi) => (low, hi),
             None => (IntParam::Scalar(0), low),
@@ -3750,108 +3908,91 @@ impl Generator {
                 });
             }
         };
+        if let Some(sz) = size
+            && sz.contains(&0)
+        {
+            return Array::zeros(dtype, sz, Order::C); // before any check of the bounds
+        }
 
         let out_shape = resolve_sample_shape(
             &[int_param_shape(&lo_param), int_param_shape(&hi_param)],
             size,
         )?;
         let n: usize = out_shape.iter().product();
-        let lo_res =
-            resolve_i128_param(lo_param, &out_shape, |v| (type_min..=type_max).contains(&v))?;
-        let hi_max_limit = if endpoint { type_max } else { type_max + 1 };
-        let hi_res =
-            resolve_i128_param(hi_param, &out_shape, |v| v >= type_min && v <= hi_max_limit)?;
-
-        let mut spans: Vec<(i128, u64)> = Vec::with_capacity(n);
-        for i in 0..n {
-            let lo = lo_res.get(i);
-            let hi = hi_res.get(i);
-            let span128 = if endpoint { hi - lo } else { hi - lo - 1 };
-            if span128 < 0 || span128 > u64::MAX as i128 {
-                return Err(Error::InvalidValue);
+        let open = i128::from(!endpoint);
+        let out_of_bounds = |end| {
+            move |e| match e {
+                Error::InvalidValue => {
+                    Error::Value(format!("{end} is out of bounds for {}", dtype.name()))
+                }
+                e => e,
             }
-            spans.push((lo, span128 as u64));
+        };
+        let lo_res = resolve_i128_param(lo_param, &out_shape, |v| v >= type_min)
+            .map_err(out_of_bounds("low"))?;
+        let hi_res = resolve_i128_param(hi_param, &out_shape, |v| v - open <= type_max)
+            .map_err(out_of_bounds("high"))?;
+        if (0..n).any(|i| lo_res.get(i) > hi_res.get(i) - open) {
+            let (zero, or_equal) = (
+                (0..n).all(|i| lo_res.get(i) == 0),
+                if endpoint { "" } else { "=" },
+            );
+            return Err(Error::Value(if zero {
+                format!("high <{or_equal} 0")
+            } else {
+                format!("low >{or_equal} high")
+            }));
         }
+        let bounds = |i| {
+            let lo = lo_res.get(i);
+            (lo, (hi_res.get(i) - open - lo) as u64)
+        };
 
-        let mut buf = BitBuffer::default();
+        let (rng, mut buf) = (&mut self.rng, BitBuffer::default());
+        // Draws one `$t` for each element: `$draw` is in `0..=$span`.
+        macro_rules! fill {
+            ($t:ty, |$span:ident| $draw:expr) => {{
+                let one = |i| {
+                    let (lo, $span) = bounds(i);
+                    lo.wrapping_add($draw as i128) as $t
+                };
+                Array::from_vec((0..n).map(one).collect::<Vec<$t>>(), &out_shape)
+            }};
+        }
+        macro_rules! small {
+            ($t:ty, $bits:literal) => {
+                fill!($t, |span| if masked {
+                    rng.buffered_masked(span as u32, $bits, &mut buf)
+                } else {
+                    rng.buffered_bounded(span as u32, $bits, &mut buf)
+                })
+            };
+        }
+        macro_rules! wide {
+            ($t:ty) => {
+                fill!($t, |span| if masked {
+                    rng.random_interval(span)
+                } else {
+                    rng.bounded_u64(span)
+                })
+            };
+        }
         match dtype {
             DType::Bool => {
-                let mut out = Vec::with_capacity(n);
-                for (lo, span) in spans {
-                    let v = if span == 0 {
-                        lo != 0
-                    } else {
-                        self.rng.buffered_bool(&mut buf)
-                    };
-                    out.push(RawBool::from(v));
-                }
-                Array::from_vec(out, &out_shape)
+                let one = |i| match bounds(i) {
+                    (lo, 0) => RawBool::from(lo != 0),
+                    _ => RawBool::from(rng.buffered_bool(&mut buf)),
+                };
+                Array::from_vec((0..n).map(one).collect::<Vec<_>>(), &out_shape)
             }
-            DType::I8 => {
-                let out: Vec<i8> = spans
-                    .into_iter()
-                    .map(|(lo, span)| {
-                        (lo + self.rng.buffered_bounded(span as u32, 8, &mut buf) as i128) as i8
-                    })
-                    .collect();
-                Array::from_vec(out, &out_shape)
-            }
-            DType::U8 => {
-                let out: Vec<u8> = spans
-                    .into_iter()
-                    .map(|(lo, span)| {
-                        (lo + self.rng.buffered_bounded(span as u32, 8, &mut buf) as i128) as u8
-                    })
-                    .collect();
-                Array::from_vec(out, &out_shape)
-            }
-            DType::I16 => {
-                let out: Vec<i16> = spans
-                    .into_iter()
-                    .map(|(lo, span)| {
-                        (lo + self.rng.buffered_bounded(span as u32, 16, &mut buf) as i128) as i16
-                    })
-                    .collect();
-                Array::from_vec(out, &out_shape)
-            }
-            DType::U16 => {
-                let out: Vec<u16> = spans
-                    .into_iter()
-                    .map(|(lo, span)| {
-                        (lo + self.rng.buffered_bounded(span as u32, 16, &mut buf) as i128) as u16
-                    })
-                    .collect();
-                Array::from_vec(out, &out_shape)
-            }
-            DType::I32 => {
-                let out: Vec<i32> = spans
-                    .into_iter()
-                    .map(|(lo, span)| (lo + self.rng.bounded_u32(span as u32) as i128) as i32)
-                    .collect();
-                Array::from_vec(out, &out_shape)
-            }
-            DType::U32 => {
-                let out: Vec<u32> = spans
-                    .into_iter()
-                    .map(|(lo, span)| (lo + self.rng.bounded_u32(span as u32) as i128) as u32)
-                    .collect();
-                Array::from_vec(out, &out_shape)
-            }
-            DType::I64 => {
-                let out: Vec<i64> = spans
-                    .into_iter()
-                    .map(|(lo, span)| (lo + self.rng.bounded_u64(span) as i128) as i64)
-                    .collect();
-                Array::from_vec(out, &out_shape)
-            }
-            DType::U64 => {
-                let out: Vec<u64> = spans
-                    .into_iter()
-                    .map(|(lo, span)| (lo as u64).wrapping_add(self.rng.bounded_u64(span)))
-                    .collect();
-                Array::from_vec(out, &out_shape)
-            }
-            _ => unreachable!(),
+            DType::I8 => small!(i8, 8),
+            DType::U8 => small!(u8, 8),
+            DType::I16 => small!(i16, 16),
+            DType::U16 => small!(u16, 16),
+            DType::I32 => wide!(i32),
+            DType::U32 => wide!(u32),
+            DType::I64 => wide!(i64),
+            _ => wide!(u64),
         }
     }
 
@@ -4352,11 +4493,12 @@ impl Generator {
         if !loc.is_finite() || !scale.is_finite() || scale < 0.0 {
             return Err(Error::InvalidValue);
         }
-        let mut u = 1.0 - self.rng.next_f64();
-        while u == 0.0 {
-            u = 1.0 - self.rng.next_f64();
+        loop {
+            let u = 1.0 - self.rng.next_f64();
+            if u < 1.0 {
+                return Ok(loc - scale * (-u.ln()).ln());
+            }
         }
-        Ok(loc - scale * (-u.ln()).ln())
     }
 
     pub fn laplace_scalar(&mut self, loc: f64, scale: f64) -> Result<f64> {
@@ -4482,10 +4624,10 @@ impl Generator {
         let leftbase = mode - left;
         let ratio = leftbase / base;
         if u <= ratio {
-            Ok(left + (u * leftbase * base).sqrt())
+            Ok(left + (u * (leftbase * base)).sqrt())
         } else {
             let rightbase = right - mode;
-            Ok(right - ((1.0 - u) * rightbase * base).sqrt())
+            Ok(right - ((1.0 - u) * (rightbase * base)).sqrt())
         }
     }
 
@@ -4584,24 +4726,25 @@ impl Generator {
         // ponytail: NumPy caches the setup in binomial_t; recomputing is bit-identical, only slower.
         if p <= 0.5 {
             Ok(if p * n as f64 <= 30.0 {
-                self.binomial_inversion(n, p)
+                self.binomial_inversion(n, p, (-p).ln_1p())
             } else {
-                self.binomial_btpe(n, p)
+                self.binomial_btpe(n, p, false)
             })
         } else {
             let q = 1.0 - p;
             Ok(n - if q * n as f64 <= 30.0 {
-                self.binomial_inversion(n, q)
+                self.binomial_inversion(n, q, (-q).ln_1p())
             } else {
-                self.binomial_btpe(n, q)
+                self.binomial_btpe(n, q, false)
             })
         }
     }
 
-    /// NumPy's `random_binomial_inversion`.
-    fn binomial_inversion(&mut self, n: i64, p: f64) -> i64 {
+    /// NumPy's `random_binomial_inversion`; `log_q` is `log(1 - p)`, which the legacy version
+    /// rounds differently.
+    pub(crate) fn binomial_inversion(&mut self, n: i64, p: f64, log_q: f64) -> i64 {
         let q = 1.0 - p;
-        let qn = (n as f64 * q.ln()).exp();
+        let qn = (n as f64 * log_q).exp();
         let np = n as f64 * p;
         let bound = (n as f64).min(np + 10.0 * (np * q + 1.0).sqrt()) as i64;
         let mut x = 0i64;
@@ -4621,8 +4764,9 @@ impl Generator {
         x
     }
 
-    /// NumPy's `random_binomial_btpe` (Kachitvichyanukul & Schmeiser), `p <= 0.5`.
-    fn binomial_btpe(&mut self, n: i64, p: f64) -> i64 {
+    /// NumPy's `random_binomial_btpe` (Kachitvichyanukul & Schmeiser), `p <= 0.5`. `legacy` keeps
+    /// the two mistakes in the Stirling correction that `RandomState` froze.
+    pub(crate) fn binomial_btpe(&mut self, n: i64, p: f64, legacy: bool) -> i64 {
         let nf = n as f64;
         let r = p.min(1.0 - p);
         let q = 1.0 - r;
@@ -4642,10 +4786,10 @@ impl Generator {
         let p3 = p2 + c / laml;
         let p4 = p3 + c / lamr;
         let nrq = nf * r * q;
-        // NumPy's correction term; note its 13680 (not 13860) constant, kept for bit-exactness.
+        let (c0, sign) = if legacy { (13680., 1.) } else { (13860., -1.) };
         let corr = |x: f64| {
             let x2 = x * x;
-            (13680. - (462. - (132. - (99. - 140. / x2) / x2) / x2) / x2) / x / 166320.
+            (c0 - (462. - (132. - (99. - 140. / x2) / x2) / x2) / x2) / x / 166320.
         };
         let y = loop {
             // Step 10
@@ -4725,8 +4869,8 @@ impl Generator {
                     + (y - m) as f64 * (w * r / (x1 * q)).ln()
                     + corr(f1)
                     + corr(z)
-                    + corr(x1)
-                    + corr(w)
+                    + sign * corr(x1)
+                    + sign * corr(w)
             {
                 continue;
             }
@@ -4969,22 +5113,15 @@ impl Generator {
         if !lam.is_finite() || lam < 0.0 {
             return Err(Error::InvalidValue);
         }
+        Ok(self.poisson_draw(lam))
+    }
+
+    /// NumPy's `random_poisson`, which `Generator` and `RandomState` share.
+    pub(crate) fn poisson_draw(&mut self, lam: f64) -> i64 {
         if lam == 0.0 {
-            return Ok(0);
+            return 0;
         }
-        if lam < 10.0 {
-            let enlam = (-lam).exp();
-            let mut x = 0i64;
-            let mut prod = 1.0;
-            loop {
-                prod *= self.rng.next_f64();
-                if prod > enlam {
-                    x += 1;
-                } else {
-                    return Ok(x);
-                }
-            }
-        } else {
+        if lam >= 10.0 {
             let slam = lam.sqrt();
             let loglam = lam.ln();
             let b = 0.931 + 2.53 * slam;
@@ -4997,16 +5134,27 @@ impl Generator {
                 let us = 0.5 - u.abs();
                 let k = ((2.0 * a / us + b) * u + lam + 0.43).floor() as i64;
                 if (us >= 0.07) && (v <= vr) {
-                    return Ok(k);
+                    return k;
                 }
                 if k < 0 || ((us < 0.013) && (v > us)) {
                     continue;
                 }
-                let lhs = (v * invalpha / (a / (us * us) + b)).ln();
-                let rhs = -lam + (k as f64) * loglam - log_gamma(k as f64 + 1.0);
-                if lhs <= rhs {
-                    return Ok(k);
+                if v.ln() + invalpha.ln() - (a / (us * us) + b).ln()
+                    <= -lam + (k as f64) * loglam - loggam(k as f64 + 1.0)
+                {
+                    return k;
                 }
+            }
+        }
+        let enlam = (-lam).exp();
+        let mut x = 0i64;
+        let mut prod = 1.0;
+        loop {
+            prod *= self.rng.next_f64();
+            if prod > enlam {
+                x += 1;
+            } else {
+                return x; // also for a NaN
             }
         }
     }
@@ -5015,10 +5163,15 @@ impl Generator {
         if !a.is_finite() || a <= 1.0 {
             return Err(Error::InvalidValue);
         }
+        if a >= 1025.0 {
+            return Ok(1); // 2**(a - 1) overflows
+        }
         let am1 = a - 1.0;
         let b = 2.0_f64.powf(am1);
+        let umin = (i64::MAX as f64).powf(-am1);
         loop {
-            let u = 1.0 - self.rng.next_f64();
+            let u01 = self.rng.next_f64();
+            let u = u01 * umin + (1.0 - u01);
             let v = self.rng.next_f64();
             let x_f = (u.powf(-1.0 / am1)).floor();
             if x_f > (i64::MAX as f64) || x_f < 1.0 {
@@ -5893,29 +6046,33 @@ fn logfactorial(k: i64) -> f64 {
         + (0.918_938_533_204_672_8 + (1.0 / kf) * (1.0 / 12.0 - 1.0 / (360.0 * kf * kf)))
 }
 
-/// Lanczos log-gamma approximation accurate to ~1e-15 for `x > 0`.
-fn log_gamma(x: f64) -> f64 {
-    const COEF: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
+/// NumPy's `random_loggam`: log-gamma for `x > 0`, with its rounding.
+pub(crate) fn loggam(x: f64) -> f64 {
+    const A: [f64; 10] = [
+        8.333333333333333e-02,
+        -2.777777777777778e-03,
+        7.936507936507937e-04,
+        -5.952380952380952e-04,
+        8.417508417508418e-04,
+        -1.917526917526918e-03,
+        6.41025641025641e-03,
+        -2.955065359477124e-02,
+        1.796443723688307e-01,
+        -1.3924322169059e+00,
     ];
-    if x < 0.5 {
-        return PI.ln() - (PI * x).sin().ln() - log_gamma(1.0 - x);
+    if x == 1.0 || x == 2.0 {
+        return 0.0;
     }
-    let z = x - 1.0;
-    let mut sum = COEF[0];
-    for (i, &c) in COEF.iter().enumerate().skip(1) {
-        sum += c / (z + i as f64);
+    let n = if x < 7.0 { (7.0 - x) as i64 } else { 0 };
+    let mut x0 = x + n as f64;
+    let x2 = (1.0 / x0) * (1.0 / x0);
+    let gl0 = A[..9].iter().rev().fold(A[9], |g, a| g * x2 + a);
+    let mut gl = gl0 / x0 + 0.5 * 1.837_877_066_409_345_3 + (x0 - 0.5) * x0.ln() - x0;
+    for _ in 0..n {
+        gl -= (x0 - 1.0).ln();
+        x0 -= 1.0;
     }
-    let t = z + 7.5;
-    0.5 * (2.0 * PI).ln() + (z + 0.5) * t.ln() - t + sum.ln()
+    gl
 }
 
 #[cfg(test)]

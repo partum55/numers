@@ -6,8 +6,8 @@
 </p>
 
 <p align="center">
-  <b>NumPy, being ported to Rust function by function.</b><br>
-  Write <code>import numers as np</code>: what is ported runs in Rust, everything else still runs in NumPy.
+  <b>NumPy 2.x, rewritten in Rust, for Rust and Python.</b><br>
+  One array type of its own, <code>numers.Array</code>. No NumPy at run time.
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <b>Docs</b>: <a href="https://docs.rs/numers">Rust</a> · <a href="https://numpy.org/doc/stable/reference/">Python (NumPy's API)</a>
+  <b>Docs</b>: <a href="https://docs.rs/numers">Rust API</a> · <a href="https://github.com/partum55/numers/blob/main/docs/rust-guide.md">Rust guide</a> · <a href="https://numpy.org/doc/stable/reference/">Python (NumPy's API)</a> · <a href="https://github.com/partum55/numers/blob/main/COMPATIBILITY.md">Compatibility</a>
   &nbsp;|&nbsp; <a href="https://github.com/partum55/numers/blob/main/bench/results.md">Benchmarks</a>
   &nbsp;|&nbsp; <a href="https://github.com/partum55/numers/blob/main/CHANGELOG.md">Changelog</a>
   &nbsp;|&nbsp; <a href="https://github.com/partum55/numers/releases/latest">Releases</a>
@@ -31,20 +31,25 @@
 ```python
 import numers as np
 
-a = np.arange(1_000_000.0)
-np.exp(a / 1e6).sum()   # runs in Rust
-np.fft.fft(a)           # not ported yet: runs in NumPy
+a = np.arange(6.0).reshape(2, 3)
+b = np.arange(3.0)
+c = a * 2 + b   # shapes broadcast as in NumPy
+c.sum()         # 36.0
 ```
 
-- **Drop-in.** Everything NumPy has works: what is ported runs in Rust, the rest in NumPy. Results,
-  scalar types and warnings match NumPy; the last bit of a float may differ, as it does between
-  NumPy builds.
-- **Arrays are `numers.Array`,** a subclass of `numpy.ndarray`, so pandas, SciPy, scikit-learn and
-  matplotlib take them. `isinstance(a, np.ndarray)` is true, `type(a) is np.ndarray` is not.
-- **Ported so far:** elementwise math and comparisons, reductions, shapes and indexing, `matmul` and
-  `dot`, sorting and searching, `unique`, `median`, `percentile`, `histogram`, and `numpy.linalg`
-  (`solve`, `inv`, `det`, `svd`, `eigh`, `qr`, `lstsq`, ...).
-- Python 3.12 to 3.15 and NumPy 2, one wheel for all of them.
+- **A NumPy replacement, not a wrapper.** The core is the Rust crate `numers`: arrays, dtypes,
+  NEP 50 promotion, ufuncs with `out=`, `where=` and `errstate`, reductions, indexing, sorting,
+  `linalg`, `fft`, `random`, `.npy`, `.npz` and text files. Results, warnings and errors follow
+  NumPy 2.x; the differences are listed in [COMPATIBILITY.md](https://github.com/partum55/numers/blob/main/COMPATIBILITY.md).
+- **For Rust,** the crate works on its own, with no Python and no NumPy. Start with the
+  [Rust guide](https://github.com/partum55/numers/blob/main/docs/rust-guide.md) and the
+  [examples](https://github.com/partum55/numers/tree/main/crates/numers/examples).
+- **For Python,** `import numers as np` gives you `numers.Array`, which does not import NumPy.
+  What is not ported to Python yet raises `AttributeError`; nothing falls back to NumPy.
+- **Works with NumPy and the rest.** `np.asarray` takes NumPy arrays and anything with the buffer
+  protocol or `__array_interface__` without copying, and numers arrays go the other way through
+  the same protocols and DLPack.
+- Python 3.12 to 3.15, one wheel for all of them.
 
 ## Install
 
@@ -71,7 +76,7 @@ pip builds from source, which needs Rust 1.89+.
 
 ## Benchmarks
 
-Measured, not estimated: every bar is NumPy's median time divided by numers' on the same array,
+These numbers are from release 0.1.5. Measured, not estimated: every bar is NumPy's median time divided by numers' on the same array,
 with each result checked against NumPy before it is timed.
 
 <picture>
@@ -102,7 +107,8 @@ on your machine and redraw the charts, see [Development](#development).
 
 ### Python
 
-numers has NumPy's API: import it where you imported NumPy, as in the example at the top.
+numers has NumPy's API: import it where you imported NumPy, as in the example at the top. The
+Python layer is being rebuilt on the v2 core, so for now it covers less than the Rust crate.
 
 ### Rust
 
@@ -110,12 +116,17 @@ The crate `numers` is the same library without Python or NumPy:
 
 ```rust
 use numers::Array;
+use numers::ufunc::{Arg, Ufunc, call};
 
 let a = Array::from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3])?;
 let b = Array::from_vec(vec![10.0, 20.0, 30.0], &[3])?;
-let c = &a * 2.0 + &b; // shapes broadcast like in NumPy
-assert_eq!(c.as_slice(), &[12.0, 24.0, 36.0, 18.0, 30.0, 42.0]);
+let twice = call(Ufunc::Multiply, &[Arg::Array(&a), Arg::Float(2.0)], None)?.array;
+let c = call(Ufunc::Add, &[Arg::Array(&twice), Arg::Array(&b)], None)?.array; // shapes broadcast as in NumPy
+assert_eq!(c.to_vec::<f64>(), Some(vec![12.0, 24.0, 36.0, 18.0, 30.0, 42.0]));
 ```
+
+The [Rust guide](https://github.com/partum55/numers/blob/main/docs/rust-guide.md) explains the
+array model, errors, floating-point error state and threads, and maps NumPy names to numers.
 
 ## Platforms
 
@@ -129,10 +140,10 @@ assert_eq!(c.as_slice(), &[12.0, 24.0, 36.0, 18.0, 30.0, 42.0]);
 ## How it works
 
 <details>
-<summary><b>Fallback to NumPy</b>: what is not ported yet still works</summary>
+<summary><b>One core, two languages</b>: the Rust crate does the work</summary>
 
-Everything NumPy has works: a function that is ported runs in Rust, any other call goes to NumPy, so code
-written for NumPy runs as it is.
+`crates/numers` holds every array, dtype and function. `crates/numers-py` only converts Python
+arguments and calls the core, so Rust and Python get the same results.
 </details>
 
 <details>

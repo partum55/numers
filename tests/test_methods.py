@@ -74,3 +74,38 @@ def test_indexing_methods():
     p = nr.zeros(4, dtype="int64")
     p.put([0, 2], [7, 8])
     assert p.tolist() == [7, 0, 8, 0]
+
+
+def test_constructor_flags_setters(tmp_path):
+    buf = bytearray(range(16))
+    a = nr.Array((2, 2), dtype="uint8", buffer=buf, offset=4)
+    assert a.tolist() == [[4, 5], [6, 7]] and a.base is buf
+    a[0, 0] = 99
+    assert buf[4] == 99
+    b = nr.Array((2,), dtype="uint8", buffer=buf, strides=(4,))
+    assert b.tolist() == [0, 99]
+    with pytest.raises(TypeError, match="too small"):
+        nr.Array((20,), dtype="uint8", buffer=buf)
+    c = nr.arange(3.0)
+    c.setflags(write=False)
+    assert not c.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        c[0] = 1
+    c.setflags(write=True)
+    m = nr.ones((2, 2))
+    m @= nr.array([[1.0, 2.0], [3.0, 4.0]])
+    assert m.tolist() == [[4.0, 6.0], [4.0, 6.0]]
+    z = nr.array([1 + 2j, 3 - 1j])
+    z.real = 0
+    z.imag = [5, 6]
+    assert z.tolist() == [5j, 6j]
+    with pytest.raises(TypeError, match="imaginary"):
+        nr.arange(2.0).imag = 1
+    p = tmp_path / "a.bin"
+    nr.array([1, 2], dtype="int16").tofile(str(p))
+    assert p.read_bytes() == b"\x01\x00\x02\x00"
+    nr.array([1.5, 2.0]).tofile(p, sep=",")
+    assert p.read_text() == "1.5,2.0"
+    with open(p, "wb") as f:
+        nr.array([7], dtype="uint8").tofile(f)
+    assert p.read_bytes() == b"\x07"

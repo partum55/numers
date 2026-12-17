@@ -624,3 +624,75 @@ impl PyArray {
         PyTuple::new(slf.py(), items)
     }
 }
+
+#[pymethods]
+impl PyArray {
+    #[pyo3(signature = (write=None, align=None, uic=None))]
+    fn setflags(
+        slf: &Bound<'_, Self>,
+        write: Option<bool>,
+        align: Option<bool>,
+        uic: Option<bool>,
+    ) -> PyResult<()> {
+        if uic == Some(true) {
+            return Err(PyValueError::new_err(
+                "cannot set WRITEBACKIFCOPY flag to True",
+            ));
+        }
+        if align == Some(false) {
+            return Err(PyValueError::new_err("numers arrays are always aligned"));
+        }
+        match write {
+            Some(w) => slf.borrow_mut().set_writeable(slf.py(), w),
+            None => Ok(()),
+        }
+    }
+
+    fn __imatmul__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<()> {
+        let r = crate::array::_matmul(slf.as_any(), other)?;
+        let r = r.bind(slf.py());
+        let r = to_array(r, None)?.0;
+        let a = inner(slf);
+        guard(slf.py(), "matmul", || numers::ufunc::assign(&a, &r))
+    }
+
+    #[setter(real)]
+    fn set_real(slf: &Bound<'_, Self>, value: &Obj<'_>) -> PyResult<()> {
+        let a = inner(slf);
+        let v = guard(slf.py(), "real", || numers::complex::real(&a))?;
+        crate::convert::set(slf.py(), &v, &[numers::index::IndexItem::Ellipsis], value)
+    }
+
+    #[setter(imag)]
+    fn set_imag(slf: &Bound<'_, Self>, value: &Obj<'_>) -> PyResult<()> {
+        let a = inner(slf);
+        if !a.dtype().is_complex() {
+            return Err(PyTypeError::new_err(
+                "array does not have imaginary part to set",
+            ));
+        }
+        let v = guard(slf.py(), "imag", || numers::complex::imag(&a))?;
+        crate::convert::set(slf.py(), &v, &[numers::index::IndexItem::Ellipsis], value)
+    }
+
+    /// Writes the elements to `fid` (a path or a file object): raw bytes, or text if `sep`.
+    #[pyo3(signature = (fid, sep="", format="%s"))]
+    fn tofile(slf: &Bound<'_, Self>, fid: &Obj<'_>, sep: &str, format: &str) -> PyResult<()> {
+        let py = slf.py();
+        let a = inner(slf);
+        if fid.hasattr("write")? {
+            let mut buf = Vec::new();
+            guard(py, "tofile", || {
+                numers::io_binary::tofile(&mut buf, &a, sep, format)
+            })?;
+            fid.call_method1("write", (pyo3::types::PyBytes::new(py, &buf),))?;
+            return Ok(());
+        }
+        let path: std::path::PathBuf = fid.extract()?;
+        let file = std::fs::File::create(&path)
+            .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
+        guard(py, "tofile", || {
+            numers::io_binary::tofile(std::io::BufWriter::new(file), &a, sep, format)
+        })
+    }
+}

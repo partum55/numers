@@ -70,7 +70,7 @@ impl PyArray {
         Py::new(slf.py(), PyArray::derived(slf, inner))
     }
 
-    fn set_writeable(&mut self, py: Python<'_>, on: bool) -> PyResult<()> {
+    pub fn set_writeable(&mut self, py: Python<'_>, on: bool) -> PyResult<()> {
         if !on {
             self.inner.set_read_only();
             return Ok(());
@@ -589,16 +589,38 @@ impl PyArray {
 #[pymethods]
 impl PyArray {
     /// `numers.Array(shape, dtype=float, order='C')`: a new array of zeros, like `numpy.ndarray`.
+    /// With `buffer`, an array on its memory from byte `offset` (C or `strides` layout).
     #[new]
-    #[pyo3(signature = (shape, dtype=None, order="C"))]
+    #[pyo3(signature = (shape, dtype=None, buffer=None, offset=0, strides=None, order="C"))]
     fn py_new(
         py: Python<'_>,
         shape: &Bound<'_, PyAny>,
         dtype: Option<&Bound<'_, PyAny>>,
+        buffer: Option<&Bound<'_, PyAny>>,
+        offset: isize,
+        strides: Option<Vec<isize>>,
         order: &str,
     ) -> PyResult<Self> {
         let a = crate::convert::empty(py, shape, dtype, order)?;
-        Ok(PyArray::new(a.borrow(py).inner.clone()))
+        let a = a.borrow(py).inner.clone();
+        let Some(buffer) = buffer.filter(|b| !b.is_none()) else {
+            return Ok(PyArray::new(a));
+        };
+        let raw = crate::ffi::from_buffer(buffer)?
+            .ok_or_else(|| PyTypeError::new_err("buffer must support the buffer protocol"))?;
+        if !raw.is_c_contiguous() {
+            return Err(PyValueError::new_err("buffer is not contiguous"));
+        }
+        let strides = strides.unwrap_or_else(|| a.strides().to_vec());
+        let inner = guard(py, "ndarray", || {
+            let bytes = raw.view_with_dtype(DType::U8, 0, &[raw.nbytes()], &[1])?;
+            bytes.view_with_dtype(a.dtype(), offset, a.shape(), &strides)
+        })
+        .map_err(|_| PyTypeError::new_err("buffer is too small for requested array"))?;
+        Ok(PyArray {
+            inner,
+            base: Some(buffer.clone().unbind()),
+        })
     }
 
     #[getter]

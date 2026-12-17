@@ -2861,6 +2861,25 @@ pub fn call_dtype(
     call_inputs(op, &inputs, out, where_mask, casting)
 }
 
+/// The loop dtype that compares an integer operand of dtype `run` exactly with a Python int `v`
+/// that `run` cannot hold (NumPy 2 compares such values instead of failing): `int64` unless
+/// `run` is `uint64` or `v` needs more than 64 bits, then `float64`, which keeps the order.
+///
+/// ```
+/// use numers::DType;
+/// use numers::ufunc::compare_dtype;
+///
+/// assert_eq!(compare_dtype(DType::I8, 300), DType::I64);
+/// assert_eq!(compare_dtype(DType::U64, -1), DType::F64);
+/// ```
+pub fn compare_dtype(run: DType, v: i128) -> DType {
+    if run != DType::U64 && i64::try_from(v).is_ok() {
+        DType::I64
+    } else {
+        DType::F64
+    }
+}
+
 fn two_out_unary(
     a: &Array,
     out: Option<(&Array, &Array)>,

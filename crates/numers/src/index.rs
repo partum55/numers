@@ -261,6 +261,7 @@ fn fill_scalar(dst: &Array, val: Scalar) -> Result<()> {
         Scalar::U32(v) => dst.for_each_strided_mut::<u32>(|s| *s = v),
         Scalar::I64(v) => dst.for_each_strided_mut::<i64>(|s| *s = v),
         Scalar::U64(v) => dst.for_each_strided_mut::<u64>(|s| *s = v),
+        Scalar::F16(v) => dst.for_each_strided_mut::<crate::half::f16>(|s| *s = v),
         Scalar::F32(v) => dst.for_each_strided_mut::<f32>(|s| *s = v),
         Scalar::F64(v) => dst.for_each_strided_mut::<f64>(|s| *s = v),
         Scalar::C64(v) => dst.for_each_strided_mut::<Complex<f32>>(|s| *s = v),
@@ -725,6 +726,9 @@ pub fn count_nonzero(a: &Array) -> Result<usize> {
         DType::U32 => a.for_each_strided::<u32>(|x| count += usize::from(x != 0))?,
         DType::I64 => a.for_each_strided::<i64>(|x| count += usize::from(x != 0))?,
         DType::U64 => a.for_each_strided::<u64>(|x| count += usize::from(x != 0))?,
+        DType::F16 => {
+            a.for_each_strided::<crate::half::f16>(|x| count += usize::from(x.to_f32() != 0.0))?
+        }
         DType::F32 => a.for_each_strided::<f32>(|x| count += usize::from(x != 0.0))?,
         DType::F64 => a.for_each_strided::<f64>(|x| count += usize::from(x != 0.0))?,
         DType::C64 => a.for_each_strided::<Complex<f32>>(|z| {

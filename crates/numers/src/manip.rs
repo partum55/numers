@@ -61,6 +61,10 @@ macro_rules! with_item {
                 type $t = u64;
                 $body
             }
+            DType::F16 => {
+                type $t = crate::half::f16;
+                $body
+            }
             DType::F32 => {
                 type $t = f32;
                 $body
@@ -531,6 +535,7 @@ fn any_truthy(a: &Array) -> Result<bool> {
         DType::U32 => a.for_each_strided::<u32>(|v| found |= v != 0)?,
         DType::I64 => a.for_each_strided::<i64>(|v| found |= v != 0)?,
         DType::U64 => a.for_each_strided::<u64>(|v| found |= v != 0)?,
+        DType::F16 => a.for_each_strided::<crate::half::f16>(|v| found |= v.to_f32() != 0.0)?,
         DType::F32 => a.for_each_strided::<f32>(|v| found |= v != 0.0)?,
         DType::F64 => a.for_each_strided::<f64>(|v| found |= v != 0.0)?,
         DType::C64 => {

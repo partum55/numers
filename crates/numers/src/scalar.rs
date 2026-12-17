@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::dtype::DType;
 use crate::error::{Error, Result};
+use crate::half::f16;
 use crate::kernels::complex::Complex;
 use crate::kernels::element::{Cast, RawBool};
 
@@ -20,6 +21,7 @@ pub enum Scalar {
     U32(u32),
     I64(i64),
     U64(u64),
+    F16(f16),
     F32(f32),
     F64(f64),
     C64(Complex<f32>),
@@ -38,6 +40,7 @@ impl Scalar {
             Scalar::U32(_) => DType::U32,
             Scalar::I64(_) => DType::I64,
             Scalar::U64(_) => DType::U64,
+            Scalar::F16(_) => DType::F16,
             Scalar::F32(_) => DType::F32,
             Scalar::F64(_) => DType::F64,
             Scalar::C64(_) => DType::C64,
@@ -56,6 +59,7 @@ impl Scalar {
             DType::U32 => Scalar::U32(0),
             DType::I64 => Scalar::I64(0),
             DType::U64 => Scalar::U64(0),
+            DType::F16 => Scalar::F16(f16::from_bits(0)),
             DType::F32 => Scalar::F32(0.0),
             DType::F64 => Scalar::F64(0.0),
             DType::C64 => Scalar::C64(Complex::new(0.0, 0.0)),
@@ -75,6 +79,7 @@ impl Scalar {
             DType::U32 => Scalar::U32(1),
             DType::I64 => Scalar::I64(1),
             DType::U64 => Scalar::U64(1),
+            DType::F16 => Scalar::F16(f16::from_bits(0x3c00)),
             DType::F32 => Scalar::F32(1.0),
             DType::F64 => Scalar::F64(1.0),
             DType::C64 => Scalar::C64(Complex::new(1.0, 0.0)),
@@ -99,6 +104,7 @@ impl Scalar {
                 DType::U32 => Scalar::U32(ptr.cast::<u32>().read()),
                 DType::I64 => Scalar::I64(ptr.cast::<i64>().read()),
                 DType::U64 => Scalar::U64(ptr.cast::<u64>().read()),
+                DType::F16 => Scalar::F16(ptr.cast::<f16>().read()),
                 DType::F32 => Scalar::F32(ptr.cast::<f32>().read()),
                 DType::F64 => Scalar::F64(ptr.cast::<f64>().read()),
                 DType::C64 => Scalar::C64(ptr.cast::<Complex<f32>>().read()),
@@ -124,6 +130,7 @@ impl Scalar {
                 Scalar::U32(v) => ptr.cast::<u32>().write(v),
                 Scalar::I64(v) => ptr.cast::<i64>().write(v),
                 Scalar::U64(v) => ptr.cast::<u64>().write(v),
+                Scalar::F16(v) => ptr.cast::<f16>().write(v),
                 Scalar::F32(v) => ptr.cast::<f32>().write(v),
                 Scalar::F64(v) => ptr.cast::<f64>().write(v),
                 Scalar::C64(v) => ptr.cast::<Complex<f32>>().write(v),
@@ -143,6 +150,7 @@ impl Scalar {
             Scalar::U32(v) => v != 0,
             Scalar::I64(v) => v != 0,
             Scalar::U64(v) => v != 0,
+            Scalar::F16(v) => v.to_f32() != 0.0,
             Scalar::F32(v) => v != 0.0,
             Scalar::F64(v) => v != 0.0,
             Scalar::C64(v) => v.re != 0.0 || v.im != 0.0,
@@ -161,6 +169,7 @@ impl Scalar {
             Scalar::U32(v) => f64::from(v),
             Scalar::I64(v) => v as f64,
             Scalar::U64(v) => v as f64,
+            Scalar::F16(v) => v.to_f64(),
             Scalar::F32(v) => f64::from(v),
             Scalar::F64(v) => v,
             Scalar::C64(_) | Scalar::C128(_) => return None,
@@ -186,6 +195,7 @@ impl Scalar {
             Scalar::U32(v) => i64::from(v),
             Scalar::I64(v) => v,
             Scalar::U64(v) => i64::try_from(v).ok()?,
+            Scalar::F16(v) => Cast::<i64>::cast(v.to_f32()),
             Scalar::F32(v) => Cast::<i64>::cast(v),
             Scalar::F64(v) => Cast::<i64>::cast(v),
             Scalar::C64(_) | Scalar::C128(_) => return None,
@@ -194,6 +204,7 @@ impl Scalar {
 
     pub fn is_nan(self) -> bool {
         match self {
+            Scalar::F16(v) => v.is_nan(),
             Scalar::F32(v) => v.is_nan(),
             Scalar::F64(v) => v.is_nan(),
             Scalar::C64(v) => v.re.is_nan() || v.im.is_nan(),
@@ -204,6 +215,7 @@ impl Scalar {
 
     pub fn is_finite(self) -> bool {
         match self {
+            Scalar::F16(v) => v.is_finite(),
             Scalar::F32(v) => v.is_finite(),
             Scalar::F64(v) => v.is_finite(),
             Scalar::C64(v) => v.re.is_finite() && v.im.is_finite(),
@@ -234,6 +246,12 @@ impl Scalar {
             } else {
                 Scalar::C128(c)
             });
+        }
+        if to == DType::F16 {
+            return Ok(Scalar::F16(f16::from_f64(self.to_c128().re)));
+        }
+        if let Scalar::F16(v) = self {
+            return Scalar::F32(v.to_f32()).cast_checked(to);
         }
         if let Scalar::U64(v) = self {
             return match to {
@@ -337,7 +355,11 @@ impl Scalar {
                 Scalar::C128(c)
             });
         }
+        if to == DType::F16 {
+            return Ok(Scalar::F16(f16::from_f64(self.to_c128().re)));
+        }
         Ok(match self {
+            Scalar::F16(v) => Scalar::F32(v.to_f32()).cast_unsafe(to)?,
             Scalar::C64(c) => Scalar::F64(f64::from(c.re)).cast_unsafe(to)?,
             Scalar::C128(c) => Scalar::F64(c.re).cast_unsafe(to)?,
             Scalar::Bool(v) => Scalar::I64(i64::from(v)).cast_unsafe(to)?,
@@ -414,6 +436,10 @@ impl Scalar {
             Scalar::U32(v) => u64::from(v),
             Scalar::I64(v) => v as u64,
             Scalar::U64(v) => v,
+            Scalar::F16(v) => {
+                let x = if v.to_f32() == 0.0 { 0.0 } else { v.to_f64() };
+                x.to_bits()
+            }
             Scalar::F32(v) => {
                 let x = if v == 0.0 { 0.0 } else { f64::from(v) };
                 x.to_bits()
@@ -448,6 +474,7 @@ impl PartialEq for Scalar {
             (Scalar::U32(a), Scalar::U32(b)) => a == b,
             (Scalar::I64(a), Scalar::I64(b)) => a == b,
             (Scalar::U64(a), Scalar::U64(b)) => a == b,
+            (Scalar::F16(a), Scalar::F16(b)) => a == b,
             (Scalar::F32(a), Scalar::F32(b)) => a == b,
             (Scalar::F64(a), Scalar::F64(b)) => a == b,
             (Scalar::C64(a), Scalar::C64(b)) => a == b,
@@ -459,8 +486,8 @@ impl PartialEq for Scalar {
                 a.to_c128() == b.to_c128()
             }
             (a, b)
-                if matches!(a, Scalar::F32(_) | Scalar::F64(_))
-                    || matches!(b, Scalar::F32(_) | Scalar::F64(_)) =>
+                if matches!(a, Scalar::F16(_) | Scalar::F32(_) | Scalar::F64(_))
+                    || matches!(b, Scalar::F16(_) | Scalar::F32(_) | Scalar::F64(_)) =>
             {
                 a.to_f64() == b.to_f64()
             }
@@ -485,6 +512,7 @@ impl fmt::Display for Scalar {
             Scalar::U32(v) => write!(f, "{v}"),
             Scalar::I64(v) => write!(f, "{v}"),
             Scalar::U64(v) => write!(f, "{v}"),
+            Scalar::F16(v) => write!(f, "{v}"),
             Scalar::F32(v) => write!(f, "{v}"),
             Scalar::F64(v) => write!(f, "{v}"),
             Scalar::C64(v) => write!(f, "({}{:+}j)", v.re, v.im),
@@ -511,6 +539,7 @@ mod tests {
             Scalar::U32(3_000_000_000),
             Scalar::I64(-9_000_000_000),
             Scalar::U64(18_000_000_000_000),
+            Scalar::F16(f16::from_f64(-0.5)),
             Scalar::F32(1.5),
             Scalar::F64(-2.25),
             Scalar::C64(Complex::new(1.0, -2.0)),

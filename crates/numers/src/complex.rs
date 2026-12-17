@@ -62,6 +62,7 @@ where
     u64: Cast<F>,
     f32: Cast<F>,
     f64: Cast<F>,
+    crate::half::f16: Cast<F>,
 {
     if a.dtype().is_complex() || a.dtype().is_opaque() {
         return Err(Error::CastError {
@@ -82,6 +83,7 @@ where
         DType::U32 => a.map_unary(|x: u32| Cast::<F>::cast(x)),
         DType::I64 => a.map_unary(|x: i64| Cast::<F>::cast(x)),
         DType::U64 => a.map_unary(|x: u64| Cast::<F>::cast(x)),
+        DType::F16 => a.map_unary(|x: crate::half::f16| Cast::<F>::cast(x)),
         DType::F32 => a.map_unary(|x: f32| Cast::<F>::cast(x)),
         DType::F64 => a.map_unary(|x: f64| Cast::<F>::cast(x)),
         DType::C64 | DType::C128 | DType::Opaque { .. } => unreachable!(),
@@ -224,6 +226,7 @@ pub fn conj(a: &Array, out: Option<&Array>) -> Result<Array> {
         DType::U32 => map_id!(u32),
         DType::I64 => map_id!(i64),
         DType::U64 => map_id!(u64),
+        DType::F16 => map_id!(crate::half::f16),
         DType::F32 => map_id!(f32),
         DType::F64 => map_id!(f64),
         DType::Opaque { .. } => unreachable!(),
@@ -238,6 +241,15 @@ pub fn angle(a: &Array, deg: bool) -> Result<Array> {
         return Err(Error::InvalidValue);
     }
     match d {
+        // atan2 in float32 rounded to float16, then NumPy's `a *= 180/pi` in float16.
+        DType::F16 => {
+            let r = angle(&crate::half::widen(a)?, false)?.astype(DType::F16)?;
+            if !deg {
+                return Ok(r);
+            }
+            let f = crate::half::f16::from_f64(f64::RAD_TO_DEG).to_f32();
+            r.map_unary(|x: crate::half::f16| crate::half::f16::from_f32(x.to_f32() * f))
+        }
         DType::C64 => a.map_unary(|z: Complex<f32>| {
             let v = z.im.atan2(z.re);
             if deg { v * f32::RAD_TO_DEG } else { v }
@@ -356,6 +368,7 @@ pub fn sort_complex(a: &Array) -> Result<Array> {
         DType::U64 => a.map_unary(|x: u64| Complex::new(Cast::<f64>::cast(x), 0.0))?,
         DType::F32 => a.map_unary(|x: f32| Complex::new(Cast::<f64>::cast(x), 0.0))?,
         DType::F64 => a.map_unary(|x: f64| Complex::new(x, 0.0))?,
+        DType::F16 => a.map_unary(|x: crate::half::f16| Complex::new(x.to_f64(), 0.0))?,
         DType::Opaque { .. } => unreachable!(),
     };
     if out.is_empty() {

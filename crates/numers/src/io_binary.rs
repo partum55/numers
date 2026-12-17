@@ -51,6 +51,9 @@ pub(crate) fn decode(bytes: &[u8], dtype: DType) -> Result<Array> {
         DType::U32 => decode_as(bytes, u32::from_ne_bytes),
         DType::I64 => decode_as(bytes, i64::from_ne_bytes),
         DType::U64 => decode_as(bytes, u64::from_ne_bytes),
+        DType::F16 => decode_as(bytes, |b: [u8; 2]| {
+            crate::half::f16::from_bits(u16::from_ne_bytes(b))
+        }),
         DType::F32 => decode_as(bytes, f32::from_ne_bytes),
         DType::F64 => decode_as(bytes, f64::from_ne_bytes),
         DType::C64 => decode_as(bytes, |b: [u8; 8]| {
@@ -89,6 +92,7 @@ pub(crate) fn encode(a: &Array) -> Result<Vec<u8>> {
         DType::U32 => encode_as(a, u32::to_ne_bytes),
         DType::I64 => encode_as(a, i64::to_ne_bytes),
         DType::U64 => encode_as(a, u64::to_ne_bytes),
+        DType::F16 => encode_as(a, |x: crate::half::f16| x.to_bits().to_ne_bytes()),
         DType::F32 => encode_as(a, f32::to_ne_bytes),
         DType::F64 => encode_as(a, f64::to_ne_bytes),
         DType::C64 => encode_as(a, |z: Complex<f32>| {
@@ -224,6 +228,7 @@ mod tests {
             DType::U16,
             DType::I32,
             DType::U64,
+            DType::F16,
             DType::F32,
             DType::F64,
             DType::C64,

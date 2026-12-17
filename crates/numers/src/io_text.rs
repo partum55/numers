@@ -61,6 +61,7 @@ pub fn parse_token(token: &str, dtype: DType) -> Option<Scalar> {
             "False" | "false" => Some(Scalar::Bool(false)),
             _ => real(t).map(|x| Scalar::Bool(x != 0.0)),
         },
+        DType::F16 => real(t).map(|x| Scalar::F16(crate::half::f16::from_f64(x))),
         DType::F32 => t.parse().ok().map(Scalar::F32),
         DType::F64 => real(t).map(Scalar::F64),
         DType::C64 => complex(t).map(|z| Scalar::C64(Complex::new(z.re as f32, z.im as f32))),

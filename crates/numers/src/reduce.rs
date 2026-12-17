@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use crate::dtype::{Casting, DType, INTP, Item, can_cast, promote_types};
 use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
+use crate::half::{f16, narrow, widen};
 use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
 use crate::kernels::element::{Bits, Cast, Element, Float, Number, RawBool, Reduce};
 use crate::kernels::reduce::NUMPY_BUFFER;
@@ -98,7 +99,13 @@ pub fn result_dtype(what: Reduction, dtype: DType) -> Option<DType> {
     let is_float = dtype.is_float();
     Some(match what {
         Sum | Prod => match dtype {
-            DType::F32 | DType::F64 | DType::C64 | DType::C128 | DType::I64 | DType::U64 => dtype,
+            DType::F16
+            | DType::F32
+            | DType::F64
+            | DType::C64
+            | DType::C128
+            | DType::I64
+            | DType::U64 => dtype,
             DType::U8 | DType::U16 | DType::U32 => DType::U64,
             DType::Bool | DType::I8 | DType::I16 | DType::I32 => DType::I64,
             DType::Opaque { .. } => return None,
@@ -112,6 +119,7 @@ pub fn result_dtype(what: Reduction, dtype: DType) -> Option<DType> {
             }
         }
         Var | Std | Norm => match dtype {
+            DType::F16 => DType::F16,
             DType::C64 | DType::F32 => DType::F32,
             DType::C128 | DType::F64 => DType::F64,
             _ => DType::F64,
@@ -234,6 +242,9 @@ pub fn reduce_with(
     axes: Option<&[isize]>,
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
+    if a.dtype() == DType::F16 && matches!(opts.dtype, None | Some(DType::F16)) {
+        return reduce_f16(a, what, axes, opts);
+    }
     let default_dtype = result_dtype(what, a.dtype()).ok_or(Error::InvalidValue)?;
     if let Some(dt) = opts.dtype
         && dt != default_dtype
@@ -241,6 +252,89 @@ pub fn reduce_with(
         return reduce_cast_dtype(a, what, axes, opts, dt);
     }
     reduce_inner(a, what, axes, opts, default_dtype)
+}
+
+/// NumPy's float16 reductions: `sum`, `prod` and `mean` accumulate in float32 and round once;
+/// `var` and `std` follow `_methods._var` step by step in float16.
+fn reduce_f16(
+    a: &Array,
+    what: Reduction,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+) -> Result<Array> {
+    use crate::ufunc::{Input, Ufunc, call_inputs};
+    let ufunc =
+        |op, x: &[Input]| call_inputs(op, x, None, None, Casting::SameKind).map(|d| d.array);
+    let r = match what {
+        Norm => return Err(Error::NotImplemented("norm of float16")),
+        Var | Std => {
+            if opts.where_.is_some() || opts.initial.is_some() {
+                return Err(Error::NotImplemented(
+                    "var/std of float16 with where or initial",
+                ));
+            }
+            let plan = plan_reduction(a, axes, true)?;
+            let n = plan.count as i64;
+            let keep = ReduceOptions {
+                keepdims: true,
+                out: None,
+                ..Default::default()
+            };
+            let mean = ufunc(
+                Ufunc::Divide,
+                &[
+                    Input::Array(&reduce_with(a, Sum, axes, keep)?),
+                    Input::Int(n),
+                ],
+            )?;
+            let dev = ufunc(Ufunc::Subtract, &[Input::Array(a), Input::Array(&mean)])?;
+            let sq = ufunc(Ufunc::Multiply, &[Input::Array(&dev), Input::Array(&dev)])?;
+            let total = reduce_with(
+                &sq,
+                Sum,
+                axes,
+                ReduceOptions {
+                    keepdims: opts.keepdims,
+                    ..keep
+                },
+            )?;
+            let var = ufunc(
+                Ufunc::Divide,
+                &[Input::Array(&total), Input::Int((n - opts.ddof).max(0))],
+            )?;
+            if what == Var {
+                var
+            } else {
+                ufunc(Ufunc::Sqrt, &[Input::Array(&var)])?
+            }
+        }
+        _ => {
+            let initial = opts
+                .initial
+                .map(|s| s.cast_unsafe(DType::F32))
+                .transpose()?;
+            let wide = reduce_with(
+                &widen(a)?,
+                what,
+                axes,
+                ReduceOptions {
+                    dtype: None,
+                    out: None,
+                    initial,
+                    ..opts
+                },
+            )?;
+            let mut flags = 0u8;
+            if wide.dtype() == DType::F32 {
+                wide.for_each_strided::<f32>(|x| flags |= crate::ufunc::narrow_f16(x).1)?;
+            }
+            if flags != 0 {
+                report(FpFlags::from_bits(flags), op_name(what))?;
+            }
+            narrow(wide)?
+        }
+    };
+    write_out_or_return(r, opts.out, what)
 }
 
 fn reduce_cast_dtype(
@@ -786,6 +880,10 @@ impl ArrayExt for Array {
                 Scalar::U64(v) => v,
                 _ => unreachable!(),
             }),
+            DType::F16 => fill_typed!(f16, |s: Scalar| match s.cast_unsafe(DType::F16).unwrap() {
+                Scalar::F16(v) => v,
+                _ => unreachable!(),
+            }),
             DType::F32 => fill_typed!(f32, |s: Scalar| match s.cast_unsafe(DType::F32).unwrap() {
                 Scalar::F32(v) => v,
                 _ => unreachable!(),
@@ -1122,7 +1220,8 @@ fn dispatch_reduce(
         DType::C128 => run_complex::<f64>(
             perm_a, what, out_dtype, results, n_kept, inner_rows, ddof, initial, mask_rows,
         ),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        // float16 is reduced in float32 by `reduce_with`.
+        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
     }
 }
 
@@ -2233,6 +2332,7 @@ fn fill_array_scalar(arr: &Array, val: Scalar) -> Result<()> {
         Scalar::U32(x) => go!(u32, x),
         Scalar::I64(x) => go!(i64, x),
         Scalar::U64(x) => go!(u64, x),
+        Scalar::F16(x) => go!(f16, x),
         Scalar::F32(x) => go!(f32, x),
         Scalar::F64(x) => go!(f64, x),
         Scalar::C64(x) => go!(Complex<f32>, x),
@@ -2288,6 +2388,15 @@ fn run_cumulate_typed(
             RawBool::multiply
         ),
         DType::I8 => run_prim!(i8, |_| false, 0i8, 1i8, i8::wrapping_add, i8::wrapping_mul),
+        // NumPy's float16 accumulate rounds every step.
+        DType::F16 => run_prim!(
+            f16,
+            f16::is_nan,
+            f16::from_bits(0),
+            f16::from_bits(0x3c00),
+            |a: f16, b: f16| f16::from_f32(a.to_f32() + b.to_f32()),
+            |a: f16, b: f16| f16::from_f32(a.to_f32() * b.to_f32())
+        ),
         DType::U8 => run_prim!(u8, |_| false, 0u8, 1u8, u8::wrapping_add, u8::wrapping_mul),
         DType::I16 => run_prim!(
             i16,
@@ -2503,6 +2612,14 @@ pub fn nan_reduce(
     let dtype = a.dtype();
     if dtype.is_opaque() {
         return Err(Error::InvalidValue);
+    }
+    if dtype == DType::F16 {
+        return match what {
+            NanOp::Mean | NanOp::Var | NanOp::Std => {
+                Err(Error::NotImplemented("nanmean/nanvar/nanstd of float16"))
+            }
+            _ => narrow(nan_reduce(&widen(a)?, what, axes, keepdims, ddof)?),
+        };
     }
     if what == NanOp::Ptp {
         if dtype == DType::Bool {
@@ -3033,6 +3150,7 @@ pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) ->
         DType::I64 => scan_real!(i64, false),
         DType::U64 => scan_real!(u64, false),
         DType::F32 => scan_real!(f32, true),
+        DType::F16 => return nan_arg(&widen(a)?, axis, keepdims, largest),
         DType::F64 => scan_real!(f64, true),
         DType::C64 => scan_complex!(f32),
         DType::C128 => scan_complex!(f64),
@@ -3209,6 +3327,7 @@ pub fn nan_quantile(
         DType::U32 => collect_rows!(u32, f64::from, |_| false),
         DType::I64 => collect_rows!(i64, |v| v as f64, |_| false),
         DType::U64 => collect_rows!(u64, |v| v as f64, |_| false),
+        DType::F16 => collect_rows!(f16, f16::to_f64, f16::is_nan),
         DType::F32 => collect_rows!(f32, f64::from, f32::is_nan),
         DType::F64 => collect_rows!(f64, |v| v, f64::is_nan),
         DType::C64 | DType::C128 | DType::Opaque { .. } => return Err(Error::InvalidValue),

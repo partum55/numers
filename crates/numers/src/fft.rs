@@ -4,14 +4,13 @@
 //! `rfft`, `irfft`, `rfft2`, `irfft2`, `rfftn`, `irfftn`, `hfft`, `ihfft`, `fftfreq`, `rfftfreq`,
 //! `fftshift`, `ifftshift`).
 
+#![forbid(unsafe_code)]
+
 use crate::complex::{Complex, alloc_k_order_like, cast_real_to_float, complex_dtype, real_dtype};
+use crate::kernels::complex::ComplexFloat;
 pub use crate::kernels::fft::Norm;
-use crate::kernels::fft::{
-    fft_1d_c2c_raw, fft_1d_r2c_raw, fftfreq_raw, fftn_c2c_raw, fftn_r2c_raw, fftshift_raw,
-    irfft_1d_c2r_raw, irfft_1d_r2r_raw, irfftn_c2r_raw, irfftn_r2r_raw, rfft_1d_raw, rfftfreq_raw,
-    rfftn_raw,
-};
-use crate::{Array, CopyOrder, DType, Error, Order, Result, resolve_axis};
+use crate::kernels::fft::{Plan1d, RfftPlan, fill_hermitian_buf};
+use crate::{Array, CopyOrder, DType, Error, Item, Result, resolve_axis};
 
 /// Options for 1-D FFT functions (`n`, `axis`, `norm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +100,130 @@ fn resolve_nd_axes_and_s(
     Ok((s_resolved, axes_resolved))
 }
 
+/// Work of one FFT lane of length `n`, for the size of the pieces run in parallel.
+fn lane_work(n: usize) -> usize {
+    n * (n.ilog2() as usize + 1)
+}
+
+/// Out of `fft_input` comes only a float or complex dtype; anything else is a bug upstream.
+fn complex_of(dt: DType) -> Result<DType> {
+    complex_dtype(dt).ok_or(Error::InvalidValue)
+}
+
+fn real_of(dt: DType) -> Result<DType> {
+    real_dtype(dt).ok_or(Error::InvalidValue)
+}
+
+/// Complex (or, with `R` real, real) lanes of `x` into complex lanes of `n` in `out`.
+fn c2c_lanes<T, R>(
+    x: &Array,
+    out: &Array,
+    ax: usize,
+    n: usize,
+    inverse: bool,
+    norm: Norm,
+    to_complex: impl Fn(R) -> Complex<T> + Sync,
+) -> Result<()>
+where
+    T: ComplexFloat + Item,
+    Complex<T>: Item,
+    R: Item,
+{
+    let plan = Plan1d::<T>::new(n, inverse);
+    let scale = norm.scale::<T>(n, inverse);
+    x.zip_lanes_into::<R, Complex<T>, _>(
+        out,
+        ax,
+        lane_work(n),
+        || vec![Complex::<T>::zero(); plan.scratch_len()],
+        |scratch, src, dst| {
+            let len = src.len().min(n);
+            for (d, &s) in dst[..len].iter_mut().zip(src) {
+                *d = to_complex(s);
+            }
+            dst[len..].fill(Complex::zero());
+            plan.execute(dst, scratch, scale);
+        },
+    )
+}
+
+/// Real lanes of `x` into the `n / 2 + 1` complex lanes of `rfft` (`ihfft` when `conj_out`).
+fn rfft_lanes<T>(
+    x: &Array,
+    out: &Array,
+    ax: usize,
+    n: usize,
+    norm: Norm,
+    conj_out: bool,
+) -> Result<()>
+where
+    T: ComplexFloat + Item,
+    Complex<T>: Item,
+{
+    let plan = RfftPlan::<T>::new(n);
+    let scale = norm.scale::<T>(n, false);
+    let buf_len = if n > 1 && n.is_multiple_of(2) {
+        n / 2
+    } else {
+        n
+    };
+    x.zip_lanes_into::<T, Complex<T>, _>(
+        out,
+        ax,
+        lane_work(n),
+        || {
+            (
+                vec![T::ZERO; n],
+                vec![Complex::<T>::zero(); buf_len],
+                vec![Complex::<T>::zero(); plan.inner.scratch_len()],
+            )
+        },
+        |(real, buf, scratch), src, dst| {
+            let len = src.len().min(n);
+            real[..len].copy_from_slice(&src[..len]);
+            real[len..].fill(T::ZERO);
+            plan.execute_into(real, dst, buf, scratch, scale, conj_out);
+        },
+    )
+}
+
+/// Hermitian lanes of `x` (complex, or real through `to_complex`) into real lanes of `n`.
+fn irfft_lanes<T, R>(
+    x: &Array,
+    out: &Array,
+    ax: usize,
+    n: usize,
+    norm: Norm,
+    conj_in: bool,
+    to_complex: impl Fn(R) -> Complex<T> + Sync,
+) -> Result<()>
+where
+    T: ComplexFloat + Item,
+    Complex<T>: Item,
+    R: Item,
+{
+    let plan = Plan1d::<T>::new(n, true);
+    let scale = norm.scale::<T>(n, true);
+    x.zip_lanes_into::<R, T, _>(
+        out,
+        ax,
+        lane_work(n),
+        || {
+            (
+                vec![Complex::<T>::zero(); n],
+                vec![Complex::<T>::zero(); plan.scratch_len()],
+            )
+        },
+        |(buf, scratch), src, dst| {
+            fill_hermitian_buf(buf, n, src.len(), conj_in, |k| to_complex(src[k]));
+            plan.execute(buf, scratch, scale);
+            for (d, z) in dst.iter_mut().zip(buf.iter()) {
+                *d = z.re;
+            }
+        },
+    )
+}
+
 fn fft_1d_impl(
     a: &Array,
     n: Option<usize>,
@@ -119,76 +242,20 @@ fn fft_1d_impl(
     let x = fft_input(a)?;
     let mut out_shape = a.shape().to_vec();
     out_shape[ax] = n;
-    let out_dt = complex_dtype(x.dtype()).expect("fft_input produces float/complex");
-    let out = alloc_k_order_like(a, out_dt, &out_shape)?;
+    let out = alloc_k_order_like(a, complex_of(x.dtype())?, &out_shape)?;
     if out.is_empty() || a.is_empty() {
         return Ok(out);
     }
-    let (k, sx, so) = (a.ndim(), x.element_strides(), out.element_strides());
-    let (src, dst) = (x.as_ptr().cast_const(), out.as_ptr());
-    let is_complex = x.dtype().is_complex();
-    match (x.dtype(), is_complex) {
-        // SAFETY: `x` and `out` have validated shapes, strides, and disjoint storage.
-        (DType::C64, true) => unsafe {
-            fft_1d_c2c_raw::<f32>(
-                x.shape(),
-                src.cast(),
-                &sx[..k],
-                &out_shape,
-                dst.cast(),
-                &so[..k],
-                ax,
-                n,
-                inverse,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (DType::C128, true) => unsafe {
-            fft_1d_c2c_raw::<f64>(
-                x.shape(),
-                src.cast(),
-                &sx[..k],
-                &out_shape,
-                dst.cast(),
-                &so[..k],
-                ax,
-                n,
-                inverse,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (DType::F32, false) => unsafe {
-            fft_1d_r2c_raw::<f32>(
-                x.shape(),
-                src.cast(),
-                &sx[..k],
-                &out_shape,
-                dst.cast(),
-                &so[..k],
-                ax,
-                n,
-                inverse,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (DType::F64, false) => unsafe {
-            fft_1d_r2c_raw::<f64>(
-                x.shape(),
-                src.cast(),
-                &sx[..k],
-                &out_shape,
-                dst.cast(),
-                &so[..k],
-                ax,
-                n,
-                inverse,
-                norm,
-            );
-        },
-        _ => unreachable!(),
+    match x.dtype() {
+        DType::C64 => c2c_lanes::<f32, Complex<f32>>(&x, &out, ax, n, inverse, norm, |z| z)?,
+        DType::C128 => c2c_lanes::<f64, Complex<f64>>(&x, &out, ax, n, inverse, norm, |z| z)?,
+        DType::F32 => c2c_lanes(&x, &out, ax, n, inverse, norm, |r: f32| {
+            Complex::new(r, 0.0)
+        })?,
+        DType::F64 => c2c_lanes(&x, &out, ax, n, inverse, norm, |r: f64| {
+            Complex::new(r, 0.0)
+        })?,
+        _ => return Err(Error::InvalidValue),
     }
     Ok(out)
 }
@@ -212,45 +279,14 @@ fn rfft_1d_impl(
     let x = fft_input(a)?;
     let mut out_shape = a.shape().to_vec();
     out_shape[ax] = n / 2 + 1;
-    let out_dt = complex_dtype(x.dtype()).expect("fft_input produces float");
-    let out = alloc_k_order_like(a, out_dt, &out_shape)?;
+    let out = alloc_k_order_like(a, complex_of(x.dtype())?, &out_shape)?;
     if out.is_empty() || a.is_empty() {
         return Ok(out);
     }
-    let (k, sx, so) = (a.ndim(), x.element_strides(), out.element_strides());
-    let (src, dst) = (x.as_ptr().cast_const(), out.as_ptr());
     match x.dtype() {
-        // SAFETY: `x` and `out` have validated shapes, strides, and disjoint storage.
-        DType::F32 => unsafe {
-            rfft_1d_raw::<f32>(
-                x.shape(),
-                src.cast(),
-                &sx[..k],
-                &out_shape,
-                dst.cast(),
-                &so[..k],
-                ax,
-                n,
-                norm,
-                hermitian,
-            );
-        },
-        // SAFETY: as above.
-        DType::F64 => unsafe {
-            rfft_1d_raw::<f64>(
-                x.shape(),
-                src.cast(),
-                &sx[..k],
-                &out_shape,
-                dst.cast(),
-                &so[..k],
-                ax,
-                n,
-                norm,
-                hermitian,
-            );
-        },
-        _ => unreachable!(),
+        DType::F32 => rfft_lanes::<f32>(&x, &out, ax, n, norm, hermitian)?,
+        DType::F64 => rfft_lanes::<f64>(&x, &out, ax, n, norm, hermitian)?,
+        _ => return Err(Error::InvalidValue),
     }
     Ok(out)
 }
@@ -277,80 +313,22 @@ fn irfft_1d_impl(
     let x = fft_input(a)?;
     let mut out_shape = a.shape().to_vec();
     out_shape[ax] = n;
-    let c_dt = complex_dtype(x.dtype()).expect("fft_input produces float/complex");
-    let out_dt = real_dtype(c_dt).expect("complex");
-    let out = alloc_k_order_like(a, out_dt, &out_shape)?;
+    let out = alloc_k_order_like(a, real_of(complex_of(x.dtype())?)?, &out_shape)?;
     if out.is_empty() || a.is_empty() {
         return Ok(out);
     }
-    let (k, sx, so) = (a.ndim(), x.element_strides(), out.element_strides());
-    let (src, dst) = (x.as_ptr().cast_const(), out.as_ptr());
+    let h = hermitian;
     match x.dtype() {
-        // SAFETY: `x` and `out` have validated shapes, strides, and disjoint storage.
-        DType::C64 => unsafe {
-            irfft_1d_c2r_raw::<f32>(
-                x.shape(),
-                src.cast(),
-                &sx[..k],
-                &out_shape,
-                dst.cast(),
-                &so[..k],
-                ax,
-                n,
-                norm,
-                hermitian,
-            );
-        },
-        // SAFETY: as above.
-        DType::C128 => unsafe {
-            irfft_1d_c2r_raw::<f64>(
-                x.shape(),
-                src.cast(),
-                &sx[..k],
-                &out_shape,
-                dst.cast(),
-                &so[..k],
-                ax,
-                n,
-                norm,
-                hermitian,
-            );
-        },
-        // SAFETY: as above.
-        DType::F32 => unsafe {
-            irfft_1d_r2r_raw::<f32>(
-                x.shape(),
-                src.cast(),
-                &sx[..k],
-                &out_shape,
-                dst.cast(),
-                &so[..k],
-                ax,
-                n,
-                norm,
-                hermitian,
-            );
-        },
-        // SAFETY: as above.
-        DType::F64 => unsafe {
-            irfft_1d_r2r_raw::<f64>(
-                x.shape(),
-                src.cast(),
-                &sx[..k],
-                &out_shape,
-                dst.cast(),
-                &so[..k],
-                ax,
-                n,
-                norm,
-                hermitian,
-            );
-        },
-        _ => unreachable!(),
+        DType::C64 => irfft_lanes::<f32, Complex<f32>>(&x, &out, ax, n, norm, h, |z| z)?,
+        DType::C128 => irfft_lanes::<f64, Complex<f64>>(&x, &out, ax, n, norm, h, |z| z)?,
+        DType::F32 => irfft_lanes(&x, &out, ax, n, norm, h, |r: f32| Complex::new(r, 0.0))?,
+        DType::F64 => irfft_lanes(&x, &out, ax, n, norm, h, |r: f64| Complex::new(r, 0.0))?,
+        _ => return Err(Error::InvalidValue),
     }
     Ok(out)
 }
 
+/// N-D transforms as 1-D passes, in the order of NumPy's `_raw_fftnd`, `rfftn` and `irfftn`.
 fn fftn_impl(
     a: &Array,
     s: Option<&[usize]>,
@@ -362,216 +340,49 @@ fn fftn_impl(
     if a.dtype().is_opaque() {
         return Err(Error::InvalidValue);
     }
-    let complex_in = a.dtype().is_complex();
-    if kind == FftKind::Rfft && complex_in {
+    if kind == FftKind::Rfft && a.dtype().is_complex() {
         return Err(Error::InvalidValue);
     }
     let invreal = kind == FftKind::Irfft;
     let (s_res, axes_res) = resolve_nd_axes_and_s(a.shape(), s, axes, is_2d, invreal)?;
-    if axes_res.is_empty() {
+    let Some((&last_ax, axes_rest)) = axes_res.split_last() else {
         return match kind {
             FftKind::Fft | FftKind::Ifft => Ok(fft_input(a)?.copy_with(CopyOrder::K)),
             FftKind::Rfft | FftKind::Irfft => Err(Error::InvalidValue),
         };
-    }
-    if kind == FftKind::Irfft && axes_res.iter().any(|&ax| a.shape()[ax] == 0) {
+    };
+    if invreal && axes_res.iter().any(|&ax| a.shape()[ax] == 0) {
         return Err(Error::InvalidValue);
     }
-
-    let x = fft_input(a)?;
-    let mut out_shape = a.shape().to_vec();
-    let k = axes_res.len();
+    let (&last_n, s_rest) = s_res.split_last().ok_or(Error::InvalidValue)?;
+    let pairs = axes_rest
+        .iter()
+        .zip(s_rest)
+        .map(|(&ax, &n)| (ax as isize, n));
     match kind {
         FftKind::Fft | FftKind::Ifft => {
-            axes_res
-                .iter()
-                .zip(&s_res)
-                .rev()
-                .for_each(|(&ax, &n)| out_shape[ax] = n);
+            let inverse = kind == FftKind::Ifft;
+            let mut cur = fft_1d_impl(a, Some(last_n), last_ax as isize, inverse, norm)?;
+            for (ax, n) in pairs.rev() {
+                cur = fft_1d_impl(&cur, Some(n), ax, inverse, norm)?;
+            }
+            Ok(cur)
         }
         FftKind::Rfft => {
-            out_shape[axes_res[k - 1]] = s_res[k - 1] / 2 + 1;
-            (0..k - 1)
-                .rev()
-                .for_each(|i| out_shape[axes_res[i]] = s_res[i]);
+            let mut cur = rfft_1d_impl(a, Some(last_n), last_ax as isize, norm, false)?;
+            for (ax, n) in pairs.rev() {
+                cur = fft_1d_impl(&cur, Some(n), ax, false, norm)?;
+            }
+            Ok(cur)
         }
         FftKind::Irfft => {
-            axes_res
-                .iter()
-                .zip(&s_res)
-                .for_each(|(&ax, &n)| out_shape[ax] = n);
+            let mut cur = a.clone();
+            for (ax, n) in pairs {
+                cur = fft_1d_impl(&cur, Some(n), ax, true, norm)?;
+            }
+            irfft_1d_impl(&cur, Some(last_n), last_ax as isize, norm, false)
         }
     }
-
-    let c_dt = complex_dtype(x.dtype()).expect("fft_input produces float/complex");
-    let out = if kind == FftKind::Irfft {
-        alloc_k_order_like(a, real_dtype(c_dt).expect("complex"), &out_shape)?
-    } else {
-        alloc_k_order_like(a, c_dt, &out_shape)?
-    };
-    if out.is_empty() || a.is_empty() {
-        return Ok(out);
-    }
-
-    let (nd, sx, so) = (a.ndim(), x.element_strides(), out.element_strides());
-    let (src, dst) = (x.as_ptr().cast_const(), out.as_ptr());
-    let inverse = kind == FftKind::Ifft;
-    let xs = x.shape();
-    let (sx, so) = (&sx[..nd], &so[..nd]);
-
-    match (kind, x.dtype()) {
-        // SAFETY: `x` and `out` have validated shapes, strides, non-zero `s_res`, and disjoint storage.
-        (FftKind::Fft | FftKind::Ifft, DType::C64) => unsafe {
-            fftn_c2c_raw::<f32>(
-                xs,
-                src.cast(),
-                sx,
-                &out_shape,
-                dst.cast(),
-                so,
-                &axes_res,
-                &s_res,
-                inverse,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (FftKind::Fft | FftKind::Ifft, DType::C128) => unsafe {
-            fftn_c2c_raw::<f64>(
-                xs,
-                src.cast(),
-                sx,
-                &out_shape,
-                dst.cast(),
-                so,
-                &axes_res,
-                &s_res,
-                inverse,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (FftKind::Fft | FftKind::Ifft, DType::F32) => unsafe {
-            fftn_r2c_raw::<f32>(
-                xs,
-                src.cast(),
-                sx,
-                &out_shape,
-                dst.cast(),
-                so,
-                &axes_res,
-                &s_res,
-                inverse,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (FftKind::Fft | FftKind::Ifft, DType::F64) => unsafe {
-            fftn_r2c_raw::<f64>(
-                xs,
-                src.cast(),
-                sx,
-                &out_shape,
-                dst.cast(),
-                so,
-                &axes_res,
-                &s_res,
-                inverse,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (FftKind::Rfft, DType::F32) => unsafe {
-            rfftn_raw::<f32>(
-                xs,
-                src.cast(),
-                sx,
-                &out_shape,
-                dst.cast(),
-                so,
-                &axes_res,
-                &s_res,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (FftKind::Rfft, DType::F64) => unsafe {
-            rfftn_raw::<f64>(
-                xs,
-                src.cast(),
-                sx,
-                &out_shape,
-                dst.cast(),
-                so,
-                &axes_res,
-                &s_res,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (FftKind::Irfft, DType::C64) => unsafe {
-            irfftn_c2r_raw::<f32>(
-                xs,
-                src.cast(),
-                sx,
-                &out_shape,
-                dst.cast(),
-                so,
-                &axes_res,
-                &s_res,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (FftKind::Irfft, DType::C128) => unsafe {
-            irfftn_c2r_raw::<f64>(
-                xs,
-                src.cast(),
-                sx,
-                &out_shape,
-                dst.cast(),
-                so,
-                &axes_res,
-                &s_res,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (FftKind::Irfft, DType::F32) => unsafe {
-            irfftn_r2r_raw::<f32>(
-                xs,
-                src.cast(),
-                sx,
-                &out_shape,
-                dst.cast(),
-                so,
-                &axes_res,
-                &s_res,
-                norm,
-            );
-        },
-        // SAFETY: as above.
-        (FftKind::Irfft, DType::F64) => unsafe {
-            irfftn_r2r_raw::<f64>(
-                xs,
-                src.cast(),
-                sx,
-                &out_shape,
-                dst.cast(),
-                so,
-                &axes_res,
-                &s_res,
-                norm,
-            );
-        },
-        _ => unreachable!(),
-    }
-    let _ = size_of_complex_check::<f32>;
-    Ok(out)
-}
-
-const fn size_of_complex_check<T>() -> usize {
-    std::mem::size_of::<Complex<T>>()
 }
 
 /// `numpy.fft.fft`: 1-D discrete Fourier transform.
@@ -649,10 +460,17 @@ pub fn fftfreq(n: usize, d: f64) -> Result<Array> {
     if n == 0 || !d.is_finite() || d == 0.0 {
         return Err(Error::InvalidValue);
     }
-    let out = Array::zeros(DType::F64, &[n], Order::C)?;
-    // SAFETY: `out` is a freshly allocated contiguous `F64` array of length `n`.
-    unsafe { fftfreq_raw(n, d, out.as_ptr().cast(), 1) };
-    Ok(out)
+    let val = 1.0 / ((n as f64) * d);
+    let mid = (n - 1) / 2 + 1;
+    let freqs = (0..n).map(|i| {
+        let k = if i < mid {
+            i as isize
+        } else {
+            i as isize - n as isize
+        };
+        (k as f64) * val
+    });
+    Array::from_vec(freqs.collect(), &[n])
 }
 
 /// `numpy.fft.rfftfreq(n, d)`: Discrete Fourier Transform sample frequencies for `rfft`.
@@ -660,13 +478,12 @@ pub fn rfftfreq(n: usize, d: f64) -> Result<Array> {
     if n == 0 || !d.is_finite() || d == 0.0 {
         return Err(Error::InvalidValue);
     }
+    let val = 1.0 / ((n as f64) * d);
     let len = n / 2 + 1;
-    let out = Array::zeros(DType::F64, &[len], Order::C)?;
-    // SAFETY: `out` is a freshly allocated contiguous `F64` array of length `len`.
-    unsafe { rfftfreq_raw(n, d, out.as_ptr().cast(), 1) };
-    Ok(out)
+    Array::from_vec((0..len).map(|i| (i as f64) * val).collect(), &[len])
 }
 
+/// `numpy.fft.fftshift` is `roll` by half of each axis (`ifftshift`: back).
 fn shift_impl(a: &Array, axes: Option<&[isize]>, inverse: bool) -> Result<Array> {
     if a.dtype().is_opaque() {
         return Err(Error::InvalidValue);
@@ -685,21 +502,15 @@ fn shift_impl(a: &Array, axes: Option<&[isize]>, inverse: bool) -> Result<Array>
     if ndim == 0 || resolved_axes.is_empty() {
         return Ok(a.copy_with(CopyOrder::K));
     }
-    let out = Array::alloc_k_order(a.dtype(), a.shape(), &[a])?;
-    // SAFETY: `a` and `out` have validated shapes, byte strides, element size, and disjoint storage.
-    unsafe {
-        fftshift_raw(
-            a.shape(),
-            &resolved_axes,
-            inverse,
-            a.as_ptr(),
-            a.strides(),
-            out.as_ptr(),
-            out.strides(),
-            a.dtype().size(),
-        );
-    }
-    Ok(out)
+    let shifts: Vec<isize> = resolved_axes
+        .iter()
+        .map(|&ax| {
+            let s = (a.shape()[ax] / 2) as isize;
+            if inverse { -s } else { s }
+        })
+        .collect();
+    let axes: Vec<isize> = resolved_axes.iter().map(|&ax| ax as isize).collect();
+    a.roll(&shifts, Some(&axes))
 }
 
 /// `numpy.fft.fftshift`: shifts the zero-frequency component to the center of the spectrum.
@@ -715,8 +526,8 @@ pub fn ifftshift(a: &Array, axes: Option<&[isize]>) -> Result<Array> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Scalar;
     use crate::complex::{imag, real};
+    use crate::{Order, Scalar};
 
     fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol

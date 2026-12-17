@@ -997,7 +997,11 @@ impl Array {
                     };
                     let op = (out_base as *mut O).offset(oo);
                     if out_step == 1 {
-                        f(&mut state, input, std::slice::from_raw_parts_mut(op, out_len));
+                        f(
+                            &mut state,
+                            input,
+                            std::slice::from_raw_parts_mut(op, out_len),
+                        );
                     } else {
                         obuf.clear();
                         obuf.extend((0..out_len as isize).map(|i| *op.offset(i * out_step)));
@@ -1372,10 +1376,16 @@ mod tests {
         // Transposed input, lanes along axis 0 of a [3, 2] view; output lanes of length 2.
         let a = arange(6).reshape(&[2, 3]).unwrap().t();
         let out = Array::zeros(DType::I64, &[2, 2], Order::C).unwrap();
-        a.zip_lanes_into::<i64, i64, _>(&out, 0, 1, || (), |_, src, dst| {
-            dst[0] = src.iter().sum();
-            dst[1] = src[0];
-        })
+        a.zip_lanes_into::<i64, i64, _>(
+            &out,
+            0,
+            1,
+            || (),
+            |_, src, dst| {
+                dst[0] = src.iter().sum();
+                dst[1] = src[0];
+            },
+        )
         .unwrap();
         // Columns of a are [0, 1, 2] and [3, 4, 5]; output lanes run down axis 0 of out.
         assert_eq!(out.to_vec::<i64>().unwrap(), [3, 12, 0, 3]);
@@ -1399,11 +1409,17 @@ mod tests {
         let x = arange(4).reshape(&[1, 4]).unwrap();
         let x_rev = x.slice(1, 3, -1, 4).unwrap();
         x_rev
-            .zip_lanes_into::<i64, i64, _>(&x, 1, 1, || (), |_, src, dst| {
-                for (d, s) in dst.iter_mut().zip(src) {
-                    *d = s * 10;
-                }
-            })
+            .zip_lanes_into::<i64, i64, _>(
+                &x,
+                1,
+                1,
+                || (),
+                |_, src, dst| {
+                    for (d, s) in dst.iter_mut().zip(src) {
+                        *d = s * 10;
+                    }
+                },
+            )
             .unwrap();
         assert_eq!(x.to_vec::<i64>().unwrap(), [30, 20, 10, 0]);
 
@@ -1411,15 +1427,27 @@ mod tests {
         let mut ro = Array::zeros(DType::I64, &[1, 4], Order::C).unwrap();
         ro.set_read_only();
         let noop = |_: &mut (), _: &[i64], _: &mut [i64]| {};
-        assert_eq!(x.zip_lanes_into(&ro, 1, 1, || (), noop).unwrap_err(), Error::ReadOnly);
+        assert_eq!(
+            x.zip_lanes_into(&ro, 1, 1, || (), noop).unwrap_err(),
+            Error::ReadOnly
+        );
         let bcast = Array::zeros(DType::I64, &[4], Order::C)
             .unwrap()
             .broadcast_to(&[2, 4])
             .unwrap();
         let two = arange(8).reshape(&[2, 4]).unwrap();
-        assert_eq!(two.zip_lanes_into(&bcast, 1, 1, || (), noop).unwrap_err(), Error::InvalidValue);
+        assert_eq!(
+            two.zip_lanes_into(&bcast, 1, 1, || (), noop).unwrap_err(),
+            Error::InvalidValue
+        );
         let wrong = Array::zeros(DType::I64, &[3, 4], Order::C).unwrap();
-        assert_eq!(two.zip_lanes_into(&wrong, 1, 1, || (), noop).unwrap_err(), Error::ShapeMismatch);
-        assert!(two.zip_lanes_into::<f64, i64, _>(&wrong, 1, 1, || (), |_, _, _| {}).is_err());
+        assert_eq!(
+            two.zip_lanes_into(&wrong, 1, 1, || (), noop).unwrap_err(),
+            Error::ShapeMismatch
+        );
+        assert!(
+            two.zip_lanes_into::<f64, i64, _>(&wrong, 1, 1, || (), |_, _, _| {})
+                .is_err()
+        );
     }
 }

@@ -15,6 +15,7 @@ mod methods;
 mod misc;
 mod options;
 mod poly;
+mod random;
 mod scalar;
 mod shape;
 mod stats;
@@ -148,5 +149,6 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(poly::polyint, m)?)?;
     m.add_function(wrap_pyfunction!(poly::_fit, m)?)?;
     m.add_function(wrap_pyfunction!(poly::_series, m)?)?;
+    random::register(m)?;
     Ok(())
 }

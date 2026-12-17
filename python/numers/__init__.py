@@ -6,7 +6,7 @@ Arrays are ``numers.Array``; nothing here imports NumPy. What is not ported yet 
 
 import math as _math
 
-from . import _numers, exceptions, linalg, polynomial, testing
+from . import _numers, exceptions, linalg, polynomial, random, testing
 from ._config import (array2string, array_repr, array_str, errstate, geterr, geterrcall, get_printoptions,
                       printoptions, seterr, seterrcall, set_printoptions)
 from ._methods import (all, amax, amin, any, argmax, argmin, argpartition, argsort, around, choose, clip, compress,

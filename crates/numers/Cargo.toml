@@ -16,3 +16,6 @@ rayon = "1.12"
 miniz_oxide = "0.8"
 # With rayon, on numers' own pool: see `par::faer`.
 faer = { version = "0.24", default-features = false, features = ["std", "linalg", "rayon"] }
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }

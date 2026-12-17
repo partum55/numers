@@ -13,6 +13,9 @@ from ._methods import (all, amax, amin, any, argmax, argmin, argpartition, argso
                        copy, cumprod, cumsum, diagonal, matrix_transpose, max, mean, min, ndim, nonzero, partition,
                        permute_dims, prod, put, ravel, repeat, reshape, round, searchsorted, shape, size, sort, squeeze,
                        std, sum, swapaxes, take, trace, transpose, var)
+from ._shape import (append, array_split, atleast_1d, atleast_2d, atleast_3d, broadcast_arrays, broadcast_to, column_stack,
+                     concat, concatenate, delete, dsplit, dstack, expand_dims, flip, fliplr, flipud, hsplit, hstack, insert,
+                     moveaxis, resize, roll, rollaxis, rot90, split, stack, tile, trim_zeros, unstack, vsplit, vstack, where)
 from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
 from ._scalars import (bool, complex64, complex128, complexfloating, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,

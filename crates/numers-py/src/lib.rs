@@ -11,6 +11,7 @@ mod ffi;
 mod methods;
 mod options;
 mod scalar;
+mod shape;
 mod ufunc;
 
 use pyo3::prelude::*;
@@ -43,5 +44,24 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(options::_get_printoptions, m)?)?;
     m.add_function(wrap_pyfunction!(options::_set_printoptions, m)?)?;
     m.add_function(wrap_pyfunction!(options::_array2string, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::_join, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::_split, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::unstack, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::expand_dims, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::moveaxis, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::rollaxis, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::flip, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::rot90, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::broadcast_to, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::broadcast_arrays, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::roll, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::tile, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::_atleast, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::append, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::delete, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::insert, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::resize, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::trim_zeros, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::_where, m)?)?;
     Ok(())
 }

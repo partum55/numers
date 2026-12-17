@@ -3,7 +3,7 @@
 //! negative-stride views, and error variants.
 
 use numers::random::{IntParam, Param};
-use numers::{Array, DType, Error, Generator};
+use numers::{Array, DType, Error, Generator, Pcg64};
 
 fn rng() -> Generator {
     Generator::from_u64(42)
@@ -314,4 +314,21 @@ fn bad_parameters_are_errors() {
     let mut ro = Array::from_vec(vec![0.0_f64; 3], &[3]).unwrap();
     ro.set_read_only();
     assert_eq!(rng().shuffle(&ro, 0).unwrap_err(), Error::ReadOnly);
+}
+
+#[test]
+fn pcg64_jumped_and_random_raw_match_numpy() {
+    let a = Pcg64::from_u64(1);
+    assert_eq!(a.jumped(1).state, 271889992655881058428515020946639284357);
+    assert_eq!(a.jumped(3).state, 319947800123466975494046211429467919431);
+    let raw = Pcg64::from_u64(42).random_raw(&[3]).unwrap();
+    assert_eq!(raw.dtype(), DType::U64);
+    assert_eq!(
+        raw.to_vec::<u64>().unwrap(),
+        [
+            14276969152011380360,
+            8095878257575067585,
+            15838336090824644132
+        ]
+    );
 }

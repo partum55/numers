@@ -2713,6 +2713,8 @@ const XSHIFT: u32 = 16;
 const DEFAULT_POOL_SIZE: usize = 4;
 
 const PCG_MULT: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
+/// NumPy's `PCG64.jumped` step: about `2**128` times the golden ratio.
+const PCG_JUMP: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
 
 fn hashmix(value: u32, hash_const: &mut u32) -> u32 {
     let mut v = value ^ *hash_const;
@@ -2971,6 +2973,35 @@ impl Pcg64 {
         self.state = acc_mult.wrapping_mul(self.state).wrapping_add(acc_plus);
         self.has_uint32 = false;
         self.uinteger = 0;
+    }
+
+    /// `PCG64.jumped(jumps)`: a copy advanced by `jumps` times NumPy's jump step (modulo `2**128`),
+    /// for streams that do not overlap.
+    ///
+    /// ```
+    /// use numers::Pcg64;
+    /// let a = Pcg64::from_u64(1);
+    /// let mut b = a.clone();
+    /// b.advance(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+    /// assert_eq!(a.jumped(1).state, b.state);
+    /// ```
+    pub fn jumped(&self, jumps: u128) -> Pcg64 {
+        let mut next = self.clone();
+        next.advance(PCG_JUMP.wrapping_mul(jumps));
+        next
+    }
+
+    /// `PCG64.random_raw(size)`: raw 64-bit outputs in a `uint64` array of shape `size`.
+    ///
+    /// ```
+    /// use numers::Pcg64;
+    /// let raw = Pcg64::from_u64(42).random_raw(&[2]).unwrap();
+    /// assert_eq!(raw.to_vec::<u64>().unwrap(), [14276969152011380360, 8095878257575067585]);
+    /// ```
+    pub fn random_raw(&mut self, size: &[usize]) -> Result<Array> {
+        let n = size.iter().product();
+        let v: Vec<u64> = (0..n).map(|_| self.next_u64()).collect();
+        Array::from_vec(v, size)
     }
 
     /// Fills `dst` with little-endian bytes from successive `next_u64()` calls (matching `rng.bytes`).

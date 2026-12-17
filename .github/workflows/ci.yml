@@ -53,7 +53,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - run: cargo miri test -p numers --lib -- array::tests kernels::walk
+      - run: cargo miri test -p numers --lib -- array::tests kernels::ufunc_loops
 
   msrv:
     runs-on: ubuntu-latest

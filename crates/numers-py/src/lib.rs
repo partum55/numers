@@ -14,6 +14,7 @@ mod math;
 mod methods;
 mod misc;
 mod options;
+mod poly;
 mod scalar;
 mod shape;
 mod stats;
@@ -142,5 +143,10 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(misc::promote_types, m)?)?;
     m.add_function(wrap_pyfunction!(misc::can_cast, m)?)?;
     m.add_function(wrap_pyfunction!(misc::result_type, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_legacy, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::polyder, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::polyint, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_fit, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_series, m)?)?;
     Ok(())
 }

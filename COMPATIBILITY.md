@@ -61,7 +61,7 @@ How these are checked:
 ### Polynomials
 - **Legacy `poly*` results are always `float64`, or `complex128` when an input is complex.** NumPy keeps integer dtypes for `polyadd`, `polysub`, `polymul`, `polyder` and `polyval`.
 - **Fits (`polyfit`, `Basis` fits) take real data only.**
-- **The `numpy.polynomial` classes (`Polynomial`, `Chebyshev`, ... with domain and window) belong to the Python layer.** They are built on these functions.
+- **The `numpy.polynomial` classes (`Polynomial`, `Chebyshev`, ... with domain and window) are not ported**; `numers.polynomial.<basis>` has the `*val`, `*add`, `*sub`, `*der`, `*vander` and `*fit` functions.
 
 ### Testing
 - **Assertion failures are values.** They come back as `AssertionDiff`, not as a panic. Its `Display` is NumPy's message, and its fields (`Reason::Mismatch` with counts, first index and max abs/rel difference) are available to callers.

@@ -36,6 +36,8 @@ from ._misc import (apply_along_axis, apply_over_axes, base_repr, binary_repr, c
                     ndindex, promote_types, result_type, vectorize)
 from ._poly import poly, polyadd, polyder, polydiv, polyfit, polyint, polymul, polysub, polyval, roots
 from ._products import cross, dot, einsum, einsum_path, inner, kron, matvec, outer, tensordot, vdot, vecdot, vecmat
+from ._io import (frombuffer, fromfile, fromstring, genfromtxt, load, loadtxt, save, savetxt, savez,
+                  savez_compressed)
 from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
 from ._scalars import (bool, complex64, complex128, complexfloating, float16, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,

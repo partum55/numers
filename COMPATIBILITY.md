@@ -49,6 +49,7 @@ How these are checked:
 - **`unique` has no `axis=`; `pad` supports the `constant`, `edge`, `reflect`, `symmetric` and `wrap` modes with one constant value.**
 - **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `vectorize` has no `signature=`, and `frompyfunc` is `vectorize` (no object dtype).
 - **`linalg`:** `eigvals`/`eig` of a real matrix with real eigenvalues give real arrays (NumPy 2.5 gives complex); `qr` has no `mode='raw'`; `svd(hermitian=True)` is the plain SVD; `cross` takes `axis=` only; `matrix_rank` has no `rtol=`.
+- **I/O:** `load` reads whole files (no `mmap_mode=`) and `NpzFile` loads every entry at once; `loadtxt` has no `converters=`/`quotechar=`; text encodings are UTF-8 and Latin-1.
 - **`set_printoptions` has no `formatter=`, `override_repr=` or `legacy=`.**
 
 ### I/O

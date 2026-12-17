@@ -11,6 +11,7 @@ mod error;
 mod ffi;
 mod fft;
 mod indexing;
+mod io;
 mod linalg;
 mod math;
 mod methods;
@@ -171,5 +172,15 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fft::_fftn, m)?)?;
     m.add_function(wrap_pyfunction!(fft::_fftfreq, m)?)?;
     m.add_function(wrap_pyfunction!(fft::_fftshift, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_load_npy, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_save_npy, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_load_npz, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_savez, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_loadtxt, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_genfromtxt, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_savetxt, m)?)?;
+    m.add_function(wrap_pyfunction!(io::fromstring, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_fromfile, m)?)?;
+    m.add_function(wrap_pyfunction!(io::frombuffer, m)?)?;
     Ok(())
 }

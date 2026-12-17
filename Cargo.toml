@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/numers", "crates/numers-py"]
+# crates/numers-py rejoins in Phase C (thin proxy rewrite); it does not build against v2 yet.
+members = ["crates/numers"]
 resolver = "3"
 
 [workspace.package]

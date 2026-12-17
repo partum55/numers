@@ -30,7 +30,7 @@ use crate::kernels::ufunc_loops::{
 use crate::layout::{
     Dims, MAX_NDIM, Order, axis_order, broadcast_many, broadcast_strides, resolve_axis,
 };
-use crate::{Array, Scalar};
+use crate::{Array, Scalar, f16};
 
 /// An operand: an [`Array`], or a Python number (which follows NEP 50 weak-scalar promotion).
 #[derive(Clone, Copy, Debug)]
@@ -1041,6 +1041,8 @@ impl Ufunc {
             DType::U32 => any!(u32: element number bits integer),
             DType::I64 => any!(i64: element number bits integer),
             DType::U64 => any!(u64: element number bits integer),
+            // Only the result kind is read for float16: `call_inputs` runs it in float32.
+            DType::F16 => self.find(DType::F32),
             DType::F32 => any!(f32: element number float),
             DType::F64 => any!(f64: element number float),
             DType::C64 => find_complex::<f32>(self),
@@ -1538,6 +1540,12 @@ fn accumulate_typed(op: Ufunc, src: &Array, dst: &Array, axis: usize) -> Result<
         DType::U32 => dispatch_num!(u32, false),
         DType::I64 => dispatch_num!(i64, false),
         DType::U64 => dispatch_num!(u64, false),
+        DType::F16 => run_real_acc!(f16, |a: f16, b: f16| {
+            let (a, b) = (a.to_f32(), b.to_f32());
+            let y = eval_float_acc(op, a, b);
+            let (h, fl) = narrow_f16(y);
+            (h, check_binary_fp_real(op, a, b, y) | fl)
+        }),
         DType::F32 => run_real_acc!(f32, |a: f32, b: f32| {
             let y = eval_float_acc(op, a, b);
             (y, check_binary_fp_real(op, a, b, y))
@@ -1668,22 +1676,23 @@ fn rank(d: DType) -> u8 {
         DType::I32 => 6,
         DType::U64 => 7,
         DType::I64 => 8,
-        DType::F32 => 9,
-        DType::F64 => 10,
-        DType::C64 => 11,
-        DType::C128 => 12,
+        DType::F16 => 9,
+        DType::F32 => 10,
+        DType::F64 => 11,
+        DType::C64 => 12,
+        DType::C128 => 13,
         DType::Opaque { .. } => u8::MAX,
     }
 }
 
 pub(crate) fn is_float(d: DType) -> bool {
-    matches!(d, DType::F32 | DType::F64)
+    d.is_float()
 }
 
-/// The float type in which NumPy computes `sqrt` and similar ufuncs (`None` for float16).
+/// The float type in which NumPy computes `sqrt` and similar ufuncs.
 pub(crate) fn to_float(d: DType) -> Option<DType> {
     match d {
-        DType::Bool | DType::I8 | DType::U8 => None,
+        DType::Bool | DType::I8 | DType::U8 | DType::F16 => Some(DType::F16),
         DType::I16 | DType::U16 | DType::F32 => Some(DType::F32),
         DType::C64 => Some(DType::C64),
         DType::C128 => Some(DType::C128),
@@ -1721,6 +1730,7 @@ pub(crate) fn common_inputs(op: Ufunc, args: &[Input]) -> Option<DType> {
             | DType::U8
             | DType::I16
             | DType::U16
+            | DType::F16
             | DType::F32
             | DType::C64 => DType::C64,
             _ => DType::C128,
@@ -1758,7 +1768,7 @@ pub(crate) fn common_inputs(op: Ufunc, args: &[Input]) -> Option<DType> {
     for a in args {
         dtype = match a {
             Input::Complex(_) if !dtype.is_complex() => {
-                if dtype == DType::F32 {
+                if matches!(dtype, DType::F16 | DType::F32) {
                     DType::C64
                 } else {
                     DType::C128
@@ -1929,6 +1939,7 @@ fn where_select_impl(cond: &Array, x: Input<'_>, y: Input<'_>) -> Result<Array> 
         DType::U32 => go!(u32)?,
         DType::I64 => go!(i64)?,
         DType::U64 => go!(u64)?,
+        DType::F16 => go!(f16)?,
         DType::F32 => go!(f32)?,
         DType::F64 => go!(f64)?,
         DType::C64 => go!(Complex<f32>)?,
@@ -2041,6 +2052,15 @@ fn clip_impl(
                     DType::U32 => go_real!(u32)?,
                     DType::I64 => go_real!(i64)?,
                     DType::U64 => go_real!(u64)?,
+                    DType::F16 => {
+                        let w = |x: &Array| x.astype(DType::F32);
+                        let r = w(&a_arr)?.map_ternary::<f32, f32, f32, f32>(
+                            &w(&lo_arr)?,
+                            &w(&hi_arr)?,
+                            Element::clip,
+                        )?;
+                        assign(&target, &r)?;
+                    }
                     DType::F32 => go_real!(f32)?,
                     DType::F64 => go_real!(f64)?,
                     DType::C64 => a_arr
@@ -2103,6 +2123,36 @@ pub fn assign(dst: &Array, src: &Array) -> Result<()> {
         std::borrow::Cow::Borrowed(src)
     };
     let s_ref = src_detached.as_ref();
+
+    // float16 goes through f32 (exact) or straight from f64, never rounding twice.
+    match (s_ref.dtype(), dst.dtype()) {
+        (DType::F16, DType::F16) => return s_ref.map_unary_into::<f16, f16>(dst, |x| x),
+        (DType::F16, DType::C64) => {
+            return s_ref
+                .map_unary_into::<f16, Complex<f32>>(dst, |x| Complex::new(x.to_f32(), 0.0));
+        }
+        (DType::F16, DType::C128) => {
+            return s_ref
+                .map_unary_into::<f16, Complex<f64>>(dst, |x| Complex::new(x.to_f64(), 0.0));
+        }
+        (DType::F16, d) => {
+            return with_real!(d, O => s_ref.map_unary_into::<f16, O>(dst, |x| {
+                Cast::<O>::cast(x.to_f32())
+            }), Err(Error::InvalidValue));
+        }
+        (DType::C64, DType::F16) => {
+            return s_ref.map_unary_into::<Complex<f32>, f16>(dst, |z| f16::from_f32(z.re));
+        }
+        (DType::C128, DType::F16) => {
+            return s_ref.map_unary_into::<Complex<f64>, f16>(dst, |z| f16::from_f64(z.re));
+        }
+        (s, DType::F16) => {
+            return with_real!(s, I => s_ref.map_unary_into::<I, f16>(dst, |x| {
+                f16::from_f64(Cast::<f64>::cast(x))
+            }), Err(Error::InvalidValue));
+        }
+        _ => {}
+    }
 
     if !dst.dtype().is_complex() && !s_ref.dtype().is_complex() {
         return with_real!(dst.dtype(), O => with_real!(s_ref.dtype(), I => {
@@ -2208,6 +2258,9 @@ pub fn call_inputs(
         return Err(Error::InvalidValue);
     }
     let (run, result) = op.types_inputs(args).ok_or(Error::InvalidValue)?;
+    if run == DType::F16 {
+        return f16_via_f32(op, args, out, where_mask, casting, result);
+    }
     let (f, _) = op.find(run).ok_or(Error::InvalidValue)?;
 
     if let Some(m) = where_mask
@@ -2352,12 +2405,131 @@ fn assign_masked(dst: &Array, src: &Array, mask: &Array) -> Result<()> {
         DType::U32 => go!(u32),
         DType::I64 => go!(i64),
         DType::U64 => go!(u64),
+        DType::F16 => go!(f16),
         DType::F32 => go!(f32),
         DType::F64 => go!(f64),
         DType::C64 => go!(Complex<f32>),
         DType::C128 => go!(Complex<f64>),
         DType::Opaque { .. } => Err(Error::InvalidValue),
     }
+}
+
+/// Rounds a float32 result to float16 with the flags NumPy's conversion raises: overflow to
+/// infinity, and underflow when a nonzero value loses bits below the normal range.
+pub(crate) fn narrow_f16(x: f32) -> (f16, u8) {
+    let h = f16::from_f32(x);
+    let flags = if x.is_finite() && !h.is_finite() {
+        FpFlags::OVER.bits()
+    } else if x != 0.0 && x.abs() < 6.103_515_6e-5 && h.to_f32() != x {
+        FpFlags::UNDER.bits()
+    } else {
+        0
+    };
+    (h, flags)
+}
+
+/// `r` rounded to float16 if it is float32, reporting overflow and underflow as `name`.
+pub(crate) fn narrow_report(r: Array, name: &str) -> Result<Array> {
+    if r.dtype() != DType::F32 {
+        return Ok(r);
+    }
+    if fp_tracking_enabled() {
+        let mut flags = 0u8;
+        r.for_each_strided::<f32>(|x| flags |= narrow_f16(x).1)?;
+        if flags != 0 {
+            report(FpFlags::from_bits(flags), name)?;
+        }
+    }
+    r.map_unary::<f32, f16>(|x| narrow_f16(x).0)
+}
+
+/// Writes a float16 result into `out` if given.
+fn into_out(r: Array, out: Option<&Array>) -> Result<Array> {
+    let Some(o) = out else {
+        return Ok(r);
+    };
+    check_single_out(o, r.shape(), r.dtype())?;
+    assign(o, &r)?;
+    Ok(o.clone())
+}
+
+/// NumPy's float16 loops: inputs widen to float32 (weak scalars round to float16 first), the
+/// float32 loop runs, and a float result rounds back to float16.
+fn f16_via_f32(
+    op: Ufunc,
+    args: &[Input],
+    out: Option<&Array>,
+    where_mask: Option<&Array>,
+    casting: Casting,
+    result: DType,
+) -> Result<Done> {
+    let wide = args
+        .iter()
+        .map(|a| match a {
+            Input::Array(x) => x.astype(DType::F32).map(Some),
+            _ => Ok(None),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let narrow = |s: Scalar| s.cast_unsafe(DType::F16).map(|h| h.cast_unsafe(DType::F32));
+    let mut inputs = Vec::with_capacity(args.len());
+    for (a, w) in args.iter().zip(&wide) {
+        inputs.push(match (a, w) {
+            (_, Some(w)) => Input::Array(w),
+            (Input::Scalar(s), _) => Input::Scalar(narrow(*s)??),
+            (Input::Float(x), _) => Input::Scalar(narrow(Scalar::F64(*x))??),
+            (Input::Int(i), _) => Input::Scalar(narrow(Scalar::I64(*i))??),
+            (other, _) => *other,
+        });
+    }
+    let name = op.name().to_str().unwrap_or("ufunc");
+    let mut done = if matches!(op, Ufunc::Nextafter | Ufunc::Spacing) {
+        // These step in float16 units, so they cannot run in float32.
+        if where_mask.is_some() {
+            return Err(Error::NotImplemented(
+                "nextafter/spacing of float16 with where",
+            ));
+        }
+        let x = materialize_input(args[0], DType::F16)?;
+        let r = if op == Ufunc::Spacing {
+            x.map_unary::<f16, f32>(|x| x.spacing().to_f32())?
+        } else {
+            let y = materialize_input(args[1], DType::F16)?;
+            x.map_binary::<f16, f16, f32>(&y, |x, y| x.next_after(y).to_f32())?
+        };
+        Done {
+            array: r,
+            failed: false,
+        }
+    } else {
+        call_inputs(op, &inputs, None, where_mask, casting)?
+    };
+    if result == DType::F16 {
+        done.array = narrow_report(done.array, name)?;
+    }
+    let Some(o) = out else {
+        return Ok(done);
+    };
+    if o.shape() != done.array.shape() {
+        return Err(Error::ShapeMismatch);
+    }
+    if !o.is_writeable() {
+        return Err(Error::ReadOnly);
+    }
+    if o.has_internal_overlap() || !can_cast(result, o.dtype(), casting) {
+        return Err(Error::InvalidValue);
+    }
+    match where_mask {
+        Some(m) => assign_masked(
+            o,
+            &done.array,
+            &m.broadcast_to(o.shape())?.astype(DType::Bool)?,
+        )?,
+        None => assign(o, &done.array)?,
+    }
+    Ok(Done {
+        array: o.clone(),
+        failed: done.failed,
+    })
 }
 
 fn check_single_out(out: &Array, shape: &[usize], result_dtype: DType) -> Result<()> {
@@ -2411,6 +2583,11 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
         }
         Arg::Float(_) => return Err(Error::InvalidValue),
     };
+    if let (DType::F16, Arg::Array(a)) = (float_dtype, args[0]) {
+        let wide = crate::half::widen(a)?;
+        let r = narrow_report(ldexp(&[Arg::Array(&wide), args[1]], None)?, "ldexp")?;
+        return into_out(r, out);
+    }
 
     let mut sa_raw = [0isize; MAX_NDIM];
     let mut sb_raw = [0isize; MAX_NDIM];
@@ -2525,6 +2702,30 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
     let (run, _) = Ufunc::FloorDivide.types(args).ok_or(Error::InvalidValue)?;
     if run == DType::Bool || run.is_complex() {
         return Err(Error::InvalidValue);
+    }
+    if run == DType::F16 {
+        let wide = args
+            .iter()
+            .map(|a| match a {
+                Arg::Array(x) => crate::half::widen(x).map(Some),
+                _ => Ok(None),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let wargs: Vec<Arg> = args
+            .iter()
+            .zip(&wide)
+            .map(|(a, w)| match (a, w) {
+                (_, Some(w)) => Arg::Array(w),
+                (Arg::Float(x), _) => Arg::Float(f16::from_f64(*x).to_f64()),
+                (other, _) => *other,
+            })
+            .collect();
+        let (q, r, failed) = divmod(&wargs, None)?;
+        let (q, r) = (narrow_report(q, "divmod")?, narrow_report(r, "divmod")?);
+        return Ok(match out {
+            Some((o1, o2)) => (into_out(q, Some(o1))?, into_out(r, Some(o2))?, failed),
+            None => (q, r, failed),
+        });
     }
     let a = materialize_input(Input::from(args[0]), run)?;
     let b = materialize_input(Input::from(args[1]), run)?;
@@ -2674,6 +2875,15 @@ fn two_out_unary(
     } else {
         to_float(d).ok_or(Error::InvalidValue)?
     };
+    if float_dtype == DType::F16 {
+        // Exact in float32.
+        let (r1, r2) = two_out_unary(&crate::half::widen(a)?, None, is_frexp)?;
+        let (r1, r2) = (crate::half::narrow(r1)?, crate::half::narrow(r2)?);
+        return Ok(match out {
+            Some((o1, o2)) => (into_out(r1, Some(o1))?, into_out(r2, Some(o2))?),
+            None => (r1, r2),
+        });
+    }
     let dtype2 = if is_frexp { DType::I32 } else { float_dtype };
     let shape = a.shape();
     let ndim = a.ndim();
@@ -2728,7 +2938,7 @@ mod tests {
     #[test]
     fn no_loop_runs_on_wrong_dtypes() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
-        const DTYPES: [DType; 13] = [
+        const DTYPES: [DType; 14] = [
             DType::Bool,
             DType::I8,
             DType::U8,
@@ -2738,6 +2948,7 @@ mod tests {
             DType::U32,
             DType::I64,
             DType::U64,
+            DType::F16,
             DType::F32,
             DType::F64,
             DType::C64,
@@ -2819,7 +3030,10 @@ mod tests {
             t(Ufunc::Divide, &[Arg::Array(&i16a), Arg::Array(&i16a)]),
             Some((DType::F64, DType::F64))
         );
-        assert_eq!(t(Ufunc::Sqrt, &[Arg::Array(&u8a)]), None);
+        assert_eq!(
+            t(Ufunc::Sqrt, &[Arg::Array(&u8a)]),
+            Some((DType::F16, DType::F16))
+        );
         assert_eq!(
             t(Ufunc::FloatPower, &[Arg::Array(&f32a), Arg::Array(&f32a)]),
             Some((DType::F64, DType::F64))

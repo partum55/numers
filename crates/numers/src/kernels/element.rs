@@ -755,3 +755,23 @@ macro_rules! casts {
     )*};
 }
 casts!(i8 i16 i32 i64 u8 u16 u32 u64 f32 f64);
+
+// float16 converts through f32 (exact) and from f64 (one rounding).
+macro_rules! f16_casts {
+    ($($t:ident)*) => {$(
+        impl Cast<$t> for crate::half::f16 {
+            #[inline(always)] fn cast(self) -> $t { Cast::<$t>::cast(self.to_f32()) }
+        }
+        impl Cast<crate::half::f16> for $t {
+            #[inline(always)]
+            fn cast(self) -> crate::half::f16 { crate::half::f16::from_f64(Cast::<f64>::cast(self)) }
+        }
+    )*};
+}
+f16_casts!(i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 RawBool);
+impl Cast<crate::half::f16> for crate::half::f16 {
+    #[inline(always)]
+    fn cast(self) -> crate::half::f16 {
+        self
+    }
+}

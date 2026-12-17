@@ -11,6 +11,7 @@ use crate::Array;
 use crate::create::{ScalarConv, cast_checked_array, cast_into_array, intp_from_isize};
 use crate::dtype::{Casting, DType, INTP, can_cast, promote_types};
 use crate::error::{Error, Result};
+use crate::half::{f16, narrow, widen};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::{Element, Float, Number, RawBool};
 use crate::kernels::extra::{bins_monotonicity, correlate_len, prepare_periodic_interp};
@@ -119,6 +120,19 @@ pub fn round(a: &Array, decimals: i32) -> Result<Array> {
         DType::U32 => a.map_unary::<u32, u32>(|x| x.round_decimals(decimals, factor)),
         DType::I64 => a.map_unary::<i64, i64>(|x| x.round_decimals(decimals, factor)),
         DType::U64 => a.map_unary::<u64, u64>(|x| x.round_decimals(decimals, factor)),
+        // NumPy multiplies, rounds and divides in float16, rounding after each step.
+        DType::F16 => {
+            let f = f16::from_f64(factor).to_f32();
+            let h = |x: f32| f16::from_f32(x).to_f32();
+            a.map_unary::<f16, f16>(|x| {
+                let x = x.to_f32();
+                f16::from_f32(if decimals >= 0 {
+                    h(x * f).round_ties_even() / f
+                } else {
+                    h(x / f).round_ties_even() * f
+                })
+            })
+        }
         DType::F32 => a.map_unary::<f32, f32>(|x| x.round_decimals(decimals, factor)),
         DType::F64 => a.map_unary::<f64, f64>(|x| x.round_decimals(decimals, factor)),
         DType::C64 => a.map_unary::<Complex<f32>, Complex<f32>>(|z| {
@@ -373,6 +387,9 @@ fn equal_broadcast_check(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> 
         DType::U32 => ac.map_binary::<u32, u32, RawBool>(&bc, |x, y| RawBool::from(x == y))?,
         DType::I64 => ac.map_binary::<i64, i64, RawBool>(&bc, |x, y| RawBool::from(x == y))?,
         DType::U64 => ac.map_binary::<u64, u64, RawBool>(&bc, |x, y| RawBool::from(x == y))?,
+        DType::F16 => ac.map_binary::<f16, f16, RawBool>(&bc, |x, y| {
+            RawBool::from(x == y || (equal_nan && x.is_nan() && y.is_nan()))
+        })?,
         DType::F32 => ac.map_binary::<f32, f32, RawBool>(&bc, |x, y| {
             RawBool::from(x == y || (equal_nan && x.is_nan() && y.is_nan()))
         })?,
@@ -536,6 +553,7 @@ fn diff_compute(a: &Array, n: usize, ax: usize) -> Result<Array> {
         DType::U32 => run_diff!(u32, Number::subtract),
         DType::I64 => run_diff!(i64, Number::subtract),
         DType::U64 => run_diff!(u64, Number::subtract),
+        DType::F16 => run_diff!(f16, |x: f16, y: f16| f16::from_f32(x.to_f32() - y.to_f32())),
         DType::F32 => run_diff!(f32, Number::subtract),
         DType::F64 => run_diff!(f64, Number::subtract),
         DType::C64 => run_diff!(Complex<f32>, |x, y| x - y),
@@ -649,6 +667,7 @@ pub fn ediff1d(a: &Array, to_end: Option<&Array>, to_begin: Option<&Array>) -> R
         DType::U32 => build_ediff!(u32, Number::subtract),
         DType::I64 => build_ediff!(i64, Number::subtract),
         DType::U64 => build_ediff!(u64, Number::subtract),
+        DType::F16 => build_ediff!(f16, |x: f16, y: f16| f16::from_f32(x.to_f32() - y.to_f32())),
         DType::F32 => build_ediff!(f32, Number::subtract),
         DType::F64 => build_ediff!(f64, Number::subtract),
         DType::C64 => build_ediff!(Complex<f32>, |x, y| x - y),
@@ -989,6 +1008,10 @@ pub fn trapezoid(y: &Array, x: Option<&Array>, dx: f64, axis: isize) -> Result<A
 }
 
 fn conv_corr_impl(a: &Array, v: &Array, mode: ConvolveMode, is_convolve: bool) -> Result<Array> {
+    if promote_types(a.dtype(), v.dtype()) == Ok(DType::F16) {
+        // NumPy's float16 correlate accumulates in float32.
+        return narrow(conv_corr_impl(&widen(a)?, &widen(v)?, mode, is_convolve)?);
+    }
     if a.ndim() > 1 || v.ndim() > 1 || a.dtype().is_opaque() || v.dtype().is_opaque() {
         return Err(Error::InvalidValue);
     }
@@ -1075,7 +1098,7 @@ fn conv_corr_impl(a: &Array, v: &Array, mode: ConvolveMode, is_convolve: bool) -
             |a, b| a * b,
             Complex::conj
         ),
-        DType::Opaque { .. } => unreachable!(),
+        DType::F16 | DType::Opaque { .. } => unreachable!(),
     }
 }
 
@@ -1924,6 +1947,7 @@ impl RankKey {
             Scalar::U16(v) => (Self::Unsigned(u64::from(v)), false),
             Scalar::U32(v) => (Self::Unsigned(u64::from(v)), false),
             Scalar::U64(v) => (Self::Unsigned(v), false),
+            Scalar::F16(v) => (Self::Float(FloatKey::from_f64(v.to_f64())), v.is_nan()),
             Scalar::F32(v) => (Self::Float(FloatKey::from_f64(f64::from(v))), v.is_nan()),
             Scalar::F64(v) => (Self::Float(FloatKey::from_f64(v)), v.is_nan()),
             Scalar::C64(v) => {

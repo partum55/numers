@@ -66,6 +66,12 @@ How these are checked:
 ### Testing
 - **Assertion failures are values.** They come back as `AssertionDiff`, not as a panic. Its `Display` is NumPy's message, and its fields (`Reason::Mismatch` with counts, first index and max abs/rel difference) are available to callers.
 
+### float16
+- **Arithmetic goes through float32 as in NumPy's loops**: inputs widen exactly, a weak Python scalar rounds to float16 first, and results round back with NumPy's overflow and underflow flags. `sum`, `prod`, `mean`, `dot`, `matmul`, `einsum` and `correlate` accumulate in float32 and round once; `cumsum`, `cumprod`, `accumulate`, `round`, `var` and `std` round each step like NumPy.
+- **A sum along a non-contiguous axis rounds once.** NumPy adds row by row there and rounds to float16 after each row, so `np.full((200, 100), 0.1, np.float16).sum(axis=0)` is `19.9` in NumPy and `20.0` here. This is the float32 pairwise-summation difference made visible by float16's precision.
+- **Casts do not report overflow.** `astype(float16)` of `1e5` gives `inf` without NumPy's `overflow encountered in cast`, as for other casts. `nextafter` and `spacing` do not report their overflow either.
+- **Not implemented for float16** (`Error::NotImplemented`): `linalg.norm`, `nanmean`/`nanvar`/`nanstd`, `var`/`std` with `where` or `initial`, and `nextafter`/`spacing` with `where`. `numpy.linalg` rejects float16 as NumPy does (`Error::UnsupportedDType`).
+
 ### Misc
 - **`isscalar` is not in Rust.** A Rust `Array` is never a scalar, so `isscalar` is a type check in the Python layer.
 - **`fix` follows the `trunc` ufunc**, so it has the same dtype rules.
@@ -73,7 +79,6 @@ How these are checked:
 ## Not yet implemented
 
 The following need new `DType` variants and a separate design decision:
-- `float16`;
 - `str_`/`bytes_` and `numpy.strings`;
 - `datetime64`/`timedelta64`, including the business-day functions;
 - structured dtypes, including `genfromtxt(names=...)`;

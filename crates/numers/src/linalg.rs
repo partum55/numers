@@ -12,6 +12,7 @@ use faer::linalg::solvers::{DenseSolveCore, Solve};
 use faer::{Accum, Mat, MatMut, MatRef, Side, c64, get_global_parallelism};
 
 use crate::complex::Complex;
+use crate::half::{f16, narrow, widen};
 use crate::kernels::element::{Cast, Element, Number, RawBool};
 use crate::kernels::linalg_extra::einsum_path as kernel_einsum_path;
 pub use crate::kernels::linalg_extra::{
@@ -115,6 +116,12 @@ fn linalg_float_dtype(inputs: &[&Array]) -> Result<(DType, DType)> {
     }
     for a in inputs {
         ensure_numeric(a.dtype())?;
+        if a.dtype() == DType::F16 {
+            return Err(Error::UnsupportedDType {
+                op: "linalg",
+                dtype: DType::F16,
+            });
+        }
     }
     let is_complex = inputs.iter().any(|a| a.dtype().is_complex());
     let is_single = inputs
@@ -153,6 +160,7 @@ fn cast_array(a: &Array, target: DType) -> Result<Array> {
                 DType::U32 => a.map_unary(|x: $src_ty| Cast::<u32>::cast(x)),
                 DType::I64 => a.map_unary(|x: $src_ty| Cast::<i64>::cast(x)),
                 DType::U64 => a.map_unary(|x: $src_ty| Cast::<u64>::cast(x)),
+                DType::F16 => a.map_unary(|x: $src_ty| Cast::<f16>::cast(x)),
                 DType::F32 => a.map_unary(|x: $src_ty| Cast::<f32>::cast(x)),
                 DType::F64 => a.map_unary(|x: $src_ty| Cast::<f64>::cast(x)),
                 DType::C64 => a.map_unary(|x: $src_ty| Complex::new(Cast::<f32>::cast(x), 0.0)),
@@ -171,6 +179,7 @@ fn cast_array(a: &Array, target: DType) -> Result<Array> {
         DType::U32 => map_from!(u32),
         DType::I64 => map_from!(i64),
         DType::U64 => map_from!(u64),
+        DType::F16 => map_from!(f16),
         DType::F32 => map_from!(f32),
         DType::F64 => map_from!(f64),
         DType::C64 => match target {
@@ -246,6 +255,7 @@ fn multiply_broadcast(a: &Array, b: &Array, run: DType) -> Result<Array> {
         DType::U32 => mul_t!(u32, |x, y| x.multiply(y)),
         DType::I64 => mul_t!(i64, |x, y| x.multiply(y)),
         DType::U64 => mul_t!(u64, |x, y| x.multiply(y)),
+        DType::F16 => mul_t!(f16, |x: f16, y: f16| f16::from_f32(x.to_f32() * y.to_f32())),
         DType::F32 => mul_t!(f32, |x, y| x * y),
         DType::F64 => mul_t!(f64, |x, y| x * y),
         DType::C64 => mul_t!(Complex<f32>, |x, y| x * y),
@@ -399,6 +409,10 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
         return Err(Error::ShapeMismatch);
     }
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
+    if run == DType::F16 {
+        // NumPy's float16 matmul accumulates in float32.
+        return narrow(matmul(&widen(a)?, &widen(b)?)?);
+    }
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
 
@@ -484,11 +498,19 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
         DType::F64 => Array::from_vec(float!(f64), &out_shape),
         DType::C64 => Array::from_vec(complex!(f32), &out_shape),
         DType::C128 => Array::from_vec(complex!(f64), &out_shape),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
     }
 }
 
 fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<Array> {
+    if run == DType::F16 {
+        return narrow(flat_dot_sum(
+            &widen(a)?,
+            &widen(b)?,
+            DType::F32,
+            conjugate_a,
+        )?);
+    }
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
     let out = Array::zeros(run, &[], Order::C)?;
@@ -540,7 +562,7 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
             }
             out.set_scalar(&[], Scalar::C128(acc))?;
         }
-        DType::Opaque { .. } => unreachable!(),
+        DType::F16 | DType::Opaque { .. } => unreachable!(),
     }
     Ok(out)
 }
@@ -788,6 +810,9 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
         return Err(Error::ShapeMismatch);
     }
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
+    if run == DType::F16 {
+        return narrow(vecdot(&widen(a)?, &widen(b)?, axis)?);
+    }
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
 
@@ -842,7 +867,7 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
             Complex<f64>,
             |acc: Complex<f64>, x: Complex<f64>, y: Complex<f64>| acc + x.conj() * y
         ),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
     }
 }
 
@@ -1234,7 +1259,7 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
         DType::F64 => sum_t!(f64, |a: f64, b: f64| a + b),
         DType::C64 => sum_t!(Complex<f32>, |a: Complex<f32>, b: Complex<f32>| a + b),
         DType::C128 => sum_t!(Complex<f64>, |a: Complex<f64>, b: Complex<f64>| a + b),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
     }
 }
 
@@ -1456,6 +1481,18 @@ pub fn einsum(
     dtype_override: Option<DType>,
     casting: Casting,
 ) -> Result<Array> {
+    let common = operands
+        .iter()
+        .try_fold(DType::Bool, |d, a| promote_types(d, a.dtype()));
+    if dtype_override.is_none() && common == Ok(DType::F16) {
+        // NumPy's float16 einsum accumulates in float32.
+        let wide = operands
+            .iter()
+            .map(|a| widen(a))
+            .collect::<Result<Vec<_>>>()?;
+        let refs: Vec<&Array> = wide.iter().collect();
+        return narrow(einsum(subscripts, &refs, optimize, order, None, casting)?);
+    }
     let shapes: Vec<&[usize]> = operands.iter().map(|a| a.shape()).collect();
     let spec = parse_subscripts(subscripts, &shapes)?;
     einsum_with_spec(&spec, operands, optimize, order, dtype_override, casting)

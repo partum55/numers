@@ -652,6 +652,9 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
             DType::U32 => a.map_unary::<u32, RawBool>(|x| RawBool::from(x != 0)),
             DType::I64 => a.map_unary::<i64, RawBool>(|x| RawBool::from(x != 0)),
             DType::U64 => a.map_unary::<u64, RawBool>(|x| RawBool::from(x != 0)),
+            DType::F16 => {
+                a.map_unary::<crate::half::f16, RawBool>(|x| RawBool::from(x.to_f32() != 0.0))
+            }
             DType::F32 => a.map_unary::<f32, RawBool>(|x| RawBool::from(x != 0.0)),
             DType::F64 => a.map_unary::<f64, RawBool>(|x| RawBool::from(x != 0.0)),
             DType::C64 => {
@@ -665,6 +668,9 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
     }
     if from.is_complex() && !dtype.is_complex() {
         return Err(Error::CastError { from, to: dtype });
+    }
+    if from == DType::F16 || dtype == DType::F16 {
+        return a.astype(dtype);
     }
     if from == DType::C64 && dtype == DType::C128 {
         return a.map_unary::<Complex<f32>, Complex<f64>>(|z| {
@@ -690,7 +696,7 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
                 DType::F64 => cast_real_to::<$src_ty, f64>(a),
                 DType::C64 => cast_real_to_c64::<$src_ty>(a),
                 DType::C128 => cast_real_to_c128::<$src_ty>(a),
-                DType::Bool | DType::Opaque { .. } => unreachable!(),
+                DType::Bool | DType::F16 | DType::Opaque { .. } => unreachable!(),
             }
         };
     }
@@ -706,7 +712,7 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
         DType::U64 => dispatch_to!(u64),
         DType::F32 => dispatch_to!(f32),
         DType::F64 => dispatch_to!(f64),
-        DType::C64 | DType::C128 | DType::Opaque { .. } => unreachable!(),
+        DType::F16 | DType::C64 | DType::C128 | DType::Opaque { .. } => unreachable!(),
     }
 }
 

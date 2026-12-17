@@ -227,7 +227,7 @@ fn descr(dtype: DType) -> Option<String> {
         DType::U8 => return Some("|u1".into()),
         DType::I16 | DType::I32 | DType::I64 => 'i',
         DType::U16 | DType::U32 | DType::U64 => 'u',
-        DType::F32 | DType::F64 => 'f',
+        DType::F16 | DType::F32 | DType::F64 => 'f',
         DType::C64 | DType::C128 => 'c',
         DType::Opaque { .. } => return None,
     };
@@ -252,6 +252,7 @@ fn parse_descr(descr: &str) -> Option<(DType, bool)> {
         "u4" => DType::U32,
         "i8" => DType::I64,
         "u8" => DType::U64,
+        "f2" => DType::F16,
         "f4" => DType::F32,
         "f8" => DType::F64,
         "c8" => DType::C64,

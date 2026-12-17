@@ -123,6 +123,21 @@ macro_rules! impl_sortable_ord {
 }
 impl_sortable_ord!(i8, u8, i16, u16, i32, u32, i64, u64);
 
+impl Sortable for crate::half::f16 {
+    #[inline]
+    fn numpy_cmp(a: Self, b: Self) -> Ordering {
+        cmp_f32(a.to_f32(), b.to_f32())
+    }
+    #[inline]
+    fn is_nan_val(self) -> bool {
+        self.is_nan()
+    }
+    #[inline]
+    fn to_f64_lossy(self) -> f64 {
+        self.to_f64()
+    }
+}
+
 impl Sortable for f32 {
     #[inline]
     fn numpy_cmp(a: Self, b: Self) -> Ordering {
@@ -212,6 +227,10 @@ macro_rules! with_numeric {
             }
             DType::U64 => {
                 type $t = u64;
+                $body
+            }
+            DType::F16 => {
+                type $t = crate::half::f16;
                 $body
             }
             DType::F32 => {

@@ -8,7 +8,7 @@ use numers::{
     Casting, DType, Operand, can_cast, common_type, min_scalar_type, promote_types, result_type,
 };
 
-const TYPES: [DType; 13] = [
+const TYPES: [DType; 14] = [
     DType::Bool,
     DType::I8,
     DType::U8,
@@ -18,6 +18,7 @@ const TYPES: [DType; 13] = [
     DType::U32,
     DType::I64,
     DType::U64,
+    DType::F16,
     DType::F32,
     DType::F64,
     DType::C64,

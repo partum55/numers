@@ -637,3 +637,44 @@ fn distribution_streams_match_numpy() {
         ]
     );
 }
+
+#[test]
+fn vonmises_and_wald_match_numpy() {
+    let draw = |seed, f: &dyn Fn(&mut Generator) -> Array| f64s(&f(&mut Generator::from_u64(seed)));
+    let vm = |mu: f64, k: f64, n: usize| {
+        move |g: &mut Generator| {
+            g.vonmises(Param::from(mu), Param::from(k), Some(&[n]))
+                .unwrap()
+        }
+    };
+    assert_eq!(draw(0, &vm(0.5, 2.0, 40))[34], -1.704547841392916);
+    assert_eq!(
+        draw(3, &vm(-2.5, 0.7, 4)),
+        [
+            -2.3470508833308257,
+            2.5155901342068274,
+            -1.5252601648141226,
+            -2.296371041123235
+        ]
+    );
+    assert_eq!(
+        draw(3, &vm(1.0, 2e6, 2)),
+        [1.0014431477505847, 0.9981928719259164]
+    );
+    let wald = |n: usize| {
+        move |g: &mut Generator| {
+            g.wald(Param::from(1.0), Param::from(2.0), Some(&[n]))
+                .unwrap()
+        }
+    };
+    assert_eq!(draw(0, &wald(40))[8], 0.6821450531347909);
+    assert_eq!(
+        draw(3, &wald(4)),
+        [
+            0.26171425294796014,
+            1.3425547323756195,
+            0.7270786325743596,
+            0.2648801880348346
+        ]
+    );
+}

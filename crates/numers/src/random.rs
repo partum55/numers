@@ -4505,44 +4505,55 @@ impl Generator {
         }
         let s = if kappa < 1e-5 {
             1.0 / kappa + kappa
-        } else {
+        } else if kappa <= 1e6 {
             let r = 1.0 + (1.0 + 4.0 * kappa * kappa).sqrt();
             let rho = (r - (2.0 * r).sqrt()) / (2.0 * kappa);
             (1.0 + rho * rho) / (2.0 * rho)
+        } else {
+            // A wrapped normal for very large kappa, as NumPy.
+            let mut result = mu + (1.0 / kappa).sqrt() * self.standard_normal_f64();
+            if result < -PI {
+                result += 2.0 * PI;
+            }
+            if result > PI {
+                result -= 2.0 * PI;
+            }
+            return Ok(result);
         };
-        let f = loop {
+        let w = loop {
             let u = self.rng.next_f64();
             let z = (PI * u).cos();
-            let f = (1.0 + s * z) / (s + z);
-            let c = kappa * (s - f);
+            let w = (1.0 + s * z) / (s + z);
+            let y = kappa * (s - w);
             let v = self.rng.next_f64();
-            if v <= c * (2.0 - c) || v <= c * (1.0 - c).exp() {
-                break f;
+            if y * (2.0 - y) - v >= 0.0 || (y / v).ln() + 1.0 - y >= 0.0 {
+                break w;
             }
         };
-        let u3 = self.rng.next_f64();
-        let ang = if u3 > 0.5 {
-            mu + f.clamp(-1.0, 1.0).acos()
-        } else {
-            mu - f.clamp(-1.0, 1.0).acos()
-        };
-        Ok((ang + PI).rem_euclid(2.0 * PI) - PI)
+        let u = self.rng.next_f64();
+        let mut result = w.acos();
+        if u < 0.5 {
+            result = -result;
+        }
+        result += mu;
+        let m = (result.abs() + PI) % (2.0 * PI) - PI;
+        Ok(if result < 0.0 { -m } else { m })
     }
 
     pub fn wald_scalar(&mut self, mean: f64, scale: f64) -> Result<f64> {
         if !mean.is_finite() || !scale.is_finite() || mean <= 0.0 || scale <= 0.0 {
             return Err(Error::InvalidValue);
         }
-        let mu_2l = mean / (2.0 * scale);
-        let z = self.standard_normal_f64();
-        let y = mean * z * z;
-        let x = mean + mu_2l * (y - (4.0 * scale * y + y * y).sqrt());
+        let y = self.standard_normal_f64();
+        let y = mean * y * y;
+        let d = 1.0 + (1.0 + 4.0 * scale / y).sqrt();
+        let x = mean * (1.0 - 2.0 / d);
         let u = self.rng.next_f64();
-        if u <= mean / (mean + x) {
-            Ok(x)
+        Ok(if u <= mean / (mean + x) {
+            x
         } else {
-            Ok((mean * mean) / x)
-        }
+            mean * mean / x
+        })
     }
 
     pub fn weibull_scalar(&mut self, a: f64) -> Result<f64> {

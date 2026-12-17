@@ -1942,12 +1942,6 @@ pub(crate) fn to_float(d: DType) -> Option<DType> {
     }
 }
 
-/// The common type of [`Arg`] inputs for `op`.
-pub(crate) fn common(op: Ufunc, args: &[Arg]) -> Option<DType> {
-    let inputs: Vec<Input<'_>> = args.iter().map(Input::from).collect();
-    common_inputs(op, &inputs)
-}
-
 pub(crate) fn common_inputs(op: Ufunc, args: &[Input]) -> Option<DType> {
     let mut typed = [DType::Bool; 4];
     let mut n_typed = 0usize;

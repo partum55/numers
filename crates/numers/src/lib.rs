@@ -32,25 +32,7 @@ pub mod complex;
 pub mod fft;
 pub mod linalg;
 pub mod random;
-// Domain modules (to be consolidated directly onto `Array` in Phase B).
-pub mod complex_dyn;
-pub mod create_dyn;
-pub mod decompose_dyn;
-pub mod extra_dyn;
-pub mod index_dyn;
-pub mod linalg_dyn;
-pub mod manip_dyn;
-pub mod math_dyn;
-pub mod nan_dyn;
-pub mod ops_dyn;
-pub mod random_dyn;
-pub mod reductions;
-pub mod shape_dyn;
-pub mod sort_dyn;
 pub mod ufunc;
-
-#[allow(dead_code)]
-pub(crate) type DynArray = Array;
 
 pub use array::Array;
 pub use dtype::{
@@ -66,8 +48,6 @@ pub use io::{NpyError, read_npy, write_npy};
 pub use kernels::complex::Complex;
 pub use kernels::element::{Bits, Cast, Element, Float, Integer, Number, RawBool, Reduce};
 pub use kernels::manip::{BitOrder, IndexError, IndexMode, PadMode};
-pub use kernels::random::{Generator, Pcg64, SeedSequence};
-pub use kernels::random_dist::MvNormMethod;
 pub use layout::{
     CopyOrder, Dims, INLINE_NDIM, Layout, MAX_NDIM, Order, Strides, axis_order, broadcast_many,
     broadcast_shapes, broadcast_strides, checked_count, contiguous_strides, is_contiguous,
@@ -77,5 +57,6 @@ pub use print::{
     FloatMode, PrintOptions, Sign, array_repr, array_str, array2string, get_printoptions,
     set_printoptions, with_printoptions,
 };
+pub use random::{Generator, MvNormMethod, Pcg64, SeedSequence};
 pub use scalar::Scalar;
 pub use storage::{ALIGN, Export, Storage};

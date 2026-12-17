@@ -9,6 +9,7 @@ mod dtype;
 mod error;
 #[allow(unsafe_code)]
 mod ffi;
+mod indexing;
 mod math;
 mod methods;
 mod options;
@@ -109,5 +110,26 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(math::histogram, m)?)?;
     m.add_function(wrap_pyfunction!(math::histogram_bin_edges, m)?)?;
     m.add_function(wrap_pyfunction!(math::_histogramdd, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::_unique, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::_unique_all, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::lexsort, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::isin, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::intersect1d, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::_setop, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::argwhere, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::extract, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::place, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::putmask, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::select, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::take_along_axis, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::put_along_axis, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::ravel_multi_index, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::unravel_index, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::ix, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::fill_diagonal, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::copyto, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::packbits, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::unpackbits, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::_pad, m)?)?;
     Ok(())
 }

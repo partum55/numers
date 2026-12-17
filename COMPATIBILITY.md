@@ -46,6 +46,7 @@ How these are checked:
 - **`Array` methods not ported:** in-place `resize`, `byteswap`, `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `take` supports only `mode='raise'`; `sort`/`argsort` take no `order=` (no structured dtypes); `setflags` changes only `write`.
 - **`linspace`/`logspace`/`geomspace` take scalar `start`/`stop` only** (no array endpoints, no `axis=`).
 - **`nan*` functions, `median`, `percentile`, `quantile` and `ptp` take no `dtype=`/`out=`/`where=`/`weights=`** (`NotImplementedError`); the `nan` quantiles support `method='linear'` only, the others `linear`, `lower`, `higher`, `midpoint`, `nearest`. `median([])` raises instead of returning NaN with a warning.
+- **`unique` has no `axis=`; `pad` supports the `constant`, `edge`, `reflect`, `symmetric` and `wrap` modes with one constant value.**
 - **`set_printoptions` has no `formatter=`, `override_repr=` or `legacy=`.**
 
 ### I/O

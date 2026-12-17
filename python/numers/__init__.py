@@ -27,6 +27,10 @@ from ._numeric import (allclose, angle, array_equal, array_equiv, convolve, corr
                     ediff1d, fix, gradient, histogram, histogram2d, histogram_bin_edges, histogramdd, i0, imag, interp,
                     isclose, iscomplex, iscomplexobj, isneginf, isposinf, isreal, isrealobj, nan_to_num, real,
                     real_if_close, sinc, sort_complex, trapezoid, unwrap)
+from ._indexing import (argwhere, copyto, extract, fill_diagonal, flatnonzero, intersect1d, isin, ix_, lexsort, packbits,
+                       pad, place, put_along_axis, putmask, ravel_multi_index, select, setdiff1d, setxor1d,
+                       take_along_axis, union1d, unique, unique_all, unique_counts, unique_inverse, unique_values,
+                       unpackbits, unravel_index)
 from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
 from ._scalars import (bool, complex64, complex128, complexfloating, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,

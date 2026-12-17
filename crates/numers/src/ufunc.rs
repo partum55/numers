@@ -2672,6 +2672,63 @@ mod tests {
         Array::from_vec(v, shape).unwrap()
     }
 
+    /// Every ufunc on every dtype pair (plain, masked, and with Python scalars) runs its loop
+    /// on the dtypes the loop was built for: none trips the loop's dtype assert.
+    #[test]
+    fn no_loop_runs_on_wrong_dtypes() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        const DTYPES: [DType; 13] = [
+            DType::Bool,
+            DType::I8,
+            DType::U8,
+            DType::I16,
+            DType::U16,
+            DType::I32,
+            DType::U32,
+            DType::I64,
+            DType::U64,
+            DType::F32,
+            DType::F64,
+            DType::C64,
+            DType::C128,
+        ];
+        let base = Array::from_vec(vec![1i32, 2, 3], &[3]).unwrap();
+        let arrays: Vec<Array> = DTYPES.iter().map(|&d| base.astype(d).unwrap()).collect();
+        let mask = Array::from_vec(vec![RawBool(1), RawBool(0), RawBool(1)], &[3]).unwrap();
+        let mut panics = Vec::new();
+        let mut run = |op: Ufunc, args: &[Input], mask: Option<&Array>| {
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                let _ = call_inputs(op, args, None, mask, Casting::Unsafe);
+            }));
+            if r.is_err() {
+                panics.push(format!("{op:?} {args:?} masked={}", mask.is_some()));
+            }
+        };
+        for &op in Ufunc::ALL {
+            for a in &arrays {
+                if op.inputs() == 1 {
+                    run(op, &[Input::Array(a)], None);
+                    run(op, &[Input::Array(a)], Some(&mask));
+                    continue;
+                }
+                for b in &arrays {
+                    run(op, &[Input::Array(a), Input::Array(b)], None);
+                    run(op, &[Input::Array(a), Input::Array(b)], Some(&mask));
+                }
+                let scalars = [
+                    Input::Int(2),
+                    Input::Float(2.0),
+                    Input::Complex(Complex::new(2.0, 1.0)),
+                ];
+                for s in scalars {
+                    run(op, &[Input::Array(a), s], None);
+                    run(op, &[s, Input::Array(a)], None);
+                }
+            }
+        }
+        assert!(panics.is_empty(), "{panics:#?}");
+    }
+
     #[test]
     fn types_follow_numpy() {
         let i16a = arr(vec![1i16, 4], &[2]);

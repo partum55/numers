@@ -22,6 +22,7 @@ pub mod io_text;
 pub mod layout;
 pub mod manip;
 pub mod math_fn;
+pub mod misc;
 pub mod poly;
 pub mod print;
 pub mod reduce;

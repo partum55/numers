@@ -3,7 +3,7 @@
 //! negative-stride views, and error variants.
 
 use numers::random::{IntParam, Param};
-use numers::{Array, DType, Error, Generator, Pcg64};
+use numers::{Array, DType, Error, Generator, MvNormMethod, Pcg64};
 
 fn rng() -> Generator {
     Generator::from_u64(42)
@@ -329,6 +329,311 @@ fn pcg64_jumped_and_random_raw_match_numpy() {
             14276969152011380360,
             8095878257575067585,
             15838336090824644132
+        ]
+    );
+}
+
+/// Seed 7, against NumPy 2.5: the gamma (shape < 1 and = 1), beta, Dirichlet, geometric,
+/// hypergeometric (urn and HRUA) paths and the expression order of laplace / standard_t.
+#[test]
+fn distribution_streams_match_numpy() {
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.standard_gamma(Param::from(0.3), Some(&[5])).unwrap()
+        }),
+        [
+            0.2088435968050906,
+            0.4504579225451522,
+            0.01810810623245737,
+            2.539481139638215e-08,
+            0.5103816573065666
+        ],
+        "standard_gamma"
+    );
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.standard_gamma(Param::from(1.0), Some(&[3])).unwrap()
+        }),
+        [0.7075292557919215, 1.025203348294905, 0.5685486573832514],
+        "standard_gamma1"
+    );
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.gamma(Param::from(0.5), Param::from(2.0), Some(&[5]))
+                .unwrap()
+        }),
+        [
+            0.8293904490318487,
+            1.6228089673559631,
+            0.18019959719481393,
+            5.544686433652408e-05,
+            1.808315484832675
+        ],
+        "gamma"
+    );
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.chisquare(Param::from(2.0), Some(&[3])).unwrap()
+        }),
+        [1.415058511583843, 2.05040669658981, 1.1370973147665029],
+        "chisquare2"
+    );
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.noncentral_chisquare(Param::from(3.0), Param::from(2.0), Some(&[5]))
+                .unwrap()
+        }),
+        [
+            4.349287389450904,
+            1.411277024208906,
+            0.5916283837562543,
+            7.606385311239118,
+            1.7806865771313982
+        ],
+        "noncentral_chisquare"
+    );
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.noncentral_f(
+                Param::from(3.0),
+                Param::from(5.0),
+                Param::from(2.0),
+                Some(&[5]),
+            )
+            .unwrap()
+        }),
+        [
+            2.0274369946137356,
+            0.2184994461826375,
+            0.49952488036126186,
+            0.7978859749045968,
+            12.242127843994755
+        ],
+        "noncentral_f"
+    );
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.beta(Param::from(1.0), Param::from(3.0), Some(&[4]))
+                .unwrap()
+        }),
+        [
+            0.18177199436862906,
+            0.3101473911054575,
+            0.0017675037334438264,
+            0.07806571185036944
+        ],
+        "beta_1"
+    );
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.beta(Param::from(0.5), Param::from(0.7), Some(&[4]))
+                .unwrap()
+        }),
+        [
+            0.8350163452827672,
+            0.09852566137578096,
+            3.673037582711021e-05,
+            0.6527767580262197
+        ],
+        "beta_small"
+    );
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.laplace(Param::from(0.0), Param::from(1.0), Some(&[5]))
+                .unwrap()
+        }),
+        [
+            0.2879366824746072,
+            1.5819570050903595,
+            0.8015598615399733,
+            -0.7975872755322496,
+            -0.5102714942866748
+        ],
+        "laplace"
+    );
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.standard_t(Param::from(3.0), Some(&[5])).unwrap()
+        }),
+        [
+            0.0012220283740707071,
+            -1.2668975774383917,
+            0.04057627201733316,
+            -0.5696237447533015,
+            0.19859719485149865
+        ],
+        "standard_t"
+    );
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.dirichlet(
+                &Array::from_vec(vec![1.0, 2.0, 3.0], &[3]).unwrap(),
+                Some(&[2]),
+            )
+            .unwrap()
+        }),
+        [
+            0.16643481542650523,
+            0.4899591431061108,
+            0.3436060414673839,
+            0.47858347314844885,
+            0.24688780615296055,
+            0.27452872069859074
+        ],
+        "dirichlet"
+    );
+    assert_eq!(
+        f64s(&{
+            let mut g = Generator::from_u64(7);
+            g.dirichlet(
+                &Array::from_vec(vec![0.05, 0.02, 0.08], &[3]).unwrap(),
+                Some(&[2]),
+            )
+            .unwrap()
+        }),
+        [
+            0.00024539230886399193,
+            0.9971138175138979,
+            0.002640790177238034,
+            1.362521588566578e-10,
+            1.3815775131819002e-113,
+            0.9999999998637479
+        ],
+        "dirichlet_small"
+    );
+    assert_eq!(
+        {
+            let mut g = Generator::from_u64(7);
+            g.negative_binomial(Param::from(1.0), Param::from(0.5), Some(&[6]))
+                .unwrap()
+        }
+        .to_vec::<i64>()
+        .unwrap(),
+        [2, 1, 3, 1, 1, 2],
+        "negative_binomial1"
+    );
+    assert_eq!(
+        {
+            let mut g = Generator::from_u64(7);
+            g.geometric(Param::from(0.3), Some(&[8])).unwrap()
+        }
+        .to_vec::<i64>()
+        .unwrap(),
+        [2, 3, 2, 3, 1, 10, 1, 8],
+        "geometric_inv"
+    );
+    assert_eq!(
+        {
+            let mut g = Generator::from_u64(7);
+            g.geometric(Param::from(0.6), Some(&[8])).unwrap()
+        }
+        .to_vec::<i64>()
+        .unwrap(),
+        [2, 3, 2, 1, 1, 3, 1, 2],
+        "geometric_search"
+    );
+    assert_eq!(
+        {
+            let mut g = Generator::from_u64(7);
+            g.hypergeometric(
+                IntParam::from(10i64),
+                IntParam::from(5i64),
+                IntParam::from(7i64),
+                Some(&[8]),
+            )
+            .unwrap()
+        }
+        .to_vec::<i64>()
+        .unwrap(),
+        [6, 4, 6, 5, 5, 6, 6, 3],
+        "hyper_small"
+    );
+    assert_eq!(
+        {
+            let mut g = Generator::from_u64(7);
+            g.hypergeometric(
+                IntParam::from(500i64),
+                IntParam::from(400i64),
+                IntParam::from(300i64),
+                Some(&[8]),
+            )
+            .unwrap()
+        }
+        .to_vec::<i64>()
+        .unwrap(),
+        [158, 171, 167, 176, 169, 165, 176, 161],
+        "hyper_hrua"
+    );
+    assert_eq!(
+        {
+            let mut g = Generator::from_u64(7);
+            g.hypergeometric(
+                IntParam::from(20i64),
+                IntParam::from(5000i64),
+                IntParam::from(4000i64),
+                Some(&[8]),
+            )
+            .unwrap()
+        }
+        .to_vec::<i64>()
+        .unwrap(),
+        [17, 16, 19, 17, 15, 14, 16, 18],
+        "hyper_big"
+    );
+    assert_eq!(
+        {
+            let mut g = Generator::from_u64(7);
+            g.multivariate_hypergeometric(
+                &Array::from_vec(vec![5i64, 10, 15], &[3]).unwrap(),
+                8,
+                Some(&[3]),
+            )
+            .unwrap()
+        }
+        .to_vec::<i64>()
+        .unwrap(),
+        [2, 3, 3, 1, 4, 3, 1, 3, 4],
+        "mvhg"
+    );
+    assert_eq!(
+        {
+            let mut g = Generator::from_u64(7);
+            g.multivariate_hypergeometric(
+                &Array::from_vec(vec![5i64, 10, 15, 200], &[4]).unwrap(),
+                180,
+                Some(&[2]),
+            )
+            .unwrap()
+        }
+        .to_vec::<i64>()
+        .unwrap(),
+        [5, 8, 14, 153, 5, 7, 10, 158],
+        "mvhg_half"
+    );
+    let mut g = Generator::from_u64(7);
+    let mean = Array::from_vec(vec![0.0, 1.0], &[2]).unwrap();
+    let cov = Array::from_vec(vec![2.0, 0.5, 0.5, 1.0], &[2, 2]).unwrap();
+    let mvn = g.multivariate_normal(&mean, &cov, Some(&[3]), 1e-8, MvNormMethod::Cholesky, true);
+    assert_eq!(
+        f64s(&mvn.unwrap()),
+        [
+            0.001739699561950655,
+            1.2798857866865672,
+            -0.387689473013122,
+            0.070005248725034,
+            -0.643001590804674,
+            -0.08835081209402973
         ]
     );
 }

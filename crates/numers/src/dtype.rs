@@ -29,11 +29,16 @@ pub enum DType {
     F64,
     C64,
     C128,
-    /// Opaque fixed-size elements (e.g. external structured/string/datetime buffers).
+    /// Opaque fixed-size elements (e.g. external structured/datetime buffers).
     Opaque {
         size: usize,
         align: usize,
     },
+    /// Strings of up to `n` Unicode code points stored as UTF-32 (NumPy's `U`, `str_`).
+    /// `Str(0)` is NumPy's flexible `'U'`: [`Array::astype`] picks the width.
+    Str(usize),
+    /// Byte strings of up to `n` bytes (NumPy's `S`, `bytes_`).
+    Bytes(usize),
 }
 
 const LONG_64: bool = size_of::<c_long>() == 8;
@@ -62,6 +67,8 @@ impl DType {
             DType::I64 | DType::U64 | DType::F64 | DType::C64 => 8,
             DType::C128 => 16,
             DType::Opaque { size, .. } => size,
+            DType::Str(n) => 4 * n,
+            DType::Bytes(n) => n,
         }
     }
 
@@ -71,6 +78,8 @@ impl DType {
             DType::C64 => 4,
             DType::C128 => 8,
             DType::Opaque { align, .. } => align,
+            DType::Str(_) => 4,
+            DType::Bytes(_) => 1,
             other => other.size(),
         }
     }
@@ -93,10 +102,13 @@ impl DType {
             DType::C64 => "complex64",
             DType::C128 => "complex128",
             DType::Opaque { .. } => "void",
+            // NumPy appends the size in bits (`str96`); `typestr` gives the width.
+            DType::Str(_) => "str",
+            DType::Bytes(_) => "bytes",
         }
     }
 
-    /// One-character NumPy kind code (`b`, `i`, `u`, `f`, `c`, `V`).
+    /// One-character NumPy kind code (`b`, `i`, `u`, `f`, `c`, `V`, `U`, `S`).
     pub const fn kind_char(self) -> char {
         match self {
             DType::Bool => 'b',
@@ -105,6 +117,8 @@ impl DType {
             DType::F16 | DType::F32 | DType::F64 => 'f',
             DType::C64 | DType::C128 => 'c',
             DType::Opaque { .. } => 'V',
+            DType::Str(_) => 'U',
+            DType::Bytes(_) => 'S',
         }
     }
 
@@ -138,10 +152,12 @@ impl DType {
             DType::C64 => 'F',
             DType::C128 => 'D',
             DType::Opaque { .. } => 'V',
+            DType::Str(_) => 'U',
+            DType::Bytes(_) => 'S',
         }
     }
 
-    /// NumPy array-interface `typestr` (`"<f8"`, `"|b1"`, `"|V12"`).
+    /// NumPy array-interface `typestr` (`"<f8"`, `"|b1"`, `"|V12"`, `"<U5"`, `"|S5"`).
     pub fn typestr(self) -> String {
         let le = cfg!(target_endian = "little");
         match self {
@@ -149,6 +165,8 @@ impl DType {
             DType::I8 => "|i1".to_string(),
             DType::U8 => "|u1".to_string(),
             DType::Opaque { size, .. } => format!("|V{size}"),
+            DType::Bytes(n) => format!("|S{n}"),
+            DType::Str(n) => format!("{}U{n}", if le { '<' } else { '>' }),
             _ => {
                 let endian = if le { '<' } else { '>' };
                 format!("{endian}{}{}", self.kind_char(), self.size())
@@ -156,7 +174,8 @@ impl DType {
         }
     }
 
-    /// PEP-3118 buffer-protocol format string (`None` for opaque elements).
+    /// PEP-3118 buffer-protocol format string (`None` for opaque elements and strings, whose
+    /// formats `"5w"`/`"5s"` carry the width).
     pub const fn buffer_format(self) -> Option<&'static CStr> {
         Some(match self {
             DType::Bool => c"?",
@@ -185,7 +204,7 @@ impl DType {
             DType::F64 => c"d",
             DType::C64 => c"Zf",
             DType::C128 => c"Zd",
-            DType::Opaque { .. } => return None,
+            DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => return None,
         })
     }
 
@@ -217,8 +236,14 @@ impl DType {
         !self.is_opaque()
     }
 
+    /// Whether numeric kernels cannot compute on these elements: opaque bytes and strings.
     pub const fn is_opaque(self) -> bool {
-        matches!(self, DType::Opaque { .. })
+        matches!(self, DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_))
+    }
+
+    /// `Str` or `Bytes`.
+    pub const fn is_string(self) -> bool {
+        matches!(self, DType::Str(_) | DType::Bytes(_))
     }
 
     /// Opaque elements of `size` bytes, aligned to `align` (a power of two, at most [`crate::ALIGN`]).
@@ -280,6 +305,8 @@ fn named(s: &str) -> Option<DType> {
         "float64" | "double" | "float" => DType::F64,
         "complex64" | "csingle" => DType::C64,
         "complex128" | "cdouble" | "complex" => DType::C128,
+        "str" | "str_" | "unicode" => DType::Str(0),
+        "bytes" | "bytes_" => DType::Bytes(0),
         _ => return None,
     })
 }
@@ -312,6 +339,8 @@ fn coded(s: &str) -> Option<DType> {
             'd' => DType::F64,
             'F' => DType::C64,
             'D' => DType::C128,
+            'U' => DType::Str(0),
+            'S' => DType::Bytes(0),
             _ => return None,
         }
     } else {
@@ -334,6 +363,8 @@ fn coded(s: &str) -> Option<DType> {
             ('f', 8) => DType::F64,
             ('c', 8) => DType::C64,
             ('c', 16) => DType::C128,
+            ('U', n) => DType::Str(n),
+            ('S', n) => DType::Bytes(n),
             _ => return None,
         }
     };
@@ -342,7 +373,7 @@ fn coded(s: &str) -> Option<DType> {
     } else {
         b'<'
     };
-    (order != swapped || dtype.size() == 1).then_some(dtype)
+    (order != swapped || dtype.size() == 1 || matches!(dtype, DType::Bytes(_))).then_some(dtype)
 }
 
 /// How much [`can_cast`] lets a cast change values, matching NumPy's `casting` argument.
@@ -394,7 +425,7 @@ fn kind(d: DType) -> Result<Kind> {
         DType::I8 | DType::I16 | DType::I32 | DType::I64 => Kind::Signed,
         DType::F16 | DType::F32 | DType::F64 => Kind::Float,
         DType::C64 | DType::C128 => Kind::Complex,
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => return Err(Error::InvalidValue),
     })
 }
 
@@ -402,10 +433,41 @@ fn wider(a: DType, b: DType) -> DType {
     if a.size() >= b.size() { a } else { b }
 }
 
+/// Characters needed to print any value of a numeric `d`: the string width NumPy promotes
+/// it to (`np.promote_types('U1', 'i8')` is `<U21`).
+pub(crate) fn str_width(d: DType) -> Option<usize> {
+    Some(match d {
+        DType::Bool => 5,
+        DType::I8 => 4,
+        DType::U8 => 3,
+        DType::I16 => 6,
+        DType::U16 => 5,
+        DType::I32 => 11,
+        DType::U32 => 10,
+        DType::I64 => 21,
+        DType::U64 => 20,
+        DType::F16 | DType::F32 | DType::F64 => 32,
+        DType::C64 | DType::C128 => 64,
+        DType::Str(n) | DType::Bytes(n) => n,
+        DType::Opaque { .. } => return None,
+    })
+}
+
 /// Smallest type to which both `a` and `b` cast safely (`numpy.promote_types`).
 pub fn promote_types(a: DType, b: DType) -> Result<DType> {
     if a == b {
         return Ok(a);
+    }
+    let width = |d| str_width(d).ok_or(Error::InvalidValue);
+    match (a, b) {
+        (DType::Bytes(x), DType::Bytes(y)) => return Ok(DType::Bytes(x.max(y))),
+        (DType::Str(_), _) | (_, DType::Str(_)) => {
+            return Ok(DType::Str(width(a)?.max(width(b)?)));
+        }
+        (DType::Bytes(_), _) | (_, DType::Bytes(_)) => {
+            return Ok(DType::Bytes(width(a)?.max(width(b)?)));
+        }
+        _ => {}
     }
     let (ka, kb) = (kind(a)?, kind(b)?);
     let (lo, hi, klo, khi) = if ka <= kb {
@@ -447,6 +509,22 @@ pub fn can_cast(from: DType, to: DType, casting: Casting) -> bool {
     if from == to {
         return true;
     }
+    if to.is_string() {
+        let Some(width) = str_width(from) else {
+            return false;
+        };
+        // `U` -> `S` may fail to encode; anything else is same_kind, and safe if it fits.
+        let encodes = !(from.kind_char() == 'U' && to.kind_char() == 'S');
+        return match casting {
+            Casting::No | Casting::Equiv => false,
+            Casting::Safe => encodes && width <= str_width(to).unwrap_or(0),
+            Casting::SameKind => encodes,
+            Casting::Unsafe => true,
+        };
+    }
+    if from.is_string() {
+        return casting == Casting::Unsafe && !to.is_opaque();
+    }
     let (Ok(kf), Ok(kt)) = (kind(from), kind(to)) else {
         return false;
     };
@@ -469,7 +547,7 @@ fn fits(v: i128, d: DType) -> bool {
         DType::I64 => i64::try_from(v).is_ok(),
         DType::U64 => u64::try_from(v).is_ok(),
         DType::F16 | DType::F32 | DType::F64 | DType::C64 | DType::C128 => true,
-        DType::Bool | DType::Opaque { .. } => false,
+        DType::Bool | DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => false,
     }
 }
 

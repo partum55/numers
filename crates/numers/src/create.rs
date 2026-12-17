@@ -176,7 +176,7 @@ impl UfuncArg<'_> {
                 DType::C64 => Ok(Scalar::C64(Complex::new(v as f32, 0.0))),
                 DType::C128 => Ok(Scalar::C128(Complex::new(v as f64, 0.0))),
                 DType::Bool => Ok(Scalar::Bool(v != 0)),
-                DType::Opaque { .. } => Err(Error::InvalidValue),
+                DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => Err(Error::InvalidValue),
             },
             Self::Float(v) => {
                 if dtype == DType::F32 && v.is_finite() && !(v as f32).is_finite() {
@@ -272,7 +272,9 @@ macro_rules! with_item {
                 type $t = Complex<f64>;
                 $body
             }
-            DType::Opaque { .. } => return Err(Error::InvalidValue),
+            DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+                return Err(Error::InvalidValue)
+            }
         }
     };
 }
@@ -1101,7 +1103,7 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
     let dtype = match x.dtype() {
         DType::C64 | DType::C128 => DType::C128,
         DType::F32 | DType::F64 => DType::F64,
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => return Err(Error::InvalidValue),
         _ => INTP,
     };
     let x_cast = cast_checked_array(x, dtype)?;

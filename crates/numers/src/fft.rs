@@ -50,7 +50,7 @@ enum FftKind {
 fn fft_input(a: &Array) -> Result<Array> {
     match a.dtype() {
         DType::C64 | DType::C128 | DType::F32 | DType::F64 => Ok(a.clone()),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => Err(Error::InvalidValue),
         _ => cast_real_to_float::<f64>(a),
     }
 }

@@ -21,7 +21,7 @@ fn real(t: &str) -> Option<f64> {
 }
 
 /// `1`, `2j`, `1+2j`, `(1-2.5e3j)`, as Python's `complex()` reads them.
-fn complex(t: &str) -> Option<Complex<f64>> {
+pub(crate) fn complex(t: &str) -> Option<Complex<f64>> {
     let t = t
         .strip_prefix('(')
         .and_then(|t| t.strip_suffix(')'))
@@ -84,7 +84,7 @@ pub fn parse_token(token: &str, dtype: DType) -> Option<Scalar> {
                     .map(|x| x as i64)
             })
             .and_then(|v| Scalar::I64(v).cast_checked(dtype).ok()),
-        DType::Opaque { .. } => None,
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => None,
     }
 }
 

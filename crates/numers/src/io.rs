@@ -195,11 +195,11 @@ pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
         done += n;
     }
     if swap {
-        // Complex numbers swap each part, not the pair.
-        let unit = if matches!(dtype, DType::C64 | DType::C128) {
-            size / 2
-        } else {
-            size
+        // Complex numbers swap each part, not the pair; strings each code point.
+        let unit = match dtype {
+            DType::C64 | DType::C128 => size / 2,
+            DType::Str(_) => 4,
+            _ => size,
         };
         // SAFETY: as above, `nbytes` initialized bytes.
         let bytes =
@@ -222,6 +222,8 @@ pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
 /// NumPy's `dtype.str` in native byte order, or `None` for opaque elements.
 fn descr(dtype: DType) -> Option<String> {
     let code = match dtype {
+        DType::Bytes(n) => return Some(format!("|S{n}")),
+        DType::Str(_) => return Some(dtype.typestr()),
         DType::Bool => return Some("|b1".into()),
         DType::I8 => return Some("|i1".into()),
         DType::U8 => return Some("|u1".into()),
@@ -257,7 +259,11 @@ fn parse_descr(descr: &str) -> Option<(DType, bool)> {
         "f8" => DType::F64,
         "c8" => DType::C64,
         "c16" => DType::C128,
-        _ => return None,
+        _ => match code.split_at_checked(1)? {
+            ("U", n) => DType::Str(n.parse().ok()?),
+            ("S", n) => DType::Bytes(n.parse().ok()?),
+            _ => return None,
+        },
     };
     let foreign = if cfg!(target_endian = "little") {
         ">"
@@ -266,7 +272,10 @@ fn parse_descr(descr: &str) -> Option<(DType, bool)> {
     };
     match order {
         "|" | "=" => Some((dtype, false)),
-        "<" | ">" => Some((dtype, order == foreign && dtype.size() > 1)),
+        "<" | ">" => Some((
+            dtype,
+            order == foreign && dtype.size() > 1 && !matches!(dtype, DType::Bytes(_)),
+        )),
         _ => None,
     }
 }

@@ -249,7 +249,9 @@ macro_rules! with_numeric {
                 type $t = Complex<f64>;
                 $body
             }
-            DType::Opaque { .. } => return Err(Error::InvalidValue),
+            DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+                return Err(Error::InvalidValue)
+            }
         }
     };
 }
@@ -301,7 +303,7 @@ fn partition_slice<T: Sortable>(row: &mut [T], positions: &[usize]) {
 
 /// Sorts `a` along `axis` (or flattened when `None`), returning a new array.
 pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
-    if a.dtype().is_opaque() {
+    if a.dtype().is_opaque() && !a.dtype().is_string() {
         return Err(Error::InvalidValue);
     }
     let (src, ax) = match axis {
@@ -317,6 +319,10 @@ pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
 
 /// Sorts `a` in place along `axis`.
 pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
+    if a.dtype().is_string() {
+        let ax = resolve_axis(axis, a.ndim())?;
+        return a.copy_from(&crate::strings::sort(a, ax)?);
+    }
     with_numeric!(a.dtype(), T => {
         a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind))
     })
@@ -324,6 +330,10 @@ pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
 
 /// Returns indices that sort `a` along `axis`.
 pub fn argsort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
+    if a.dtype().is_string() {
+        let (src, ax) = prep_axis(a, axis)?;
+        return crate::strings::argsort(&src, ax);
+    }
     if a.dtype().is_opaque() {
         return Err(Error::InvalidValue);
     }
@@ -787,7 +797,7 @@ pub fn quantile(
     quantiles_impl(a, q, false, axis, method, keepdims)
 }
 
-fn intp_array(vals: Vec<usize>, shape: &[usize]) -> Result<Array> {
+pub(crate) fn intp_array(vals: Vec<usize>, shape: &[usize]) -> Result<Array> {
     if INTP == DType::I64 {
         let v: Vec<i64> = vals.into_iter().map(|x| x as i64).collect();
         Array::from_vec(v, shape)
@@ -805,6 +815,9 @@ pub fn unique(
     return_inverse: bool,
     return_counts: bool,
 ) -> Result<UniqueResult> {
+    if a.dtype().is_string() {
+        return crate::strings::unique(a, return_index, return_inverse, return_counts);
+    }
     if a.dtype().is_opaque() {
         return Err(Error::InvalidValue);
     }

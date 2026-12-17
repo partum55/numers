@@ -737,7 +737,7 @@ pub fn count_nonzero(a: &Array) -> Result<usize> {
         DType::C128 => a.for_each_strided::<Complex<f64>>(|z| {
             count += usize::from(z.re != 0.0 || z.im != 0.0)
         })?,
-        DType::Opaque { .. } => unreachable!(),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => unreachable!(),
     }
     Ok(count)
 }

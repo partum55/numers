@@ -30,6 +30,7 @@ pub mod scalar;
 pub mod shape;
 pub mod sort;
 pub mod storage;
+pub mod strings;
 pub mod testing;
 
 mod kernels;

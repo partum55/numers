@@ -125,7 +125,9 @@ fn load(a: &Array) -> Result<Work> {
 
 fn flat(a: &Array) -> Result<Work> {
     match a.dtype() {
-        DType::Opaque { .. } => Err(Error::NotImplemented("polynomials of opaque elements")),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+            Err(Error::NotImplemented("polynomials of opaque elements"))
+        }
         d if d.is_complex() => Ok(Work::C(a.astype(DType::C128)?.to_vec().expect("C128"))),
         _ => Ok(Work::R(a.astype(DType::F64)?.to_vec().expect("F64"))),
     }

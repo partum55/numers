@@ -638,6 +638,9 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
     if from == dtype {
         return Ok(a.clone());
     }
+    if from.is_string() || dtype.is_string() {
+        return crate::strings::cast(a, dtype);
+    }
     if from.is_opaque() || dtype.is_opaque() {
         return Err(Error::CastError { from, to: dtype });
     }
@@ -663,7 +666,7 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
             DType::C128 => {
                 a.map_unary::<Complex<f64>, RawBool>(|z| RawBool::from(z.re != 0.0 || z.im != 0.0))
             }
-            DType::Opaque { .. } => unreachable!(),
+            DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => unreachable!(),
         };
     }
     if from.is_complex() && !dtype.is_complex() {
@@ -696,7 +699,11 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
                 DType::F64 => cast_real_to::<$src_ty, f64>(a),
                 DType::C64 => cast_real_to_c64::<$src_ty>(a),
                 DType::C128 => cast_real_to_c128::<$src_ty>(a),
-                DType::Bool | DType::F16 | DType::Opaque { .. } => unreachable!(),
+                DType::Bool
+                | DType::F16
+                | DType::Opaque { .. }
+                | DType::Str(_)
+                | DType::Bytes(_) => unreachable!(),
             }
         };
     }
@@ -712,7 +719,12 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
         DType::U64 => dispatch_to!(u64),
         DType::F32 => dispatch_to!(f32),
         DType::F64 => dispatch_to!(f64),
-        DType::F16 | DType::C64 | DType::C128 | DType::Opaque { .. } => unreachable!(),
+        DType::F16
+        | DType::C64
+        | DType::C128
+        | DType::Opaque { .. }
+        | DType::Str(_)
+        | DType::Bytes(_) => unreachable!(),
     }
 }
 

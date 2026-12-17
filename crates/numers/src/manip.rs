@@ -81,7 +81,9 @@ macro_rules! with_item {
                 type $t = Complex<f64>;
                 $body
             }
-            DType::Opaque { .. } => return Err(Error::InvalidValue),
+            DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+                return Err(Error::InvalidValue)
+            }
         }
     };
 }
@@ -544,7 +546,7 @@ fn any_truthy(a: &Array) -> Result<bool> {
         DType::C128 => {
             a.for_each_strided::<Complex<f64>>(|v| found |= v.re != 0.0 || v.im != 0.0)?
         }
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => return Err(Error::InvalidValue),
     }
     Ok(found)
 }

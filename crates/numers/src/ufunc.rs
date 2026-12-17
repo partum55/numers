@@ -1047,7 +1047,7 @@ impl Ufunc {
             DType::F64 => any!(f64: element number float),
             DType::C64 => find_complex::<f32>(self),
             DType::C128 => find_complex::<f64>(self),
-            DType::Opaque { .. } => None,
+            DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => None,
         }
     }
 
@@ -1562,7 +1562,7 @@ fn accumulate_typed(op: Ufunc, src: &Array, dst: &Array, axis: usize) -> Result<
             let y = eval_complex_acc(op, a, b);
             (y, check_binary_fp_complex(op, a, b, y))
         }),
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => return Err(Error::InvalidValue),
     }
     // Check bitwise / integer-only ops on integer arrays cleanly via scalar fallback if needed.
     if matches!(
@@ -1681,7 +1681,7 @@ fn rank(d: DType) -> u8 {
         DType::F64 => 11,
         DType::C64 => 12,
         DType::C128 => 13,
-        DType::Opaque { .. } => u8::MAX,
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => u8::MAX,
     }
 }
 
@@ -1852,6 +1852,7 @@ impl Array {
     /// Returns a copy of `self` cast to `dtype` (`numpy.astype` with `casting="unsafe"`).
     /// Returns a cheap clone if `self.dtype() == dtype`.
     pub fn astype(&self, dtype: DType) -> Result<Array> {
+        let dtype = crate::strings::sized(dtype, self.dtype());
         if dtype == self.dtype() {
             return Ok(self.clone());
         }
@@ -1944,7 +1945,7 @@ fn where_select_impl(cond: &Array, x: Input<'_>, y: Input<'_>) -> Result<Array> 
         DType::F64 => go!(f64)?,
         DType::C64 => go!(Complex<f32>)?,
         DType::C128 => go!(Complex<f64>)?,
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => return Err(Error::InvalidValue),
     }
     Ok(out)
 }
@@ -2077,7 +2078,9 @@ fn clip_impl(
                             &target,
                             |x, l, h| c_extreme(c_extreme(x, l, true, false), h, false, false),
                         )?,
-                    DType::Opaque { .. } => return Err(Error::InvalidValue),
+                    DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+                        return Err(Error::InvalidValue);
+                    }
                 }
             }
             if let Some(o) = out
@@ -2123,6 +2126,9 @@ pub fn assign(dst: &Array, src: &Array) -> Result<()> {
         std::borrow::Cow::Borrowed(src)
     };
     let s_ref = src_detached.as_ref();
+    if s_ref.dtype().is_string() || dst.dtype().is_string() {
+        return dst.copy_from(&crate::strings::cast(s_ref, dst.dtype())?);
+    }
 
     // float16 goes through f32 (exact) or straight from f64, never rounding twice.
     match (s_ref.dtype(), dst.dtype()) {
@@ -2256,6 +2262,19 @@ pub fn call_inputs(
 ) -> Result<Done> {
     if args.len() != op.inputs() {
         return Err(Error::InvalidValue);
+    }
+    if args
+        .iter()
+        .any(|a| matches!(a, Input::Array(x) if x.dtype().is_string()))
+    {
+        if where_mask.is_some() {
+            return Err(Error::NotImplemented("where= in a string ufunc"));
+        }
+        let r = crate::strings::ufunc(op, args)?;
+        return Ok(Done {
+            array: into_out(r, out)?,
+            failed: false,
+        });
     }
     let (run, result) = op.types_inputs(args).ok_or(Error::InvalidValue)?;
     if run == DType::F16 {
@@ -2410,7 +2429,7 @@ fn assign_masked(dst: &Array, src: &Array, mask: &Array) -> Result<()> {
         DType::F64 => go!(f64),
         DType::C64 => go!(Complex<f32>),
         DType::C128 => go!(Complex<f64>),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => Err(Error::InvalidValue),
     }
 }
 

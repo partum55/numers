@@ -64,7 +64,9 @@ impl Scalar {
             DType::F64 => Scalar::F64(0.0),
             DType::C64 => Scalar::C64(Complex::new(0.0, 0.0)),
             DType::C128 => Scalar::C128(Complex::new(0.0, 0.0)),
-            DType::Opaque { .. } => return Err(Error::InvalidValue),
+            DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+                return Err(Error::InvalidValue);
+            }
         })
     }
 
@@ -84,7 +86,9 @@ impl Scalar {
             DType::F64 => Scalar::F64(1.0),
             DType::C64 => Scalar::C64(Complex::new(1.0, 0.0)),
             DType::C128 => Scalar::C128(Complex::new(1.0, 0.0)),
-            DType::Opaque { .. } => return Err(Error::InvalidValue),
+            DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+                return Err(Error::InvalidValue);
+            }
         })
     }
 
@@ -109,7 +113,9 @@ impl Scalar {
                 DType::F64 => Scalar::F64(ptr.cast::<f64>().read()),
                 DType::C64 => Scalar::C64(ptr.cast::<Complex<f32>>().read()),
                 DType::C128 => Scalar::C128(ptr.cast::<Complex<f64>>().read()),
-                DType::Opaque { .. } => return Err(Error::InvalidValue),
+                DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+                    return Err(Error::InvalidValue);
+                }
             })
         }
     }

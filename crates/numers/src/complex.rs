@@ -22,7 +22,7 @@ pub fn real_dtype(d: DType) -> Option<DType> {
 /// Returns the complex dtype corresponding to `d` (`F32`/`C64 -> C64`, other numeric -> `C128`).
 pub fn complex_dtype(d: DType) -> Option<DType> {
     match d {
-        DType::Opaque { .. } => None,
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => None,
         DType::F32 | DType::C64 => Some(DType::C64),
         _ => Some(DType::C128),
     }
@@ -86,7 +86,9 @@ where
         DType::F16 => a.map_unary(|x: crate::half::f16| Cast::<F>::cast(x)),
         DType::F32 => a.map_unary(|x: f32| Cast::<F>::cast(x)),
         DType::F64 => a.map_unary(|x: f64| Cast::<F>::cast(x)),
-        DType::C64 | DType::C128 | DType::Opaque { .. } => unreachable!(),
+        DType::C64 | DType::C128 | DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+            unreachable!()
+        }
     }
 }
 
@@ -229,7 +231,7 @@ pub fn conj(a: &Array, out: Option<&Array>) -> Result<Array> {
         DType::F16 => map_id!(crate::half::f16),
         DType::F32 => map_id!(f32),
         DType::F64 => map_id!(f64),
-        DType::Opaque { .. } => unreachable!(),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => unreachable!(),
     }
     Ok(target)
 }
@@ -297,7 +299,7 @@ pub fn angle(a: &Array, deg: bool) -> Result<Array> {
                 _ => unreachable!(),
             }
         }
-        DType::Opaque { .. } => unreachable!(),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => unreachable!(),
     }
 }
 
@@ -369,7 +371,7 @@ pub fn sort_complex(a: &Array) -> Result<Array> {
         DType::F32 => a.map_unary(|x: f32| Complex::new(Cast::<f64>::cast(x), 0.0))?,
         DType::F64 => a.map_unary(|x: f64| Complex::new(x, 0.0))?,
         DType::F16 => a.map_unary(|x: crate::half::f16| Complex::new(x.to_f64(), 0.0))?,
-        DType::Opaque { .. } => unreachable!(),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => unreachable!(),
     };
     if out.is_empty() {
         return Ok(out);

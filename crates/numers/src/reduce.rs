@@ -108,7 +108,7 @@ pub fn result_dtype(what: Reduction, dtype: DType) -> Option<DType> {
             | DType::U64 => dtype,
             DType::U8 | DType::U16 | DType::U32 => DType::U64,
             DType::Bool | DType::I8 | DType::I16 | DType::I32 => DType::I64,
-            DType::Opaque { .. } => return None,
+            DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => return None,
         },
         Max | Min | Fmax | Fmin => dtype,
         Mean => {
@@ -906,7 +906,7 @@ impl ArrayExt for Array {
                 Scalar::C128(v) => v,
                 _ => unreachable!(),
             }),
-            DType::Opaque { .. } => Err(Error::InvalidValue),
+            DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => Err(Error::InvalidValue),
         }
     }
 }
@@ -1221,7 +1221,9 @@ fn dispatch_reduce(
             perm_a, what, out_dtype, results, n_kept, inner_rows, ddof, initial, mask_rows,
         ),
         // float16 is reduced in float32 by `reduce_with`.
-        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
+        DType::F16 | DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+            Err(Error::InvalidValue)
+        }
     }
 }
 
@@ -2464,7 +2466,7 @@ fn run_cumulate_typed(
             |a, b| a + b,
             |a, b| a * b
         ),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => Err(Error::InvalidValue),
     }
 }
 
@@ -3154,7 +3156,7 @@ pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) ->
         DType::F64 => scan_real!(f64, true),
         DType::C64 => scan_complex!(f32),
         DType::C128 => scan_complex!(f64),
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => return Err(Error::InvalidValue),
     }
 
     if !all_valid {
@@ -3330,7 +3332,9 @@ pub fn nan_quantile(
         DType::F16 => collect_rows!(f16, f16::to_f64, f16::is_nan),
         DType::F32 => collect_rows!(f32, f64::from, f32::is_nan),
         DType::F64 => collect_rows!(f64, |v| v, f64::is_nan),
-        DType::C64 | DType::C128 | DType::Opaque { .. } => return Err(Error::InvalidValue),
+        DType::C64 | DType::C128 | DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+            return Err(Error::InvalidValue);
+        }
     }
 
     if all_nan_seen {

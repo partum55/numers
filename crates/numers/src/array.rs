@@ -635,9 +635,97 @@ impl Array {
         Ok(())
     }
 
+    /// Byte offsets of the elements from `as_ptr`, in row-major order.
+    fn element_offsets(&self, mut f: impl FnMut(isize)) {
+        if self.is_empty() {
+            return;
+        }
+        if self.ndim() == 0 {
+            return f(0);
+        }
+        let (shape, strides) = (self.shape(), self.strides());
+        let (len, step) = (shape[shape.len() - 1], strides[strides.len() - 1]);
+        crate::kernels::walk::lines(shape, [strides], |_, at| {
+            for i in 0..len as isize {
+                f(at[0] + i * step);
+            }
+        });
+    }
+
+    /// The bytes of each element in row-major order, for any dtype (strings and opaque
+    /// elements included).
+    pub fn element_bytes(&self) -> Vec<&[u8]> {
+        let (base, size) = (self.as_ptr().cast_const(), self.dtype.size());
+        let mut out = Vec::with_capacity(self.len());
+        // SAFETY: `Array::new` checked that every element, all `size` bytes, lies in the
+        // storage, which `self` keeps alive for the returned lifetime.
+        self.element_offsets(|off| {
+            out.push(unsafe { std::slice::from_raw_parts(base.offset(off), size) })
+        });
+        out
+    }
+
+    /// A C-ordered array of `dtype` and `shape` holding `bytes`, `dtype.size()` per element.
+    ///
+    /// ```
+    /// use numers::{Array, DType};
+    ///
+    /// let a = Array::from_bytes(DType::Bytes(2), &[2], b"hiyo")?;
+    /// assert_eq!(a.element_bytes(), [b"hi", b"yo"]);
+    /// # Ok::<(), numers::Error>(())
+    /// ```
+    pub fn from_bytes(dtype: DType, shape: &[usize], bytes: &[u8]) -> Result<Self> {
+        let out = Self::zeros(dtype, shape, Order::C)?;
+        let need = out.len() * dtype.size();
+        if bytes.len() != need {
+            return Err(Error::LengthMismatch {
+                data: bytes.len(),
+                shape: need,
+            });
+        }
+        // SAFETY: `out` is fresh, C-contiguous and `need` bytes long, and every bit pattern is
+        // an element of every dtype (`RawBool` included).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_ptr(), need) };
+        Ok(out)
+    }
+
+    /// Copies the elements of `src` (same dtype and shape) into `self` byte for byte; works
+    /// for every dtype, strings and opaque elements included.
+    pub fn copy_from(&self, src: &Array) -> Result<()> {
+        if src.dtype != self.dtype {
+            return Err(Error::IncompatibleDType {
+                expected: self.dtype,
+                got: src.dtype,
+            });
+        }
+        if src.shape() != self.shape() {
+            return Err(Error::ShapeMismatch);
+        }
+        if !self.writeable {
+            return Err(Error::ReadOnly);
+        }
+        if self.has_internal_overlap() {
+            return Err(Error::InvalidValue);
+        }
+        // A fresh contiguous copy cannot overlap `self`.
+        let src = src.copy(Order::C);
+        let (from, to, size) = (src.as_ptr().cast_const(), self.as_ptr(), self.dtype.size());
+        let mut k = 0;
+        self.element_offsets(|off| {
+            // SAFETY: element `k` of `src` and the element at `off` of `self` are `size`
+            // in-bounds bytes each, in different allocations.
+            unsafe { std::ptr::copy_nonoverlapping(from.add(k * size), to.offset(off), size) };
+            k += 1;
+        });
+        Ok(())
+    }
+
     /// Walks elements in row-major order, yielding each element's coordinates and [`Scalar`] value.
     pub fn for_each_scalar(&self, mut f: impl FnMut(&[usize], Scalar)) -> Result<()> {
-        if matches!(self.dtype, DType::Opaque { .. }) {
+        if matches!(
+            self.dtype,
+            DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_)
+        ) {
             return Err(Error::InvalidValue);
         }
         if self.is_empty() {

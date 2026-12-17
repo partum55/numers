@@ -125,7 +125,7 @@ pub fn array_repr(a: &Array, o: &PrintOptions) -> String {
     );
     if !implied || a.is_empty() {
         let name = match a.dtype() {
-            DType::Opaque { size, .. } => format!("'|V{size}'"),
+            d if d.is_opaque() => format!("'{}'", d.typestr()),
             d => d.name().to_string(),
         };
         extras.push(format!("dtype={name}"));
@@ -163,6 +163,8 @@ pub fn array_str(a: &Array, o: &PrintOptions) -> String {
         DType::F64 => float_str(gather::<f64>(a, &[])[0], Trim::Zero, false),
         DType::C64 => complex_str(gather::<Complex<f32>>(a, &[])[0]),
         DType::C128 => complex_str(gather::<Complex<f64>>(a, &[])[0]),
+        DType::Str(_) => a.to_strings().map(|v| v.concat()).unwrap_or_default(),
+        DType::Bytes(_) => format!("np.bytes_({})", words(a, &[], o).remove(0)),
         // Integer scalars ignore the print options.
         _ => words(a, &[], &PrintOptions::default()).remove(0),
     }
@@ -257,11 +259,14 @@ fn words(a: &Array, shown: &[Vec<usize>], o: &PrintOptions) -> Vec<String> {
         DType::F64 => float_words(&gather::<f64>(a, shown), o),
         DType::C64 => complex_words(&gather::<Complex<f32>>(a, shown), o),
         DType::C128 => complex_words(&gather::<Complex<f64>>(a, shown), o),
-        DType::Opaque { size, .. } => offsets(a, shown)
+        d @ (DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_)) => offsets(a, shown)
             .into_iter()
             .map(|off| {
-                // SAFETY: Array::new checked that every element, all `size` bytes, is inside.
-                let bytes = unsafe { std::slice::from_raw_parts(a.as_ptr().offset(off), size) };
+                // SAFETY: Array::new checked that every element, all its bytes, is inside.
+                let bytes = unsafe { std::slice::from_raw_parts(a.as_ptr().offset(off), d.size()) };
+                if d.is_string() {
+                    return crate::strings::repr(d, bytes);
+                }
                 let hex: String = bytes.iter().map(|b| format!("\\x{b:02X}")).collect();
                 format!("b'{hex}'")
             })

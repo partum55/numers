@@ -64,7 +64,7 @@ pub(crate) fn decode(bytes: &[u8], dtype: DType) -> Result<Array> {
             let (re, im) = split::<16, 8>(b);
             Complex::new(f64::from_ne_bytes(re), f64::from_ne_bytes(im))
         }),
-        DType::Opaque { .. } => unreachable!("rejected above"),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => unreachable!("rejected above"),
     }
 }
 
@@ -101,7 +101,9 @@ pub(crate) fn encode(a: &Array) -> Result<Vec<u8>> {
         DType::C128 => encode_as(a, |z: Complex<f64>| {
             join::<16, 8>(z.re.to_ne_bytes(), z.im.to_ne_bytes())
         }),
-        DType::Opaque { .. } => return Err(Error::NotImplemented("opaque elements to bytes")),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+            return Err(Error::NotImplemented("opaque elements to bytes"));
+        }
     })
 }
 

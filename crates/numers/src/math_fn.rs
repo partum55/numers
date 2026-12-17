@@ -60,7 +60,7 @@ fn common_float_for(d: DType) -> Result<DType> {
         DType::F32 => Ok(DType::F32),
         DType::C64 => Ok(DType::C64),
         DType::C128 => Ok(DType::C128),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => Err(Error::InvalidValue),
         _ => Ok(DType::F64),
     }
 }
@@ -68,7 +68,9 @@ fn common_float_for(d: DType) -> Result<DType> {
 fn real_float_for(d: DType) -> Result<DType> {
     match d {
         DType::F32 => Ok(DType::F32),
-        DType::C64 | DType::C128 | DType::Opaque { .. } => Err(Error::InvalidValue),
+        DType::C64 | DType::C128 | DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => {
+            Err(Error::InvalidValue)
+        }
         _ => Ok(DType::F64),
     }
 }
@@ -100,7 +102,7 @@ pub fn round(a: &Array, decimals: i32) -> Result<Array> {
         DType::Bool => decimals < 0,
         DType::F32 | DType::C64 => decimals.abs() > 35,
         DType::F64 | DType::C128 => decimals.abs() > 300,
-        DType::Opaque { .. } => true,
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => true,
         // Integers round through f64 and wrap back like NumPy, for any `decimals`.
         _ => false,
     };
@@ -147,7 +149,7 @@ pub fn round(a: &Array, decimals: i32) -> Result<Array> {
                 z.im.round_decimals(decimals, factor),
             )
         }),
-        DType::Bool | DType::Opaque { .. } => unreachable!(),
+        DType::Bool | DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => unreachable!(),
     }
 }
 
@@ -213,7 +215,7 @@ pub fn nan_to_num_in_place(
         return Err(Error::InvalidValue);
     }
     match a.dtype() {
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => Err(Error::InvalidValue),
         DType::F32 => {
             let (nv, pv, qv) = (
                 nan as f32,
@@ -402,7 +404,7 @@ fn equal_broadcast_check(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> 
         DType::C128 => ac.map_binary::<Complex<f64>, Complex<f64>, RawBool>(&bc, |x, y| {
             RawBool::from(x == y || (equal_nan && x.is_nan() && y.is_nan()))
         })?,
-        DType::Opaque { .. } => unreachable!(),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => unreachable!(),
     };
     let mut all = true;
     flags.for_each_strided::<RawBool>(|v| all &= bool::from(v))?;
@@ -558,7 +560,7 @@ fn diff_compute(a: &Array, n: usize, ax: usize) -> Result<Array> {
         DType::F64 => run_diff!(f64, Number::subtract),
         DType::C64 => run_diff!(Complex<f32>, |x, y| x - y),
         DType::C128 => run_diff!(Complex<f64>, |x, y| x - y),
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => return Err(Error::InvalidValue),
     }
     Ok(out)
 }
@@ -672,7 +674,7 @@ pub fn ediff1d(a: &Array, to_end: Option<&Array>, to_begin: Option<&Array>) -> R
         DType::F64 => build_ediff!(f64, Number::subtract),
         DType::C64 => build_ediff!(Complex<f32>, |x, y| x - y),
         DType::C128 => build_ediff!(Complex<f64>, |x, y| x - y),
-        DType::Bool | DType::Opaque { .. } => unreachable!(),
+        DType::Bool | DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => unreachable!(),
     }
 }
 
@@ -1098,7 +1100,7 @@ fn conv_corr_impl(a: &Array, v: &Array, mode: ConvolveMode, is_convolve: bool) -
             |a, b| a * b,
             Complex::conj
         ),
-        DType::F16 | DType::Opaque { .. } => unreachable!(),
+        DType::F16 | DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_) => unreachable!(),
     }
 }
 

@@ -3397,10 +3397,12 @@ macro_rules! dispatch_item {
                 type $T = Complex<f64>;
                 $body
             }
-            other @ DType::Opaque { .. } => Err(Error::IncompatibleDType {
-                expected: DType::F64,
-                got: other,
-            }),
+            other @ (DType::Opaque { .. } | DType::Str(_) | DType::Bytes(_)) => {
+                Err(Error::IncompatibleDType {
+                    expected: DType::F64,
+                    got: other,
+                })
+            }
         }
     };
 }

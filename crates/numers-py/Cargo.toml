@@ -14,5 +14,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 numers = { path = "../numers" }
-pyo3 = { version = "0.30", features = ["abi3-py312"] }
-numpy = "0.30"
+# multiple-pymethods: the unsafe buffer methods of Array live apart, in ffi.rs.
+pyo3 = { version = "0.30", features = ["abi3-py312", "multiple-pymethods"] }

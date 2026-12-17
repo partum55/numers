@@ -1,107 +1,58 @@
-"""NumPy, being ported to Rust. Use it as ``import numers as np``.
+"""A NumPy 2.x replacement in Rust. Use it as ``import numers as np``.
 
-Functions that are not ported yet run in NumPy. Arrays are ``numers.Array``, a subclass of
-``numpy.ndarray``, so every library that takes NumPy arrays takes them too.
+Arrays are ``numers.Array``; nothing here imports NumPy. What is not ported yet raises
+``AttributeError``: there is no fallback to NumPy.
 """
 
-import functools as _functools
-import importlib as _importlib
-import importlib.abc as _abc
-import importlib.util as _util
-import sys as _sys
-import types as _types
+import math as _math
 
-import numpy as _np
+from . import _numers, exceptions, linalg
+from ._numers import Array, arange, dtype, empty, full, ones, zeros
+from ._scalars import (bool, complex64, complex128, complexfloating, float32, float64, floating, generic, inexact,
+                       int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,
+                       unsignedinteger)
 
-from ._numers import Function as _Function, native as _NATIVE
+bool_ = bool
+byte, ubyte = int8, uint8
+short, ushort = int16, uint16
+intc, uintc = int32, uint32
+long, ulong = (int64, uint64) if dtype("long").itemsize == 8 else (int32, uint32)
+longlong, ulonglong = int64, uint64
+intp, uintp = int64, uint64
+single, double = float32, float64
+csingle, cdouble = complex64, complex128
 
-if _NATIVE:  # NUMERS_ARRAY=native: numers' own array, which replaces the subclass in 0.2.0
-    from ._numers import NativeArray as Array, _from_numpy as _ours, _to_numpy as _theirs
-else:
-    from ._numers import Array
-
-    def _ours(x):
-        return x.view(Array) if type(x) is _np.ndarray and x.ndim else x
-
-    def _theirs(x):
-        return x
-
-__all__ = list(_np.__all__)
-
-_FUNCTIONS = (_types.FunctionType, _types.BuiltinFunctionType, type(_np.mean), type(_np.random.rand))
-
-
-def _export(module, name):
-    """Finds ``name`` in the NumPy twin of ``module`` and keeps it there for the next time."""
-    value = getattr(_np if module is _sys.modules[__name__] else _importlib.import_module(_twin(module.__name__)), name)
-    if name.startswith("_"):
-        return value
-    if isinstance(value, _types.ModuleType) and value.__name__ == f"{_twin(module.__name__)}.{name}":
-        return _importlib.import_module(f"{module.__name__}.{name}")
-    if isinstance(value, _FUNCTIONS):
-        doc, value = value.__doc__, _Function(value, name, value is _np.array)
-        value.__module__, value.__name__, value.__qualname__, value.__doc__ = module.__name__, name, name, doc
-        setattr(module, name, value)
-    return value
+newaxis = None
+nan = _math.nan
+inf = _math.inf
+pi = _math.pi
+e = _math.e
+euler_gamma = 0.5772156649015329
 
 
-def _twin(name):
-    return "numpy" + name[len(__name__):]
+def asarray(a, dtype=None, order=None, *, copy=None):
+    """``a`` as an array: ``a`` itself if it is one already, no copy of buffer-protocol data."""
+    return _numers._asarray(a, dtype, copy, order)
 
 
-def _attach(module):
-    module.__getattr__ = lambda name: _export(module, name)
-    module.__dir__ = lambda: sorted({*module.__dict__, *dir(_importlib.import_module(_twin(module.__name__)))})
+asanyarray = asarray
 
 
-class _Submodules(_abc.MetaPathFinder, _abc.Loader):
-    """Makes ``numers.linalg`` and every other ``numpy.x`` importable as ``numers.x``."""
-
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname.startswith(__name__ + ".") and _util.find_spec(_twin(fullname)):
-            return _util.spec_from_loader(fullname, self, is_package=True)
-
-    def exec_module(self, module):
-        twin = _importlib.import_module(_twin(module.__name__))
-        module.__doc__ = twin.__doc__
-        if hasattr(twin, "__all__"):
-            module.__all__ = list(twin.__all__)
-        _attach(module)
+def array(object, dtype=None, *, copy=True, order="K", ndmin=0):
+    """A new array of ``object`` (a copy, unless ``copy`` is ``None`` or ``False``)."""
+    return _numers._asarray(object, dtype, copy, order, ndmin)
 
 
-_plain_asarray = _Function(_np.asarray, "asarray")
+def ascontiguousarray(a, dtype=None):
+    """``a`` as a C-contiguous array of at least one dimension."""
+    out = _numers._asarray(a, dtype, None, "C")
+    return out.reshape(1) if out.ndim == 0 else out
 
 
-@_functools.wraps(_np.asarray)
-def asarray(a, *args, **kwargs):
-    if _NATIVE:
-        return _plain_asarray(a, *args, **kwargs)  # gives back `a` itself if nothing changes
-    if type(a) is Array:
-        return _np.asanyarray(a, *args, **kwargs)  # comes back as itself if nothing changes
-    result = _plain_asarray(a, *args, **kwargs)
-    return a.view(Array) if result is a and a.ndim else result
+def _reconstruct(shape, typestr, data):
+    """Unpickles an ``Array``."""
+    return _numers._frombytes(data, typestr, shape)
 
 
-asarray.__module__ = __name__
-
-
-def _reduce_ex(self, protocol):
-    # NumPy pickles the data of subclasses in band, which copies it. Let it see a plain array.
-    func, args, *state = self.view(_np.ndarray).__reduce_ex__(protocol)
-    if state:
-        return _np.ndarray.__reduce_ex__(self, protocol)
-    return _rebuild, (func, *args)
-
-
-def _rebuild(func, *args):
-    return _Function(func, "")(*args)
-
-
-if _NATIVE:
-    from . import native as _methods  # noqa: F401  the methods of ndarray, on numers.native.Array
-else:
-    Array.__reduce_ex__ = _reduce_ex
-
-
-_attach(_sys.modules[__name__])
-_sys.meta_path.append(_Submodules())
+def __getattr__(name):
+    raise AttributeError(f"numers.{name} is not implemented yet")

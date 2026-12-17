@@ -1,0 +1,103 @@
+//! `numers::Error` as Python exceptions, and floating-point events as NumPy reports them.
+#![forbid(unsafe_code)]
+
+use pyo3::exceptions::{
+    PyFloatingPointError, PyIndexError, PyNotImplementedError, PyOSError, PyOverflowError,
+    PyRuntimeWarning, PyTypeError, PyValueError,
+};
+use pyo3::prelude::*;
+use pyo3::types::PyString;
+
+use numers::{ErrAction, Error, capture_events};
+
+/// Runs a core call for the operation `op` (`"divide"`, `"scalar divide"`, `"sum"`) without the
+/// GIL, then reports its floating-point events per the thread's `ErrState` and maps its error.
+/// Every call into the core goes through here, exactly once.
+pub fn guard<T: Send>(
+    py: Python<'_>,
+    op: &str,
+    f: impl FnOnce() -> numers::Result<T> + Send,
+) -> PyResult<T> {
+    let (out, events) = py.detach(|| capture_events(f));
+    // A failed call raises its error alone, as NumPy stops at the first problem.
+    for e in events.into_iter().filter(|_| out.is_ok()) {
+        let msg = format!("{} encountered in {op}", e.flags.label());
+        match e.action {
+            ErrAction::Print => {
+                let print = py.import("builtins")?.getattr("print")?;
+                print.call1((format!("Warning: {msg}"),))?;
+            }
+            ErrAction::Call => {
+                // `numers.seterrcall` (Phase C) keeps its function here; NumPy calls it like this.
+                let call = py.import("numers")?.getattr("_errcall").ok();
+                match call.filter(|c| !c.is_none()) {
+                    Some(c) => drop(c.call1((e.flags.label(), e.flags.bits()))?),
+                    None => warn(py, &msg)?,
+                }
+            }
+            _ => warn(py, &msg)?,
+        }
+    }
+    out.map_err(|e| to_py(py, e, op))
+}
+
+fn warn(py: Python<'_>, msg: &str) -> PyResult<()> {
+    let msg = std::ffi::CString::new(msg).expect("no NUL in a message");
+    PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 1)
+}
+
+/// The Python exception for `e`, raised by the operation `op`.
+pub fn to_py(py: Python<'_>, e: Error, op: &str) -> PyErr {
+    let msg = e.to_string();
+    match e {
+        Error::IndexOutOfRange { index, len } => PyIndexError::new_err(format!(
+            "index {index} is out of bounds for axis with size {len}"
+        )),
+        Error::AxisOutOfRange { axis, ndim } => numers_error(
+            py,
+            "exceptions",
+            "AxisError",
+            format!("axis {axis} is out of bounds for array of dimension {ndim}"),
+        ),
+        Error::ShapeMismatch => {
+            PyValueError::new_err("operands could not be broadcast together".to_string())
+        }
+        Error::NotAPermutation => PyValueError::new_err("axes don't match array"),
+        Error::ReadOnly => PyValueError::new_err("assignment destination is read-only"),
+        Error::Singular | Error::NotPositiveDefinite | Error::NoConvergence => {
+            numers_error(py, "linalg", "LinAlgError", msg)
+        }
+        Error::IncompatibleDType { .. } | Error::CastError { .. } => PyTypeError::new_err(msg),
+        Error::Overflow => PyOverflowError::new_err(msg),
+        Error::FloatingPointError(flags) => {
+            PyFloatingPointError::new_err(format!("{} encountered in {op}", flags.label()))
+        }
+        Error::NotImplemented(_) => PyNotImplementedError::new_err(msg),
+        Error::Io(_) => PyOSError::new_err(msg),
+        _ => PyValueError::new_err(msg),
+    }
+}
+
+/// An exception class that numers defines in Python (`numers.linalg.LinAlgError`), made lazily.
+fn numers_error(py: Python<'_>, module: &str, class: &str, msg: String) -> PyErr {
+    match py
+        .import(format!("numers.{module}"))
+        .and_then(|m| m.getattr(class))
+    {
+        Ok(cls) => PyErr::from_type(cls.cast_into().expect("an exception class"), msg),
+        Err(e) => e,
+    }
+}
+
+/// The `TypeError` for a dtype that numers does not have (yet).
+pub fn unsupported(what: impl std::fmt::Display) -> PyErr {
+    PyTypeError::new_err(format!("unsupported dtype: {what}"))
+}
+
+/// `repr()` of a Python object, for messages.
+pub fn repr(obj: &Bound<'_, PyAny>) -> String {
+    obj.repr().map_or_else(
+        |_| "<object>".into(),
+        |s: Bound<'_, PyString>| s.to_string(),
+    )
+}

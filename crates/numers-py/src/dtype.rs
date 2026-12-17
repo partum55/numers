@@ -1,0 +1,176 @@
+//! `numers.dtype`: the one place that maps Python names and types to [`DType`] and back.
+//! Wave C6 extends only this file (and the core) with new dtypes.
+#![forbid(unsafe_code)]
+
+use std::hash::{Hash, Hasher};
+
+use pyo3::exceptions::PyTypeError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyComplex, PyFloat, PyInt, PyString, PyTuple, PyType};
+
+use numers::{DType, INTP};
+
+use crate::error::repr;
+
+#[pyclass(name = "dtype", module = "numers", frozen)]
+#[derive(Clone, Copy)]
+pub struct PyDType(pub DType);
+
+/// What `numers.dtype(obj)` understands: dtypes, names and codes (`'f8'`, `'float64'`, `'<i4'`,
+/// `'?'`), `float`/`int`/`complex`/`bool`, numers scalar types, NumPy's scalar types and anything
+/// with a NumPy typestr in `.str` or `.descr` (a NumPy dtype, without importing NumPy).
+pub fn to_dtype(obj: &Bound<'_, PyAny>) -> PyResult<DType> {
+    let py = obj.py();
+    if let Ok(d) = obj.cast::<PyDType>() {
+        return Ok(d.get().0);
+    }
+    if obj.is_none() {
+        return Ok(DType::F64);
+    }
+    let parsed = if let Ok(s) = obj.cast::<PyString>() {
+        DType::parse(s.to_str()?).ok()
+    } else if let Ok(t) = obj.cast::<PyType>() {
+        if t.is(py.get_type::<PyFloat>()) {
+            Some(DType::F64)
+        } else if t.is(py.get_type::<PyInt>()) {
+            Some(INTP)
+        } else if t.is(py.get_type::<PyComplex>()) {
+            Some(DType::C128)
+        } else if t.is(py.get_type::<PyBool>()) {
+            Some(DType::Bool)
+        } else if let Ok(d) = t.getattr("dtype")
+            && let Ok(d) = d.cast::<PyDType>()
+        {
+            Some(d.get().0) // a numers scalar type
+        } else if t.module()?.to_str()?.starts_with("numpy") {
+            DType::parse(t.name()?.to_str()?).ok() // numpy.float64 and friends
+        } else {
+            None
+        }
+    } else if let Ok(s) = obj.getattr("str")
+        && let Ok(s) = s.cast::<PyString>()
+    {
+        DType::parse(s.to_str()?).ok()
+    } else if let Ok(descr) = obj.getattr("descr") {
+        // [('', '<f8')]: one unnamed field is a plain dtype.
+        descr
+            .get_item(0)
+            .and_then(|f| f.cast_into::<PyTuple>().map_err(Into::into))
+            .and_then(|f| f.get_item(1))
+            .ok()
+            .and_then(|s| DType::parse(&s.extract::<String>().ok()?).ok())
+    } else {
+        None
+    };
+    parsed.ok_or_else(|| PyTypeError::new_err(format!("data type {} not understood", repr(obj))))
+}
+
+/// The dtype of PEP-3118 buffer items of `format` and `itemsize` bytes (`'d'`, `'<i'`, `'Zf'`).
+/// The size comes from `itemsize`, since standard (`'<l'`, 4 bytes) and native sizes differ.
+pub fn from_buffer_format(format: &str, itemsize: usize) -> Option<DType> {
+    let code = format.trim_start_matches(['@', '=', '<', '>', '!']);
+    if format.starts_with(['>', '!']) && itemsize > 1 && cfg!(target_endian = "little") {
+        return None;
+    }
+    let kind = match code {
+        "?" => 'b',
+        "b" | "h" | "i" | "l" | "q" | "n" => 'i',
+        "B" | "H" | "I" | "L" | "Q" | "N" => 'u',
+        "f" | "d" | "g" => 'f',
+        "Zf" | "Zd" | "Zg" => 'c',
+        _ => return None,
+    };
+    DType::parse(&format!("{kind}{itemsize}")).ok()
+}
+
+/// The `TypeError` of an element of `dtype` that numers cannot hold as a Python object yet.
+pub fn check_numeric(dtype: DType) -> PyResult<DType> {
+    if dtype.is_opaque() {
+        return Err(crate::error::unsupported(dtype.name()));
+    }
+    Ok(dtype)
+}
+
+#[pymethods]
+impl PyDType {
+    #[new]
+    fn py_new(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        to_dtype(obj).map(PyDType)
+    }
+
+    #[getter]
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    #[getter]
+    fn kind(&self) -> char {
+        self.0.kind_char()
+    }
+
+    #[getter]
+    fn char(&self) -> char {
+        self.0.char_code()
+    }
+
+    #[getter]
+    fn itemsize(&self) -> usize {
+        self.0.size()
+    }
+
+    #[getter]
+    fn alignment(&self) -> usize {
+        self.0.align()
+    }
+
+    #[getter]
+    fn str(&self) -> String {
+        self.0.typestr()
+    }
+
+    #[getter]
+    fn descr(&self) -> Vec<(&'static str, String)> {
+        vec![("", self.0.typestr())]
+    }
+
+    #[getter]
+    fn byteorder(&self) -> &'static str {
+        if self.0.typestr().starts_with('|') {
+            "|"
+        } else {
+            "="
+        }
+    }
+
+    /// The scalar type: `numers.float64` for `dtype('float64')`.
+    #[getter]
+    fn r#type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::scalar::class_of(py, self.0)
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        !other.is_none() && to_dtype(other).is_ok_and(|d| d == self.0)
+    }
+
+    fn __ne__(&self, other: &Bound<'_, PyAny>) -> bool {
+        !self.__eq__(other)
+    }
+
+    fn __hash__(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.0.hash(&mut h);
+        h.finish()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("dtype('{}')", self.0.name())
+    }
+
+    fn __str__(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyType>, (String,))> {
+        Ok((py.get_type::<PyDType>(), (self.0.typestr(),)))
+    }
+}

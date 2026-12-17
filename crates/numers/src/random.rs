@@ -3377,6 +3377,10 @@ macro_rules! dispatch_item {
                 type $T = u64;
                 $body
             }
+            DType::F16 => {
+                type $T = crate::half::f16;
+                $body
+            }
             DType::F32 => {
                 type $T = f32;
                 $body

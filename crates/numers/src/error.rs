@@ -44,6 +44,8 @@ pub enum Error {
     FloatingPointError(FpFlags),
     /// Operation not supported for the given inputs or dtype yet.
     NotImplemented(&'static str),
+    /// NumPy has no such operation for this dtype either (its `TypeError`).
+    UnsupportedDType { op: &'static str, dtype: DType },
     /// Input/output or file format error.
     Io(String),
     /// An argument value is outside the valid domain.
@@ -88,6 +90,9 @@ impl fmt::Display for Error {
                 write!(f, "floating-point error encountered: {flags}")
             }
             Error::NotImplemented(op) => write!(f, "not implemented: {op}"),
+            Error::UnsupportedDType { op, dtype } => {
+                write!(f, "{op} does not support dtype {}", dtype.name())
+            }
             Error::Io(msg) => write!(f, "I/O error: {msg}"),
             Error::InvalidValue => write!(f, "invalid value"),
         }

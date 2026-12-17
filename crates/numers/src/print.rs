@@ -158,6 +158,7 @@ pub fn array_str(a: &Array, o: &PrintOptions) -> String {
             "False"
         }
         .into(),
+        DType::F16 => float_str(gather::<crate::half::f16>(a, &[])[0], Trim::Zero, false),
         DType::F32 => float_str(gather::<f32>(a, &[])[0], Trim::Zero, false),
         DType::F64 => float_str(gather::<f64>(a, &[])[0], Trim::Zero, false),
         DType::C64 => complex_str(gather::<Complex<f32>>(a, &[])[0]),
@@ -251,6 +252,7 @@ fn words(a: &Array, shown: &[Vec<usize>], o: &PrintOptions) -> Vec<String> {
                 .map(i128::from)
                 .collect(),
         ),
+        DType::F16 => float_words(&gather::<crate::half::f16>(a, shown), o),
         DType::F32 => float_words(&gather::<f32>(a, shown), o),
         DType::F64 => float_words(&gather::<f64>(a, shown), o),
         DType::C64 => complex_words(&gather::<Complex<f32>>(a, shown), o),
@@ -439,6 +441,17 @@ impl Real for f32 {
     }
     fn abs(self) -> Self {
         f32::abs(self)
+    }
+}
+
+impl Real for crate::half::f16 {
+    const SCI_ARRAY: f64 = 1e3;
+    const SCI_SCALAR: f64 = 1e3;
+    fn of(x: f64) -> Self {
+        crate::half::f16::from_f64(x)
+    }
+    fn abs(self) -> Self {
+        crate::half::f16::from_bits(self.to_bits() & 0x7fff)
     }
 }
 

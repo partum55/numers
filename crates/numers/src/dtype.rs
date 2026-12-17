@@ -23,6 +23,8 @@ pub enum DType {
     U32,
     I64,
     U64,
+    /// IEEE half precision, [`crate::f16`].
+    F16,
     F32,
     F64,
     C64,
@@ -55,7 +57,7 @@ impl DType {
     pub const fn size(self) -> usize {
         match self {
             DType::Bool | DType::I8 | DType::U8 => 1,
-            DType::I16 | DType::U16 => 2,
+            DType::I16 | DType::U16 | DType::F16 => 2,
             DType::I32 | DType::U32 | DType::F32 => 4,
             DType::I64 | DType::U64 | DType::F64 | DType::C64 => 8,
             DType::C128 => 16,
@@ -85,6 +87,7 @@ impl DType {
             DType::U32 => "uint32",
             DType::I64 => "int64",
             DType::U64 => "uint64",
+            DType::F16 => "float16",
             DType::F32 => "float32",
             DType::F64 => "float64",
             DType::C64 => "complex64",
@@ -99,7 +102,7 @@ impl DType {
             DType::Bool => 'b',
             DType::I8 | DType::I16 | DType::I32 | DType::I64 => 'i',
             DType::U8 | DType::U16 | DType::U32 | DType::U64 => 'u',
-            DType::F32 | DType::F64 => 'f',
+            DType::F16 | DType::F32 | DType::F64 => 'f',
             DType::C64 | DType::C128 => 'c',
             DType::Opaque { .. } => 'V',
         }
@@ -129,6 +132,7 @@ impl DType {
                     'Q'
                 }
             }
+            DType::F16 => 'e',
             DType::F32 => 'f',
             DType::F64 => 'd',
             DType::C64 => 'F',
@@ -176,6 +180,7 @@ impl DType {
                     c"Q"
                 }
             }
+            DType::F16 => c"e",
             DType::F32 => c"f",
             DType::F64 => c"d",
             DType::C64 => c"Zf",
@@ -201,7 +206,7 @@ impl DType {
     }
 
     pub const fn is_float(self) -> bool {
-        matches!(self, DType::F32 | DType::F64)
+        matches!(self, DType::F16 | DType::F32 | DType::F64)
     }
 
     pub const fn is_complex(self) -> bool {
@@ -248,6 +253,7 @@ items!(
     u32 => U32,
     i64 => I64,
     u64 => U64,
+    crate::half::f16 => F16,
     f32 => F32,
     f64 => F64,
     Complex<f32> => C64,
@@ -269,6 +275,7 @@ fn named(s: &str) -> Option<DType> {
         "uint" | "uintp" => UINTP,
         "long" => LONG,
         "ulong" => ULONG,
+        "float16" | "half" => DType::F16,
         "float32" | "single" => DType::F32,
         "float64" | "double" | "float" => DType::F64,
         "complex64" | "csingle" => DType::C64,
@@ -300,6 +307,7 @@ fn coded(s: &str) -> Option<DType> {
             'Q' => DType::U64,
             'n' | 'p' => INTP,
             'N' | 'P' => UINTP,
+            'e' => DType::F16,
             'f' => DType::F32,
             'd' => DType::F64,
             'F' => DType::C64,
@@ -321,6 +329,7 @@ fn coded(s: &str) -> Option<DType> {
             ('u', 4) => DType::U32,
             ('i', 8) => DType::I64,
             ('u', 8) => DType::U64,
+            ('f', 2) => DType::F16,
             ('f', 4) => DType::F32,
             ('f', 8) => DType::F64,
             ('c', 8) => DType::C64,
@@ -383,7 +392,7 @@ fn kind(d: DType) -> Result<Kind> {
         DType::Bool => Kind::Bool,
         DType::U8 | DType::U16 | DType::U32 | DType::U64 => Kind::Unsigned,
         DType::I8 | DType::I16 | DType::I32 | DType::I64 => Kind::Signed,
-        DType::F32 | DType::F64 => Kind::Float,
+        DType::F16 | DType::F32 | DType::F64 => Kind::Float,
         DType::C64 | DType::C128 => Kind::Complex,
         DType::Opaque { .. } => return Err(Error::InvalidValue),
     })
@@ -413,12 +422,14 @@ pub fn promote_types(a: DType, b: DType) -> Result<DType> {
                 d => d,
             };
             match promote_types(real(lo), real(hi))? {
-                DType::F32 => DType::C64,
+                DType::F16 | DType::F32 => DType::C64,
                 _ => DType::C128,
             }
         }
         (Kind::Float, _) => wider(lo, hi),
+        // An integer needs a float twice its size: int8 -> float16, int16 -> float32.
         (_, Kind::Float) if lo.size() > 2 => DType::F64,
+        (_, Kind::Float) if lo.size() == 2 => wider(hi, DType::F32),
         (_, Kind::Float) => hi,
         _ if klo == khi => wider(lo, hi),
         _ if hi.size() > lo.size() => hi,
@@ -457,7 +468,7 @@ fn fits(v: i128, d: DType) -> bool {
         DType::U32 => u32::try_from(v).is_ok(),
         DType::I64 => i64::try_from(v).is_ok(),
         DType::U64 => u64::try_from(v).is_ok(),
-        DType::F32 | DType::F64 | DType::C64 | DType::C128 => true,
+        DType::F16 | DType::F32 | DType::F64 | DType::C64 | DType::C128 => true,
         DType::Bool | DType::Opaque { .. } => false,
     }
 }
@@ -503,7 +514,7 @@ pub fn result_type(args: &[Operand]) -> Result<DType> {
         (Some(s), Some(w)) => match (kind(s)?, w) {
             (Kind::Bool, Kind::Signed) => INTP,
             (Kind::Bool | Kind::Unsigned | Kind::Signed, Kind::Float) => DType::F64,
-            (Kind::Float, Kind::Complex) if s == DType::F32 => DType::C64,
+            (Kind::Float, Kind::Complex) if s.size() <= 4 => DType::C64,
             (Kind::Complex, _) | (_, Kind::Signed) => s,
             (Kind::Float, Kind::Float) => s,
             (_, _) => DType::C128,
@@ -532,14 +543,14 @@ pub fn min_scalar_type(value: Operand) -> Option<DType> {
             };
             types.into_iter().find(|&d| fits(v, d))
         }
-        Operand::Float(v) if !v.is_finite() || v.abs() < 65000.0 => None,
+        Operand::Float(v) if !v.is_finite() || v.abs() < 65000.0 => Some(DType::F16),
         Operand::Float(v) if v.abs() < 3.4e38 => Some(DType::F32),
         Operand::Float(_) => Some(DType::F64),
         Operand::Complex => None,
     }
 }
 
-/// Float or complex type holding values of `dtypes` (`numpy.common_type`).
+/// Float or complex type holding values of `dtypes` (`numpy.common_type`; float16 for none).
 pub fn common_type(dtypes: &[DType]) -> Result<DType> {
     let mut out: Option<DType> = None;
     for &d in dtypes {
@@ -553,7 +564,7 @@ pub fn common_type(dtypes: &[DType]) -> Result<DType> {
             None => d,
         });
     }
-    out.ok_or(Error::Empty)
+    Ok(out.unwrap_or(DType::F16))
 }
 
 #[cfg(test)]

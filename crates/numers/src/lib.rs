@@ -36,6 +36,7 @@ mod kernels;
 
 pub mod complex;
 pub mod fft;
+pub mod half;
 pub mod linalg;
 pub mod random;
 pub mod ufunc;
@@ -50,6 +51,7 @@ pub use err_state::{
     with_errstate,
 };
 pub use error::{Error, Result};
+pub use half::f16;
 pub use io::{NpyError, read_npy, write_npy};
 pub use kernels::complex::Complex;
 pub use kernels::element::RawBool;

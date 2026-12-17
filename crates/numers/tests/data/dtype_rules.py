@@ -13,7 +13,7 @@ import numpy as np
 warnings.simplefilter("error", DeprecationWarning)
 
 TYPES = ["bool", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64",
-         "float32", "float64", "complex64", "complex128"]
+         "float16", "float32", "float64", "complex64", "complex128"]
 CASTINGS = ["no", "equiv", "safe", "same_kind", "unsafe"]
 # Spellings that follow C's long, which is 32 bits on Windows.
 C_LONG = {"l", "L", "long", "ulong"}
@@ -108,7 +108,7 @@ for name, v in SCALARS:
     d = np.min_scalar_type(v)
     row("min", name, d.name if d.name in TYPES else "none")
 
-# common_type: "error" for float16 (no arguments) and for TypeError (bool).
+# common_type: "error" for TypeError (bool); float16 with no arguments.
 for args in [[]] + [[t] for t in TYPES] + [list(p) for p in itertools.product(TYPES, TYPES)]:
     try:
         d = np.dtype(np.common_type(*[np.ones(1, t) for t in args]))

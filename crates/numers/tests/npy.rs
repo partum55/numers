@@ -161,8 +161,8 @@ fn errors() {
         with_header(&h65),
         NpyError::Array(numers::Error::TooManyDims(65))
     ));
-    let h = "{'descr': '<f2', 'fortran_order': False, 'shape': (1,), }\n";
-    assert!(matches!(with_header(h), NpyError::UnsupportedDtype(d) if d == "<f2"));
+    let h = "{'descr': '<f16', 'fortran_order': False, 'shape': (1,), }\n";
+    assert!(matches!(with_header(h), NpyError::UnsupportedDtype(d) if d == "<f16"));
     let h = "{'descr': [('a', '<f8')], 'fortran_order': False, 'shape': (1,), }\n";
     assert!(matches!(with_header(h), NpyError::UnsupportedDtype(_)));
     for h in [

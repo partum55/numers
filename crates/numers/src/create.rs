@@ -170,6 +170,7 @@ impl UfuncArg<'_> {
                         from: DType::I64,
                         to: dtype,
                     }),
+                DType::F16 => Ok(Scalar::F16(crate::half::f16::from_f64(v as f64))),
                 DType::F32 => Ok(Scalar::F32(v as f32)),
                 DType::F64 => Ok(Scalar::F64(v as f64)),
                 DType::C64 => Ok(Scalar::C64(Complex::new(v as f32, 0.0))),
@@ -249,6 +250,10 @@ macro_rules! with_item {
             }
             DType::U64 => {
                 type $t = u64;
+                $body
+            }
+            DType::F16 => {
+                type $t = crate::half::f16;
                 $body
             }
             DType::F32 => {
@@ -463,6 +468,7 @@ impl_scalar_conv!(
     u32 => U32,
     i64 => I64,
     u64 => U64,
+    crate::half::f16 => F16,
     f32 => F32,
     f64 => F64,
     Complex<f32> => C64,

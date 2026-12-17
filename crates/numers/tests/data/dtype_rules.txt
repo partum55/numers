@@ -114,6 +114,7 @@ parse	<V2	error
 parse	<V3	error	
 parse	<V4	error	
 parse	<V8	error	
+parse	<a	error	
 parse	<b	int8	
 parse	<b1	bool	
 parse	<b16	error	
@@ -148,7 +149,7 @@ parse	<d4	error
 parse	<d8	error	
 parse	<datetime64	error	
 parse	<double	error	
-parse	<e	error	
+parse	<e	float16	
 parse	<e1	error	
 parse	<e16	error	
 parse	<e2	error	
@@ -158,7 +159,7 @@ parse	<e8	error
 parse	<f	float32	
 parse	<f1	error	
 parse	<f16	error	
-parse	<f2	error	
+parse	<f2	float16	
 parse	<f3	error	
 parse	<f4	float32	
 parse	<f8	float64	
@@ -373,6 +374,7 @@ parse	=V2	error
 parse	=V3	error	
 parse	=V4	error	
 parse	=V8	error	
+parse	=a	error	
 parse	=b	int8	
 parse	=b1	bool	
 parse	=b16	error	
@@ -407,7 +409,7 @@ parse	=d4	error
 parse	=d8	error	
 parse	=datetime64	error	
 parse	=double	error	
-parse	=e	error	
+parse	=e	float16	
 parse	=e1	error	
 parse	=e16	error	
 parse	=e2	error	
@@ -417,7 +419,7 @@ parse	=e8	error
 parse	=f	float32	
 parse	=f1	error	
 parse	=f16	error	
-parse	=f2	error	
+parse	=f2	float16	
 parse	=f3	error	
 parse	=f4	float32	
 parse	=f8	float64	
@@ -632,6 +634,7 @@ parse	>V2	error
 parse	>V3	error	
 parse	>V4	error	
 parse	>V8	error	
+parse	>a	error	
 parse	>b	int8	
 parse	>b1	bool	
 parse	>b16	error	
@@ -929,7 +932,7 @@ parse	d4	error
 parse	d8	error	
 parse	datetime64	error	
 parse	double	float64	
-parse	e	error	
+parse	e	float16	
 parse	e1	error	
 parse	e16	error	
 parse	e2	error	
@@ -941,7 +944,7 @@ parse	f-8	error
 parse	f08	float64	
 parse	f1	error	
 parse	f16	error	
-parse	f2	error	
+parse	f2	float16	
 parse	f3	error	
 parse	f4	float32	
 parse	f8	float64	
@@ -949,7 +952,7 @@ parse	f8 	error
 parse	float	float64	
 parse	float 64	error	
 parse	float128	error	
-parse	float16	error	
+parse	float16	float16	
 parse	float32	float32	
 parse	float64	float64	
 parse	g	error	
@@ -966,7 +969,7 @@ parse	h2	error
 parse	h3	error	
 parse	h4	error	
 parse	h8	error	
-parse	half	error	
+parse	half	float16	
 parse	i	int32	
 parse	i 08 	error	
 parse	i 8	int64	
@@ -1166,6 +1169,7 @@ parse	|V2	error
 parse	|V3	error	
 parse	|V4	error	
 parse	|V8	error	
+parse	|a	error	
 parse	|b	int8	
 parse	|b1	bool	
 parse	|b16	error	
@@ -1200,7 +1204,7 @@ parse	|d4	error
 parse	|d8	error	
 parse	|datetime64	error	
 parse	|double	error	
-parse	|e	error	
+parse	|e	float16	
 parse	|e1	error	
 parse	|e16	error	
 parse	|e2	error	
@@ -1210,7 +1214,7 @@ parse	|e8	error
 parse	|f	float32	
 parse	|f1	error	
 parse	|f16	error	
-parse	|f2	error	
+parse	|f2	float16	
 parse	|f3	error	
 parse	|f4	float32	
 parse	|f8	float64	
@@ -1322,6 +1326,7 @@ promote	bool	int32	int32
 promote	bool	uint32	uint32
 promote	bool	int64	int64
 promote	bool	uint64	uint64
+promote	bool	float16	float16
 promote	bool	float32	float32
 promote	bool	float64	float64
 promote	bool	complex64	complex64
@@ -1335,6 +1340,7 @@ promote	int8	int32	int32
 promote	int8	uint32	int64
 promote	int8	int64	int64
 promote	int8	uint64	float64
+promote	int8	float16	float16
 promote	int8	float32	float32
 promote	int8	float64	float64
 promote	int8	complex64	complex64
@@ -1348,6 +1354,7 @@ promote	uint8	int32	int32
 promote	uint8	uint32	uint32
 promote	uint8	int64	int64
 promote	uint8	uint64	uint64
+promote	uint8	float16	float16
 promote	uint8	float32	float32
 promote	uint8	float64	float64
 promote	uint8	complex64	complex64
@@ -1361,6 +1368,7 @@ promote	int16	int32	int32
 promote	int16	uint32	int64
 promote	int16	int64	int64
 promote	int16	uint64	float64
+promote	int16	float16	float32
 promote	int16	float32	float32
 promote	int16	float64	float64
 promote	int16	complex64	complex64
@@ -1374,6 +1382,7 @@ promote	uint16	int32	int32
 promote	uint16	uint32	uint32
 promote	uint16	int64	int64
 promote	uint16	uint64	uint64
+promote	uint16	float16	float32
 promote	uint16	float32	float32
 promote	uint16	float64	float64
 promote	uint16	complex64	complex64
@@ -1387,6 +1396,7 @@ promote	int32	int32	int32
 promote	int32	uint32	int64
 promote	int32	int64	int64
 promote	int32	uint64	float64
+promote	int32	float16	float64
 promote	int32	float32	float64
 promote	int32	float64	float64
 promote	int32	complex64	complex128
@@ -1400,6 +1410,7 @@ promote	uint32	int32	int64
 promote	uint32	uint32	uint32
 promote	uint32	int64	int64
 promote	uint32	uint64	uint64
+promote	uint32	float16	float64
 promote	uint32	float32	float64
 promote	uint32	float64	float64
 promote	uint32	complex64	complex128
@@ -1413,6 +1424,7 @@ promote	int64	int32	int64
 promote	int64	uint32	int64
 promote	int64	int64	int64
 promote	int64	uint64	float64
+promote	int64	float16	float64
 promote	int64	float32	float64
 promote	int64	float64	float64
 promote	int64	complex64	complex128
@@ -1426,10 +1438,25 @@ promote	uint64	int32	float64
 promote	uint64	uint32	uint64
 promote	uint64	int64	float64
 promote	uint64	uint64	uint64
+promote	uint64	float16	float64
 promote	uint64	float32	float64
 promote	uint64	float64	float64
 promote	uint64	complex64	complex128
 promote	uint64	complex128	complex128
+promote	float16	bool	float16
+promote	float16	int8	float16
+promote	float16	uint8	float16
+promote	float16	int16	float32
+promote	float16	uint16	float32
+promote	float16	int32	float64
+promote	float16	uint32	float64
+promote	float16	int64	float64
+promote	float16	uint64	float64
+promote	float16	float16	float16
+promote	float16	float32	float32
+promote	float16	float64	float64
+promote	float16	complex64	complex64
+promote	float16	complex128	complex128
 promote	float32	bool	float32
 promote	float32	int8	float32
 promote	float32	uint8	float32
@@ -1439,6 +1466,7 @@ promote	float32	int32	float64
 promote	float32	uint32	float64
 promote	float32	int64	float64
 promote	float32	uint64	float64
+promote	float32	float16	float32
 promote	float32	float32	float32
 promote	float32	float64	float64
 promote	float32	complex64	complex64
@@ -1452,6 +1480,7 @@ promote	float64	int32	float64
 promote	float64	uint32	float64
 promote	float64	int64	float64
 promote	float64	uint64	float64
+promote	float64	float16	float64
 promote	float64	float32	float64
 promote	float64	float64	float64
 promote	float64	complex64	complex128
@@ -1465,6 +1494,7 @@ promote	complex64	int32	complex128
 promote	complex64	uint32	complex128
 promote	complex64	int64	complex128
 promote	complex64	uint64	complex128
+promote	complex64	float16	complex64
 promote	complex64	float32	complex64
 promote	complex64	float64	complex128
 promote	complex64	complex64	complex64
@@ -1478,6 +1508,7 @@ promote	complex128	int32	complex128
 promote	complex128	uint32	complex128
 promote	complex128	int64	complex128
 promote	complex128	uint64	complex128
+promote	complex128	float16	complex128
 promote	complex128	float32	complex128
 promote	complex128	float64	complex128
 promote	complex128	complex64	complex128
@@ -1527,6 +1558,11 @@ cast	bool	uint64	equiv	false
 cast	bool	uint64	safe	true
 cast	bool	uint64	same_kind	true
 cast	bool	uint64	unsafe	true
+cast	bool	float16	no	false
+cast	bool	float16	equiv	false
+cast	bool	float16	safe	true
+cast	bool	float16	same_kind	true
+cast	bool	float16	unsafe	true
 cast	bool	float32	no	false
 cast	bool	float32	equiv	false
 cast	bool	float32	safe	true
@@ -1592,6 +1628,11 @@ cast	int8	uint64	equiv	false
 cast	int8	uint64	safe	false
 cast	int8	uint64	same_kind	false
 cast	int8	uint64	unsafe	true
+cast	int8	float16	no	false
+cast	int8	float16	equiv	false
+cast	int8	float16	safe	true
+cast	int8	float16	same_kind	true
+cast	int8	float16	unsafe	true
 cast	int8	float32	no	false
 cast	int8	float32	equiv	false
 cast	int8	float32	safe	true
@@ -1657,6 +1698,11 @@ cast	uint8	uint64	equiv	false
 cast	uint8	uint64	safe	true
 cast	uint8	uint64	same_kind	true
 cast	uint8	uint64	unsafe	true
+cast	uint8	float16	no	false
+cast	uint8	float16	equiv	false
+cast	uint8	float16	safe	true
+cast	uint8	float16	same_kind	true
+cast	uint8	float16	unsafe	true
 cast	uint8	float32	no	false
 cast	uint8	float32	equiv	false
 cast	uint8	float32	safe	true
@@ -1722,6 +1768,11 @@ cast	int16	uint64	equiv	false
 cast	int16	uint64	safe	false
 cast	int16	uint64	same_kind	false
 cast	int16	uint64	unsafe	true
+cast	int16	float16	no	false
+cast	int16	float16	equiv	false
+cast	int16	float16	safe	false
+cast	int16	float16	same_kind	true
+cast	int16	float16	unsafe	true
 cast	int16	float32	no	false
 cast	int16	float32	equiv	false
 cast	int16	float32	safe	true
@@ -1787,6 +1838,11 @@ cast	uint16	uint64	equiv	false
 cast	uint16	uint64	safe	true
 cast	uint16	uint64	same_kind	true
 cast	uint16	uint64	unsafe	true
+cast	uint16	float16	no	false
+cast	uint16	float16	equiv	false
+cast	uint16	float16	safe	false
+cast	uint16	float16	same_kind	true
+cast	uint16	float16	unsafe	true
 cast	uint16	float32	no	false
 cast	uint16	float32	equiv	false
 cast	uint16	float32	safe	true
@@ -1852,6 +1908,11 @@ cast	int32	uint64	equiv	false
 cast	int32	uint64	safe	false
 cast	int32	uint64	same_kind	false
 cast	int32	uint64	unsafe	true
+cast	int32	float16	no	false
+cast	int32	float16	equiv	false
+cast	int32	float16	safe	false
+cast	int32	float16	same_kind	true
+cast	int32	float16	unsafe	true
 cast	int32	float32	no	false
 cast	int32	float32	equiv	false
 cast	int32	float32	safe	false
@@ -1917,6 +1978,11 @@ cast	uint32	uint64	equiv	false
 cast	uint32	uint64	safe	true
 cast	uint32	uint64	same_kind	true
 cast	uint32	uint64	unsafe	true
+cast	uint32	float16	no	false
+cast	uint32	float16	equiv	false
+cast	uint32	float16	safe	false
+cast	uint32	float16	same_kind	true
+cast	uint32	float16	unsafe	true
 cast	uint32	float32	no	false
 cast	uint32	float32	equiv	false
 cast	uint32	float32	safe	false
@@ -1982,6 +2048,11 @@ cast	int64	uint64	equiv	false
 cast	int64	uint64	safe	false
 cast	int64	uint64	same_kind	false
 cast	int64	uint64	unsafe	true
+cast	int64	float16	no	false
+cast	int64	float16	equiv	false
+cast	int64	float16	safe	false
+cast	int64	float16	same_kind	true
+cast	int64	float16	unsafe	true
 cast	int64	float32	no	false
 cast	int64	float32	equiv	false
 cast	int64	float32	safe	false
@@ -2047,6 +2118,11 @@ cast	uint64	uint64	equiv	true
 cast	uint64	uint64	safe	true
 cast	uint64	uint64	same_kind	true
 cast	uint64	uint64	unsafe	true
+cast	uint64	float16	no	false
+cast	uint64	float16	equiv	false
+cast	uint64	float16	safe	false
+cast	uint64	float16	same_kind	true
+cast	uint64	float16	unsafe	true
 cast	uint64	float32	no	false
 cast	uint64	float32	equiv	false
 cast	uint64	float32	safe	false
@@ -2067,6 +2143,76 @@ cast	uint64	complex128	equiv	false
 cast	uint64	complex128	safe	true
 cast	uint64	complex128	same_kind	true
 cast	uint64	complex128	unsafe	true
+cast	float16	bool	no	false
+cast	float16	bool	equiv	false
+cast	float16	bool	safe	false
+cast	float16	bool	same_kind	false
+cast	float16	bool	unsafe	true
+cast	float16	int8	no	false
+cast	float16	int8	equiv	false
+cast	float16	int8	safe	false
+cast	float16	int8	same_kind	false
+cast	float16	int8	unsafe	true
+cast	float16	uint8	no	false
+cast	float16	uint8	equiv	false
+cast	float16	uint8	safe	false
+cast	float16	uint8	same_kind	false
+cast	float16	uint8	unsafe	true
+cast	float16	int16	no	false
+cast	float16	int16	equiv	false
+cast	float16	int16	safe	false
+cast	float16	int16	same_kind	false
+cast	float16	int16	unsafe	true
+cast	float16	uint16	no	false
+cast	float16	uint16	equiv	false
+cast	float16	uint16	safe	false
+cast	float16	uint16	same_kind	false
+cast	float16	uint16	unsafe	true
+cast	float16	int32	no	false
+cast	float16	int32	equiv	false
+cast	float16	int32	safe	false
+cast	float16	int32	same_kind	false
+cast	float16	int32	unsafe	true
+cast	float16	uint32	no	false
+cast	float16	uint32	equiv	false
+cast	float16	uint32	safe	false
+cast	float16	uint32	same_kind	false
+cast	float16	uint32	unsafe	true
+cast	float16	int64	no	false
+cast	float16	int64	equiv	false
+cast	float16	int64	safe	false
+cast	float16	int64	same_kind	false
+cast	float16	int64	unsafe	true
+cast	float16	uint64	no	false
+cast	float16	uint64	equiv	false
+cast	float16	uint64	safe	false
+cast	float16	uint64	same_kind	false
+cast	float16	uint64	unsafe	true
+cast	float16	float16	no	true
+cast	float16	float16	equiv	true
+cast	float16	float16	safe	true
+cast	float16	float16	same_kind	true
+cast	float16	float16	unsafe	true
+cast	float16	float32	no	false
+cast	float16	float32	equiv	false
+cast	float16	float32	safe	true
+cast	float16	float32	same_kind	true
+cast	float16	float32	unsafe	true
+cast	float16	float64	no	false
+cast	float16	float64	equiv	false
+cast	float16	float64	safe	true
+cast	float16	float64	same_kind	true
+cast	float16	float64	unsafe	true
+cast	float16	complex64	no	false
+cast	float16	complex64	equiv	false
+cast	float16	complex64	safe	true
+cast	float16	complex64	same_kind	true
+cast	float16	complex64	unsafe	true
+cast	float16	complex128	no	false
+cast	float16	complex128	equiv	false
+cast	float16	complex128	safe	true
+cast	float16	complex128	same_kind	true
+cast	float16	complex128	unsafe	true
 cast	float32	bool	no	false
 cast	float32	bool	equiv	false
 cast	float32	bool	safe	false
@@ -2112,6 +2258,11 @@ cast	float32	uint64	equiv	false
 cast	float32	uint64	safe	false
 cast	float32	uint64	same_kind	false
 cast	float32	uint64	unsafe	true
+cast	float32	float16	no	false
+cast	float32	float16	equiv	false
+cast	float32	float16	safe	false
+cast	float32	float16	same_kind	true
+cast	float32	float16	unsafe	true
 cast	float32	float32	no	true
 cast	float32	float32	equiv	true
 cast	float32	float32	safe	true
@@ -2177,6 +2328,11 @@ cast	float64	uint64	equiv	false
 cast	float64	uint64	safe	false
 cast	float64	uint64	same_kind	false
 cast	float64	uint64	unsafe	true
+cast	float64	float16	no	false
+cast	float64	float16	equiv	false
+cast	float64	float16	safe	false
+cast	float64	float16	same_kind	true
+cast	float64	float16	unsafe	true
 cast	float64	float32	no	false
 cast	float64	float32	equiv	false
 cast	float64	float32	safe	false
@@ -2242,6 +2398,11 @@ cast	complex64	uint64	equiv	false
 cast	complex64	uint64	safe	false
 cast	complex64	uint64	same_kind	false
 cast	complex64	uint64	unsafe	true
+cast	complex64	float16	no	false
+cast	complex64	float16	equiv	false
+cast	complex64	float16	safe	false
+cast	complex64	float16	same_kind	false
+cast	complex64	float16	unsafe	true
 cast	complex64	float32	no	false
 cast	complex64	float32	equiv	false
 cast	complex64	float32	safe	false
@@ -2307,6 +2468,11 @@ cast	complex128	uint64	equiv	false
 cast	complex128	uint64	safe	false
 cast	complex128	uint64	same_kind	false
 cast	complex128	uint64	unsafe	true
+cast	complex128	float16	no	false
+cast	complex128	float16	equiv	false
+cast	complex128	float16	safe	false
+cast	complex128	float16	same_kind	false
+cast	complex128	float16	unsafe	true
 cast	complex128	float32	no	false
 cast	complex128	float32	equiv	false
 cast	complex128	float32	safe	false
@@ -4238,6 +4404,45 @@ result	uint64	f:-inf	float64
 result	uint64	f:nan	float64
 result	uint64	c	complex128
 result	uint64	true	uint64
+result	float16	i:0	float16
+result	float16	i:1	float16
+result	float16	i:-1	float16
+result	float16	i:127	float16
+result	float16	i:128	float16
+result	float16	i:255	float16
+result	float16	i:256	float16
+result	float16	i:-128	float16
+result	float16	i:-129	float16
+result	float16	i:32768	float16
+result	float16	i:65536	float16
+result	float16	i:-32769	float16
+result	float16	i:2147483648	float16
+result	float16	i:4294967296	float16
+result	float16	i:-2147483649	float16
+result	float16	i:9223372036854775807	float16
+result	float16	i:9223372036854775808	float16
+result	float16	i:18446744073709551615	float16
+result	float16	i:18446744073709551616	float16
+result	float16	i:-9223372036854775808	float16
+result	float16	i:-9223372036854775809	float16
+result	float16	i:1267650600228229401496703205376	float16
+result	float16	i:-1267650600228229401496703205376	float16
+result	float16	f:0.0	float16
+result	float16	f:1.0	float16
+result	float16	f:-2.5	float16
+result	float16	f:1e-10	float16
+result	float16	f:64999.0	float16
+result	float16	f:65000.0	float16
+result	float16	f:65001.0	float16
+result	float16	f:3.3e+38	float16
+result	float16	f:3.4e+38	float16
+result	float16	f:3.5e+38	float16
+result	float16	f:1e+300	float16
+result	float16	f:inf	float16
+result	float16	f:-inf	float16
+result	float16	f:nan	float16
+result	float16	c	complex64
+result	float16	true	float16
 result	float32	i:0	float32
 result	float32	i:1	float32
 result	float32	i:-1	float32
@@ -4448,6 +4653,12 @@ result	i:9223372036854775808	uint64	uint64
 result	f:1.0	uint64	float64
 result	c	uint64	complex128
 result	true	uint64	uint64
+result	i:-1	float16	float16
+result	i:300	float16	float16
+result	i:9223372036854775808	float16	float16
+result	f:1.0	float16	float16
+result	c	float16	complex64
+result	true	float16	float16
 result	i:-1	float32	float32
 result	i:300	float32	float32
 result	i:9223372036854775808	float32	float32
@@ -4526,6 +4737,12 @@ result	bool	uint64	i:9223372036854775808	uint64
 result	bool	uint64	f:1.0	float64
 result	bool	uint64	c	complex128
 result	bool	uint64	true	uint64
+result	bool	float16	i:-1	float16
+result	bool	float16	i:300	float16
+result	bool	float16	i:9223372036854775808	float16
+result	bool	float16	f:1.0	float16
+result	bool	float16	c	complex64
+result	bool	float16	true	float16
 result	bool	float32	i:-1	float32
 result	bool	float32	i:300	float32
 result	bool	float32	i:9223372036854775808	float32
@@ -4604,6 +4821,12 @@ result	int8	uint64	i:9223372036854775808	float64
 result	int8	uint64	f:1.0	float64
 result	int8	uint64	c	complex128
 result	int8	uint64	true	float64
+result	int8	float16	i:-1	float16
+result	int8	float16	i:300	float16
+result	int8	float16	i:9223372036854775808	float16
+result	int8	float16	f:1.0	float16
+result	int8	float16	c	complex64
+result	int8	float16	true	float16
 result	int8	float32	i:-1	float32
 result	int8	float32	i:300	float32
 result	int8	float32	i:9223372036854775808	float32
@@ -4682,6 +4905,12 @@ result	uint8	uint64	i:9223372036854775808	uint64
 result	uint8	uint64	f:1.0	float64
 result	uint8	uint64	c	complex128
 result	uint8	uint64	true	uint64
+result	uint8	float16	i:-1	float16
+result	uint8	float16	i:300	float16
+result	uint8	float16	i:9223372036854775808	float16
+result	uint8	float16	f:1.0	float16
+result	uint8	float16	c	complex64
+result	uint8	float16	true	float16
 result	uint8	float32	i:-1	float32
 result	uint8	float32	i:300	float32
 result	uint8	float32	i:9223372036854775808	float32
@@ -4760,6 +4989,12 @@ result	int16	uint64	i:9223372036854775808	float64
 result	int16	uint64	f:1.0	float64
 result	int16	uint64	c	complex128
 result	int16	uint64	true	float64
+result	int16	float16	i:-1	float32
+result	int16	float16	i:300	float32
+result	int16	float16	i:9223372036854775808	float32
+result	int16	float16	f:1.0	float32
+result	int16	float16	c	complex64
+result	int16	float16	true	float32
 result	int16	float32	i:-1	float32
 result	int16	float32	i:300	float32
 result	int16	float32	i:9223372036854775808	float32
@@ -4838,6 +5073,12 @@ result	uint16	uint64	i:9223372036854775808	uint64
 result	uint16	uint64	f:1.0	float64
 result	uint16	uint64	c	complex128
 result	uint16	uint64	true	uint64
+result	uint16	float16	i:-1	float32
+result	uint16	float16	i:300	float32
+result	uint16	float16	i:9223372036854775808	float32
+result	uint16	float16	f:1.0	float32
+result	uint16	float16	c	complex64
+result	uint16	float16	true	float32
 result	uint16	float32	i:-1	float32
 result	uint16	float32	i:300	float32
 result	uint16	float32	i:9223372036854775808	float32
@@ -4916,6 +5157,12 @@ result	int32	uint64	i:9223372036854775808	float64
 result	int32	uint64	f:1.0	float64
 result	int32	uint64	c	complex128
 result	int32	uint64	true	float64
+result	int32	float16	i:-1	float64
+result	int32	float16	i:300	float64
+result	int32	float16	i:9223372036854775808	float64
+result	int32	float16	f:1.0	float64
+result	int32	float16	c	complex128
+result	int32	float16	true	float64
 result	int32	float32	i:-1	float64
 result	int32	float32	i:300	float64
 result	int32	float32	i:9223372036854775808	float64
@@ -4994,6 +5241,12 @@ result	uint32	uint64	i:9223372036854775808	uint64
 result	uint32	uint64	f:1.0	float64
 result	uint32	uint64	c	complex128
 result	uint32	uint64	true	uint64
+result	uint32	float16	i:-1	float64
+result	uint32	float16	i:300	float64
+result	uint32	float16	i:9223372036854775808	float64
+result	uint32	float16	f:1.0	float64
+result	uint32	float16	c	complex128
+result	uint32	float16	true	float64
 result	uint32	float32	i:-1	float64
 result	uint32	float32	i:300	float64
 result	uint32	float32	i:9223372036854775808	float64
@@ -5072,6 +5325,12 @@ result	int64	uint64	i:9223372036854775808	float64
 result	int64	uint64	f:1.0	float64
 result	int64	uint64	c	complex128
 result	int64	uint64	true	float64
+result	int64	float16	i:-1	float64
+result	int64	float16	i:300	float64
+result	int64	float16	i:9223372036854775808	float64
+result	int64	float16	f:1.0	float64
+result	int64	float16	c	complex128
+result	int64	float16	true	float64
 result	int64	float32	i:-1	float64
 result	int64	float32	i:300	float64
 result	int64	float32	i:9223372036854775808	float64
@@ -5150,6 +5409,12 @@ result	uint64	uint64	i:9223372036854775808	uint64
 result	uint64	uint64	f:1.0	float64
 result	uint64	uint64	c	complex128
 result	uint64	uint64	true	uint64
+result	uint64	float16	i:-1	float64
+result	uint64	float16	i:300	float64
+result	uint64	float16	i:9223372036854775808	float64
+result	uint64	float16	f:1.0	float64
+result	uint64	float16	c	complex128
+result	uint64	float16	true	float64
 result	uint64	float32	i:-1	float64
 result	uint64	float32	i:300	float64
 result	uint64	float32	i:9223372036854775808	float64
@@ -5174,6 +5439,90 @@ result	uint64	complex128	i:9223372036854775808	complex128
 result	uint64	complex128	f:1.0	complex128
 result	uint64	complex128	c	complex128
 result	uint64	complex128	true	complex128
+result	float16	bool	i:-1	float16
+result	float16	bool	i:300	float16
+result	float16	bool	i:9223372036854775808	float16
+result	float16	bool	f:1.0	float16
+result	float16	bool	c	complex64
+result	float16	bool	true	float16
+result	float16	int8	i:-1	float16
+result	float16	int8	i:300	float16
+result	float16	int8	i:9223372036854775808	float16
+result	float16	int8	f:1.0	float16
+result	float16	int8	c	complex64
+result	float16	int8	true	float16
+result	float16	uint8	i:-1	float16
+result	float16	uint8	i:300	float16
+result	float16	uint8	i:9223372036854775808	float16
+result	float16	uint8	f:1.0	float16
+result	float16	uint8	c	complex64
+result	float16	uint8	true	float16
+result	float16	int16	i:-1	float32
+result	float16	int16	i:300	float32
+result	float16	int16	i:9223372036854775808	float32
+result	float16	int16	f:1.0	float32
+result	float16	int16	c	complex64
+result	float16	int16	true	float32
+result	float16	uint16	i:-1	float32
+result	float16	uint16	i:300	float32
+result	float16	uint16	i:9223372036854775808	float32
+result	float16	uint16	f:1.0	float32
+result	float16	uint16	c	complex64
+result	float16	uint16	true	float32
+result	float16	int32	i:-1	float64
+result	float16	int32	i:300	float64
+result	float16	int32	i:9223372036854775808	float64
+result	float16	int32	f:1.0	float64
+result	float16	int32	c	complex128
+result	float16	int32	true	float64
+result	float16	uint32	i:-1	float64
+result	float16	uint32	i:300	float64
+result	float16	uint32	i:9223372036854775808	float64
+result	float16	uint32	f:1.0	float64
+result	float16	uint32	c	complex128
+result	float16	uint32	true	float64
+result	float16	int64	i:-1	float64
+result	float16	int64	i:300	float64
+result	float16	int64	i:9223372036854775808	float64
+result	float16	int64	f:1.0	float64
+result	float16	int64	c	complex128
+result	float16	int64	true	float64
+result	float16	uint64	i:-1	float64
+result	float16	uint64	i:300	float64
+result	float16	uint64	i:9223372036854775808	float64
+result	float16	uint64	f:1.0	float64
+result	float16	uint64	c	complex128
+result	float16	uint64	true	float64
+result	float16	float16	i:-1	float16
+result	float16	float16	i:300	float16
+result	float16	float16	i:9223372036854775808	float16
+result	float16	float16	f:1.0	float16
+result	float16	float16	c	complex64
+result	float16	float16	true	float16
+result	float16	float32	i:-1	float32
+result	float16	float32	i:300	float32
+result	float16	float32	i:9223372036854775808	float32
+result	float16	float32	f:1.0	float32
+result	float16	float32	c	complex64
+result	float16	float32	true	float32
+result	float16	float64	i:-1	float64
+result	float16	float64	i:300	float64
+result	float16	float64	i:9223372036854775808	float64
+result	float16	float64	f:1.0	float64
+result	float16	float64	c	complex128
+result	float16	float64	true	float64
+result	float16	complex64	i:-1	complex64
+result	float16	complex64	i:300	complex64
+result	float16	complex64	i:9223372036854775808	complex64
+result	float16	complex64	f:1.0	complex64
+result	float16	complex64	c	complex64
+result	float16	complex64	true	complex64
+result	float16	complex128	i:-1	complex128
+result	float16	complex128	i:300	complex128
+result	float16	complex128	i:9223372036854775808	complex128
+result	float16	complex128	f:1.0	complex128
+result	float16	complex128	c	complex128
+result	float16	complex128	true	complex128
 result	float32	bool	i:-1	float32
 result	float32	bool	i:300	float32
 result	float32	bool	i:9223372036854775808	float32
@@ -5228,6 +5577,12 @@ result	float32	uint64	i:9223372036854775808	float64
 result	float32	uint64	f:1.0	float64
 result	float32	uint64	c	complex128
 result	float32	uint64	true	float64
+result	float32	float16	i:-1	float32
+result	float32	float16	i:300	float32
+result	float32	float16	i:9223372036854775808	float32
+result	float32	float16	f:1.0	float32
+result	float32	float16	c	complex64
+result	float32	float16	true	float32
 result	float32	float32	i:-1	float32
 result	float32	float32	i:300	float32
 result	float32	float32	i:9223372036854775808	float32
@@ -5306,6 +5661,12 @@ result	float64	uint64	i:9223372036854775808	float64
 result	float64	uint64	f:1.0	float64
 result	float64	uint64	c	complex128
 result	float64	uint64	true	float64
+result	float64	float16	i:-1	float64
+result	float64	float16	i:300	float64
+result	float64	float16	i:9223372036854775808	float64
+result	float64	float16	f:1.0	float64
+result	float64	float16	c	complex128
+result	float64	float16	true	float64
 result	float64	float32	i:-1	float64
 result	float64	float32	i:300	float64
 result	float64	float32	i:9223372036854775808	float64
@@ -5384,6 +5745,12 @@ result	complex64	uint64	i:9223372036854775808	complex128
 result	complex64	uint64	f:1.0	complex128
 result	complex64	uint64	c	complex128
 result	complex64	uint64	true	complex128
+result	complex64	float16	i:-1	complex64
+result	complex64	float16	i:300	complex64
+result	complex64	float16	i:9223372036854775808	complex64
+result	complex64	float16	f:1.0	complex64
+result	complex64	float16	c	complex64
+result	complex64	float16	true	complex64
 result	complex64	float32	i:-1	complex64
 result	complex64	float32	i:300	complex64
 result	complex64	float32	i:9223372036854775808	complex64
@@ -5462,6 +5829,12 @@ result	complex128	uint64	i:9223372036854775808	complex128
 result	complex128	uint64	f:1.0	complex128
 result	complex128	uint64	c	complex128
 result	complex128	uint64	true	complex128
+result	complex128	float16	i:-1	complex128
+result	complex128	float16	i:300	complex128
+result	complex128	float16	i:9223372036854775808	complex128
+result	complex128	float16	f:1.0	complex128
+result	complex128	float16	c	complex128
+result	complex128	float16	true	complex128
 result	complex128	float32	i:-1	complex128
 result	complex128	float32	i:300	complex128
 result	complex128	float32	i:9223372036854775808	complex128
@@ -5810,6 +6183,42 @@ result	uint64	true	i:9223372036854775808	uint64
 result	uint64	true	f:1.0	float64
 result	uint64	true	c	complex128
 result	uint64	true	true	uint64
+result	float16	i:-1	i:-1	float16
+result	float16	i:-1	i:300	float16
+result	float16	i:-1	i:9223372036854775808	float16
+result	float16	i:-1	f:1.0	float16
+result	float16	i:-1	c	complex64
+result	float16	i:-1	true	float16
+result	float16	i:300	i:-1	float16
+result	float16	i:300	i:300	float16
+result	float16	i:300	i:9223372036854775808	float16
+result	float16	i:300	f:1.0	float16
+result	float16	i:300	c	complex64
+result	float16	i:300	true	float16
+result	float16	i:9223372036854775808	i:-1	float16
+result	float16	i:9223372036854775808	i:300	float16
+result	float16	i:9223372036854775808	i:9223372036854775808	float16
+result	float16	i:9223372036854775808	f:1.0	float16
+result	float16	i:9223372036854775808	c	complex64
+result	float16	i:9223372036854775808	true	float16
+result	float16	f:1.0	i:-1	float16
+result	float16	f:1.0	i:300	float16
+result	float16	f:1.0	i:9223372036854775808	float16
+result	float16	f:1.0	f:1.0	float16
+result	float16	f:1.0	c	complex64
+result	float16	f:1.0	true	float16
+result	float16	c	i:-1	complex64
+result	float16	c	i:300	complex64
+result	float16	c	i:9223372036854775808	complex64
+result	float16	c	f:1.0	complex64
+result	float16	c	c	complex64
+result	float16	c	true	complex64
+result	float16	true	i:-1	float16
+result	float16	true	i:300	float16
+result	float16	true	i:9223372036854775808	float16
+result	float16	true	f:1.0	float16
+result	float16	true	c	complex64
+result	float16	true	true	float16
 result	float32	i:-1	i:-1	float32
 result	float32	i:-1	i:300	float32
 result	float32	i:-1	i:9223372036854775808	float32
@@ -5977,22 +6386,22 @@ min	i:-9223372036854775808	int64
 min	i:-9223372036854775809	none
 min	i:1267650600228229401496703205376	none
 min	i:-1267650600228229401496703205376	none
-min	f:0.0	none
-min	f:1.0	none
-min	f:-2.5	none
-min	f:1e-10	none
-min	f:64999.0	none
+min	f:0.0	float16
+min	f:1.0	float16
+min	f:-2.5	float16
+min	f:1e-10	float16
+min	f:64999.0	float16
 min	f:65000.0	float32
 min	f:65001.0	float32
 min	f:3.3e+38	float32
 min	f:3.4e+38	float64
 min	f:3.5e+38	float64
 min	f:1e+300	float64
-min	f:inf	none
-min	f:-inf	none
-min	f:nan	none
+min	f:inf	float16
+min	f:-inf	float16
+min	f:nan	float16
 min	true	bool
-common	error
+common	float16
 common	bool	error
 common	int8	float64
 common	uint8	float64
@@ -6002,6 +6411,7 @@ common	int32	float64
 common	uint32	float64
 common	int64	float64
 common	uint64	float64
+common	float16	float16
 common	float32	float32
 common	float64	float64
 common	complex64	complex64
@@ -6015,6 +6425,7 @@ common	bool	int32	error
 common	bool	uint32	error
 common	bool	int64	error
 common	bool	uint64	error
+common	bool	float16	error
 common	bool	float32	error
 common	bool	float64	error
 common	bool	complex64	error
@@ -6028,6 +6439,7 @@ common	int8	int32	float64
 common	int8	uint32	float64
 common	int8	int64	float64
 common	int8	uint64	float64
+common	int8	float16	float64
 common	int8	float32	float64
 common	int8	float64	float64
 common	int8	complex64	complex128
@@ -6041,6 +6453,7 @@ common	uint8	int32	float64
 common	uint8	uint32	float64
 common	uint8	int64	float64
 common	uint8	uint64	float64
+common	uint8	float16	float64
 common	uint8	float32	float64
 common	uint8	float64	float64
 common	uint8	complex64	complex128
@@ -6054,6 +6467,7 @@ common	int16	int32	float64
 common	int16	uint32	float64
 common	int16	int64	float64
 common	int16	uint64	float64
+common	int16	float16	float64
 common	int16	float32	float64
 common	int16	float64	float64
 common	int16	complex64	complex128
@@ -6067,6 +6481,7 @@ common	uint16	int32	float64
 common	uint16	uint32	float64
 common	uint16	int64	float64
 common	uint16	uint64	float64
+common	uint16	float16	float64
 common	uint16	float32	float64
 common	uint16	float64	float64
 common	uint16	complex64	complex128
@@ -6080,6 +6495,7 @@ common	int32	int32	float64
 common	int32	uint32	float64
 common	int32	int64	float64
 common	int32	uint64	float64
+common	int32	float16	float64
 common	int32	float32	float64
 common	int32	float64	float64
 common	int32	complex64	complex128
@@ -6093,6 +6509,7 @@ common	uint32	int32	float64
 common	uint32	uint32	float64
 common	uint32	int64	float64
 common	uint32	uint64	float64
+common	uint32	float16	float64
 common	uint32	float32	float64
 common	uint32	float64	float64
 common	uint32	complex64	complex128
@@ -6106,6 +6523,7 @@ common	int64	int32	float64
 common	int64	uint32	float64
 common	int64	int64	float64
 common	int64	uint64	float64
+common	int64	float16	float64
 common	int64	float32	float64
 common	int64	float64	float64
 common	int64	complex64	complex128
@@ -6119,10 +6537,25 @@ common	uint64	int32	float64
 common	uint64	uint32	float64
 common	uint64	int64	float64
 common	uint64	uint64	float64
+common	uint64	float16	float64
 common	uint64	float32	float64
 common	uint64	float64	float64
 common	uint64	complex64	complex128
 common	uint64	complex128	complex128
+common	float16	bool	error
+common	float16	int8	float64
+common	float16	uint8	float64
+common	float16	int16	float64
+common	float16	uint16	float64
+common	float16	int32	float64
+common	float16	uint32	float64
+common	float16	int64	float64
+common	float16	uint64	float64
+common	float16	float16	float16
+common	float16	float32	float32
+common	float16	float64	float64
+common	float16	complex64	complex64
+common	float16	complex128	complex128
 common	float32	bool	error
 common	float32	int8	float64
 common	float32	uint8	float64
@@ -6132,6 +6565,7 @@ common	float32	int32	float64
 common	float32	uint32	float64
 common	float32	int64	float64
 common	float32	uint64	float64
+common	float32	float16	float32
 common	float32	float32	float32
 common	float32	float64	float64
 common	float32	complex64	complex64
@@ -6145,6 +6579,7 @@ common	float64	int32	float64
 common	float64	uint32	float64
 common	float64	int64	float64
 common	float64	uint64	float64
+common	float64	float16	float64
 common	float64	float32	float64
 common	float64	float64	float64
 common	float64	complex64	complex128
@@ -6158,6 +6593,7 @@ common	complex64	int32	complex128
 common	complex64	uint32	complex128
 common	complex64	int64	complex128
 common	complex64	uint64	complex128
+common	complex64	float16	complex64
 common	complex64	float32	complex64
 common	complex64	float64	complex128
 common	complex64	complex64	complex64
@@ -6171,6 +6607,7 @@ common	complex128	int32	complex128
 common	complex128	uint32	complex128
 common	complex128	int64	complex128
 common	complex128	uint64	complex128
+common	complex128	float16	complex128
 common	complex128	float32	complex128
 common	complex128	float64	complex128
 common	complex128	complex64	complex128

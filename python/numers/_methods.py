@@ -1,0 +1,180 @@
+"""``numers.sum(a, ...)`` and the other functions that are methods of ``Array``."""
+
+from . import _numers as _n
+
+
+def _a(a):
+    return _n._asarray(a, None, None, None)
+
+
+def _kw(**kw):
+    return {k: v for k, v in kw.items() if v is not None}
+
+
+def sum(a, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=None):
+    return _a(a).sum(axis, dtype, out, keepdims, initial, where)
+
+
+def prod(a, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=None):
+    return _a(a).prod(axis, dtype, out, keepdims, initial, where)
+
+
+def max(a, axis=None, out=None, keepdims=False, initial=None, where=None):
+    return _a(a).max(axis, out, keepdims, initial, where)
+
+
+def min(a, axis=None, out=None, keepdims=False, initial=None, where=None):
+    return _a(a).min(axis, out, keepdims, initial, where)
+
+
+amax, amin = max, min
+
+
+def mean(a, axis=None, dtype=None, out=None, keepdims=False, *, where=None):
+    return _a(a).mean(axis, dtype, out, keepdims, where=where)
+
+
+def var(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, correction=None):
+    return _a(a).var(axis, dtype, out, ddof if correction is None else correction, keepdims, where=where)
+
+
+def std(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, correction=None):
+    return _a(a).std(axis, dtype, out, ddof if correction is None else correction, keepdims, where=where)
+
+
+def any(a, axis=None, out=None, keepdims=False, *, where=None):
+    return _a(a).any(axis, out, keepdims, where=where)
+
+
+def all(a, axis=None, out=None, keepdims=False, *, where=None):
+    return _a(a).all(axis, out, keepdims, where=where)
+
+
+def argmax(a, axis=None, out=None, *, keepdims=False):
+    return _a(a).argmax(axis, out, keepdims=keepdims)
+
+
+def argmin(a, axis=None, out=None, *, keepdims=False):
+    return _a(a).argmin(axis, out, keepdims=keepdims)
+
+
+def cumsum(a, axis=None, dtype=None, out=None):
+    return _a(a).cumsum(axis, dtype, out)
+
+
+def cumprod(a, axis=None, dtype=None, out=None):
+    return _a(a).cumprod(axis, dtype, out)
+
+
+def sort(a, axis=-1, kind=None, order=None):
+    a = _a(a).flatten() if axis is None else _a(a).copy()
+    a.sort(-1 if axis is None else axis, kind, order)
+    return a
+
+
+def argsort(a, axis=-1, kind=None, order=None, *, stable=None):
+    return _a(a).argsort(axis, "stable" if stable else kind, order)
+
+
+def partition(a, kth, axis=-1, kind="introselect", order=None):
+    a = _a(a).flatten() if axis is None else _a(a).copy()
+    a.partition(kth, -1 if axis is None else axis, kind, order)
+    return a
+
+
+def argpartition(a, kth, axis=-1, kind="introselect", order=None):
+    return _a(a).argpartition(kth, axis, kind, order)
+
+
+def searchsorted(a, v, side="left", sorter=None):
+    return _a(a).searchsorted(v, side, sorter)
+
+
+def clip(a, a_min=None, a_max=None, out=None, *, min=None, max=None):
+    return _a(a).clip(a_min if min is None else min, a_max if max is None else max, out)
+
+
+def round(a, decimals=0, out=None):
+    return _a(a).round(decimals, out)
+
+
+around = round
+
+
+def ravel(a, order="C"):
+    return _a(a).ravel(order)
+
+
+def squeeze(a, axis=None):
+    return _a(a).squeeze(axis)
+
+
+def swapaxes(a, axis1, axis2):
+    return _a(a).swapaxes(axis1, axis2)
+
+
+def transpose(a, axes=None):
+    return _a(a).transpose(axes)
+
+
+def permute_dims(a, axes=None):
+    return _a(a).transpose(axes)
+
+
+def matrix_transpose(x):
+    return _a(x).mT
+
+
+def reshape(a, shape=None, order="C", *, newshape=None, copy=None):
+    return _a(a).reshape(shape if newshape is None else newshape, order=order, copy=copy)
+
+
+def diagonal(a, offset=0, axis1=0, axis2=1):
+    return _a(a).diagonal(offset, axis1, axis2)
+
+
+def trace(a, offset=0, axis1=0, axis2=1, dtype=None, out=None):
+    return _a(a).trace(offset, axis1, axis2, dtype, out)
+
+
+def take(a, indices, axis=None, out=None, mode="raise"):
+    return _a(a).take(indices, axis, out, mode)
+
+
+def put(a, ind, v, mode="raise"):
+    if not isinstance(a, _n.Array):
+        raise TypeError("argument 1 must be numers.Array, not %s" % type(a).__name__)
+    a.put(ind, v, mode)
+
+
+def repeat(a, repeats, axis=None):
+    return _a(a).repeat(repeats, axis)
+
+
+def choose(a, choices, out=None, mode="raise"):
+    return _a(a).choose(choices, out, mode)
+
+
+def compress(condition, a, axis=None, out=None):
+    return _a(a).compress(condition, axis, out)
+
+
+def nonzero(a):
+    return _a(a).nonzero()
+
+
+def ndim(a):
+    return _a(a).ndim
+
+
+def shape(a):
+    return _a(a).shape
+
+
+def size(a, axis=None):
+    a = _a(a)
+    return a.size if axis is None else a.shape[axis]
+
+
+def copy(a, order="K"):
+    return _a(a).copy(order)

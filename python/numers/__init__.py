@@ -9,6 +9,10 @@ import math as _math
 from . import _numers, exceptions, linalg
 from ._config import (array2string, array_repr, array_str, errstate, geterr, geterrcall, get_printoptions,
                       printoptions, seterr, seterrcall, set_printoptions)
+from ._methods import (all, amax, amin, any, argmax, argmin, argpartition, argsort, around, choose, clip, compress,
+                       copy, cumprod, cumsum, diagonal, matrix_transpose, max, mean, min, ndim, nonzero, partition,
+                       permute_dims, prod, put, ravel, repeat, reshape, round, searchsorted, shape, size, sort, squeeze,
+                       std, sum, swapaxes, take, trace, transpose, var)
 from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
 from ._scalars import (bool, complex64, complex128, complexfloating, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,

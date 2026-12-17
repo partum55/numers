@@ -109,3 +109,17 @@ def test_constructor_flags_setters(tmp_path):
     with open(p, "wb") as f:
         nr.array([7], dtype="uint8").tofile(f)
     assert p.read_bytes() == b"\x07"
+
+
+def test_function_forms():
+    assert nr.sum([[1, 2], [3, 4]], axis=0).tolist() == [4, 6] and nr.mean([1, 2]) == 1.5
+    assert nr.sort([[3, 1], [0, 2]], axis=None).tolist() == [0, 1, 2, 3] and nr.sort([3, 1, 2]).tolist() == [1, 2, 3]
+    assert nr.reshape(nr.arange(4), (2, 2)).shape == (2, 2) and nr.max(3) == 3
+    assert nr.clip([1, 5, 9], 2, 6).tolist() == [2, 5, 6] and nr.round(2.567, 1) == 2.6
+    assert nr.argsort([3, 1, 2], stable=True).tolist() == [1, 2, 0]
+    assert nr.var([1, 2, 3, 4], correction=1) == pytest.approx(1.6666666666666667)
+    assert nr.partition([5, 1, 4, 2], 1).tolist() == [1, 2, 4, 5]
+    assert (nr.ndim([[1]]), nr.shape([[1, 2]]), nr.size([[1, 2]], 1)) == (2, (1, 2), 2)
+    assert nr.amax([1, 9]) == 9 and nr.cumsum([1, 2, 3]).tolist() == [1, 3, 6]
+    assert nr.transpose(nr.ones((2, 3))).shape == (3, 2) and nr.matrix_transpose(nr.ones((2, 3))).shape == (3, 2)
+    assert nr.nonzero([0, 3])[0].tolist() == [1] and nr.take([5, 6], 1) == 6

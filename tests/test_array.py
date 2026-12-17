@@ -31,7 +31,7 @@ def test_no_numpy_needed():
         assert type(a[0, 0]) is nr.int8 and repr(nr.float64(2.5)) == "numers.float64(2.5)"
         assert a.sum() == 21 and pickle_ok(a)
         try:
-            nr.mean
+            nr.not_a_numpy_function
         except AttributeError as e:
             assert "not implemented yet" in str(e)
         else:
@@ -381,7 +381,7 @@ def test_creation():
     a = nr.Array((2, 3), dtype="int16")
     assert a.shape == (2, 3) and a.dtype == "int16"
     with pytest.raises(AttributeError, match="not implemented yet"):
-        nr.mean
+        nr.not_a_numpy_function
     with pytest.raises(AttributeError):
         nr.ndarray
 

@@ -689,7 +689,8 @@ pub(crate) fn binary2_into<A: Item, B: Item, O1: Item, O2: Item>(
 /// `src` must be valid for `len` elements separated by `step`; `dst` must be writable for `len`
 /// contiguous elements of `to`.
 unsafe fn cast_1d(from: DType, to: DType, src: *const u8, step: isize, dst: *mut u8, len: usize) {
-    if !from.is_complex() && !to.is_complex() {
+    let native = |d: DType| !d.is_complex() && d != DType::F16;
+    if native(from) && native(to) {
         with_real!(to, O => with_real!(from, I => {
             let src = src.cast::<I>();
             let dst = dst.cast::<O>();
@@ -709,10 +710,10 @@ unsafe fn cast_1d(from: DType, to: DType, src: *const u8, step: isize, dst: *mut
                     }
                 }
             });
-        }, ()), ());
+        }, unreachable!("{from:?}")), unreachable!("{to:?}"));
         return;
     }
-    // Complex conversions
+    // Complex and float16 conversions, one scalar at a time.
     for i in 0..len as isize {
         unsafe {
             let s = Scalar::read_from(from, src.offset(i * step * from.size() as isize))

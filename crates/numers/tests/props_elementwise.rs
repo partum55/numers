@@ -362,13 +362,10 @@ proptest! {
         seed in any::<u64>(),
         case in case(shape(3, 4)),
     ) {
-        // `float16` promoted to a wider type has its own (failing) property below.
-        prop_assume!(!f16_promoted([a, b]));
         check_ufunc(op, [a, b], seed, &case);
     }
 
     #[test]
-    #[ignore = "bug: a float16 input cast to float32/float64 inside ufunc::call reads as 0"]
     fn ufunc_call_promotes_f16(
         op in prop::sample::select(&OPS[..]),
         b in prop::sample::select(&DTYPES[..]),

@@ -1071,6 +1071,16 @@ fn check_bounds(storage: &Storage, offset: usize, dtype: DType, layout: &Layout)
     {
         return bad;
     }
+    // NumPy's "array is too big" rule, zero strides and empty arrays included. It also keeps every
+    // axis and `len()` within `isize`, which the reach below and the kernels rely on.
+    let nonzero = layout.shape().iter().filter(|&&n| n != 0);
+    if nonzero
+        .copied()
+        .try_fold(size.max(1), usize::checked_mul)
+        .is_none_or(|bytes| bytes > isize::MAX as usize)
+    {
+        return bad;
+    }
     if layout.is_empty() {
         return Ok(());
     }
@@ -1135,7 +1145,12 @@ mod tests {
         assert!(a.view(4, &[1], &[8]).is_err());
         assert!(a.view(0, &[3], &[isize::MAX]).is_err());
         assert!(a.view(48, &[0], &[8]).is_ok());
-        assert!(a.view(0, &[usize::MAX], &[0]).is_ok());
+        // Too big, like `np.broadcast_to(np.int64(1), 2**63 - 1)`, even when empty.
+        assert!(a.view(0, &[usize::MAX / 16], &[0]).is_ok());
+        assert!(a.view(0, &[usize::MAX / 8], &[0]).is_err());
+        assert!(a.view(0, &[1 << 62, 1 << 62], &[0, 0]).is_err());
+        assert!(a.view(0, &[0, 1 << 62], &[0, 0]).is_err());
+        assert!(a.view(40, &[usize::MAX], &[-8]).is_err());
     }
 
     #[test]

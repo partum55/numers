@@ -106,7 +106,6 @@ proptest! {
 
     /// Property 1 with dimensions past `isize::MAX`, where `n as isize - 1` wraps.
     #[test]
-    #[ignore = "bug: Array::new accepts dims > isize::MAX whose elements lie outside the storage"]
     fn new_with_huge_dims_stays_in_bounds(
         len in 0..=12usize,
         offset in 0..=8usize,

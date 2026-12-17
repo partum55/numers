@@ -1,0 +1,920 @@
+//! Arrays as text: `numpy.loadtxt`, `savetxt`, `genfromtxt` and `fromstring`, plus the
+//! printf-style formatting that `savetxt` and `tofile` share.
+#![forbid(unsafe_code)]
+
+use std::io::{Read, Write};
+
+use crate::array::Array;
+use crate::dtype::DType;
+use crate::error::{Error, Result};
+use crate::io_binary::io_err;
+use crate::kernels::complex::Complex;
+use crate::layout::Order;
+use crate::print::{Trim, complex_str, float_str};
+use crate::scalar::Scalar;
+
+// --- Parsing --------------------------------------------------------------------------------
+
+/// A float, written as NumPy's text readers accept it: `1`, `-2.5e3`, `.5`, `inf`, `NaN`.
+fn real(t: &str) -> Option<f64> {
+    t.parse().ok()
+}
+
+/// `1`, `2j`, `1+2j`, `(1-2.5e3j)`, as Python's `complex()` reads them.
+fn complex(t: &str) -> Option<Complex<f64>> {
+    let t = t
+        .strip_prefix('(')
+        .and_then(|t| t.strip_suffix(')'))
+        .unwrap_or(t);
+    let Some(body) = t.strip_suffix(['j', 'J']) else {
+        return real(t).map(|re| Complex::new(re, 0.0));
+    };
+    let b = body.as_bytes();
+    // The sign that starts the imaginary part: not the first character, not in an exponent.
+    let split = (1..b.len())
+        .rev()
+        .find(|&i| matches!(b[i], b'+' | b'-') && !matches!(b[i - 1], b'e' | b'E'));
+    let (re, im) = match split {
+        Some(i) => (real(&body[..i])?, &body[i..]),
+        None => (0.0, body),
+    };
+    let im = match im {
+        "" | "+" => 1.0,
+        "-" => -1.0,
+        _ => real(im)?,
+    };
+    Some(Complex::new(re, im))
+}
+
+/// An integer written as a float, like `3.0`, which NumPy still reads into integer dtypes.
+fn integral(t: &str) -> Option<f64> {
+    real(t).filter(|x| x.is_finite() && x.fract() == 0.0)
+}
+
+/// One token as an element of `dtype`, or `None` if it does not read as one or is out of
+/// its range. Surrounding whitespace is ignored.
+pub fn parse_token(token: &str, dtype: DType) -> Option<Scalar> {
+    let t = token.trim();
+    match dtype {
+        DType::Bool => match t {
+            "True" | "true" => Some(Scalar::Bool(true)),
+            "False" | "false" => Some(Scalar::Bool(false)),
+            _ => real(t).map(|x| Scalar::Bool(x != 0.0)),
+        },
+        DType::F32 => t.parse().ok().map(Scalar::F32),
+        DType::F64 => real(t).map(Scalar::F64),
+        DType::C64 => complex(t).map(|z| Scalar::C64(Complex::new(z.re as f32, z.im as f32))),
+        DType::C128 => complex(t).map(Scalar::C128),
+        DType::U8 | DType::U16 | DType::U32 | DType::U64 => t
+            .parse()
+            .ok()
+            .or_else(|| {
+                integral(t)
+                    .filter(|&x| (0.0..18446744073709551616.0).contains(&x))
+                    .map(|x| x as u64)
+            })
+            .and_then(|v| Scalar::U64(v).cast_checked(dtype).ok()),
+        DType::I8 | DType::I16 | DType::I32 | DType::I64 => t
+            .parse()
+            .ok()
+            .or_else(|| {
+                integral(t)
+                    .filter(|&x| (-9223372036854775808.0..9223372036854775808.0).contains(&x))
+                    .map(|x| x as i64)
+            })
+            .and_then(|v| Scalar::I64(v).cast_checked(dtype).ok()),
+        DType::Opaque { .. } => None,
+    }
+}
+
+/// An array of `shape` holding `values` (already of `dtype`) in C order.
+fn from_scalars(values: &[Scalar], dtype: DType, shape: &[usize]) -> Result<Array> {
+    let a = Array::zeros(dtype, &[values.len()], Order::C)?;
+    for (i, &v) in values.iter().enumerate() {
+        a.set_scalar(&[i], v)?;
+    }
+    a.reshape(shape).ok_or(Error::ShapeMismatch)
+}
+
+/// NumPy's `_ensure_ndmin_ndarray`: squeeze, then grow to at least `ndmin` axes, a 1-d array
+/// becoming a column.
+fn ensure_ndmin(a: Array, ndmin: usize) -> Result<Array> {
+    if ndmin > 2 {
+        return Err(Error::InvalidValue);
+    }
+    let mut shape = a.shape().to_vec();
+    if shape.len() > ndmin {
+        shape.retain(|&d| d != 1);
+    }
+    let shape = match (ndmin, shape.len()) {
+        (1, 0) => vec![1],
+        (2, 0) => vec![1, 1],
+        (2, 1) => vec![shape[0], 1],
+        _ => shape,
+    };
+    a.reshape(&shape).ok_or(Error::ShapeMismatch)
+}
+
+// --- Reading --------------------------------------------------------------------------------
+
+/// How the bytes of a text file map to characters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
+    Utf8,
+    /// Every byte is the character of the same number.
+    Latin1,
+}
+
+fn read_text(mut r: impl Read, encoding: Encoding) -> Result<String> {
+    let mut bytes = Vec::new();
+    r.read_to_end(&mut bytes).map_err(io_err)?;
+    match encoding {
+        Encoding::Utf8 => String::from_utf8(bytes).map_err(|_| Error::Io("not UTF-8 text".into())),
+        Encoding::Latin1 => Ok(bytes.iter().map(|&b| char::from(b)).collect()),
+    }
+}
+
+/// `line` up to the first of the `comments` markers.
+fn strip_comment<'a>(line: &'a str, comments: &[String]) -> &'a str {
+    let cut = comments
+        .iter()
+        .filter(|c| !c.is_empty())
+        .filter_map(|c| line.find(c.as_str()))
+        .min();
+    cut.map_or(line, |i| &line[..i])
+}
+
+/// The fields of a line: split on whitespace without a delimiter, else on it.
+fn fields<'a>(line: &'a str, delimiter: Option<&str>) -> Vec<&'a str> {
+    match delimiter {
+        None => line.split_whitespace().collect(),
+        Some(_) if line.trim().is_empty() => Vec::new(),
+        Some(d) => line.split(d).map(str::trim).collect(),
+    }
+}
+
+/// The fields named by `usecols` (negative from the end), or all of them.
+fn pick<'a>(fields: Vec<&'a str>, usecols: Option<&[isize]>, line: usize) -> Result<Vec<&'a str>> {
+    let Some(cols) = usecols else {
+        return Ok(fields);
+    };
+    let n = fields.len() as isize;
+    cols.iter()
+        .map(|&c| {
+            let i = if c < 0 { n + c } else { c };
+            (0..n)
+                .contains(&i)
+                .then(|| fields[i as usize])
+                .ok_or_else(|| {
+                    Error::Io(format!(
+                        "line {line}: column {c} is out of range for {n} columns"
+                    ))
+                })
+        })
+        .collect()
+}
+
+/// The data rows of a text: (line number, fields), past comments and blank lines.
+fn rows<'a>(
+    text: &'a str,
+    skip: usize,
+    comments: &[String],
+    delimiter: Option<&str>,
+    usecols: Option<&[isize]>,
+) -> Result<Vec<(usize, Vec<&'a str>)>> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate().skip(skip) {
+        let f = fields(strip_comment(line, comments), delimiter);
+        if !f.is_empty() {
+            out.push((i + 1, pick(f, usecols, i + 1)?));
+        }
+    }
+    Ok(out)
+}
+
+/// Checks that every row has as many fields as the first.
+fn check_width(rows: &[(usize, Vec<&str>)]) -> Result<usize> {
+    let width = rows.first().map_or(0, |r| r.1.len());
+    match rows.iter().find(|r| r.1.len() != width) {
+        Some((line, f)) => Err(Error::Io(format!(
+            "line {line}: {} columns instead of {width}; use usecols to pick a subset",
+            f.len()
+        ))),
+        None => Ok(width),
+    }
+}
+
+/// The shape of `n` rows of `width` fields; NumPy reads no rows at all as a 1-d array.
+fn table_shape(n: usize, width: usize, usecols: Option<&[isize]>) -> Vec<usize> {
+    match (n, usecols) {
+        (0, None) => vec![0],
+        (0, Some(u)) => vec![0, u.len()],
+        _ => vec![n, width],
+    }
+}
+
+/// Options of [`loadtxt`], with NumPy's defaults.
+#[derive(Clone, Debug)]
+pub struct LoadTxt {
+    pub dtype: DType,
+    /// Markers that start a comment; the rest of the line is ignored.
+    pub comments: Vec<String>,
+    /// The field separator; `None` splits on runs of whitespace.
+    pub delimiter: Option<String>,
+    /// Lines skipped at the start, comments included.
+    pub skiprows: usize,
+    /// Columns to read, negative from the end.
+    pub usecols: Option<Vec<isize>>,
+    /// Return the transpose, so that columns unpack into variables.
+    pub unpack: bool,
+    /// At least this many axes: 0, 1 or 2.
+    pub ndmin: usize,
+    pub encoding: Encoding,
+    /// At most this many rows of data, not counting comments and blank lines.
+    pub max_rows: Option<usize>,
+}
+
+impl Default for LoadTxt {
+    fn default() -> Self {
+        LoadTxt {
+            dtype: DType::F64,
+            comments: vec!["#".into()],
+            delimiter: None,
+            skiprows: 0,
+            usecols: None,
+            unpack: false,
+            ndmin: 0,
+            encoding: Encoding::Utf8,
+            max_rows: None,
+        }
+    }
+}
+
+/// `numpy.loadtxt`: a table of numbers, every row with the same number of fields.
+pub fn loadtxt(r: impl Read, o: &LoadTxt) -> Result<Array> {
+    let text = read_text(r, o.encoding)?;
+    let usecols = o.usecols.as_deref();
+    let mut rows = rows(
+        &text,
+        o.skiprows,
+        &o.comments,
+        o.delimiter.as_deref(),
+        usecols,
+    )?;
+    if let Some(max) = o.max_rows {
+        rows.truncate(max);
+    }
+    let width = check_width(&rows)?;
+    let mut values = Vec::with_capacity(rows.len() * width);
+    for (line, fields) in &rows {
+        for (j, t) in fields.iter().enumerate() {
+            values.push(parse_token(t, o.dtype).ok_or_else(|| {
+                Error::Io(format!(
+                    "line {line}, column {}: could not convert {t:?} to {}",
+                    j + 1,
+                    o.dtype.name()
+                ))
+            })?);
+        }
+    }
+    let a = from_scalars(&values, o.dtype, &table_shape(rows.len(), width, usecols))?;
+    let a = ensure_ndmin(a, o.ndmin)?;
+    Ok(if o.unpack { a.t() } else { a })
+}
+
+/// Options of [`genfromtxt`], with NumPy's defaults.
+#[derive(Clone, Debug)]
+pub struct GenFromTxt {
+    pub dtype: DType,
+    pub comments: String,
+    /// The field separator; `None` splits on runs of whitespace.
+    pub delimiter: Option<String>,
+    /// Lines skipped at the start.
+    pub skip_header: usize,
+    /// Data rows dropped at the end.
+    pub skip_footer: usize,
+    pub usecols: Option<Vec<isize>>,
+    /// Fields that mean "missing", besides empty ones.
+    pub missing_values: Vec<String>,
+    /// What missing and unreadable fields become; `None` is NumPy's default: NaN for floats,
+    /// `-1` for integers, `False` for booleans.
+    pub filling_values: Option<Scalar>,
+    /// At least this many axes: 0, 1 or 2.
+    pub ndmin: usize,
+    pub encoding: Encoding,
+}
+
+impl Default for GenFromTxt {
+    fn default() -> Self {
+        GenFromTxt {
+            dtype: DType::F64,
+            comments: "#".into(),
+            delimiter: None,
+            skip_header: 0,
+            skip_footer: 0,
+            usecols: None,
+            missing_values: Vec::new(),
+            filling_values: None,
+            ndmin: 0,
+            encoding: Encoding::Utf8,
+        }
+    }
+}
+
+/// `numpy.genfromtxt` without field names: like [`loadtxt`], but empty, missing and unreadable
+/// fields take the filling value instead of failing.
+pub fn genfromtxt(r: impl Read, o: &GenFromTxt) -> Result<Array> {
+    let text = read_text(r, o.encoding)?;
+    let usecols = o.usecols.as_deref();
+    let comments = [o.comments.clone()];
+    let mut rows = rows(
+        &text,
+        o.skip_header,
+        &comments,
+        o.delimiter.as_deref(),
+        usecols,
+    )?;
+    rows.truncate(rows.len().saturating_sub(o.skip_footer));
+    let width = check_width(&rows)?;
+    let fill = match o.filling_values {
+        Some(v) => v.cast_checked(o.dtype)?,
+        None => match o.dtype {
+            DType::F32 | DType::F64 | DType::C64 | DType::C128 => {
+                Scalar::F64(f64::NAN).cast_unsafe(o.dtype)?
+            }
+            DType::Bool => Scalar::Bool(false),
+            _ => Scalar::I64(-1).cast_unsafe(o.dtype)?,
+        },
+    };
+    let missing = |t: &str| t.is_empty() || o.missing_values.iter().any(|m| m.trim() == t);
+    let values: Vec<Scalar> = rows
+        .iter()
+        .flat_map(|(_, f)| f.iter())
+        .map(|t| {
+            let t = t.trim();
+            if missing(t) {
+                fill
+            } else {
+                parse_token(t, o.dtype).unwrap_or(fill)
+            }
+        })
+        .collect();
+    let a = from_scalars(&values, o.dtype, &table_shape(rows.len(), width, usecols))?;
+    ensure_ndmin(a, o.ndmin)
+}
+
+/// `numpy.fromstring` in text mode: the elements of `text` between `sep`s, `count` of them
+/// (all if `None`). Whitespace around `sep` is optional; a `sep` of only whitespace splits on
+/// any run of it. An unreadable element is an error, not the end of the data as in NumPy, and
+/// the binary mode (`sep == ""`) is [`crate::io_binary::frombuffer`].
+pub fn fromstring(text: &str, dtype: DType, count: Option<usize>, sep: &str) -> Result<Array> {
+    if sep.is_empty() {
+        return Err(Error::InvalidValue);
+    }
+    let sep = sep.trim();
+    let mut tokens: Vec<&str> = if sep.is_empty() {
+        text.split_whitespace().collect()
+    } else {
+        text.split(sep).map(str::trim).collect()
+    };
+    if tokens.last() == Some(&"") {
+        tokens.pop();
+    }
+    if let Some(n) = count {
+        if tokens.len() < n {
+            return Err(Error::LengthMismatch {
+                data: tokens.len(),
+                shape: n,
+            });
+        }
+        tokens.truncate(n);
+    }
+    let values = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            parse_token(t, dtype).ok_or_else(|| {
+                Error::Io(format!(
+                    "element {i}: could not convert {t:?} to {}",
+                    dtype.name()
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    from_scalars(&values, dtype, &[values.len()])
+}
+
+// --- Formatting -----------------------------------------------------------------------------
+
+/// `str()` of a NumPy scalar: `True`, `3`, `1.0`, `1e-05`, `(1+2j)`.
+pub fn scalar_str(x: Scalar) -> String {
+    match x {
+        Scalar::Bool(b) => if b { "True" } else { "False" }.into(),
+        Scalar::F32(v) => float_str(v, Trim::Zero, false),
+        Scalar::F64(v) => float_str(v, Trim::Zero, false),
+        Scalar::C64(z) => complex_str(z),
+        Scalar::C128(z) => complex_str(z),
+        _ => x.to_string(),
+    }
+}
+
+/// One `%` conversion: `%[flags][width][.precision]type`.
+#[derive(Clone, Copy, Debug)]
+struct Spec {
+    left: bool,
+    plus: bool,
+    space: bool,
+    zero: bool,
+    alt: bool,
+    width: usize,
+    precision: Option<usize>,
+    conv: char,
+}
+
+#[derive(Clone, Debug)]
+enum Piece {
+    Text(String),
+    Spec(Spec),
+}
+
+fn bad_format(fmt: &str) -> Error {
+    Error::Io(format!("unsupported format {fmt:?}"))
+}
+
+fn parse_format(fmt: &str) -> Result<Vec<Piece>> {
+    let mut pieces = Vec::new();
+    let mut text = String::new();
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            text.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'%') {
+            chars.next();
+            text.push('%');
+            continue;
+        }
+        let mut s = Spec {
+            left: false,
+            plus: false,
+            space: false,
+            zero: false,
+            alt: false,
+            width: 0,
+            precision: None,
+            conv: ' ',
+        };
+        while let Some(&f) = chars.peek() {
+            match f {
+                '-' => s.left = true,
+                '+' => s.plus = true,
+                ' ' => s.space = true,
+                '0' => s.zero = true,
+                '#' => s.alt = true,
+                _ => break,
+            }
+            chars.next();
+        }
+        let number = |chars: &mut std::iter::Peekable<std::str::Chars>| {
+            let mut n = 0usize;
+            while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                n = n.saturating_mul(10).saturating_add(d as usize);
+                chars.next();
+            }
+            n
+        };
+        s.width = number(&mut chars);
+        if chars.peek() == Some(&'.') {
+            chars.next();
+            s.precision = Some(number(&mut chars));
+        }
+        while matches!(chars.peek(), Some('h' | 'l' | 'L')) {
+            chars.next();
+        }
+        s.conv = chars.next().ok_or_else(|| bad_format(fmt))?;
+        if !"diufFeEgGxXos".contains(s.conv) {
+            return Err(bad_format(fmt));
+        }
+        pieces.push(Piece::Text(std::mem::take(&mut text)));
+        pieces.push(Piece::Spec(s));
+    }
+    pieces.push(Piece::Text(text));
+    Ok(pieces)
+}
+
+/// The sign and decimal digits of the integer part of `x`, as Python's `int()`.
+fn int_digits(x: Scalar, radix: u32) -> Result<(bool, String)> {
+    let v: i128 = match x {
+        Scalar::Bool(b) => i128::from(b),
+        Scalar::U64(v) => i128::from(v),
+        Scalar::F32(_) | Scalar::F64(_) if radix != 10 => return Err(Error::InvalidValue),
+        Scalar::F32(_) | Scalar::F64(_) => {
+            let f = x.to_f64().expect("real").trunc();
+            if !f.is_finite() {
+                return Err(Error::InvalidValue);
+            }
+            return Ok((f < 0.0, format!("{:.0}", f.abs())));
+        }
+        Scalar::C64(_) | Scalar::C128(_) => return Err(Error::InvalidValue),
+        other => i128::from(other.to_i64().expect("integer")),
+    };
+    let m = v.unsigned_abs();
+    let digits = match radix {
+        16 => format!("{m:x}"),
+        8 => format!("{m:o}"),
+        _ => m.to_string(),
+    };
+    Ok((v < 0, digits))
+}
+
+/// `v` (finite, not negative) in `%e` form: `1.500000e+02`.
+fn exp_form(v: f64, precision: usize, alt: bool) -> String {
+    let s = format!("{v:.precision$e}");
+    let (mant, exp) = s.split_once('e').expect("exponent");
+    let exp: i32 = exp.parse().expect("integer exponent");
+    let point = if alt && precision == 0 { "." } else { "" };
+    format!(
+        "{mant}{point}e{}{:02}",
+        if exp < 0 { '-' } else { '+' },
+        exp.unsigned_abs()
+    )
+}
+
+/// `v` (finite, not negative) in the form of a `f`, `e` or `g` conversion.
+fn float_body(v: f64, conv: char, precision: Option<usize>, alt: bool) -> String {
+    let p = precision.unwrap_or(6);
+    match conv.to_ascii_lowercase() {
+        'f' => {
+            let mut s = format!("{v:.p$}");
+            if alt && p == 0 {
+                s.push('.');
+            }
+            s
+        }
+        'e' => exp_form(v, p, alt),
+        _ => {
+            let p = p.max(1);
+            let rounded = format!("{v:.*e}", p - 1);
+            let exp: i32 = rounded
+                .split_once('e')
+                .expect("exponent")
+                .1
+                .parse()
+                .expect("int");
+            let mut s = if (-4..p as i32).contains(&exp) {
+                format!("{v:.*}", (p as i32 - 1 - exp) as usize)
+            } else {
+                exp_form(v, p - 1, alt)
+            };
+            if !alt {
+                let (mant, rest) = match s.find('e') {
+                    Some(i) => s.split_at(i),
+                    None => (s.as_str(), ""),
+                };
+                let mant = if mant.contains('.') {
+                    mant.trim_end_matches('0').trim_end_matches('.')
+                } else {
+                    mant
+                };
+                s = format!("{mant}{rest}");
+            } else if !s.contains('.') {
+                let at = s.find('e').unwrap_or(s.len());
+                s.insert(at, '.');
+            }
+            s
+        }
+    }
+}
+
+fn render(s: &Spec, x: Scalar) -> Result<String> {
+    let (negative, prefix, body, numeric) = match s.conv {
+        's' => {
+            let mut t = scalar_str(x);
+            if let Some(p) = s.precision {
+                t = t.chars().take(p).collect();
+            }
+            (false, "", t, false)
+        }
+        'd' | 'i' | 'u' => {
+            let (neg, digits) = int_digits(x, 10)?;
+            (neg, "", digits, true)
+        }
+        'x' | 'X' | 'o' => {
+            let radix = if s.conv == 'o' { 8 } else { 16 };
+            let (neg, mut digits) = int_digits(x, radix)?;
+            if s.conv == 'X' {
+                digits.make_ascii_uppercase();
+            }
+            let prefix = match (s.alt, s.conv) {
+                (false, _) => "",
+                (true, 'x') => "0x",
+                (true, 'X') => "0X",
+                _ => "0o",
+            };
+            (neg, prefix, digits, true)
+        }
+        _ => {
+            let v = match x {
+                Scalar::C64(_) | Scalar::C128(_) => return Err(Error::InvalidValue),
+                other => other.to_f64().expect("real"),
+            };
+            let upper = s.conv.is_ascii_uppercase();
+            let neg = v.is_sign_negative() && !v.is_nan();
+            let body = if v.is_finite() {
+                float_body(v.abs(), s.conv, s.precision, s.alt)
+            } else {
+                let word = if v.is_nan() { "nan" } else { "inf" };
+                if upper {
+                    word.to_uppercase()
+                } else {
+                    word.into()
+                }
+            };
+            let finite = v.is_finite();
+            (
+                neg,
+                "",
+                if upper && finite {
+                    body.to_uppercase()
+                } else {
+                    body
+                },
+                true,
+            )
+        }
+    };
+    let sign = if !matches!(s.conv, 's') {
+        if negative {
+            "-"
+        } else if s.plus {
+            "+"
+        } else if s.space {
+            " "
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
+    let len = sign.chars().count() + prefix.len() + body.chars().count();
+    let pad = s.width.saturating_sub(len);
+    Ok(if s.left {
+        format!("{sign}{prefix}{body}{}", " ".repeat(pad))
+    } else if s.zero && numeric {
+        format!("{sign}{prefix}{}{body}", "0".repeat(pad))
+    } else {
+        format!("{}{sign}{prefix}{body}", " ".repeat(pad))
+    })
+}
+
+fn apply(pieces: &[Piece], values: &[Scalar]) -> Result<String> {
+    let mut out = String::new();
+    let mut values = values.iter();
+    for p in pieces {
+        match p {
+            Piece::Text(t) => out.push_str(t),
+            Piece::Spec(s) => out += &render(s, *values.next().ok_or(Error::InvalidValue)?)?,
+        }
+    }
+    match values.next() {
+        Some(_) => Err(Error::InvalidValue),
+        None => Ok(out),
+    }
+}
+
+/// Python's `fmt % tuple(values)` for the conversions `d i u f F e E g G x X o s` with flags
+/// `-+ 0#`, a width and a precision; `%%` is a percent sign.
+pub fn format_printf(fmt: &str, values: &[Scalar]) -> Result<String> {
+    apply(&parse_format(fmt)?, values)
+}
+
+/// The format of the rows of [`savetxt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fmt {
+    /// One conversion for every column, or one per column in a single string.
+    Str(String),
+    /// One format per column, joined by the delimiter.
+    Columns(Vec<String>),
+}
+
+/// Options of [`savetxt`], with NumPy's defaults.
+#[derive(Clone, Debug)]
+pub struct SaveTxt {
+    pub fmt: Fmt,
+    pub delimiter: String,
+    pub newline: String,
+    /// Written first, each of its lines after `comments`.
+    pub header: String,
+    /// Written last, each of its lines after `comments`.
+    pub footer: String,
+    pub comments: String,
+}
+
+impl Default for SaveTxt {
+    fn default() -> Self {
+        SaveTxt {
+            fmt: Fmt::Str("%.18e".into()),
+            delimiter: " ".into(),
+            newline: "\n".into(),
+            header: String::new(),
+            footer: String::new(),
+            comments: "# ".into(),
+        }
+    }
+}
+
+/// `numpy.savetxt`: a 1-d array as one column, a 2-d array as rows. Complex elements are written as
+/// ` (re+imj)` with the format applied to each part.
+pub fn savetxt(mut w: impl Write, a: &Array, o: &SaveTxt) -> Result<()> {
+    let (rows, cols) = match *a.shape() {
+        [n] => (n, 1),
+        [n, m] => (n, m),
+        _ => return Err(Error::InvalidValue),
+    };
+    let complex = matches!(a.dtype(), DType::C64 | DType::C128);
+    let format = match &o.fmt {
+        Fmt::Columns(f) if f.len() != cols => return Err(Error::ShapeMismatch),
+        Fmt::Columns(f) => f.join(&o.delimiter),
+        Fmt::Str(f) => match f.matches('%').count() {
+            1 => {
+                let one = if complex {
+                    format!(" ({f}+{f}j)")
+                } else {
+                    f.clone()
+                };
+                vec![one; cols].join(&o.delimiter)
+            }
+            n if n == cols * if complex { 2 } else { 1 } => f.clone(),
+            _ => return Err(bad_format(f)),
+        },
+    };
+    let pieces = parse_format(&format)?;
+    let commented = |s: &str| {
+        format!(
+            "{}{}{}",
+            o.comments,
+            s.replace('\n', &format!("\n{}", o.comments)),
+            o.newline
+        )
+    };
+    let mut out = String::new();
+    if !o.header.is_empty() {
+        out += &commented(&o.header);
+    }
+    let mut row = Vec::with_capacity(cols * 2);
+    for i in 0..rows {
+        row.clear();
+        for j in 0..cols {
+            let x = if a.ndim() == 1 {
+                a.get_scalar(&[i])?
+            } else {
+                a.get_scalar(&[i, j])?
+            };
+            match x {
+                Scalar::C64(z) => row.extend([Scalar::F32(z.re), Scalar::F32(z.im)]),
+                Scalar::C128(z) => row.extend([Scalar::F64(z.re), Scalar::F64(z.im)]),
+                _ => row.push(x),
+            }
+        }
+        let line = apply(&pieces, &row)?;
+        out += &if complex {
+            line.replace("+-", "-")
+        } else {
+            line
+        };
+        out += &o.newline;
+    }
+    if !o.footer.is_empty() {
+        out += &commented(&o.footer);
+    }
+    w.write_all(out.as_bytes()).map_err(io_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(fmt: &str, x: f64) -> String {
+        format_printf(fmt, &[Scalar::F64(x)]).unwrap()
+    }
+
+    #[test]
+    fn printf_matches_python() {
+        assert_eq!(f("%.18e", 0.1), "1.000000000000000056e-01");
+        assert_eq!(f("%d", -3.7), "-3");
+        assert_eq!(f("%05.1f", -2.25), "-02.2");
+        assert_eq!(f("%-8.2e|", 12345.0), "1.23e+04|");
+        assert_eq!(f("%g", 1e-5), "1e-05");
+        assert_eq!(f("%g", 123456789.0), "1.23457e+08");
+        assert_eq!(f("%#g", 1.0), "1.00000");
+        assert_eq!(f("%+.3G", f64::INFINITY), "+INF");
+        assert_eq!(f("%06f", f64::NAN), "000nan");
+        assert_eq!(f("%s%%", 1.0), "1.0%");
+        assert_eq!(
+            format_printf("%#x %o", &[Scalar::I32(255), Scalar::I8(-8)]).unwrap(),
+            "0xff -10"
+        );
+        assert!(format_printf("%d %d", &[Scalar::I32(1)]).is_err());
+    }
+
+    #[test]
+    fn tokens() {
+        assert_eq!(parse_token(" 3.0 ", DType::I16), Some(Scalar::I16(3)));
+        assert_eq!(parse_token("300", DType::I8), None);
+        assert_eq!(parse_token("-1", DType::U8), None);
+        assert_eq!(
+            parse_token("1-2.5e3j", DType::C128),
+            Some(Scalar::C128(Complex::new(1.0, -2500.0)))
+        );
+        assert_eq!(
+            parse_token("(-j)", DType::C128),
+            Some(Scalar::C128(Complex::new(0.0, -1.0)))
+        );
+        assert_eq!(
+            parse_token("-inf", DType::F64),
+            Some(Scalar::F64(f64::NEG_INFINITY))
+        );
+    }
+
+    #[test]
+    fn loadtxt_shapes() {
+        let load = |s: &str, o: LoadTxt| loadtxt(s.as_bytes(), &o).unwrap();
+        assert_eq!(load("", LoadTxt::default()).shape(), &[0]);
+        assert_eq!(load("1 2 3", LoadTxt::default()).shape(), &[3]);
+        assert_eq!(load("5", LoadTxt::default()).shape(), &[] as &[usize]);
+        assert_eq!(
+            load(
+                "1\n2",
+                LoadTxt {
+                    ndmin: 2,
+                    ..Default::default()
+                }
+            )
+            .shape(),
+            &[2, 1]
+        );
+        let a = load(
+            "# h\n1, 2 ,3 # c\n\n4,5,6\n7,8,9",
+            LoadTxt {
+                delimiter: Some(",".into()),
+                usecols: Some(vec![0, -1]),
+                max_rows: Some(2),
+                unpack: true,
+                dtype: DType::I32,
+                ..Default::default()
+            },
+        );
+        assert_eq!(a.shape(), &[2, 2]);
+        assert_eq!(a.copy(Order::C).to_vec::<i32>().unwrap(), vec![1, 4, 3, 6]);
+        assert!(loadtxt("1 2\n3".as_bytes(), &LoadTxt::default()).is_err());
+    }
+
+    #[test]
+    fn genfromtxt_fills() {
+        let o = GenFromTxt {
+            delimiter: Some(",".into()),
+            missing_values: vec!["NA".into()],
+            ..Default::default()
+        };
+        let a = genfromtxt("1,abc,,NA\n4,5,6,7".as_bytes(), &o).unwrap();
+        let v = a.to_vec::<f64>().unwrap();
+        assert_eq!(a.shape(), &[2, 4]);
+        assert!(v[1].is_nan() && v[2].is_nan() && v[3].is_nan() && v[7] == 7.0);
+        let i = genfromtxt(
+            "1,,3".as_bytes(),
+            &GenFromTxt {
+                dtype: DType::I64,
+                ..o
+            },
+        )
+        .unwrap();
+        assert_eq!(i.to_vec::<i64>().unwrap(), vec![1, -1, 3]);
+    }
+
+    #[test]
+    fn savetxt_complex_and_header() {
+        let a =
+            Array::from_vec(vec![Complex::new(1.0, -2.0), Complex::new(0.5, 0.0)], &[2]).unwrap();
+        let mut out = Vec::new();
+        let o = SaveTxt {
+            fmt: Fmt::Str("%.1f".into()),
+            header: "a\nb".into(),
+            ..Default::default()
+        };
+        savetxt(&mut out, &a, &o).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "# a\n# b\n (1.0-2.0j)\n (0.5+0.0j)\n"
+        );
+    }
+
+    #[test]
+    fn fromstring_text() {
+        let a = fromstring("1, 2,3,", DType::I64, None, ",").unwrap();
+        assert_eq!(a.to_vec::<i64>().unwrap(), vec![1, 2, 3]);
+        assert!(fromstring("1 2", DType::I64, Some(3), " ").is_err());
+        assert!(fromstring("1 x", DType::F64, None, " ").is_err());
+    }
+}

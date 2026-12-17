@@ -16,15 +16,21 @@ pub mod err_state;
 pub mod error;
 pub mod index;
 pub mod io;
+pub mod io_binary;
+pub mod io_npz;
+pub mod io_text;
 pub mod layout;
 pub mod manip;
 pub mod math_fn;
+pub mod misc;
+pub mod poly;
 pub mod print;
 pub mod reduce;
 pub mod scalar;
 pub mod shape;
 pub mod sort;
 pub mod storage;
+pub mod testing;
 
 mod kernels;
 

@@ -408,7 +408,7 @@ fn longest(v: impl Iterator<Item = usize>) -> usize {
 
 /// Dragon4's trim modes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Trim {
+pub(crate) enum Trim {
     /// `'k'`: keep trailing zeros.
     Keep,
     /// `'.'`: trim them, keep the point: `1.`.
@@ -420,7 +420,9 @@ enum Trim {
 }
 
 /// `f32` or `f64`.
-trait Real: Copy + PartialOrd + Display + LowerExp + FromStr + Div<Output = Self> + Into<f64> {
+pub(crate) trait Real:
+    Copy + PartialOrd + Display + LowerExp + FromStr + Div<Output = Self> + Into<f64>
+{
     /// From this on arrays print in scientific notation: `10**min(8, finfo.precision)`.
     const SCI_ARRAY: f64;
     /// From this on scalars print in scientific notation.
@@ -574,7 +576,7 @@ impl<'a> FloatFormat<'a> {
 }
 
 /// The digits of a finite float, as Dragon4 makes them.
-struct Digits {
+pub(crate) struct Digits {
     negative: bool,
     int: String,
     frac: String,
@@ -586,7 +588,7 @@ impl Digits {
     /// Unique: the shortest digits that round-trip, rounded to `precision` fractional digits if
     /// longer, or more exact digits if shorter than `min_digits`. Otherwise exactly `precision`
     /// fractional digits.
-    fn new<F: Real>(
+    pub(crate) fn new<F: Real>(
         x: F,
         sci: bool,
         precision: Option<usize>,
@@ -644,7 +646,7 @@ impl Digits {
     }
 
     /// The same digits without an exponent.
-    fn positional(self) -> Self {
+    pub(crate) fn positional(self) -> Self {
         let e = self.exp.unwrap();
         let digits = self.int + &self.frac;
         let (int, frac) = if e < 0 {
@@ -671,7 +673,7 @@ impl Digits {
         }
     }
 
-    fn render(
+    pub(crate) fn render(
         mut self,
         trim: Trim,
         plus: bool,
@@ -714,7 +716,7 @@ impl Digits {
 }
 
 /// `str` of a float scalar.
-fn float_str<F: Real>(x: F, trim: Trim, plus: bool) -> String {
+pub(crate) fn float_str<F: Real>(x: F, trim: Trim, plus: bool) -> String {
     let v: f64 = x.into();
     if v.is_nan() {
         return "nan".into();
@@ -728,7 +730,7 @@ fn float_str<F: Real>(x: F, trim: Trim, plus: bool) -> String {
 }
 
 /// `str` of a complex scalar: `(1+2j)`, or `2j` if the real part is `+0`.
-fn complex_str<F: Real>(z: Complex<F>) -> String {
+pub(crate) fn complex_str<F: Real>(z: Complex<F>) -> String {
     let (re, im): (f64, f64) = (z.re.into(), z.im.into());
     if re == 0.0 && !re.is_sign_negative() {
         return float_str(z.im, Trim::DotZeros, false) + "j";

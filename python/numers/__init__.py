@@ -20,6 +20,9 @@ from ._create import (bartlett, blackman, diag, diag_indices, diag_indices_from,
                       fromiter, full_like, geomspace, hamming, hanning, identity, indices, kaiser, linspace, logspace,
                       meshgrid, ones_like, tri, tril, tril_indices, tril_indices_from, triu, triu_indices,
                       triu_indices_from, vander, zeros_like)
+from ._stats import (average, count_nonzero, cumulative_prod, cumulative_sum, median, nanargmax, nanargmin, nancumprod,
+                     nancumsum, nanmax, nanmean, nanmedian, nanmin, nanpercentile, nanprod, nanquantile, nanstd, nansum,
+                     nanvar, percentile, ptp, quantile)
 from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
 from ._scalars import (bool, complex64, complex128, complexfloating, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,

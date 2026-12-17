@@ -13,6 +13,7 @@ mod methods;
 mod options;
 mod scalar;
 mod shape;
+mod stats;
 mod ufunc;
 
 use pyo3::prelude::*;
@@ -80,5 +81,12 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(create::diag_indices, m)?)?;
     m.add_function(wrap_pyfunction!(create::diag_indices_from, m)?)?;
     m.add_function(wrap_pyfunction!(create::_window, m)?)?;
+    m.add_function(wrap_pyfunction!(stats::_nan, m)?)?;
+    m.add_function(wrap_pyfunction!(stats::_nanarg, m)?)?;
+    m.add_function(wrap_pyfunction!(stats::_nancum, m)?)?;
+    m.add_function(wrap_pyfunction!(stats::_cumulative, m)?)?;
+    m.add_function(wrap_pyfunction!(stats::_median, m)?)?;
+    m.add_function(wrap_pyfunction!(stats::_quantile, m)?)?;
+    m.add_function(wrap_pyfunction!(stats::average, m)?)?;
     Ok(())
 }

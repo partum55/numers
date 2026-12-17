@@ -216,6 +216,20 @@ impl Operand {
         }
     }
 
+    /// Python numbers as the dtypes `numers.asarray` gives them, when no operand is typed
+    /// (`numers.add(1, 2)` is `int64`, as in NumPy).
+    pub fn strong(self) -> Operand {
+        match self {
+            Operand::Int(v) => Operand::Scalar(match i64::try_from(v) {
+                Ok(i) => Scalar::I64(i),
+                Err(_) => Scalar::U64(v as u64),
+            }),
+            Operand::Float(v) => Operand::Scalar(Scalar::F64(v)),
+            Operand::Complex(v) => Operand::Scalar(Scalar::C128(v)),
+            o => o,
+        }
+    }
+
     /// A strong 0-d array for core functions that take only arrays (`matmul`, `divmod`).
     pub fn to_array(&self) -> PyResult<Array> {
         let s = match *self {

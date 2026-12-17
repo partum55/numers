@@ -38,6 +38,13 @@ How these are checked:
 - **Up to 64 dimensions.** `Layout` keeps up to 8 axes inline and handles up to 64 in total.
 - **Rust-native state.** `ErrState` and `PrintOptions` are thread-local Rust state. Python's `with errstate(...)` and `with printoptions(...)` wrap them.
 
+### Python layer
+- **Ufunc methods are the core's.** `ufunc.reduce` works for the ufuncs that are core reductions (`add`, `multiply`, `maximum`, `minimum`, `fmax`, `fmin`, the bitwise ufuncs, `logical_and/or/xor`); other binary ufuncs raise `NotImplementedError`. `ufunc.reduceat`, `ufunc.signature`, `ufunc.types` and `ufunc.identity` are not ported.
+- **`divmod`, `frexp`, `modf`, `ldexp` and `matmul` are functions**, not ufunc objects: no `out=`, `where=` or methods.
+- **`dtype=` on a ufunc casts the inputs to that dtype** (under `casting=`) and runs that loop; NumPy's `signature=` is not ported.
+- **Error handling has no `'log'` mode**, and `seterrcall` takes only callables (called as `func(kind, flag)`). `errstate` is thread-local, not a context variable.
+- **`set_printoptions` has no `formatter=`, `override_repr=` or `legacy=`.**
+
 ### I/O
 - **`frombuffer` copies a borrowed slice.** `frombuffer_owned` takes over an owned buffer without copying when its elements are aligned, and returns a read-only array in that case. The Python layer is responsible for zero-copy views of Python buffers.
 - **`fromstring` supports text mode only.** An element that cannot be parsed is an error. NumPy instead stops at that element with a `DeprecationWarning`. The binary mode (`sep=""`) is `frombuffer`.

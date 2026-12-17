@@ -7,7 +7,9 @@ Arrays are ``numers.Array``; nothing here imports NumPy. What is not ported yet 
 import math as _math
 
 from . import _numers, exceptions, linalg
-from ._numers import Array, arange, dtype, empty, full, ones, zeros
+from ._config import (array2string, array_repr, array_str, errstate, geterr, geterrcall, get_printoptions,
+                      printoptions, seterr, seterrcall, set_printoptions)
+from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
 from ._scalars import (bool, complex64, complex128, complexfloating, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,
                        unsignedinteger)
@@ -21,6 +23,14 @@ longlong, ulonglong = int64, uint64
 intp, uintp = int64, uint64
 single, double = float32, float64
 csingle, cdouble = complex64, complex128
+
+globals().update(_numers._ufuncs())
+abs, conj, bitwise_not, mod = absolute, conjugate, invert, remainder
+acos, acosh, asin, asinh, atan, atanh, atan2, pow = arccos, arccosh, arcsin, arcsinh, arctan, arctanh, arctan2, power
+bitwise_invert, bitwise_left_shift, bitwise_right_shift = invert, left_shift, right_shift
+divmod = _numers._divmod
+matmul = _numers._matmul
+_errcall = None
 
 newaxis = None
 nan = _math.nan

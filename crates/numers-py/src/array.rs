@@ -140,6 +140,19 @@ pub fn ufunc(
     args: &[&Bound<'_, PyAny>],
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Option<Py<PyAny>>> {
+    ufunc_with(py, op, args, out, None, Casting::SameKind, None)
+}
+
+/// [`ufunc`] with the keywords of a ufunc call: `where=`, `casting=` and `dtype=`.
+pub fn ufunc_with(
+    py: Python<'_>,
+    op: Ufunc,
+    args: &[&Bound<'_, PyAny>],
+    out: Option<Bound<'_, PyArray>>,
+    where_: Option<&Array>,
+    casting: Casting,
+    dtype: Option<DType>,
+) -> PyResult<Option<Py<PyAny>>> {
     let mut ops = Vec::with_capacity(args.len());
     for a in args {
         match Operand::of(a)? {
@@ -147,11 +160,18 @@ pub fn ufunc(
             None => return Ok(None),
         }
     }
+    if ops
+        .iter()
+        .all(|o| matches!(o, Operand::Int(_) | Operand::Float(_) | Operand::Complex(_)))
+    {
+        ops = ops.into_iter().map(Operand::strong).collect();
+    }
     let name = ufunc_name(op);
     let probe: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
     let Some((run, res)) = op.types_inputs(&probe) else {
         return Err(no_loop(op, &ops));
     };
+    let run = dtype.unwrap_or(run);
     for o in &ops {
         if let Operand::Int(v) = *o
             && run.is_integer()
@@ -165,12 +185,13 @@ pub fn ufunc(
     }
     let out_arr = out.as_ref().map(|o| o.borrow().inner.clone());
     if let Some(o) = &out_arr
-        && !numers::can_cast(res, o.dtype(), Casting::SameKind)
+        && !numers::can_cast(dtype.unwrap_or(res), o.dtype(), casting)
     {
         return Err(PyTypeError::new_err(format!(
-            "Cannot cast ufunc '{name}' output from dtype('{}') to dtype('{}') with casting rule 'same_kind'",
-            res.name(),
-            o.dtype().name()
+            "Cannot cast ufunc '{name}' output from dtype('{}') to dtype('{}') with casting rule '{}'",
+            dtype.unwrap_or(res).name(),
+            o.dtype().name(),
+            casting_name(casting)
         )));
     }
     let inputs: Vec<Input<'_>> = ops.iter().map(|o| o.input(Some(run))).collect();
@@ -181,8 +202,11 @@ pub fn ufunc(
     };
     let mut negative_power = false;
     let done = guard(py, &what, || {
-        let done =
-            numers::ufunc::call_inputs(op, &inputs, out_arr.as_ref(), None, Casting::SameKind)?;
+        let o = out_arr.as_ref();
+        let done = match dtype {
+            Some(d) => numers::ufunc::call_dtype(op, &inputs, d, o, where_, casting)?,
+            None => numers::ufunc::call_inputs(op, &inputs, o, where_, casting)?,
+        };
         if done.failed && matches!(op, Ufunc::FloorDivide | Ufunc::Remainder | Ufunc::Fmod) {
             numers::report_fp(FpFlags::DIVIDE, name)?;
         }
@@ -200,7 +224,17 @@ pub fn ufunc(
     result(py, done?.array, out).map(Some)
 }
 
-fn no_loop(op: Ufunc, ops: &[Operand]) -> PyErr {
+pub fn casting_name(c: Casting) -> &'static str {
+    match c {
+        Casting::No => "no",
+        Casting::Equiv => "equiv",
+        Casting::Safe => "safe",
+        Casting::SameKind => "same_kind",
+        _ => "unsafe",
+    }
+}
+
+pub fn no_loop(op: Ufunc, ops: &[Operand]) -> PyErr {
     let is_bool = |o: &Operand| {
         matches!(o, Operand::Array(a) if a.dtype() == DType::Bool)
             || matches!(o, Operand::Scalar(s) if s.dtype() == DType::Bool)

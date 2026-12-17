@@ -8,7 +8,9 @@ mod dtype;
 mod error;
 #[allow(unsafe_code)]
 mod ffi;
+mod options;
 mod scalar;
+mod ufunc;
 
 use pyo3::prelude::*;
 
@@ -30,5 +32,15 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scalar::_register_scalars, m)?)?;
     m.add_function(wrap_pyfunction!(scalar::_scalar_value, m)?)?;
     m.add_function(wrap_pyfunction!(scalar::_scalar_str, m)?)?;
+    m.add_class::<ufunc::PyUfunc>()?;
+    m.add_function(wrap_pyfunction!(ufunc::_ufuncs, m)?)?;
+    m.add_function(wrap_pyfunction!(ufunc::frexp, m)?)?;
+    m.add_function(wrap_pyfunction!(ufunc::modf, m)?)?;
+    m.add_function(wrap_pyfunction!(ufunc::ldexp, m)?)?;
+    m.add_function(wrap_pyfunction!(options::_geterr, m)?)?;
+    m.add_function(wrap_pyfunction!(options::_seterr, m)?)?;
+    m.add_function(wrap_pyfunction!(options::_get_printoptions, m)?)?;
+    m.add_function(wrap_pyfunction!(options::_set_printoptions, m)?)?;
+    m.add_function(wrap_pyfunction!(options::_array2string, m)?)?;
     Ok(())
 }

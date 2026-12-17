@@ -9,6 +9,7 @@ mod dtype;
 mod error;
 #[allow(unsafe_code)]
 mod ffi;
+mod fft;
 mod indexing;
 mod linalg;
 mod math;
@@ -166,5 +167,9 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(linalg::lstsq, m)?)?;
     m.add_function(wrap_pyfunction!(linalg::tensorsolve, m)?)?;
     m.add_function(wrap_pyfunction!(linalg::tensorinv, m)?)?;
+    m.add_function(wrap_pyfunction!(fft::_fft1, m)?)?;
+    m.add_function(wrap_pyfunction!(fft::_fftn, m)?)?;
+    m.add_function(wrap_pyfunction!(fft::_fftfreq, m)?)?;
+    m.add_function(wrap_pyfunction!(fft::_fftshift, m)?)?;
     Ok(())
 }

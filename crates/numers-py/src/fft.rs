@@ -1,0 +1,118 @@
+//! `numers.fft` on the core.
+#![forbid(unsafe_code)]
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+
+use numers::fft::{self, Norm};
+
+use crate::array::{axes_of, result};
+use crate::convert::to_array;
+use crate::error::guard;
+
+type Obj<'py> = Bound<'py, PyAny>;
+
+fn norm_of(n: Option<&str>) -> PyResult<Norm> {
+    Ok(match n {
+        None | Some("backward") => Norm::Backward,
+        Some("ortho") => Norm::Ortho,
+        Some("forward") => Norm::Forward,
+        Some(o) => {
+            return Err(PyValueError::new_err(format!(
+                "Invalid norm value {o}; should be \"backward\", \"ortho\" or \"forward\"."
+            )));
+        }
+    })
+}
+
+/// The 1-d transforms: `fft`, `ifft`, `rfft`, `irfft`, `hfft`, `ihfft`.
+#[pyfunction]
+#[pyo3(signature = (kind, a, n=None, axis=-1, norm=None))]
+pub fn _fft1(
+    py: Python<'_>,
+    kind: &str,
+    a: &Obj<'_>,
+    n: Option<i64>,
+    axis: isize,
+    norm: Option<&str>,
+) -> PyResult<Py<PyAny>> {
+    let x = to_array(a, None)?.0;
+    let n = n
+        .map(|n| {
+            usize::try_from(n).ok().filter(|&n| n > 0).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "Invalid number of FFT data points ({n}) specified."
+                ))
+            })
+        })
+        .transpose()?;
+    let norm = norm_of(norm)?;
+    let r = guard(py, kind, || match kind {
+        "fft" => fft::fft(&x, n, axis, norm),
+        "ifft" => fft::ifft(&x, n, axis, norm),
+        "rfft" => fft::rfft(&x, n, axis, norm),
+        "irfft" => fft::irfft(&x, n, axis, norm),
+        "hfft" => fft::hfft(&x, n, axis, norm),
+        _ => fft::ihfft(&x, n, axis, norm),
+    })?;
+    result(py, r, None)
+}
+
+/// The n-d transforms: `fft2`, `fftn` and their inverse and real forms.
+#[pyfunction]
+#[pyo3(signature = (kind, a, s=None, axes=None, norm=None))]
+pub fn _fftn(
+    py: Python<'_>,
+    kind: &str,
+    a: &Obj<'_>,
+    s: Option<Vec<usize>>,
+    axes: Option<&Obj<'_>>,
+    norm: Option<&str>,
+) -> PyResult<Py<PyAny>> {
+    let x = to_array(a, None)?.0;
+    let (axes, norm) = (axes_of(axes)?, norm_of(norm)?);
+    let (s, ax) = (s.as_deref(), axes.as_deref());
+    let r = guard(py, kind, || match kind {
+        "fft2" => fft::fft2(&x, s, ax, norm),
+        "ifft2" => fft::ifft2(&x, s, ax, norm),
+        "rfft2" => fft::rfft2(&x, s, ax, norm),
+        "irfft2" => fft::irfft2(&x, s, ax, norm),
+        "fftn" => fft::fftn(&x, s, ax, norm),
+        "ifftn" => fft::ifftn(&x, s, ax, norm),
+        "rfftn" => fft::rfftn(&x, s, ax, norm),
+        _ => fft::irfftn(&x, s, ax, norm),
+    })?;
+    result(py, r, None)
+}
+
+#[pyfunction]
+#[pyo3(signature = (n, d=1.0, real=false))]
+pub fn _fftfreq(py: Python<'_>, n: usize, d: f64, real: bool) -> PyResult<Py<PyAny>> {
+    let r = guard(py, "fftfreq", || {
+        if real {
+            fft::rfftfreq(n, d)
+        } else {
+            fft::fftfreq(n, d)
+        }
+    })?;
+    result(py, r, None)
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, axes=None, inverse=false))]
+pub fn _fftshift(
+    py: Python<'_>,
+    x: &Obj<'_>,
+    axes: Option<&Obj<'_>>,
+    inverse: bool,
+) -> PyResult<Py<PyAny>> {
+    let (a, axes) = (to_array(x, None)?.0, axes_of(axes)?);
+    let r = guard(py, "fftshift", || {
+        if inverse {
+            fft::ifftshift(&a, axes.as_deref())
+        } else {
+            fft::fftshift(&a, axes.as_deref())
+        }
+    })?;
+    result(py, r, None)
+}

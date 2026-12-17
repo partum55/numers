@@ -16,6 +16,10 @@ from ._methods import (all, amax, amin, any, argmax, argmin, argpartition, argso
 from ._shape import (append, array_split, atleast_1d, atleast_2d, atleast_3d, broadcast_arrays, broadcast_to, column_stack,
                      concat, concatenate, delete, dsplit, dstack, expand_dims, flip, fliplr, flipud, hsplit, hstack, insert,
                      moveaxis, resize, roll, rollaxis, rot90, split, stack, tile, trim_zeros, unstack, vsplit, vstack, where)
+from ._create import (bartlett, blackman, diag, diag_indices, diag_indices_from, diagflat, empty_like, eye, fromfunction,
+                      fromiter, full_like, geomspace, hamming, hanning, identity, indices, kaiser, linspace, logspace,
+                      meshgrid, ones_like, tri, tril, tril_indices, tril_indices_from, triu, triu_indices,
+                      triu_indices_from, vander, zeros_like)
 from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
 from ._scalars import (bool, complex64, complex128, complexfloating, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,

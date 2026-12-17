@@ -44,6 +44,7 @@ How these are checked:
 - **`dtype=` on a ufunc casts the inputs to that dtype** (under `casting=`) and runs that loop; NumPy's `signature=` is not ported.
 - **Error handling has no `'log'` mode**, and `seterrcall` takes only callables (called as `func(kind, flag)`). `errstate` is thread-local, not a context variable.
 - **`Array` methods not ported:** in-place `resize`, `byteswap`, `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `take` supports only `mode='raise'`; `sort`/`argsort` take no `order=` (no structured dtypes); `setflags` changes only `write`.
+- **`linspace`/`logspace`/`geomspace` take scalar `start`/`stop` only** (no array endpoints, no `axis=`).
 - **`set_printoptions` has no `formatter=`, `override_repr=` or `legacy=`.**
 
 ### I/O

@@ -4,6 +4,7 @@
 
 mod array;
 mod convert;
+mod create;
 mod dtype;
 mod error;
 #[allow(unsafe_code)]
@@ -63,5 +64,21 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shape::resize, m)?)?;
     m.add_function(wrap_pyfunction!(shape::trim_zeros, m)?)?;
     m.add_function(wrap_pyfunction!(shape::_where, m)?)?;
+    m.add_function(wrap_pyfunction!(create::_like, m)?)?;
+    m.add_function(wrap_pyfunction!(create::_space, m)?)?;
+    m.add_function(wrap_pyfunction!(create::eye, m)?)?;
+    m.add_function(wrap_pyfunction!(create::identity, m)?)?;
+    m.add_function(wrap_pyfunction!(create::tri, m)?)?;
+    m.add_function(wrap_pyfunction!(create::_offset, m)?)?;
+    m.add_function(wrap_pyfunction!(create::vander, m)?)?;
+    m.add_function(wrap_pyfunction!(create::meshgrid, m)?)?;
+    m.add_function(wrap_pyfunction!(create::indices, m)?)?;
+    m.add_function(wrap_pyfunction!(create::tril_indices, m)?)?;
+    m.add_function(wrap_pyfunction!(create::triu_indices, m)?)?;
+    m.add_function(wrap_pyfunction!(create::tril_indices_from, m)?)?;
+    m.add_function(wrap_pyfunction!(create::triu_indices_from, m)?)?;
+    m.add_function(wrap_pyfunction!(create::diag_indices, m)?)?;
+    m.add_function(wrap_pyfunction!(create::diag_indices_from, m)?)?;
+    m.add_function(wrap_pyfunction!(create::_window, m)?)?;
     Ok(())
 }

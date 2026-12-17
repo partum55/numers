@@ -1,0 +1,70 @@
+# NumPy compatibility
+
+`numers` reimplements NumPy 2.x in pure Rust (`crates/numers`). NumPy is not a dependency of the
+crate, and interop happens only at the Python boundary through the buffer protocol,
+`__array_interface__` and DLPack. This file covers what is implemented, where numers deliberately
+differs from NumPy, and what is still missing.
+
+## Coverage
+
+| NumPy | numers module |
+| --- | --- |
+| `ndarray`, dtypes, casting, promotion (NEP 50) | `array`, `dtype`, `scalar`, `layout`, `storage` |
+| ufuncs, `out=`, `where=`, `casting=`, `errstate` | `ufunc`, `err_state` |
+| reductions, cumulative and `nan*` functions | `reduce` |
+| shape manipulation, indexing, sorting | `shape`, `index`, `sort` |
+| array creation, `manip`, math functions, histograms, set routines | `create`, `manip`, `math_fn` |
+| complex helpers, `numpy.fft`, `numpy.linalg`, `numpy.random` (`Generator`) | `complex`, `fft`, `linalg`, `random` |
+| `array_repr`, `array_str`, `array2string`, print options | `print` |
+| `.npy`: `save` / `load` | `io` |
+| `.npz`: `savez`, `savez_compressed`, `load` | `io_npz` |
+| `loadtxt`, `savetxt`, `genfromtxt`, `fromstring` | `io_text` |
+| `frombuffer`, `fromfile`, `ndarray.tofile` | `io_binary` |
+| `poly`, `roots`, `polyval`, `polyfit`, `polyadd`/`sub`/`mul`/`div`/`der`/`int` | `poly` |
+| `numpy.polynomial`: `*val`, `*add`, `*sub`, `*der`, `*vander`, `*fit` for the power, Chebyshev, Legendre, Laguerre, Hermite and HermiteE bases | `poly` (`Basis`) |
+| `numpy.testing`: `assert_array_equal`, `assert_allclose`, `assert_almost_equal`, `assert_approx_equal`, `assert_array_less`, `assert_array_max_ulp` | `testing` |
+| `base_repr`, `binary_repr`, `format_float_positional`, `format_float_scientific`, `fix`, `isfortran`, `isdtype`, `issubdtype` | `misc` |
+
+How these are checked:
+- `.npz` reading is tested on archives that NumPy wrote.
+- printf formatting, `savetxt` output, polynomial results, assertion messages and float formatting are compared against goldens that NumPy generated (`crates/numers/tests/data/gen_track_c_cases.py`). The tests do not need NumPy to run.
+
+## Intentional differences
+
+### Architecture
+- **A single `int64`.** NumPy's `long` and `long long` distinction is gone.
+- **No `numpy.matrix`.** Use 2-d arrays.
+- **No `legacy='1.13'` print options.**
+- **Up to 64 dimensions.** `Layout` keeps up to 8 axes inline and handles up to 64 in total.
+- **Rust-native state.** `ErrState` and `PrintOptions` are thread-local Rust state. Python's `with errstate(...)` and `with printoptions(...)` wrap them.
+
+### I/O
+- **`frombuffer` copies a borrowed slice.** `frombuffer_owned` takes over an owned buffer without copying when its elements are aligned, and returns a read-only array in that case. The Python layer is responsible for zero-copy views of Python buffers.
+- **`fromstring` supports text mode only.** An element that cannot be parsed is an error. NumPy instead stops at that element with a `DeprecationWarning`. The binary mode (`sep=""`) is `frombuffer`.
+- **`savez` refuses duplicate names.** It writes ZIP64 records only where sizes need them, whereas NumPy forces them on every entry. NumPy reads both forms.
+- **`genfromtxt` has no `names`, `converters` or structured output.** Missing, empty and unparseable fields become `filling_values`. The defaults are NaN for floats, `-1` for integers and `False` for booleans.
+- **The printf formatter used by `savetxt` and `tofile` is a subset.** It supports conversions `d i u f F e E g G x X o s` with flags `-+ 0#`, width and precision. It does not support `%r`, `%c` or mapping keys.
+- **`loadtxt` drops some arguments.** `converters` and `quotechar` are left to the Python layer.
+
+### Polynomials
+- **Legacy `poly*` results are always `float64`, or `complex128` when an input is complex.** NumPy keeps integer dtypes for `polyadd`, `polysub`, `polymul`, `polyder` and `polyval`.
+- **Fits (`polyfit`, `Basis` fits) take real data only.**
+- **The `numpy.polynomial` classes (`Polynomial`, `Chebyshev`, ... with domain and window) belong to the Python layer.** They are built on these functions.
+
+### Testing
+- **Assertion failures are values.** They come back as `AssertionDiff`, not as a panic. Its `Display` is NumPy's message, and its fields (`Reason::Mismatch` with counts, first index and max abs/rel difference) are available to callers.
+
+### Misc
+- **`isscalar` is not in Rust.** A Rust `Array` is never a scalar, so `isscalar` is a type check in the Python layer.
+- **`fix` follows the `trunc` ufunc**, so it has the same dtype rules.
+
+## Not yet implemented
+
+The following need new `DType` variants and a separate design decision:
+- `float16`;
+- `str_`/`bytes_` and `numpy.strings`;
+- `datetime64`/`timedelta64`, including the business-day functions;
+- structured dtypes, including `genfromtxt(names=...)`;
+- `numpy.ma`.
+
+Callable-based APIs (`vectorize`, `frompyfunc`, `apply_along_axis`, `apply_over_axes`, `fromfunction`, `fromiter`) live in the Python layer. They use the Rust building blocks `misc::apply_along_axis` and `misc::from_iter`.

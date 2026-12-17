@@ -5629,6 +5629,8 @@ fn stirling(x: f64) -> f64 {
 }
 
 #[cfg(test)]
+// Reference values are NumPy outputs copied verbatim.
+#[allow(clippy::excessive_precision)]
 mod tests {
     use super::*;
 
@@ -6098,7 +6100,7 @@ mod tests {
         let alpha = Array::from_vec(vec![1.0_f64, 2.0, 3.0], &[3]).unwrap();
         let dir = g.dirichlet(&alpha, Some(&[4])).unwrap();
         assert_eq!(dir.shape(), &[4, 3]);
-        for row in dir.to_vec::<f64>().unwrap().chunks_exact(3) {
+        for row in dir.to_vec::<f64>().unwrap().as_chunks::<3>().0 {
             assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12);
         }
 
@@ -6136,7 +6138,7 @@ mod tests {
         let pvals = Array::from_vec(vec![0.2_f64, 0.3, 0.5, 0.1, 0.2, 0.7], &[2, 3]).unwrap();
         let multi = g.multinomial(10i64.into(), &pvals, None).unwrap();
         assert_eq!(multi.shape(), &[2, 3]);
-        for row in multi.to_vec::<i64>().unwrap().chunks_exact(3) {
+        for row in multi.to_vec::<i64>().unwrap().as_chunks::<3>().0 {
             assert_eq!(row.iter().sum::<i64>(), 10);
         }
 
@@ -6145,7 +6147,7 @@ mod tests {
             .multivariate_hypergeometric(&colors, 6, Some(&[3]))
             .unwrap();
         assert_eq!(mh.shape(), &[3, 3]);
-        for row in mh.to_vec::<i64>().unwrap().chunks_exact(3) {
+        for row in mh.to_vec::<i64>().unwrap().as_chunks::<3>().0 {
             assert_eq!(row.iter().sum::<i64>(), 6);
         }
 

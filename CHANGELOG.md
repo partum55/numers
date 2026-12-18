@@ -6,6 +6,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2026-12-18
+
 numers is now a complete array library of its own: one Rust core with its own array type, used from both
 Rust and Python.
 
@@ -87,7 +89,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.1...HEAD
+[1.0.0-rc.1]: https://github.com/partum55/numers/compare/v0.1.7...v1.0.0-rc.1
 [0.1.7]: https://github.com/partum55/numers/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/partum55/numers/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/partum55/numers/compare/v0.1.0...v0.1.5

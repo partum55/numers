@@ -123,3 +123,16 @@ def test_function_forms():
     assert nr.amax([1, 9]) == 9 and nr.cumsum([1, 2, 3]).tolist() == [1, 3, 6]
     assert nr.transpose(nr.ones((2, 3))).shape == (3, 2) and nr.matrix_transpose(nr.ones((2, 3))).shape == (3, 2)
     assert nr.nonzero([0, 3])[0].tolist() == [1] and nr.take([5, 6], 1) == 6
+
+
+@pytest.mark.parametrize("kind", ["quick", "quicksort", "heap", "heapsort", "merge", "mergesort", "stable", "Q", None])
+def test_sort_kind_is_read_by_its_first_letter(kind):
+    a = nr.array([3, 1, 2])
+    assert nr.sort(a, kind=kind).tolist() == [1, 2, 3]
+    assert a.argsort(kind=kind).tolist() == [1, 2, 0]
+
+
+def test_sort_kind_unknown():
+    for kind in ("", "x", "radix"):
+        with pytest.raises(ValueError, match="sort kind must be one of"):
+            nr.sort(nr.array([2, 1]), kind=kind)

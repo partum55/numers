@@ -63,7 +63,8 @@ def compare(ours, theirs):
         assert str(ours.dtype) == str(theirs.dtype) and ours.shape == theirs.shape
         if theirs.dtype.kind in "fc":
             tol = LOOSE.get(str(theirs.dtype), 1e-12)
-            np.testing.assert_allclose(ours.tolist() if ours.shape else ours.item(), theirs, rtol=tol, atol=tol)
+            values = np.array(ours.tolist() if ours.shape else ours.item()).reshape(theirs.shape)
+            np.testing.assert_allclose(values, theirs, rtol=tol, atol=tol)
         else:
             assert ours.tolist() == theirs.tolist() if ours.shape else ours.item() == theirs.item()
     else:

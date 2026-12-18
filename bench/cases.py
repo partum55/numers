@@ -185,6 +185,9 @@ METHODS = {
     "transpose": ("A.transpose()", lambda L, a: a.transpose(), one(M)),
     "var": ("a.var()", lambda L, a: a.var(), one(U)),
     "view": ("a.view(int64)", lambda L, a: a.view(L.int64), one(U)),
+    "byteswap": ("i.byteswap()", lambda L, a: a.byteswap(), one(I)),
+    "flat": ("a.flat[idx]", lambda L, a, i: a.flat[i], lambda r, n: [U(r, n), r.integers(0, n, n)]),
+    "to_device": ("a.to_device('cpu')", lambda L, a: a.to_device("cpu"), one(U)),
 }
 
 
@@ -227,6 +230,26 @@ case("np.array(list)", lambda L, x: L.array(x), lst, sizes=LIST)
 case("np.asarray(list)", lambda L, x: L.asarray(x), lst, sizes=LIST)
 case("np.asanyarray(list)", lambda L, x: L.asanyarray(x), lst, sizes=LIST)
 case("np.ascontiguousarray(A.T)", lambda L, a: L.ascontiguousarray(a.T), one(M), sizes=MAT)
+case("np.asfortranarray(A)", lambda L, a: L.asfortranarray(a), one(M), sizes=MAT)
+case("np.asarray_chkfinite(a)", lambda L, a: L.asarray_chkfinite(a), one(U))
+case("np.astype(a, float32)", lambda L, a: L.astype(a, L.float32), one(U))
+case("np.require(A.T, requirements='C')", lambda L, a: L.require(a.T, requirements="C"), one(M), sizes=MAT)
+case("np.from_dlpack(a)", lambda L, a: L.from_dlpack(a), one(U))
+case("np.bincount(i)", lambda L, i: L.bincount(i), lambda r, n: [I(r, n, 1000)])
+case("np.block([[A, B], [B, A]])", lambda L, a, b: L.block([[a, b], [b, a]]), two(M), sizes=MAT)
+case("np.broadcast(x, y).shape", lambda L, x, y: L.broadcast(x[:, None], y[None, :]).shape, two(V))
+case("np.broadcast_shapes((k, 1), (1, k))", lambda L, k: L.broadcast_shapes((k, 1), (1, k)), lambda r, n: [side(n)],
+     sizes=MAT)
+case("np.c_[a, b]", lambda L, a, b: L.c_[a, b], two(U))
+case("np.r_[a, b]", lambda L, a, b: L.r_[a, b], two(U))
+case("np.mgrid[0:k, 0:k]", lambda L, k: L.mgrid[0:k, 0:k], lambda r, n: [side(n)], sizes=MAT)
+case("np.ogrid[0:k, 0:k]", lambda L, k: L.ogrid[0:k, 0:k], lambda r, n: [side(n)], sizes=MAT)
+case("np.mask_indices(k, np.triu)", lambda L, k: L.mask_indices(k, L.triu), lambda r, n: [side(n)], sizes=MAT)
+case("np.may_share_memory(a, a[::2])", lambda L, a: L.may_share_memory(a, a[::2]), one(U))
+case("np.shares_memory(a, a[::2])", lambda L, a: L.shares_memory(a, a[::2]), one(U))
+case("np.piecewise(a, [a < 0.5, a >= 0.5], [f, g])",
+     lambda L, a: L.piecewise(a, [a < 0.5, a >= 0.5], [lambda x: -x, lambda x: 2 * x]), one(U))
+case("np.poly1d(p)(x)", lambda L, p, x: L.poly1d(p)(x), lambda r, n: [U(r, 10), U(r, n)])
 case("np.array_equal(a, b)", lambda L, a, b: L.array_equal(a, b), lambda r, n: [U(r, n)] * 2)
 case("np.array_equiv(a, b)", lambda L, a, b: L.array_equiv(a, b), lambda r, n: [U(r, n)] * 2)
 case("np.array_split(a, 7)", lambda L, a: L.array_split(a, 7), one(U))
@@ -581,16 +604,19 @@ ATTR = "an attribute of the array, read without computing"
 MODULE = "a submodule; its functions are timed under its own name"
 
 SKIP_TOP = {
-    **dict.fromkeys(["e", "euler_gamma", "inf", "nan", "newaxis", "pi"], CONST),
+    **dict.fromkeys(["e", "euler_gamma", "inf", "nan", "newaxis", "pi", "False_", "True_", "ScalarType", "sctypeDict",
+                     "typecodes", "little_endian", "index_exp", "s_"], CONST),
     **dict.fromkeys(["bool", "bool_", "byte", "cdouble", "complex128", "complex64", "complexfloating", "csingle", "double",
                      "dtype", "float16", "float32", "float64", "floating", "generic", "half", "inexact", "int16", "int32",
                      "int64", "int8", "intc", "integer", "intp", "long", "longlong", "number", "short", "signedinteger",
                      "single", "ubyte", "ufunc", "uint16", "uint32", "uint64", "uint8", "uintc", "uintp", "ulong",
-                     "ulonglong", "unsignedinteger", "ushort", "finfo", "iinfo"], TYPES),
-    **dict.fromkeys(["can_cast", "isdtype", "issubdtype", "promote_types", "result_type", "isscalar", "iterable"], DTYPE),
+                     "ulonglong", "unsignedinteger", "ushort", "finfo", "iinfo", "int_", "uint"], TYPES),
+    **dict.fromkeys(["can_cast", "isdtype", "issubdtype", "promote_types", "result_type", "isscalar", "iterable",
+                     "common_type", "min_scalar_type", "mintypecode", "typename"], DTYPE),
     **dict.fromkeys(["array2string", "array_repr", "array_str", "base_repr", "binary_repr", "format_float_positional",
                      "format_float_scientific", "get_printoptions", "printoptions", "set_printoptions"], PRINT),
-    **dict.fromkeys(["errstate", "geterr", "geterrcall", "seterr", "seterrcall"], CONFIG),
+    **dict.fromkeys(["errstate", "geterr", "geterrcall", "seterr", "seterrcall", "getbufsize", "setbufsize",
+                     "show_config", "show_runtime"], CONFIG),
     **dict.fromkeys(["fromfile", "genfromtxt", "load", "loadtxt", "save", "savetxt", "savez", "savez_compressed"], IO),
     **dict.fromkeys(["exceptions", "fft", "linalg", "polynomial", "random", "testing"], MODULE),
 }
@@ -602,7 +628,7 @@ SKIP_RANDOM = {
 SKIP_GENERATOR = {"bit_generator": ATTR, "spawn": CONFIG}
 SKIP_METHODS = {
     **dict.fromkeys(["T", "base", "data", "dtype", "flags", "imag", "itemsize", "mT", "nbytes", "ndim", "real", "shape",
-                     "size", "strides"], ATTR),
+                     "size", "strides", "device"], ATTR),
     "setflags": CONFIG, "tofile": IO,
 }
 
@@ -627,7 +653,7 @@ def coverage(numers):
         full = f"{prefix}{name}"
         if name in skip:
             out["skipped"][full] = skip[name]
-        elif pattern(name) in timed_text:
+        elif any(p in timed_text for p in pattern(name)):
             out["timed"][full] = True
         else:
             out["missing"].append(full)
@@ -638,19 +664,19 @@ def coverage(numers):
         if callable(obj) and name not in SKIP_TOP and f"np.{name}(" not in timed_text and id(obj) in timed_by_id:
             out["aliases"][f"np.{name}"] = f"np.{timed_by_id[id(obj)]}"  # the same function, timed under that name
             continue
-        place("np.", name, obj, SKIP_TOP, lambda n: f"np.{n}(")
+        place("np.", name, obj, SKIP_TOP, lambda n: (f"np.{n}(", f"np.{n}["))
     for name in _shared(numers.linalg, numpy.linalg):
-        place("np.linalg.", name, None, SKIP_LINALG, lambda n: f"np.linalg.{n}(")
+        place("np.linalg.", name, None, SKIP_LINALG, lambda n: (f"np.linalg.{n}(",))
     for name in _shared(numers.fft, numpy.fft):
-        place("np.fft.", name, None, {}, lambda n: f"np.fft.{n}(")
+        place("np.fft.", name, None, {}, lambda n: (f"np.fft.{n}(",))
     for name in _shared(numers.random, numpy.random):
-        place("np.random.", name, None, SKIP_RANDOM, lambda n: f"np.random.{n}(")
+        place("np.random.", name, None, SKIP_RANDOM, lambda n: (f"np.random.{n}(",))
     g, h = numers.random.default_rng(0), numpy.random.default_rng(0)
     for name in _shared(g, h):
-        place("Generator.", name, None, SKIP_GENERATOR, lambda n: f"rng.{n}(")
+        place("Generator.", name, None, SKIP_GENERATOR, lambda n: (f"rng.{n}(",))
     a = numers.asarray(numpy.zeros((2, 2)))
     for name in _shared(a, numpy.zeros((2, 2))):
-        place("Array.", name, None, SKIP_METHODS, lambda n: f".{n}(")
+        place("Array.", name, None, SKIP_METHODS, lambda n: (f".{n}(", f".{n}["))
     return out
 
 

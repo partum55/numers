@@ -9,7 +9,7 @@ use pyo3::exceptions::{PyDeprecationWarning, PyRuntimeWarning, PyTypeError, PyVa
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyTuple, PyType};
 
-use numers::random::{BitGenerator, RandomState};
+use numers::random::{BitGenerator, LAM_MAX, RandomState};
 use numers::{Array, DType};
 
 use crate::array::{PyArray, result};
@@ -66,6 +66,10 @@ impl PyRandomState {
 
 #[pymethods]
 impl PyRandomState {
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _poisson_lam_max: f64 = LAM_MAX;
+
     #[new]
     #[pyo3(signature = (seed=None))]
     fn new(py: Python<'_>, seed: Option<Obj<'_>>) -> PyResult<Self> {

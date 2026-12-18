@@ -10,8 +10,9 @@
 use std::f64::consts::PI;
 
 use crate::random::{
-    BitGenerator, Generator, IntParam, Mt19937, Param, ResolvedF64, SeedSequence, int_param_shape,
-    loggam, param_shape, resolve_f64_param, resolve_i128_param, resolve_sample_shape,
+    BitGenerator, Cons, Generator, IntParam, Mt19937, Param, SeedSequence, any_of, check_mean_cov,
+    check_pvals, check_triangle, int_param_shape, kahan_sum, loggam, named, param_shape,
+    resolve_all, resolve_f64_param, resolve_i128_param, resolve_sample_shape, urns, value_error,
 };
 use crate::{Array, DType, Error, Item, Result};
 
@@ -37,105 +38,6 @@ pub struct RandomState {
     pub generator: Generator,
     /// The second value of the last polar draw, which the next normal draw returns.
     pub gauss: Option<f64>,
-}
-
-/// What NumPy demands of a parameter (`constraint_type`). NaN passes the first three.
-#[derive(Clone, Copy)]
-enum Cons {
-    Any,
-    NonNegative,
-    Positive,
-    /// `[0, 1]`
-    Unit,
-    /// `(0, 1]`
-    UnitNotZero,
-    /// `[0, 1)`
-    UnitNotOne,
-    AboveOne,
-    Poisson,
-}
-
-impl Cons {
-    /// The error NumPy raises for `p`, called `name`; scalars and arrays differ in the wording.
-    fn check(self, p: &Param<'_>, name: &str) -> Result<()> {
-        // The largest rate whose draws fit an int64: max - 10 * sqrt(max).
-        const LAM_MAX: f64 = i64::MAX as f64 - 10.0 * 3_037_000_499.976_05;
-        let (vals, nan) = match p {
-            Param::Scalar(v) => (vec![*v], "is NaN"),
-            Param::Array(a) => {
-                let vals = resolve_f64_param(Param::Array(a), a.shape(), |_| true)?;
-                let vals = (0..a.len()).map(|i| vals.get(i)).collect();
-                (
-                    vals,
-                    if a.ndim() == 0 {
-                        "is NaN"
-                    } else {
-                        "contains NaNs"
-                    },
-                )
-            }
-        };
-        let all = |ok: &dyn Fn(f64) -> bool| vals.iter().all(|&v| ok(v));
-        let bad = match self {
-            Cons::Any => return Ok(()),
-            Cons::NonNegative if !all(&|v| v.is_nan() || v.is_sign_positive()) => {
-                format!("{name} < 0")
-            }
-            Cons::Positive if vals.iter().any(|&v| v <= 0.0) => format!("{name} <= 0"),
-            Cons::Unit if !all(&|v| (0.0..=1.0).contains(&v)) => {
-                format!("{name} < 0, {name} > 1 or {name} {nan}")
-            }
-            Cons::UnitNotZero if !all(&|v| v > 0.0 && v <= 1.0) => {
-                format!("{name} <= 0, {name} > 1 or {name} contains NaNs")
-            }
-            Cons::UnitNotOne if !all(&|v| (0.0..1.0).contains(&v)) => {
-                format!("{name} < 0, {name} >= 1 or {name} {nan}")
-            }
-            Cons::AboveOne if !all(&|v| v > 1.0) => format!("{name} <= 1 or {name} {nan}"),
-            Cons::Poisson if vals.iter().any(|&v| v > LAM_MAX) => format!("{name} value too large"),
-            Cons::Poisson if !all(&|v| v >= 0.0) => format!("{name} < 0 or {name} {nan}"),
-            _ => return Ok(()),
-        };
-        Err(Error::Value(bad))
-    }
-}
-
-fn value_error<T>(msg: &str) -> Result<T> {
-    Err(Error::Value(msg.into()))
-}
-
-/// Whether `pred` holds for any tuple of the broadcast parameters.
-fn any_of<const K: usize>(params: [Param<'_>; K], pred: impl Fn([f64; K]) -> bool) -> Result<bool> {
-    let shape = resolve_sample_shape(&params.each_ref().map(param_shape), None)?;
-    let vals = resolve_all(params, &shape)?;
-    let n: usize = shape.iter().product();
-    Ok((0..n).any(|i| pred(vals.each_ref().map(|v| v.get(i)))))
-}
-
-fn resolve_all<const K: usize>(
-    params: [Param<'_>; K],
-    shape: &[usize],
-) -> Result<[ResolvedF64; K]> {
-    let mut vals = [const { ResolvedF64::Scalar(0.0) }; K];
-    for (v, p) in vals.iter_mut().zip(params) {
-        *v = resolve_f64_param(p, shape, |_| true)?;
-    }
-    Ok(vals)
-}
-
-/// NumPy's compensated `kahan_sum`.
-fn kahan_sum(v: &[f64]) -> f64 {
-    let Some((&first, rest)) = v.split_first() else {
-        return 0.0;
-    };
-    let (mut sum, mut c) = (first, 0.0);
-    for &x in rest {
-        let y = x - c;
-        let t = sum + y;
-        c = (t - sum) - y;
-        sum = t;
-    }
-    sum
 }
 
 /// `cumsum(p) / sum(p)`.
@@ -872,15 +774,7 @@ impl RandomState {
         right: Param<'_>,
         size: Option<&[usize]>,
     ) -> Result<Array> {
-        if any_of([left, mode], |[l, m]| l > m)? {
-            return value_error("left > mode");
-        }
-        if any_of([mode, right], |[m, r]| m > r)? {
-            return value_error("mode > right");
-        }
-        if any_of([left, right], |[l, r]| l == r)? {
-            return value_error("left == right");
-        }
+        check_triangle(left, mode, right)?;
         let params = [
             (left, "left", Cons::Any),
             (mode, "mode", Cons::Any),
@@ -952,29 +846,8 @@ impl RandomState {
         nsample: IntParam<'_>,
         size: Option<&[usize]>,
     ) -> Result<Array> {
-        let shape = resolve_sample_shape(&[&ngood, &nbad, &nsample].map(int_param_shape), size)?;
-        let any = |_| true;
-        let [g, b, s] = [
-            resolve_i128_param(ngood, &shape, any)?,
-            resolve_i128_param(nbad, &shape, any)?,
-            resolve_i128_param(nsample, &shape, any)?,
-        ];
-        let n: usize = shape.iter().product();
-        let urns: Vec<[i128; 3]> = (0..n).map(|i| [g.get(i), b.get(i), s.get(i)]).collect();
-        for (bad, msg) in [
-            (
-                (|[g, b, s]| g + b < s) as fn([i128; 3]) -> bool,
-                "ngood + nbad < nsample",
-            ),
-            (|[g, ..]| g < 0, "ngood < 0"),
-            (|[_, b, _]| b < 0, "nbad < 0"),
-            (|[.., s]| s < 1, "nsample < 1 or nsample is NaN"),
-        ] {
-            if urns.iter().any(|&u| bad(u)) {
-                return value_error(msg);
-            }
-        }
-        let one = |[g, b, s]: [i128; 3]| self.legacy_hypergeometric(g as i64, b as i64, s as i64);
+        let (shape, urns) = urns([ngood, nbad, nsample], size, true)?;
+        let one = |[g, b, s]: [i64; 3]| self.legacy_hypergeometric(g, b, s);
         Array::from_vec(urns.into_iter().map(one).collect::<Vec<_>>(), &shape)
     }
 
@@ -985,18 +858,7 @@ impl RandomState {
         }
         Cons::Unit.check(&pvals.into(), "pvals")?;
         let p = flat(pvals)?;
-        if let Some((_, head)) = p.split_last()
-            && kahan_sum(head) > 1.0 + 1e-12
-        {
-            let narrow = matches!(pvals.dtype(), DType::F16 | DType::F32);
-            return value_error(if narrow && p.iter().sum::<f64>() < 1.0001 {
-                "sum(pvals[:-1].astype(np.float64)) > 1.0. The pvals array is cast to 64-bit \
-                 floating point prior to checking the sum. Precision changes when casting may \
-                 cause problems even if the sum of the original pvals is valid."
-            } else {
-                "sum(pvals[:-1]) > 1.0"
-            });
-        }
+        check_pvals(&p, pvals.dtype())?;
         if n < 0 {
             return value_error("n < 0");
         }
@@ -1049,16 +911,7 @@ impl RandomState {
         size: Option<&[usize]>,
         tol: f64,
     ) -> Result<(Array, bool)> {
-        if mean.ndim() != 1 {
-            return value_error("mean must be 1 dimensional");
-        }
-        if cov.ndim() != 2 || cov.shape()[0] != cov.shape()[1] {
-            return value_error("cov must be 2 dimensional and square");
-        }
-        let d = mean.len();
-        if cov.shape()[0] != d {
-            return value_error("mean and cov must have same length");
-        }
+        let d = check_mean_cov(mean, cov)?;
         let (shape, _) = rows_of(size, d);
         let mut x = flat(&self.standard_normal(Some(&shape))?)?;
         let (mean, cov) = (flat(mean)?, cov.astype(DType::F64)?);
@@ -1080,14 +933,6 @@ impl RandomState {
             }
         }
         Ok((Array::from_vec(x, &shape)?, psd))
-    }
-}
-
-/// Maps the check of [`resolve_i128_param`] to NumPy's message.
-fn named(msg: &'static str) -> impl Fn(Error) -> Error {
-    move |e| match e {
-        Error::InvalidValue => Error::Value(msg.into()),
-        e => e,
     }
 }
 

@@ -3491,6 +3491,220 @@ pub(crate) fn resolve_i128_param(
     }
 }
 
+/// The largest Poisson rate whose draws fit an int64: `max - 10 * sqrt(max)`.
+pub const LAM_MAX: f64 = i64::MAX as f64 - 10.0 * 3_037_000_499.976_05;
+
+/// What NumPy demands of a parameter (`constraint_type`). NaN passes the first three.
+#[derive(Clone, Copy)]
+pub(crate) enum Cons {
+    Any,
+    NonNegative,
+    Positive,
+    /// `[0, 1]`
+    Unit,
+    /// `(0, 1]`
+    UnitNotZero,
+    /// `[0, 1)`
+    UnitNotOne,
+    AboveOne,
+    Poisson,
+}
+
+impl Cons {
+    /// The error NumPy raises for `p`, called `name`; scalars and arrays differ in the wording.
+    pub(crate) fn check(self, p: &Param<'_>, name: &str) -> Result<()> {
+        let (vals, nan) = match p {
+            Param::Scalar(v) => (vec![*v], "is NaN"),
+            Param::Array(a) => {
+                let vals = resolve_f64_param(Param::Array(a), a.shape(), |_| true)?;
+                let vals = (0..a.len()).map(|i| vals.get(i)).collect();
+                (
+                    vals,
+                    if a.ndim() == 0 {
+                        "is NaN"
+                    } else {
+                        "contains NaNs"
+                    },
+                )
+            }
+        };
+        let all = |ok: &dyn Fn(f64) -> bool| vals.iter().all(|&v| ok(v));
+        let bad = match self {
+            Cons::Any => return Ok(()),
+            Cons::NonNegative if !all(&|v| v.is_nan() || v.is_sign_positive()) => {
+                format!("{name} < 0")
+            }
+            Cons::Positive if vals.iter().any(|&v| v <= 0.0) => format!("{name} <= 0"),
+            Cons::Unit if !all(&|v| (0.0..=1.0).contains(&v)) => {
+                format!("{name} < 0, {name} > 1 or {name} {nan}")
+            }
+            Cons::UnitNotZero if !all(&|v| v > 0.0 && v <= 1.0) => {
+                format!("{name} <= 0, {name} > 1 or {name} contains NaNs")
+            }
+            Cons::UnitNotOne if !all(&|v| (0.0..1.0).contains(&v)) => {
+                format!("{name} < 0, {name} >= 1 or {name} {nan}")
+            }
+            Cons::AboveOne if !all(&|v| v > 1.0) => format!("{name} <= 1 or {name} {nan}"),
+            Cons::Poisson
+                if vals
+                    .iter()
+                    .any(|&v| v > LAM_MAX || (v.is_nan() && nan != "is NaN")) =>
+            {
+                format!("{name} value too large")
+            }
+            Cons::Poisson if !all(&|v| v >= 0.0) => format!("{name} < 0 or {name} {nan}"),
+            _ => return Ok(()),
+        };
+        Err(Error::Value(bad))
+    }
+}
+
+pub(crate) fn value_error<T>(msg: &str) -> Result<T> {
+    Err(Error::Value(msg.into()))
+}
+
+/// NumPy's compensated `kahan_sum`.
+pub(crate) fn kahan_sum(v: &[f64]) -> f64 {
+    let Some((&first, rest)) = v.split_first() else {
+        return 0.0;
+    };
+    let (mut sum, mut c) = (first, 0.0);
+    for &x in rest {
+        let y = x - c;
+        let t = sum + y;
+        c = (t - sum) - y;
+        sum = t;
+    }
+    sum
+}
+
+/// Whether `pred` holds for any tuple of the broadcast parameters.
+pub(crate) fn any_of<const K: usize>(
+    params: [Param<'_>; K],
+    pred: impl Fn([f64; K]) -> bool,
+) -> Result<bool> {
+    let shape = resolve_sample_shape(&params.each_ref().map(param_shape), None)?;
+    let vals = resolve_all(params, &shape)?;
+    let n: usize = shape.iter().product();
+    Ok((0..n).any(|i| pred(vals.each_ref().map(|v| v.get(i)))))
+}
+
+pub(crate) fn resolve_all<const K: usize>(
+    params: [Param<'_>; K],
+    shape: &[usize],
+) -> Result<[ResolvedF64; K]> {
+    let mut vals = [const { ResolvedF64::Scalar(0.0) }; K];
+    for (v, p) in vals.iter_mut().zip(params) {
+        *v = resolve_f64_param(p, shape, |_| true)?;
+    }
+    Ok(vals)
+}
+
+/// NumPy's checks of `triangular`.
+pub(crate) fn check_triangle(left: Param<'_>, mode: Param<'_>, right: Param<'_>) -> Result<()> {
+    if any_of([left, mode], |[l, m]| l > m)? {
+        return value_error("left > mode");
+    }
+    if any_of([mode, right], |[m, r]| m > r)? {
+        return value_error("mode > right");
+    }
+    if any_of([left, right], |[l, r]| l == r)? {
+        return value_error("left == right");
+    }
+    Ok(())
+}
+
+/// [`resolve_f64_param`] of a parameter that must satisfy `cons`.
+fn checked(p: Param<'_>, shape: &[usize], name: &str, cons: Cons) -> Result<ResolvedF64> {
+    cons.check(&p, name)?;
+    resolve_f64_param(p, shape, |_| true)
+}
+
+/// NumPy's checks of `multivariate_normal`; the number of dimensions.
+pub(crate) fn check_mean_cov(mean: &Array, cov: &Array) -> Result<usize> {
+    if mean.ndim() != 1 {
+        return value_error("mean must be 1 dimensional");
+    }
+    if cov.ndim() != 2 || cov.shape()[0] != cov.shape()[1] {
+        return value_error("cov must be 2 dimensional and square");
+    }
+    if cov.shape()[0] != mean.len() {
+        return value_error("mean and cov must have same length");
+    }
+    Ok(mean.len())
+}
+
+/// Maps the check of [`resolve_i128_param`] to NumPy's message.
+pub(crate) fn named(msg: &'static str) -> impl Fn(Error) -> Error {
+    move |e| match e {
+        Error::InvalidValue => Error::Value(msg.into()),
+        e => e,
+    }
+}
+
+/// The checks of `multinomial` on one vector of `pvals`, given in `dtype`.
+pub(crate) fn check_pvals(p: &[f64], dtype: DType) -> Result<()> {
+    if let Some((_, head)) = p.split_last()
+        && kahan_sum(head) > 1.0 + 1e-12
+    {
+        let narrow = matches!(dtype, DType::F16 | DType::F32);
+        return value_error(if narrow && p.iter().sum::<f64>() < 1.0001 {
+            "sum(pvals[:-1].astype(np.float64)) > 1.0. The pvals array is cast to 64-bit floating \
+             point prior to checking the sum. Precision changes when casting may cause problems \
+             even if the sum of the original pvals is valid."
+        } else {
+            "sum(pvals[:-1]) > 1.0"
+        });
+    }
+    Ok(())
+}
+
+/// The broadcast shape and `[ngood, nbad, nsample]` of each hypergeometric draw.
+pub(crate) fn urns(
+    [ngood, nbad, nsample]: [IntParam<'_>; 3],
+    size: Option<&[usize]>,
+    legacy: bool,
+) -> Result<(Vec<usize>, Vec<[i64; 3]>)> {
+    const MAX: i128 = 1_000_000_000;
+    let params = [ngood, nbad, nsample];
+    // Checked over the parameters alone: an empty `size` does not hide a bad one.
+    let own = resolve_sample_shape(&params.each_ref().map(int_param_shape), None)?;
+    let shape = resolve_sample_shape(&[&own], size)?;
+    let all = |shape: &[usize]| -> Result<Vec<[i128; 3]>> {
+        let [g, b, s] = params;
+        let g = resolve_i128_param(g, shape, |_| true)?;
+        let b = resolve_i128_param(b, shape, |_| true)?;
+        let s = resolve_i128_param(s, shape, |_| true)?;
+        let n: usize = shape.iter().product();
+        Ok((0..n).map(|i| [g.get(i), b.get(i), s.get(i)]).collect())
+    };
+    let rows = all(&own)?;
+    let any = |bad: fn([i128; 3]) -> bool| rows.iter().any(|&u| bad(u));
+    if !legacy && any(|[g, b, _]| g >= MAX || b >= MAX) {
+        return value_error("both ngood and nbad must be less than 1000000000");
+    }
+    if any(|[g, b, s]| g + b < s) {
+        return value_error("ngood + nbad < nsample");
+    }
+    if any(|[g, ..]| g < 0) {
+        return value_error("ngood < 0");
+    }
+    if any(|[_, b, _]| b < 0) {
+        return value_error("nbad < 0");
+    }
+    if legacy && any(|[.., s]| s < 1) {
+        return value_error("nsample < 1 or nsample is NaN");
+    }
+    if any(|[.., s]| s < 0) {
+        return value_error("nsample < 0");
+    }
+    let rows = all(&shape)?;
+    Ok((
+        shape,
+        rows.into_iter().map(|u| u.map(|v| v as i64)).collect(),
+    ))
+}
+
 macro_rules! dispatch_item {
     ($dtype:expr, |$T:ident| $body:block) => {
         match $dtype {
@@ -3864,6 +4078,24 @@ impl Generator {
         )
     }
 
+    /// `Generator.standard_exponential(size, dtype, method='inv')`: by inversion, one uniform each.
+    pub fn standard_exponential_inv(&mut self, size: &[usize], dtype: DType) -> Result<Array> {
+        self.alloc_float_draws(size, dtype, Self::inverse_f64, Self::inverse_f32)
+    }
+
+    /// [`Generator::standard_exponential_inv`] into an existing writable `F64`/`F32` array.
+    pub fn standard_exponential_inv_into(&mut self, out: &Array) -> Result<()> {
+        self.fill_float_out(out, Self::inverse_f64, Self::inverse_f32)
+    }
+
+    fn inverse_f64(&mut self) -> f64 {
+        -(-self.rng.next_f64()).ln_1p()
+    }
+
+    fn inverse_f32(&mut self) -> f32 {
+        -(-f64::from(self.rng.next_f32())).ln_1p() as f32
+    }
+
     /// `Generator.integers(low, high, size, dtype, endpoint)` supporting all bool/integer dtypes
     /// and broadcastable bounds, matching NumPy bit-for-bit (including `BitBuffer` for <=16-bit).
     pub fn integers(
@@ -4187,7 +4419,7 @@ impl Generator {
                     });
                 }
                 if o.shape() != a.shape() {
-                    return Err(Error::ShapeMismatch);
+                    return value_error("out must have the same shape as x");
                 }
                 if o.has_internal_overlap() {
                     return Err(Error::InvalidValue);
@@ -4329,28 +4561,33 @@ impl Generator {
     // ---------------------------------------------------------------------
 
     pub fn normal_scalar(&mut self, loc: f64, scale: f64) -> Result<f64> {
-        if !loc.is_finite() || !scale.is_finite() || scale < 0.0 {
+        if scale < 0.0 {
             return Err(Error::InvalidValue);
         }
         Ok(loc + scale * self.standard_normal_f64())
     }
 
     pub fn exponential_scalar(&mut self, scale: f64) -> Result<f64> {
-        if !scale.is_finite() || scale < 0.0 {
+        if scale < 0.0 {
             return Err(Error::InvalidValue);
         }
         Ok(scale * self.standard_exponential_f64())
     }
 
     pub fn standard_gamma_scalar(&mut self, shape: f64) -> Result<f64> {
-        if !shape.is_finite() || shape < 0.0 {
+        if shape < 0.0 {
             return Err(Error::InvalidValue);
         }
+        Ok(self.gamma_draw(shape))
+    }
+
+    /// NumPy's `random_standard_gamma`.
+    fn gamma_draw(&mut self, shape: f64) -> f64 {
         if shape == 1.0 {
-            return Ok(self.standard_exponential_f64());
+            return self.standard_exponential_f64();
         }
         if shape == 0.0 {
-            return Ok(0.0);
+            return 0.0;
         }
         if shape < 1.0 {
             loop {
@@ -4359,13 +4596,13 @@ impl Generator {
                 if u <= 1.0 - shape {
                     let x = u.powf(1.0 / shape);
                     if x <= v {
-                        return Ok(x);
+                        return x;
                     }
                 } else {
                     let y = -((1.0 - u) / shape).ln();
                     let x = (1.0 - shape + shape * y).powf(1.0 / shape);
                     if x <= v + y {
-                        return Ok(x);
+                        return x;
                     }
                 }
             }
@@ -4381,33 +4618,83 @@ impl Generator {
             let v = v_base * v_base * v_base;
             let u = self.rng.next_f64();
             if u < 1.0 - 0.0331 * (z * z) * (z * z) {
-                return Ok(d * v);
+                return d * v;
             }
             if u.ln() < 0.5 * z * z + d * (1.0 - v + v.ln()) {
-                return Ok(d * v);
+                return d * v;
+            }
+        }
+    }
+
+    /// NumPy's `random_standard_gamma_f`.
+    fn gamma_draw_f32(&mut self, shape: f32) -> f32 {
+        if shape == 1.0 {
+            return self.standard_exponential_f32();
+        }
+        if shape == 0.0 {
+            return 0.0;
+        }
+        if shape < 1.0 {
+            loop {
+                let u = self.rng.next_f32();
+                let v = self.standard_exponential_f32();
+                if u <= 1.0 - shape {
+                    let x = u.powf(1.0 / shape);
+                    if x <= v {
+                        return x;
+                    }
+                } else {
+                    let y = -((1.0 - u) / shape).ln();
+                    let x = (1.0 - shape + shape * y).powf(1.0 / shape);
+                    if x <= v + y {
+                        return x;
+                    }
+                }
+            }
+        }
+        let d = shape - 1.0 / 3.0;
+        let c = 1.0 / (9.0 * d).sqrt();
+        loop {
+            let z = self.standard_normal_f32();
+            let v_base = 1.0 + c * z;
+            if v_base <= 0.0 {
+                continue;
+            }
+            let v = v_base * v_base * v_base;
+            let u = self.rng.next_f32();
+            if u < 1.0 - 0.0331 * (z * z) * (z * z) {
+                return d * v;
+            }
+            if u.ln() < 0.5 * z * z + d * (1.0 - v + v.ln()) {
+                return d * v;
             }
         }
     }
 
     pub fn gamma_scalar(&mut self, shape: f64, scale: f64) -> Result<f64> {
-        if !scale.is_finite() || scale < 0.0 {
+        if scale < 0.0 {
             return Err(Error::InvalidValue);
         }
         Ok(scale * self.standard_gamma_scalar(shape)?)
     }
 
     pub fn beta_scalar(&mut self, a: f64, b: f64) -> Result<f64> {
-        if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+        if a <= 0.0 || b <= 0.0 {
             return Err(Error::InvalidValue);
         }
-        if a > 1.0 || b > 1.0 {
-            let ga = self.standard_gamma_scalar(a)?;
-            let gb = self.standard_gamma_scalar(b)?;
-            return Ok(ga / (ga + gb));
+        Ok(self.beta_draw(a, b))
+    }
+
+    /// NumPy's `random_beta`; `dirichlet` needs it for parameters of 0 too.
+    fn beta_draw(&mut self, a: f64, b: f64) -> f64 {
+        if !(a <= 1.0 && b <= 1.0) {
+            let ga = self.gamma_draw(a);
+            let gb = self.gamma_draw(b);
+            return ga / (ga + gb);
         }
         if a < 3e-103 && b < 3e-103 {
             let u = self.rng.next_f64();
-            return Ok(if (a + b) * u < a { 1.0 } else { 0.0 });
+            return if (a + b) * u < a { 1.0 } else { 0.0 };
         }
         // Johnk's algorithm.
         loop {
@@ -4418,21 +4705,21 @@ impl Generator {
             let xpy = x + y;
             if xpy <= 1.0 && u + v > 0.0 {
                 if x > 0.0 && y > 0.0 {
-                    return Ok(x / xpy);
+                    return x / xpy;
                 }
                 // X or Y underflowed: work with logarithms.
                 let delta = u.ln() / a - v.ln() / b;
-                return Ok(if delta > 0.0 {
+                return if delta > 0.0 {
                     (-(-delta).exp().ln_1p()).exp()
                 } else {
                     (delta - delta.exp().ln_1p()).exp()
-                });
+                };
             }
         }
     }
 
     pub fn chisquare_scalar(&mut self, df: f64) -> Result<f64> {
-        if !df.is_finite() || df <= 0.0 {
+        if df <= 0.0 {
             return Err(Error::InvalidValue);
         }
         Ok(2.0 * self.standard_gamma_scalar(0.5 * df)?)
@@ -4442,46 +4729,44 @@ impl Generator {
         if alpha.is_empty() {
             return Err(Error::InvalidValue);
         }
-        for &a in alpha {
-            if !a.is_finite() || a <= 0.0 {
-                return Err(Error::InvalidValue);
-            }
+        if alpha.iter().any(|&a| a < 0.0) {
+            return value_error("alpha < 0");
         }
         let k = alpha.len();
+        let mut out = vec![0.0; k];
         if alpha.iter().all(|&a| a < 0.1) {
             // NumPy's stick-breaking on betas for small alphas.
-            let mut csum = vec![0.0; k];
-            let mut acc = 0.0;
-            for j in (0..k).rev() {
-                acc += alpha[j];
-                csum[j] = acc;
+            let mut csum = alpha.to_vec();
+            for j in (0..k - 1).rev() {
+                csum[j] += csum[j + 1];
             }
-            let mut out = vec![0.0; k];
+            if csum[0] == 0.0 {
+                return Ok(out);
+            }
             let mut acc = 1.0;
             for j in 0..k - 1 {
-                let v = self.beta_scalar(alpha[j], csum[j + 1])?;
+                let v = self.beta_draw(alpha[j], csum[j + 1]);
                 out[j] = acc * v;
                 acc *= 1.0 - v;
+                if csum[j + 1] == 0.0 {
+                    break; // the rest stays 0
+                }
             }
             out[k - 1] = acc;
             return Ok(out);
         }
-        let mut draws = Vec::with_capacity(k);
         let mut acc = 0.0;
-        for &a in alpha {
-            let g = self.standard_gamma_scalar(a)?;
-            acc += g;
-            draws.push(g);
+        for (x, &a) in out.iter_mut().zip(alpha) {
+            *x = self.gamma_draw(a);
+            acc += *x;
         }
         let inv = 1.0 / acc;
-        for x in &mut draws {
-            *x *= inv;
-        }
-        Ok(draws)
+        out.iter_mut().for_each(|x| *x *= inv);
+        Ok(out)
     }
 
     pub fn f_scalar(&mut self, dfnum: f64, dfden: f64) -> Result<f64> {
-        if !dfnum.is_finite() || !dfden.is_finite() || dfnum <= 0.0 || dfden <= 0.0 {
+        if dfnum <= 0.0 || dfden <= 0.0 {
             return Err(Error::InvalidValue);
         }
         let num = self.chisquare_scalar(dfnum)? * dfden;
@@ -4490,7 +4775,7 @@ impl Generator {
     }
 
     pub fn gumbel_scalar(&mut self, loc: f64, scale: f64) -> Result<f64> {
-        if !loc.is_finite() || !scale.is_finite() || scale < 0.0 {
+        if scale < 0.0 {
             return Err(Error::InvalidValue);
         }
         loop {
@@ -4502,7 +4787,7 @@ impl Generator {
     }
 
     pub fn laplace_scalar(&mut self, loc: f64, scale: f64) -> Result<f64> {
-        if !loc.is_finite() || !scale.is_finite() || scale < 0.0 {
+        if scale < 0.0 {
             return Err(Error::InvalidValue);
         }
         loop {
@@ -4518,7 +4803,7 @@ impl Generator {
     }
 
     pub fn logistic_scalar(&mut self, loc: f64, scale: f64) -> Result<f64> {
-        if !loc.is_finite() || !scale.is_finite() || scale < 0.0 {
+        if scale < 0.0 {
             return Err(Error::InvalidValue);
         }
         loop {
@@ -4530,15 +4815,18 @@ impl Generator {
     }
 
     pub fn lognormal_scalar(&mut self, mean: f64, sigma: f64) -> Result<f64> {
-        if !mean.is_finite() || !sigma.is_finite() || sigma < 0.0 {
+        if sigma < 0.0 {
             return Err(Error::InvalidValue);
         }
         Ok((mean + sigma * self.standard_normal_f64()).exp())
     }
 
     pub fn noncentral_chisquare_scalar(&mut self, df: f64, nonc: f64) -> Result<f64> {
-        if !df.is_finite() || !nonc.is_finite() || df <= 0.0 || nonc < 0.0 {
+        if df <= 0.0 || nonc < 0.0 {
             return Err(Error::InvalidValue);
+        }
+        if nonc.is_nan() {
+            return Ok(nonc);
         }
         if nonc == 0.0 {
             return self.chisquare_scalar(df);
@@ -4553,13 +4841,7 @@ impl Generator {
     }
 
     pub fn noncentral_f_scalar(&mut self, dfnum: f64, dfden: f64, nonc: f64) -> Result<f64> {
-        if !dfnum.is_finite()
-            || !dfden.is_finite()
-            || !nonc.is_finite()
-            || dfnum <= 0.0
-            || dfden <= 0.0
-            || nonc < 0.0
-        {
+        if dfnum <= 0.0 || dfden <= 0.0 || nonc < 0.0 {
             return Err(Error::InvalidValue);
         }
         let t = self.noncentral_chisquare_scalar(dfnum, nonc)? * dfden;
@@ -4568,14 +4850,14 @@ impl Generator {
     }
 
     pub fn pareto_scalar(&mut self, a: f64) -> Result<f64> {
-        if !a.is_finite() || a <= 0.0 {
+        if a <= 0.0 {
             return Err(Error::InvalidValue);
         }
         Ok((self.standard_exponential_f64() / a).exp_m1())
     }
 
     pub fn power_scalar(&mut self, a: f64) -> Result<f64> {
-        if !a.is_finite() || a <= 0.0 {
+        if a <= 0.0 {
             return Err(Error::InvalidValue);
         }
         let x = -(-self.standard_exponential_f64()).exp_m1();
@@ -4583,7 +4865,7 @@ impl Generator {
     }
 
     pub fn rayleigh_scalar(&mut self, scale: f64) -> Result<f64> {
-        if !scale.is_finite() || scale < 0.0 {
+        if scale < 0.0 {
             return Err(Error::InvalidValue);
         }
         Ok(scale * (2.0 * self.standard_exponential_f64()).sqrt())
@@ -4601,7 +4883,7 @@ impl Generator {
     }
 
     pub fn standard_t_scalar(&mut self, df: f64) -> Result<f64> {
-        if !df.is_finite() || df <= 0.0 {
+        if df <= 0.0 {
             return Err(Error::InvalidValue);
         }
         let n = self.standard_normal_f64();
@@ -4610,13 +4892,7 @@ impl Generator {
     }
 
     pub fn triangular_scalar(&mut self, left: f64, mode: f64, right: f64) -> Result<f64> {
-        if !left.is_finite()
-            || !mode.is_finite()
-            || !right.is_finite()
-            || left > mode
-            || mode > right
-            || left == right
-        {
+        if left > mode || mode > right || left == right {
             return Err(Error::InvalidValue);
         }
         let u = self.rng.next_f64();
@@ -4632,15 +4908,21 @@ impl Generator {
     }
 
     pub fn uniform_scalar(&mut self, low: f64, high: f64) -> Result<f64> {
-        if !low.is_finite() || !high.is_finite() {
-            return Err(Error::InvalidValue);
+        if !(high - low).is_finite() {
+            return Err(Error::Overflow);
+        }
+        if high < low {
+            return value_error("high - low < 0");
         }
         Ok(low + (high - low) * self.rng.next_f64())
     }
 
     pub fn vonmises_scalar(&mut self, mu: f64, kappa: f64) -> Result<f64> {
-        if !mu.is_finite() || !kappa.is_finite() || kappa < 0.0 {
+        if kappa < 0.0 {
             return Err(Error::InvalidValue);
+        }
+        if kappa.is_nan() {
+            return Ok(kappa);
         }
         if kappa < 1e-8 {
             return Ok(PI * (2.0 * self.rng.next_f64() - 1.0));
@@ -4683,7 +4965,7 @@ impl Generator {
     }
 
     pub fn wald_scalar(&mut self, mean: f64, scale: f64) -> Result<f64> {
-        if !mean.is_finite() || !scale.is_finite() || mean <= 0.0 || scale <= 0.0 {
+        if mean <= 0.0 || scale <= 0.0 {
             return Err(Error::InvalidValue);
         }
         let y = self.standard_normal_f64();
@@ -4699,7 +4981,7 @@ impl Generator {
     }
 
     pub fn weibull_scalar(&mut self, a: f64) -> Result<f64> {
-        if !a.is_finite() || a < 0.0 {
+        if a < 0.0 {
             return Err(Error::InvalidValue);
         }
         if a == 0.0 {
@@ -4985,7 +5267,7 @@ impl Generator {
     }
 
     pub fn logseries_scalar(&mut self, p: f64) -> Result<i64> {
-        if !p.is_finite() || p <= 0.0 || p >= 1.0 {
+        if !(0.0..1.0).contains(&p) {
             return Err(Error::InvalidValue);
         }
         let r = (-p).ln_1p();
@@ -5013,16 +5295,10 @@ impl Generator {
         if n < 0 {
             return Err(Error::InvalidValue);
         }
-        let mut sum = 0.0;
-        for &p in pvals {
-            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-                return Err(Error::InvalidValue);
-            }
-            sum += p;
-        }
-        if sum > 1.0 + 1e-12 {
+        if pvals.iter().any(|p| !(0.0..=1.0).contains(p)) {
             return Err(Error::InvalidValue);
         }
+        check_pvals(pvals, DType::F64)?;
         let k = pvals.len();
         let mut out = vec![0i64; k];
         if k == 0 || n == 0 {
@@ -5096,17 +5372,16 @@ impl Generator {
     }
 
     pub fn negative_binomial_scalar(&mut self, n: f64, p: f64) -> Result<i64> {
-        if !n.is_finite() || n <= 0.0 || !p.is_finite() || p <= 0.0 || p > 1.0 {
+        if n.is_nan() || n <= 0.0 || !(p > 0.0 && p <= 1.0) {
             return Err(Error::InvalidValue);
         }
-        if p == 1.0 {
-            return Ok(0);
+        if (1.0 - p) / p * (n + 10.0 * n.sqrt()) > LAM_MAX {
+            return value_error(
+                "n too large or p too small, see Generator.negative_binomial Notes",
+            );
         }
-        let y = self.standard_gamma_scalar(n)? * ((1.0 - p) / p);
-        if y > 1e18 {
-            return Err(Error::InvalidValue);
-        }
-        self.poisson_scalar(y)
+        let y = (1.0 - p) / p * self.standard_gamma_scalar(n)?;
+        Ok(self.poisson_draw(y))
     }
 
     pub fn poisson_scalar(&mut self, lam: f64) -> Result<i64> {
@@ -5197,7 +5472,7 @@ impl Generator {
 
     pub fn standard_gamma(&mut self, shape: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&shape)], size)?;
-        let s = resolve_f64_param(shape, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let s = checked(shape, &out_shape, "shape", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5206,9 +5481,38 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// `Generator.standard_gamma(shape, size, dtype=float32)`.
+    pub fn standard_gamma_f32(
+        &mut self,
+        shape: Param<'_>,
+        size: Option<&[usize]>,
+    ) -> Result<Array> {
+        let out_shape = resolve_sample_shape(&[param_shape(&shape)], size)?;
+        let s = checked(shape, &out_shape, "shape", Cons::NonNegative)?;
+        let n: usize = out_shape.iter().product();
+        let one = |i| self.gamma_draw_f32(s.get(i) as f32);
+        Array::from_vec((0..n).map(one).collect::<Vec<f32>>(), &out_shape)
+    }
+
+    /// `Generator.standard_gamma(shape, out=out)`: fills a C-contiguous `F64` or `F32` array.
+    pub fn standard_gamma_into(&mut self, shape: Param<'_>, out: &Array) -> Result<()> {
+        if !out.is_c_contiguous() || !out.is_writeable() {
+            return value_error(
+                "Supplied output array must be C-contiguous, writable, aligned, and in machine \
+                 byte-order.",
+            );
+        }
+        if out.dtype() == DType::F32 {
+            let a = self.standard_gamma_f32(shape, Some(out.shape()))?;
+            return a.map_unary_into::<f32, f32>(out, |x| x);
+        }
+        let a = self.standard_gamma(shape, Some(out.shape()))?;
+        a.map_unary_into::<f64, f64>(out, |x| x)
+    }
+
     pub fn standard_t(&mut self, df: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&df)], size)?;
-        let d = resolve_f64_param(df, &out_shape, |v| v.is_finite() && v > 0.0)?;
+        let d = checked(df, &out_shape, "df", Cons::Positive)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5224,8 +5528,8 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&loc), param_shape(&scale)], size)?;
-        let l = resolve_f64_param(loc, &out_shape, f64::is_finite)?;
-        let s = resolve_f64_param(scale, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let l = checked(loc, &out_shape, "loc", Cons::Any)?;
+        let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5240,9 +5544,15 @@ impl Generator {
         high: Param<'_>,
         size: Option<&[usize]>,
     ) -> Result<Array> {
+        if any_of([low, high], |[l, h]| !(h - l).is_finite())? {
+            return Err(Error::Overflow);
+        }
+        if any_of([low, high], |[l, h]| h < l)? {
+            return value_error("high - low < 0");
+        }
         let out_shape = resolve_sample_shape(&[param_shape(&low), param_shape(&high)], size)?;
-        let lo = resolve_f64_param(low, &out_shape, f64::is_finite)?;
-        let hi = resolve_f64_param(high, &out_shape, f64::is_finite)?;
+        let lo = checked(low, &out_shape, "low", Cons::Any)?;
+        let hi = checked(high, &out_shape, "high", Cons::Any)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5253,7 +5563,7 @@ impl Generator {
 
     pub fn exponential(&mut self, scale: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&scale)], size)?;
-        let s = resolve_f64_param(scale, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5269,8 +5579,8 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&shape), param_shape(&scale)], size)?;
-        let k = resolve_f64_param(shape, &out_shape, |v| v.is_finite() && v >= 0.0)?;
-        let sc = resolve_f64_param(scale, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let k = checked(shape, &out_shape, "shape", Cons::NonNegative)?;
+        let sc = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5281,8 +5591,8 @@ impl Generator {
 
     pub fn beta(&mut self, a: Param<'_>, b: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&a), param_shape(&b)], size)?;
-        let pa = resolve_f64_param(a, &out_shape, |v| v.is_finite() && v > 0.0)?;
-        let pb = resolve_f64_param(b, &out_shape, |v| v.is_finite() && v > 0.0)?;
+        let pa = checked(a, &out_shape, "a", Cons::Positive)?;
+        let pb = checked(b, &out_shape, "b", Cons::Positive)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5293,7 +5603,7 @@ impl Generator {
 
     pub fn chisquare(&mut self, df: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&df)], size)?;
-        let d = resolve_f64_param(df, &out_shape, |v| v.is_finite() && v > 0.0)?;
+        let d = checked(df, &out_shape, "df", Cons::Positive)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5309,8 +5619,8 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&dfnum), param_shape(&dfden)], size)?;
-        let num = resolve_f64_param(dfnum, &out_shape, |v| v.is_finite() && v > 0.0)?;
-        let den = resolve_f64_param(dfden, &out_shape, |v| v.is_finite() && v > 0.0)?;
+        let num = checked(dfnum, &out_shape, "dfnum", Cons::Positive)?;
+        let den = checked(dfden, &out_shape, "dfden", Cons::Positive)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5326,8 +5636,8 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&loc), param_shape(&scale)], size)?;
-        let l = resolve_f64_param(loc, &out_shape, f64::is_finite)?;
-        let s = resolve_f64_param(scale, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let l = checked(loc, &out_shape, "loc", Cons::Any)?;
+        let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5343,8 +5653,8 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&loc), param_shape(&scale)], size)?;
-        let l = resolve_f64_param(loc, &out_shape, f64::is_finite)?;
-        let s = resolve_f64_param(scale, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let l = checked(loc, &out_shape, "loc", Cons::Any)?;
+        let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5360,8 +5670,8 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&loc), param_shape(&scale)], size)?;
-        let l = resolve_f64_param(loc, &out_shape, f64::is_finite)?;
-        let s = resolve_f64_param(scale, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let l = checked(loc, &out_shape, "loc", Cons::Any)?;
+        let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5377,8 +5687,8 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&mean), param_shape(&sigma)], size)?;
-        let m = resolve_f64_param(mean, &out_shape, f64::is_finite)?;
-        let s = resolve_f64_param(sigma, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let m = checked(mean, &out_shape, "mean", Cons::Any)?;
+        let s = checked(sigma, &out_shape, "sigma", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5394,8 +5704,8 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&df), param_shape(&nonc)], size)?;
-        let d = resolve_f64_param(df, &out_shape, |v| v.is_finite() && v > 0.0)?;
-        let nc = resolve_f64_param(nonc, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let d = checked(df, &out_shape, "df", Cons::Positive)?;
+        let nc = checked(nonc, &out_shape, "nonc", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5415,9 +5725,9 @@ impl Generator {
             &[param_shape(&dfnum), param_shape(&dfden), param_shape(&nonc)],
             size,
         )?;
-        let num = resolve_f64_param(dfnum, &out_shape, |v| v.is_finite() && v > 0.0)?;
-        let den = resolve_f64_param(dfden, &out_shape, |v| v.is_finite() && v > 0.0)?;
-        let nc = resolve_f64_param(nonc, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let num = checked(dfnum, &out_shape, "dfnum", Cons::Positive)?;
+        let den = checked(dfden, &out_shape, "dfden", Cons::Positive)?;
+        let nc = checked(nonc, &out_shape, "nonc", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5428,7 +5738,7 @@ impl Generator {
 
     pub fn pareto(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&a)], size)?;
-        let pa = resolve_f64_param(a, &out_shape, |v| v.is_finite() && v > 0.0)?;
+        let pa = checked(a, &out_shape, "a", Cons::Positive)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5439,7 +5749,7 @@ impl Generator {
 
     pub fn power(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&a)], size)?;
-        let pa = resolve_f64_param(a, &out_shape, |v| v.is_finite() && v > 0.0)?;
+        let pa = checked(a, &out_shape, "a", Cons::Positive)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5450,7 +5760,7 @@ impl Generator {
 
     pub fn rayleigh(&mut self, scale: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&scale)], size)?;
-        let s = resolve_f64_param(scale, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5466,23 +5776,15 @@ impl Generator {
         right: Param<'_>,
         size: Option<&[usize]>,
     ) -> Result<Array> {
+        check_triangle(left, mode, right)?;
         let out_shape = resolve_sample_shape(
             &[param_shape(&left), param_shape(&mode), param_shape(&right)],
             size,
         )?;
-        let l = resolve_f64_param(left, &out_shape, f64::is_finite)?;
-        let m = resolve_f64_param(mode, &out_shape, f64::is_finite)?;
-        let r = resolve_f64_param(right, &out_shape, f64::is_finite)?;
+        let l = checked(left, &out_shape, "left", Cons::Any)?;
+        let m = checked(mode, &out_shape, "mode", Cons::Any)?;
+        let r = checked(right, &out_shape, "right", Cons::Any)?;
         let n: usize = out_shape.iter().product();
-        if n == 0 {
-            if let (ResolvedF64::Scalar(lv), ResolvedF64::Scalar(mv), ResolvedF64::Scalar(rv)) =
-                (&l, &m, &r)
-                && (*lv > *mv || *mv > *rv || *lv == *rv)
-            {
-                return Err(Error::InvalidValue);
-            }
-            return Array::zeros(DType::F64, &out_shape, Order::C);
-        }
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             out.push(self.triangular_scalar(l.get(i), m.get(i), r.get(i))?);
@@ -5497,8 +5799,8 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&mu), param_shape(&kappa)], size)?;
-        let m = resolve_f64_param(mu, &out_shape, f64::is_finite)?;
-        let k = resolve_f64_param(kappa, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let m = checked(mu, &out_shape, "mu", Cons::Any)?;
+        let k = checked(kappa, &out_shape, "kappa", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5514,8 +5816,8 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&mean), param_shape(&scale)], size)?;
-        let m = resolve_f64_param(mean, &out_shape, |v| v.is_finite() && v > 0.0)?;
-        let s = resolve_f64_param(scale, &out_shape, |v| v.is_finite() && v > 0.0)?;
+        let m = checked(mean, &out_shape, "mean", Cons::Positive)?;
+        let s = checked(scale, &out_shape, "scale", Cons::Positive)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5526,7 +5828,7 @@ impl Generator {
 
     pub fn weibull(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&a)], size)?;
-        let pa = resolve_f64_param(a, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let pa = checked(a, &out_shape, "a", Cons::NonNegative)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5540,8 +5842,8 @@ impl Generator {
             return Err(Error::ShapeMismatch);
         }
         let alpha_vec = extract_array_as_f64(alpha)?;
-        if alpha_vec.iter().any(|&a| !a.is_finite() || a <= 0.0) {
-            return Err(Error::InvalidValue);
+        if alpha_vec.iter().any(|&a| a < 0.0) {
+            return value_error("alpha < 0");
         }
         let k = alpha_vec.len();
         let batch = size.unwrap_or(&[]);
@@ -5569,13 +5871,7 @@ impl Generator {
         method: MvNormMethod,
         check_psd: bool,
     ) -> Result<Array> {
-        if mean.ndim() != 1 {
-            return Err(Error::ShapeMismatch);
-        }
-        let d = mean.shape()[0];
-        if cov.ndim() != 2 || cov.shape() != [d, d] {
-            return Err(Error::ShapeMismatch);
-        }
+        let d = check_mean_cov(mean, cov)?;
         let batch = size.unwrap_or(&[]);
         if batch.len() + 1 > MAX_NDIM {
             return Err(Error::TooManyDims(batch.len() + 1));
@@ -5690,7 +5986,7 @@ impl Generator {
 
     pub fn bernoulli(&mut self, p: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&p)], size)?;
-        let prob = resolve_f64_param(p, &out_shape, |v| v.is_finite() && (0.0..=1.0).contains(&v))?;
+        let prob = checked(p, &out_shape, "p", Cons::Unit)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5706,8 +6002,8 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[int_param_shape(&n), param_shape(&p)], size)?;
-        let ns = resolve_i128_param(n, &out_shape, |v| v >= 0 && v <= i64::MAX as i128)?;
-        let ps = resolve_f64_param(p, &out_shape, |v| v.is_finite() && (0.0..=1.0).contains(&v))?;
+        let ns = resolve_i128_param(n, &out_shape, |v| v >= 0).map_err(named("n < 0"))?;
+        let ps = checked(p, &out_shape, "p", Cons::Unit)?;
         let len: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
@@ -5718,7 +6014,7 @@ impl Generator {
 
     pub fn geometric(&mut self, p: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&p)], size)?;
-        let ps = resolve_f64_param(p, &out_shape, |v| v.is_finite() && v > 0.0 && v <= 1.0)?;
+        let ps = checked(p, &out_shape, "p", Cons::UnitNotZero)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5734,41 +6030,16 @@ impl Generator {
         nsample: IntParam<'_>,
         size: Option<&[usize]>,
     ) -> Result<Array> {
-        let out_shape = resolve_sample_shape(
-            &[
-                int_param_shape(&ngood),
-                int_param_shape(&nbad),
-                int_param_shape(&nsample),
-            ],
-            size,
-        )?;
-        let g = resolve_i128_param(ngood, &out_shape, |v| v >= 0 && v <= i64::MAX as i128)?;
-        let b = resolve_i128_param(nbad, &out_shape, |v| v >= 0 && v <= i64::MAX as i128)?;
-        let s = resolve_i128_param(nsample, &out_shape, |v| v >= 0 && v <= i64::MAX as i128)?;
-        let n: usize = out_shape.iter().product();
-        if n == 0 {
-            if let (ResolvedI128::Scalar(gv), ResolvedI128::Scalar(bv), ResolvedI128::Scalar(sv)) =
-                (&g, &b, &s)
-                && *sv > *gv + *bv
-            {
-                return Err(Error::InvalidValue);
-            }
-            return Array::zeros(DType::I64, &out_shape, Order::C);
-        }
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            out.push(self.hypergeometric_scalar(
-                g.get(i) as i64,
-                b.get(i) as i64,
-                s.get(i) as i64,
-            )?);
-        }
-        Array::from_vec(out, &out_shape)
+        let (shape, urns) = urns([ngood, nbad, nsample], size, false)?;
+        let draws: Result<Vec<i64>> = (urns.into_iter())
+            .map(|[g, b, s]| self.hypergeometric_scalar(g, b, s))
+            .collect();
+        Array::from_vec(draws?, &shape)
     }
 
     pub fn logseries(&mut self, p: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&p)], size)?;
-        let ps = resolve_f64_param(p, &out_shape, |v| v.is_finite() && v > 0.0 && v < 1.0)?;
+        let ps = checked(p, &out_shape, "p", Cons::UnitNotOne)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5783,9 +6054,18 @@ impl Generator {
         p: Param<'_>,
         size: Option<&[usize]>,
     ) -> Result<Array> {
+        Cons::Positive.check(&n, "n")?;
+        Cons::UnitNotZero.check(&p, "p")?;
+        if any_of([n, p], |[n, p]| {
+            (1.0 - p) / p * (n + 10.0 * n.sqrt()) > LAM_MAX
+        })? {
+            return value_error(
+                "n too large or p too small, see Generator.negative_binomial Notes",
+            );
+        }
         let out_shape = resolve_sample_shape(&[param_shape(&n), param_shape(&p)], size)?;
-        let ns = resolve_f64_param(n, &out_shape, |v| v.is_finite() && v > 0.0)?;
-        let ps = resolve_f64_param(p, &out_shape, |v| v.is_finite() && v > 0.0 && v <= 1.0)?;
+        let ns = checked(n, &out_shape, "n", Cons::Positive)?;
+        let ps = checked(p, &out_shape, "p", Cons::UnitNotZero)?;
         let len: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
@@ -5796,7 +6076,7 @@ impl Generator {
 
     pub fn poisson(&mut self, lam: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&lam)], size)?;
-        let ls = resolve_f64_param(lam, &out_shape, |v| v.is_finite() && v >= 0.0)?;
+        let ls = checked(lam, &out_shape, "lam", Cons::Poisson)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5807,7 +6087,7 @@ impl Generator {
 
     pub fn zipf(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&a)], size)?;
-        let pa = resolve_f64_param(a, &out_shape, |v| v.is_finite() && v > 1.0)?;
+        let pa = checked(a, &out_shape, "a", Cons::AboveOne)?;
         let n: usize = out_shape.iter().product();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -5833,22 +6113,12 @@ impl Generator {
         }
 
         let raw_p = extract_array_as_f64(pvals)?;
-        let n_pvecs = pvals.len().checked_div(k).unwrap_or(0);
-        for vec_idx in 0..n_pvecs {
-            let slice = &raw_p[vec_idx * k..(vec_idx + 1) * k];
-            let mut sum = 0.0;
-            for &pv in slice {
-                if !pv.is_finite() || !(0.0..=1.0).contains(&pv) {
-                    return Err(Error::InvalidValue);
-                }
-                sum += pv;
-            }
-            if sum > 1.0 + 1e-12 {
-                return Err(Error::InvalidValue);
-            }
+        Cons::Unit.check(&pvals.into(), "pvals")?;
+        for p in raw_p.chunks_exact(k.max(1)) {
+            check_pvals(p, pvals.dtype())?;
         }
 
-        let ns = resolve_i128_param(n, &batch_shape, |v| v >= 0 && v <= i64::MAX as i128)?;
+        let ns = resolve_i128_param(n, &batch_shape, |v| v >= 0).map_err(named("n < 0"))?;
         let mut out_shape = batch_shape.clone();
         out_shape.push(k);
         let n_batches: usize = batch_shape.iter().product();
@@ -5866,11 +6136,70 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// `Generator.multivariate_hypergeometric(colors, nsample, size)` with `method='marginals'`.
     pub fn multivariate_hypergeometric(
         &mut self,
         colors: &Array,
         nsample: i64,
         size: Option<&[usize]>,
+    ) -> Result<Array> {
+        self.multivariate_hypergeometric_by(colors, nsample, size, |g, colors, n_draws| {
+            let mut out = Vec::with_capacity(n_draws * colors.len());
+            for _ in 0..n_draws {
+                out.extend_from_slice(&g.multivariate_hypergeometric_vec(colors, nsample)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// The same with `method='count'`: shuffles one item per color, so it needs memory for
+    /// `sum(colors)` of them.
+    pub fn multivariate_hypergeometric_count(
+        &mut self,
+        colors: &Array,
+        nsample: i64,
+        size: Option<&[usize]>,
+    ) -> Result<Array> {
+        self.multivariate_hypergeometric_by(colors, nsample, size, |g, colors, n_draws| {
+            let k = colors.len();
+            let mut out = vec![0i64; n_draws * k];
+            let total = colors.iter().sum::<i64>() as usize;
+            if total == 0 || nsample == 0 {
+                return Ok(out);
+            }
+            let mut choices: Vec<usize> = (colors.iter().enumerate())
+                .flat_map(|(i, &c)| std::iter::repeat_n(i, c as usize))
+                .collect();
+            let nsample = nsample as usize;
+            let more_than_half = nsample > total / 2;
+            let drawn = if more_than_half {
+                total - nsample
+            } else {
+                nsample
+            };
+            for row in out.chunks_exact_mut(k) {
+                for j in 0..drawn {
+                    let other = j + g.rng.random_interval((total - j - 1) as u64) as usize;
+                    choices.swap(j, other);
+                }
+                for &i in &choices[..drawn] {
+                    row[i] += 1;
+                }
+                if more_than_half {
+                    row.iter_mut().zip(colors).for_each(|(x, c)| *x = c - *x);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// The checks and the shape both methods share.
+    fn multivariate_hypergeometric_by(
+        &mut self,
+        colors: &Array,
+        nsample: i64,
+        size: Option<&[usize]>,
+        draw: impl FnOnce(&mut Self, &[i64], usize) -> Result<Vec<i64>>,
     ) -> Result<Array> {
         if colors.ndim() != 1 {
             return Err(Error::ShapeMismatch);
@@ -5897,11 +6226,7 @@ impl Generator {
         let mut out_shape = batch.to_vec();
         out_shape.push(k);
         let n_draws: usize = batch.iter().product();
-        let mut out = Vec::with_capacity(n_draws * k);
-        for _ in 0..n_draws {
-            out.extend_from_slice(&self.multivariate_hypergeometric_vec(&cols, nsample)?);
-        }
-        Array::from_vec(out, &out_shape)
+        Array::from_vec(draw(self, &cols, n_draws)?, &out_shape)
     }
 }
 
@@ -6606,11 +6931,11 @@ mod tests {
         assert_eq!(bnorm.shape(), &[1, 1, 1, 1, 1, 1, 1, 1, 2, 3]);
         assert_eq!(
             g.normal(0.0.into(), (-1.0).into(), Some(&[0])).unwrap_err(),
-            Error::InvalidValue
+            Error::Value("scale < 0".into())
         );
-        assert_eq!(
-            g.normal((&loc).into(), 1.0.into(), Some(&[5])).unwrap_err(),
-            Error::ShapeMismatch
-        );
+        assert!(matches!(
+            g.normal((&loc).into(), 1.0.into(), Some(&[5])),
+            Err(Error::Value(_))
+        ));
     }
 }

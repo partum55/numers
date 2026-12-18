@@ -12,7 +12,7 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyFloat, PyString, PyTuple, PyType};
 
-use numers::random::{BitGenerator, IntParam, Mt19937, MvNormMethod, Param, RandomState};
+use numers::random::{BitGenerator, IntParam, LAM_MAX, Mt19937, MvNormMethod, Param, RandomState};
 use numers::{Array, DType, Generator, Pcg64, SeedSequence};
 
 use crate::array::{PyArray, result};
@@ -39,8 +39,8 @@ fn words(obj: &Obj<'_>) -> PyResult<Vec<u32>> {
         let int = obj.py().import("builtins")?.getattr("int")?;
         return words(&int.call1((obj, 0))?);
     }
-    if obj.hasattr("__index__")? {
-        let n = obj.call_method0("__index__")?;
+    // An array has `__index__` too, but only a 0-d one is an int.
+    if let Ok(n) = obj.call_method0("__index__") {
         if n.lt(0)? {
             return Err(PyValueError::new_err("expected non-negative integer"));
         }
@@ -459,7 +459,7 @@ impl PyBitGenerator {
 
 /// `("MT19937", key, pos, has_gauss, gauss)` as a dict.
 pub fn legacy_state<'py>(t: &Bound<'py, PyTuple>) -> PyResult<Obj<'py>> {
-    if !matches!(t.len(), 3 | 5) || !t.get_item(0)?.eq("MT19937")? {
+    if !t.get_item(0)?.eq("MT19937")? || !matches!(t.len(), 3 | 5) {
         return Err(PyValueError::new_err(
             "set_state can only be used with legacy MT19937 state instances.",
         ));
@@ -694,6 +694,24 @@ pub fn in_place(x: &Obj<'_>) -> PyResult<Option<Array>> {
     Ok(None)
 }
 
+/// The array of an `out=` argument, checked against `size=` and `dtype=`.
+fn out_array(o: &Bound<'_, PyArray>, size: Option<&Obj<'_>>, dt: DType) -> PyResult<Array> {
+    let a = o.borrow().inner.clone();
+    if shape(size)?.is_some_and(|s| s != a.shape()) {
+        return Err(PyValueError::new_err(
+            "size must match out.shape when used together",
+        ));
+    }
+    if a.dtype() != dt {
+        return Err(PyTypeError::new_err(format!(
+            "Supplied output array has the wrong type. Expected {}, got {}",
+            dt.name(),
+            a.dtype().name()
+        )));
+    }
+    Ok(a)
+}
+
 /// `numpy.random.Generator` on any of the bit generators.
 #[pyclass(name = "Generator", module = "numers.random", subclass, frozen)]
 pub struct PyGenerator {
@@ -739,19 +757,7 @@ impl PyGenerator {
     ) -> PyResult<Py<PyAny>> {
         let dt = dtype.map(to_dtype).transpose()?.unwrap_or(DType::F64);
         if let Some(o) = out {
-            let a = o.borrow().inner.clone();
-            if shape(size)?.is_some_and(|s| s != a.shape()) {
-                return Err(PyValueError::new_err(
-                    "size must match out.shape when used together",
-                ));
-            }
-            if a.dtype() != dt {
-                return Err(PyTypeError::new_err(format!(
-                    "Supplied output array has the wrong type. Expected {}, got {}",
-                    dt.name(),
-                    a.dtype().name()
-                )));
-            }
+            let a = out_array(&o, size, dt)?;
             self.run(py, op, |g| into(g, &a))?;
             return Ok(o.into_any().unbind());
         }
@@ -761,6 +767,10 @@ impl PyGenerator {
 
 #[pymethods]
 impl PyGenerator {
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _poisson_lam_max: f64 = LAM_MAX;
+
     #[new]
     fn new(bit_generator: &Obj<'_>) -> PyResult<Self> {
         Ok(PyGenerator {
@@ -839,7 +849,12 @@ impl PyGenerator {
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
         if method != "zig" {
-            return Err(PyValueError::new_err("numers supports method='zig' only"));
+            // As NumPy, for any other name.
+            let (new, into) = (
+                Generator::standard_exponential_inv,
+                Generator::standard_exponential_inv_into,
+            );
+            return self.floats(py, "standard_exponential", size, dtype, out, new, into);
         }
         let (new, into) = (
             Generator::standard_exponential,
@@ -969,13 +984,18 @@ impl PyGenerator {
     ) -> PyResult<Py<PyAny>> {
         let k = fp(shape)?;
         let dt = dtype.map(to_dtype).transpose()?.unwrap_or(DType::F64);
-        if dt != DType::F64 || out.is_some() {
-            return Err(PyTypeError::new_err(
-                "numers: standard_gamma supports float64 and no out= yet",
-            ));
+        if let Some(o) = out {
+            let a = out_array(&o, size, dt)?;
+            self.run(py, "standard_gamma", |g| g.standard_gamma_into(k.p(), &a))?;
+            return Ok(o.into_any().unbind());
         }
-        self.draw(py, "standard_gamma", size, move |g, s| {
-            g.standard_gamma(k.p(), s)
+        self.draw(py, "standard_gamma", size, move |g, s| match dt {
+            DType::F64 => g.standard_gamma(k.p(), s),
+            DType::F32 => g.standard_gamma_f32(k.p(), s),
+            got => Err(numers::Error::IncompatibleDType {
+                expected: DType::F64,
+                got,
+            }),
         })
     }
 
@@ -1273,6 +1293,9 @@ impl PyGenerator {
             ));
         }
         let (m, c, sz) = (arr(mean)?, arr(cov)?, shape(size)?);
+        if m.dtype().is_complex() || c.dtype().is_complex() {
+            return Err(PyTypeError::new_err("mean and cov must not be complex"));
+        }
         let draw = |check| {
             let s = sz.as_deref();
             self.run(py, "multivariate_normal", |g| {
@@ -1397,14 +1420,18 @@ impl PyGenerator {
         size: Option<&Obj<'_>>,
         method: &str,
     ) -> PyResult<Py<PyAny>> {
-        if method != "marginals" {
-            return Err(PyValueError::new_err(
-                "numers supports method='marginals' only",
-            ));
-        }
+        let draw = match method {
+            "marginals" => Generator::multivariate_hypergeometric,
+            "count" => Generator::multivariate_hypergeometric_count,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "method must be \"count\" or \"marginals\".",
+                ));
+            }
+        };
         let c = arr(colors)?;
         self.draw(py, "multivariate_hypergeometric", size, move |g, s| {
-            g.multivariate_hypergeometric(&c, nsample, s)
+            draw(g, &c, nsample, s)
         })
     }
 }

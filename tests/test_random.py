@@ -114,6 +114,15 @@ def test_distributions():
     assert r(42).multivariate_normal([0.0, 1.0], [[2.0, 0.5], [0.5, 1.0]], 2, method="cholesky").tolist() == [
         [0.4309350268754409, 0.13491770340829878], [1.061298259008599, 2.1451422944581804]]
     assert r(42).multivariate_normal([0.0, 1.0], [[2.0, 0.5], [0.5, 1.0]], (4, 3)).shape == (4, 3, 2)
+    assert r(1).dirichlet([0.0, 0.0]).tolist() == [0.0, 0.0] and type(r(1).logseries(0)) is int
+    with pytest.raises(OverflowError):
+        r(42).uniform(0, float("inf"))
+    with pytest.raises(ValueError):
+        r(42).uniform(2, 1)
+    with pytest.raises(ValueError):
+        r(42).hypergeometric(2**30, 10, 20)
+    with pytest.raises(ValueError):
+        r(42).standard_gamma(1.0, out=nr.zeros((2, 3), order="F"))
     with pytest.raises(ValueError):
         r(42).normal(0, -1)
     with pytest.raises(ValueError), warnings.catch_warnings():
@@ -235,7 +244,7 @@ def test_random_state_matches_numpy(name):
     ours, numpy = rnd.RandomState(1234), np.random.RandomState(1234)
     for args in LEGACY[name]:
         broadcast = name not in ("multinomial", "dirichlet", "choice") and any(isinstance(a, list) for a in args)
-        for size in (None, (4, 2, 3) if name == "normal" else (4, 2, 2)) if broadcast else (None, (), 1, 7, (3, 2), 0, 300):
+        for size in (None, (4, *np.broadcast_shapes(*map(np.shape, args)))) if broadcast else (None, (), 1, 7, (3, 2), 0, 300):
             got, want = (getattr(g, name)(*args, size=size) for g in (ours, numpy))
             assert nr.asarray(got).tolist() == np.asarray(want).tolist(), (args, size)
             assert type(got).__name__.replace("Array", "ndarray") == type(want).__name__, (args, size)
@@ -255,7 +264,7 @@ def test_random_state_sequences_match_numpy():
                                      ("int32", -5, 2**31), ("uint32", 0, 2**32), ("int64", -2**63, 2**63),
                                      ("uint64", 0, 2**64), ("bool", 0, 2)):
                 out.append(s.randint(low, high, 11, dtype=dtype).tolist())
-                out.append(s.randint([low, low + 1], [[high], [high - 1]], dtype=dtype).tolist() if high < 2**63 else 0)
+                out.append(s.randint([low, low + 1], [[high], [high - 1]], dtype=dtype).tolist() if 2 < high < 2**63 else 0)
                 out.append(int(s.randint(low, high, dtype=dtype)))
             out += [s.bytes(n) for n in (0, 1, 4, 13)]
             out += [s.rand(), s.rand(2, 1).tolist(), s.randn(), s.randn(3).tolist(), s.randint(1e3)]
@@ -280,6 +289,29 @@ def test_random_state_sequences_match_numpy():
 
     for i, (got, want) in enumerate(zip(run(nr, rnd.RandomState), run(np, np.random.RandomState), strict=True)):
         assert got == want, i
+
+
+def test_legacy_multivariate_normal():
+    """By shape, checks and moments: the signs of the SVD's vectors, and so the draws, are not LAPACK's."""
+    mean, cov = [1.0, -2.0, 0.5], [[2.0, 0.5, 0.1], [0.5, 1.0, -0.3], [0.1, -0.3, 0.7]]
+    s = rnd.RandomState(0)
+    x = s.multivariate_normal(mean, cov, 200_000)
+    assert x.shape == (200_000, 3) and s.multivariate_normal(mean, cov).shape == (3,)
+    assert s.multivariate_normal(mean, cov, (4, 2)).shape == (4, 2, 3)
+    assert abs(x.mean(axis=0) - nr.asarray(mean)).max() < 0.02
+    centred = x - x.mean(axis=0)
+    assert abs(centred.T @ centred / len(x) - nr.asarray(cov)).max() < 0.03
+    # A diagonal covariance has no signs to choose, and the draws are NumPy's: the plain normals, scaled.
+    got = rnd.RandomState(7).multivariate_normal([0.0, 1.0], [[4.0, 0.0], [0.0, 1.0]], 3)
+    want = rnd.RandomState(7).standard_normal((3, 2)) * nr.asarray([2.0, 1.0]) + nr.asarray([0.0, 1.0])
+    assert abs(abs(got - nr.asarray([0.0, 1.0])) - abs(want - nr.asarray([0.0, 1.0]))).max() < 1e-12
+    with pytest.warns(RuntimeWarning, match="not symmetric positive-semidefinite"):
+        s.multivariate_normal([0, 0], [[1, 2], [2, 1]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        s.multivariate_normal([0, 0], [[1, 2], [2, 1]], check_valid="ignore")
+    with pytest.raises(ValueError):
+        s.multivariate_normal([0, 0], [[1, 0], [0, 1]], check_valid="maybe")
 
 
 BAD = [
@@ -333,6 +365,16 @@ ORACLE = {
     "logseries": ((0.6,), {}),
     "integers": ((-5, 2**40), {}), "integers8": ("integers", (-5, 100), {"dtype": "int8"}),
     "choice": ((100,), {"replace": False}), "choice_p": ("choice", ([1.5, 2.5, 3.5],), {"p": [0.2, 0.5, 0.3]}),
+    "standard_gamma32": ("standard_gamma", (0.3,), {"dtype": "float32"}),
+    "standard_gamma32_3": ("standard_gamma", (3.0,), {"dtype": "float32"}),
+    "standard_exponential_inv": ("standard_exponential", (), {"method": "inv"}),
+    "standard_exponential_inv32": ("standard_exponential", (), {"method": "inv", "dtype": "float32"}),
+    "triangular_wide": ("triangular", (0.1, 1.3, 3.7), {}), "binomial_large": ("binomial", (10**6, 0.37), {}),
+    "poisson_large": ("poisson", (1e6,), {}), "zipf_heavy": ("zipf", (1.1,), {}), "zipf_light": ("zipf", (2000.0,), {}),
+    "negative_binomial_one": ("negative_binomial", (5, 1.0), {}), "integers_one": ("integers", (3, 4), {}),
+    "integers_u64": ("integers", (0, 2**64), {"dtype": "uint64"}),
+    "multivariate_hypergeometric_count": ("multivariate_hypergeometric", ([5, 10, 15, 20], 30), {"method": "count"}),
+    "dirichlet_zeros": ("dirichlet", ([0.0, 0.05, 0.0, 0.02],), {}),
     "dirichlet": (([1.0, 2.0, 3.0],), {}), "dirichlet_small": ("dirichlet", ([0.05, 0.02, 0.08],), {}),
     "multinomial": ((10, [0.2, 0.3, 0.5]), {}),
     "multivariate_hypergeometric": (([5, 10, 15, 200], 180), {}),
@@ -347,7 +389,10 @@ def test_matches_numpy_oracle(label):
 
     spec = ORACLE[label]
     name, args, kw = spec if len(spec) == 3 else (label, *spec)
-    for seed in (0, 7, 12345):
-        got = getattr(r(seed), name)(*args, size=40, **kw)
-        want = getattr(np.random.default_rng(seed), name)(*args, size=40, **kw)
-        assert got.tolist() == want.tolist() and got.dtype.name == want.dtype.name
+    for bits in ("PCG64", "MT19937"):
+        for seed in (0, 7, 12345):
+            ours, numpy = (m.Generator(getattr(m, bits)(seed)) for m in (rnd, np.random))
+            got, want = (getattr(g, name)(*args, size=40, **kw) for g in (ours, numpy))
+            assert got.tolist() == want.tolist() and got.dtype.name == want.dtype.name
+            # The same number of draws, and the same 32-bit half left over.
+            assert ours.random(dtype="float32") == numpy.random(dtype="float32") and ours.bytes(3) == numpy.bytes(3)

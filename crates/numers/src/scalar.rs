@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::dtype::DType;
+use crate::dtype::{DType, TimeUnit};
 use crate::error::{Error, Result};
 use crate::half::f16;
 use crate::kernels::complex::Complex;
@@ -26,7 +26,14 @@ pub enum Scalar {
     F64(f64),
     C64(Complex<f32>),
     C128(Complex<f64>),
+    /// A count of units from 1970; `i64::MIN` is "not a time", which equals nothing.
+    Datetime(i64, TimeUnit),
+    /// A number of units, with the same "not a time".
+    Timedelta(i64, TimeUnit),
 }
+
+// Passed by value in the loops over elements.
+const _: () = assert!(size_of::<Scalar>() <= 24);
 
 impl Scalar {
     pub const fn dtype(self) -> DType {
@@ -45,6 +52,8 @@ impl Scalar {
             Scalar::F64(_) => DType::F64,
             Scalar::C64(_) => DType::C64,
             Scalar::C128(_) => DType::C128,
+            Scalar::Datetime(_, unit) => DType::Datetime(unit),
+            Scalar::Timedelta(_, unit) => DType::Timedelta(unit),
         }
     }
 
@@ -64,7 +73,9 @@ impl Scalar {
             DType::F64 => Scalar::F64(0.0),
             DType::C64 => Scalar::C64(Complex::new(0.0, 0.0)),
             DType::C128 => Scalar::C128(Complex::new(0.0, 0.0)),
-            DType::Opaque { .. } => return Err(Error::InvalidValue),
+            DType::Datetime(unit) => Scalar::Datetime(0, unit),
+            DType::Timedelta(unit) => Scalar::Timedelta(0, unit),
+            d => return Err(no_scalar(d)),
         })
     }
 
@@ -84,7 +95,9 @@ impl Scalar {
             DType::F64 => Scalar::F64(1.0),
             DType::C64 => Scalar::C64(Complex::new(1.0, 0.0)),
             DType::C128 => Scalar::C128(Complex::new(1.0, 0.0)),
-            DType::Opaque { .. } => return Err(Error::InvalidValue),
+            DType::Datetime(unit) => Scalar::Datetime(1, unit),
+            DType::Timedelta(unit) => Scalar::Timedelta(1, unit),
+            d => return Err(no_scalar(d)),
         })
     }
 
@@ -109,7 +122,9 @@ impl Scalar {
                 DType::F64 => Scalar::F64(ptr.cast::<f64>().read()),
                 DType::C64 => Scalar::C64(ptr.cast::<Complex<f32>>().read()),
                 DType::C128 => Scalar::C128(ptr.cast::<Complex<f64>>().read()),
-                DType::Opaque { .. } => return Err(Error::InvalidValue),
+                DType::Datetime(unit) => Scalar::Datetime(ptr.cast::<i64>().read(), unit),
+                DType::Timedelta(unit) => Scalar::Timedelta(ptr.cast::<i64>().read(), unit),
+                d => return Err(no_scalar(d)),
             })
         }
     }
@@ -135,6 +150,7 @@ impl Scalar {
                 Scalar::F64(v) => ptr.cast::<f64>().write(v),
                 Scalar::C64(v) => ptr.cast::<Complex<f32>>().write(v),
                 Scalar::C128(v) => ptr.cast::<Complex<f64>>().write(v),
+                Scalar::Datetime(v, _) | Scalar::Timedelta(v, _) => ptr.cast::<i64>().write(v),
             }
         }
     }
@@ -155,9 +171,11 @@ impl Scalar {
             Scalar::F64(v) => v != 0.0,
             Scalar::C64(v) => v.re != 0.0 || v.im != 0.0,
             Scalar::C128(v) => v.re != 0.0 || v.im != 0.0,
+            Scalar::Datetime(v, _) | Scalar::Timedelta(v, _) => v != 0,
         }
     }
 
+    /// The value as a real number; `None` for complex numbers and times.
     pub fn to_f64(self) -> Option<f64> {
         Some(match self {
             Scalar::Bool(v) => f64::from(v),
@@ -172,7 +190,9 @@ impl Scalar {
             Scalar::F16(v) => v.to_f64(),
             Scalar::F32(v) => f64::from(v),
             Scalar::F64(v) => v,
-            Scalar::C64(_) | Scalar::C128(_) => return None,
+            Scalar::C64(_) | Scalar::C128(_) | Scalar::Datetime(..) | Scalar::Timedelta(..) => {
+                return None;
+            }
         })
     }
 
@@ -184,6 +204,7 @@ impl Scalar {
         }
     }
 
+    /// The value as an integer, floats cut; `None` for complex numbers, times and what does not fit.
     pub fn to_i64(self) -> Option<i64> {
         Some(match self {
             Scalar::Bool(v) => i64::from(v),
@@ -198,7 +219,9 @@ impl Scalar {
             Scalar::F16(v) => Cast::<i64>::cast(v.to_f32()),
             Scalar::F32(v) => Cast::<i64>::cast(v),
             Scalar::F64(v) => Cast::<i64>::cast(v),
-            Scalar::C64(_) | Scalar::C128(_) => return None,
+            Scalar::C64(_) | Scalar::C128(_) | Scalar::Datetime(..) | Scalar::Timedelta(..) => {
+                return None;
+            }
         })
     }
 
@@ -209,6 +232,7 @@ impl Scalar {
             Scalar::F64(v) => v.is_nan(),
             Scalar::C64(v) => v.re.is_nan() || v.im.is_nan(),
             Scalar::C128(v) => v.re.is_nan() || v.im.is_nan(),
+            Scalar::Datetime(v, _) | Scalar::Timedelta(v, _) => v == crate::datetime::NAT,
             _ => false,
         }
     }
@@ -220,6 +244,7 @@ impl Scalar {
             Scalar::F64(v) => v.is_finite(),
             Scalar::C64(v) => v.re.is_finite() && v.im.is_finite(),
             Scalar::C128(v) => v.re.is_finite() && v.im.is_finite(),
+            Scalar::Datetime(..) | Scalar::Timedelta(..) => !self.is_nan(),
             _ => true,
         }
     }
@@ -230,8 +255,8 @@ impl Scalar {
         if from == to {
             return Ok(self);
         }
-        if to.is_opaque() {
-            return Err(Error::CastError { from, to });
+        if !(from.is_numeric() && to.is_numeric()) {
+            return self.cast_time(to);
         }
         if to == DType::Bool {
             return Ok(Scalar::Bool(self.to_bool()));
@@ -338,11 +363,8 @@ impl Scalar {
         if self.dtype() == to {
             return Ok(self);
         }
-        if to.is_opaque() {
-            return Err(Error::CastError {
-                from: self.dtype(),
-                to,
-            });
+        if !(self.dtype().is_numeric() && to.is_numeric()) {
+            return self.cast_time(to);
         }
         if to == DType::Bool {
             return Ok(Scalar::Bool(self.to_bool()));
@@ -359,6 +381,7 @@ impl Scalar {
             return Ok(Scalar::F16(f16::from_f64(self.to_c128().re)));
         }
         Ok(match self {
+            Scalar::Datetime(..) | Scalar::Timedelta(..) => return self.cast_time(to),
             Scalar::F16(v) => Scalar::F32(v.to_f32()).cast_unsafe(to)?,
             Scalar::C64(c) => Scalar::F64(f64::from(c.re)).cast_unsafe(to)?,
             Scalar::C128(c) => Scalar::F64(c.re).cast_unsafe(to)?,
@@ -424,6 +447,26 @@ impl Scalar {
         })
     }
 
+    /// A cast to or from times: between units, and of integers to times of a unit.
+    fn cast_time(self, to: DType) -> Result<Self> {
+        let v = match to {
+            DType::Datetime(_) | DType::Timedelta(_) => {
+                crate::datetime::from_element(&crate::Element::Scalar(self), to)?
+            }
+            _ => {
+                return Err(Error::CastError {
+                    from: self.dtype(),
+                    to,
+                });
+            }
+        };
+        Ok(match to {
+            DType::Datetime(unit) => Scalar::Datetime(v, unit),
+            DType::Timedelta(unit) => Scalar::Timedelta(v, unit),
+            _ => unreachable!("only times pass above"),
+        })
+    }
+
     /// Stable bit pattern for Python hashing of numeric scalars.
     pub fn hash_bits(self) -> u64 {
         match self {
@@ -458,7 +501,17 @@ impl Scalar {
                 let i = if v.im == 0.0 { 0.0 } else { v.im }.to_bits();
                 r ^ i.rotate_left(19)
             }
+            Scalar::Datetime(v, unit) | Scalar::Timedelta(v, unit) => {
+                crate::datetime::hash_bits(v, unit, matches!(self, Scalar::Datetime(..)))
+            }
         }
+    }
+}
+
+fn no_scalar(dtype: DType) -> Error {
+    Error::UnsupportedDType {
+        op: "Scalar",
+        dtype,
     }
 }
 
@@ -479,6 +532,10 @@ impl PartialEq for Scalar {
             (Scalar::F64(a), Scalar::F64(b)) => a == b,
             (Scalar::C64(a), Scalar::C64(b)) => a == b,
             (Scalar::C128(a), Scalar::C128(b)) => a == b,
+            (Scalar::Datetime(..) | Scalar::Timedelta(..), _)
+            | (_, Scalar::Datetime(..) | Scalar::Timedelta(..)) => {
+                crate::datetime::same_time(*self, *other)
+            }
             (a, b)
                 if matches!(a, Scalar::C64(_) | Scalar::C128(_))
                     || matches!(b, Scalar::C64(_) | Scalar::C128(_)) =>
@@ -517,6 +574,8 @@ impl fmt::Display for Scalar {
             Scalar::F64(v) => write!(f, "{v}"),
             Scalar::C64(v) => write!(f, "({}{:+}j)", v.re, v.im),
             Scalar::C128(v) => write!(f, "({}{:+}j)", v.re, v.im),
+            Scalar::Datetime(v, unit) => f.write_str(&crate::datetime::format_iso(v, unit)),
+            Scalar::Timedelta(v, unit) => f.write_str(&crate::datetime::timedelta_text(v, unit)),
         }
     }
 }
@@ -524,6 +583,57 @@ impl fmt::Display for Scalar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_are_no_numbers() {
+        let unit = |s| TimeUnit::parse(s).unwrap();
+        let t = Scalar::Datetime(5, unit("s"));
+        let d = Scalar::Timedelta(5, unit("s"));
+        assert_ne!(t, Scalar::I64(5));
+        assert_ne!(t, d);
+        assert_eq!(d, Scalar::Timedelta(5000, unit("ms")));
+        assert_eq!(
+            d.hash_bits(),
+            Scalar::Timedelta(5000, unit("ms")).hash_bits()
+        );
+        let nat = Scalar::Datetime(i64::MIN, unit("s"));
+        assert_ne!(nat, nat);
+        assert!(nat.is_nan() && !nat.is_finite());
+        for s in [t, d] {
+            assert_eq!((s.to_i64(), s.to_f64()), (None, None));
+            for to in [
+                DType::I64,
+                DType::F64,
+                DType::Bool,
+                DType::C128,
+                DType::Str(3),
+            ] {
+                assert_eq!(
+                    s.cast_checked(to),
+                    Err(Error::CastError {
+                        from: s.dtype(),
+                        to
+                    })
+                );
+                assert!(s.cast_unsafe(to).is_err());
+            }
+            let mut buf = [0u64; 2];
+            let p = buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: `buf` is aligned and large enough for any scalar.
+            let back = unsafe {
+                s.write_to(p);
+                Scalar::read_from(s.dtype(), p)
+            };
+            assert_eq!(back, Ok(s));
+        }
+        let ms = DType::Timedelta(unit("ms"));
+        assert_eq!(
+            Scalar::I8(7).cast_checked(ms),
+            Ok(Scalar::Timedelta(7, unit("ms")))
+        );
+        assert!(Scalar::F64(7.0).cast_checked(ms).is_err());
+        assert!(Scalar::zero(DType::Str(3)).is_err());
+    }
 
     #[test]
     fn roundtrip_and_casts() {

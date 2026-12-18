@@ -265,7 +265,7 @@ impl Check<'_> {
                 Reason::Shapes(x.shape().to_vec(), y.shape().to_vec())
             }));
         }
-        if x.dtype().is_opaque() || y.dtype().is_opaque() {
+        if !x.dtype().is_numeric() || !y.dtype().is_numeric() {
             return Err(self.fail(Reason::Invalid(Error::NotImplemented(
                 "comparing opaque elements",
             ))));

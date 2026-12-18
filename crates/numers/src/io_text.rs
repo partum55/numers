@@ -84,7 +84,7 @@ pub fn parse_token(token: &str, dtype: DType) -> Option<Scalar> {
                     .map(|x| x as i64)
             })
             .and_then(|v| Scalar::I64(v).cast_checked(dtype).ok()),
-        DType::Opaque { .. } => None,
+        crate::dtype::not_numeric!() => None,
     }
 }
 

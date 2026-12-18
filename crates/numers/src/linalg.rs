@@ -96,7 +96,7 @@ pub type EigVals = Array;
 // ============================================================================
 
 fn ensure_numeric(d: DType) -> Result<()> {
-    if d.is_opaque() {
+    if !d.is_numeric() {
         Err(Error::InvalidValue)
     } else {
         Ok(())
@@ -192,7 +192,7 @@ fn cast_array(a: &Array, target: DType) -> Result<Array> {
                 DType::F64 => a.map_unary(|x: $src_ty| Cast::<f64>::cast(x)),
                 DType::C64 => a.map_unary(|x: $src_ty| Complex::new(Cast::<f32>::cast(x), 0.0)),
                 DType::C128 => a.map_unary(|x: $src_ty| Complex::new(Cast::<f64>::cast(x), 0.0)),
-                DType::Opaque { .. } => unreachable!(),
+                crate::dtype::not_numeric!() => unreachable!(),
             }
         };
     }
@@ -217,7 +217,7 @@ fn cast_array(a: &Array, target: DType) -> Result<Array> {
             DType::C64 => a.map_unary(|z: Complex<f64>| Complex::new(z.re as f32, z.im as f32)),
             _ => unreachable!(),
         },
-        DType::Opaque { .. } => unreachable!(),
+        crate::dtype::not_numeric!() => unreachable!(),
     }
 }
 
@@ -287,7 +287,10 @@ fn multiply_broadcast(a: &Array, b: &Array, run: DType) -> Result<Array> {
         DType::F64 => mul_t!(f64, |x, y| x * y),
         DType::C64 => mul_t!(Complex<f32>, |x, y| x * y),
         DType::C128 => mul_t!(Complex<f64>, |x, y| x * y),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => Err(Error::UnsupportedDType {
+            op: "multiply_broadcast",
+            dtype: d,
+        }),
     }
 }
 
@@ -525,7 +528,10 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
         DType::F64 => Array::from_vec(float!(f64), &out_shape),
         DType::C64 => Array::from_vec(complex!(f32), &out_shape),
         DType::C128 => Array::from_vec(complex!(f64), &out_shape),
-        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ (DType::F16 | crate::dtype::not_numeric!()) => Err(Error::UnsupportedDType {
+            op: "matmul",
+            dtype: d,
+        }),
     }
 }
 
@@ -589,7 +595,7 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
             }
             out.set_scalar(&[], Scalar::C128(acc))?;
         }
-        DType::F16 | DType::Opaque { .. } => unreachable!(),
+        DType::F16 | crate::dtype::not_numeric!() => unreachable!(),
     }
     Ok(out)
 }
@@ -927,7 +933,10 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
             Complex<f64>,
             |acc: Complex<f64>, x: Complex<f64>, y: Complex<f64>| acc + x.conj() * y
         ),
-        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ (DType::F16 | crate::dtype::not_numeric!()) => Err(Error::UnsupportedDType {
+            op: "vecdot",
+            dtype: d,
+        }),
     }
 }
 
@@ -1325,7 +1334,10 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
         DType::C64 => sum_t!(Complex<f32>, |a: Complex<f32>, b: Complex<f32>| a + b),
         DType::C128 => sum_t!(Complex<f64>, |a: Complex<f64>, b: Complex<f64>| a + b),
         DType::F16 => unreachable!("summed as f32"),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => Err(Error::UnsupportedDType {
+            op: "sum_axes",
+            dtype: d,
+        }),
     }
 }
 

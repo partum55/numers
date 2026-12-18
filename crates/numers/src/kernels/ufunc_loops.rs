@@ -139,7 +139,7 @@ pub(crate) fn run_loop(
     mask: Option<&Array>,
     track_fp: bool,
 ) -> Result<(bool, u8)> {
-    if ops.is_empty() || ops.len() > 2 || run.is_opaque() || result.is_opaque() {
+    if ops.is_empty() || ops.len() > 2 || !run.is_numeric() || !result.is_numeric() {
         return Err(Error::InvalidValue);
     }
     if target.dtype() != result {
@@ -172,9 +172,7 @@ pub(crate) fn run_loop(
             }
             continue;
         };
-        if a.dtype().is_opaque() {
-            return Err(Error::InvalidValue);
-        }
+        a.dtype().numeric("run_loop")?;
         if target.may_overlap(a) && !(a.dtype() == run && target.same_layout(a)) {
             detached[i] = Some(a.copy(Order::C));
         }

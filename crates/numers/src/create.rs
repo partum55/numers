@@ -12,6 +12,7 @@ use crate::kernels::create::{
 };
 use crate::kernels::element::RawBool;
 use crate::kernels::manip::diagonal_layout;
+use crate::kernels::shape::copy_into;
 use crate::layout::{CopyOrder, MAX_NDIM, Order};
 use crate::scalar::Scalar;
 use crate::ufunc::{Arg, Ufunc, call};
@@ -109,9 +110,7 @@ impl UfuncArg<'_> {
 
     /// Resolves this argument as a [`Scalar`] of `dtype` using checked NEP 50 rules.
     pub fn to_scalar(&self, dtype: DType) -> Result<Scalar> {
-        if dtype.is_opaque() {
-            return Err(Error::InvalidValue);
-        }
+        dtype.numeric("to_scalar")?;
         match *self {
             Self::Array(a) => {
                 if a.ndim() != 0 {
@@ -176,7 +175,10 @@ impl UfuncArg<'_> {
                 DType::C64 => Ok(Scalar::C64(Complex::new(v as f32, 0.0))),
                 DType::C128 => Ok(Scalar::C128(Complex::new(v as f64, 0.0))),
                 DType::Bool => Ok(Scalar::Bool(v != 0)),
-                DType::Opaque { .. } => Err(Error::InvalidValue),
+                d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
+                    op: "to_scalar",
+                    dtype: d,
+                }),
             },
             Self::Float(v) => {
                 if dtype == DType::F32 && v.is_finite() && !(v as f32).is_finite() {
@@ -272,7 +274,12 @@ macro_rules! with_item {
                 type $t = Complex<f64>;
                 $body
             }
-            DType::Opaque { .. } => return Err(Error::InvalidValue),
+            d @ crate::dtype::not_numeric!() => {
+                return Err(Error::NotYet {
+                    op: "to_array",
+                    dtype: d,
+                })
+            }
         }
     };
 }
@@ -289,6 +296,9 @@ pub(crate) fn fill_scalar_in_place(dst: &Array, value: Scalar) -> Result<()> {
     if dst.is_empty() {
         return Ok(());
     }
+    if dst.dtype().is_time() {
+        return copy_same_dtype(dst, &Array::from_scalar(val)?);
+    }
     with_item!(dst.dtype(), T => {
         let typed = scalar_to_item::<T>(val)?;
         dst.for_each_strided_mut::<T>(|slot| *slot = typed)
@@ -303,6 +313,9 @@ pub(crate) fn copy_same_dtype(dst: &Array, src: &Array) -> Result<()> {
             got: src.dtype(),
         });
     }
+    if !dst.dtype().is_numeric() {
+        return copy_into(&src.broadcast_to(dst.shape())?, dst);
+    }
     with_item!(dst.dtype(), T => src.map_unary_into::<T, T>(dst, |x| x))
 }
 
@@ -311,11 +324,8 @@ pub(crate) fn cast_checked_array(src: &Array, dtype: DType) -> Result<Array> {
     if src.dtype() == dtype {
         return Ok(src.clone());
     }
-    if src.dtype().is_opaque() || dtype.is_opaque() {
-        return Err(Error::CastError {
-            from: src.dtype(),
-            to: dtype,
-        });
+    if !src.dtype().is_numeric() || !dtype.is_numeric() {
+        return crate::element::cast(src, dtype);
     }
     let out = Array::alloc_k_order(dtype, src.shape(), &[src])?;
     if out.is_empty() {
@@ -330,11 +340,8 @@ pub(crate) fn cast_into_array(src: &Array, dst: &Array, unsafe_cast: bool) -> Re
     if src.dtype() == dst.dtype() {
         return copy_same_dtype(dst, src);
     }
-    if src.dtype().is_opaque() || dst.dtype().is_opaque() {
-        return Err(Error::CastError {
-            from: src.dtype(),
-            to: dst.dtype(),
-        });
+    if !src.dtype().is_numeric() || !dst.dtype().is_numeric() {
+        return copy_same_dtype(dst, &crate::element::cast(src, dst.dtype())?);
     }
     if !dst.is_writeable() {
         return Err(Error::ReadOnly);
@@ -560,6 +567,10 @@ pub fn ones_like(
     shape: Option<&[usize]>,
 ) -> Result<Array> {
     let out = zeros_like(a, dtype, order, shape)?;
+    if !out.dtype().is_numeric() {
+        copy_same_dtype(&out, &Array::ones(out.dtype(), &[], Order::C)?)?;
+        return Ok(out);
+    }
     let one = Scalar::one(out.dtype())?;
     fill_scalar_in_place(&out, one)?;
     Ok(out)
@@ -591,9 +602,7 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
         Some(dt) => dt,
         None => promote_types(promote_types(start.dtype(), stop.dtype())?, step.dtype())?,
     };
-    if target.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    target.numeric("arange")?;
     if [start, stop, step].iter().any(|s| s.dtype().is_complex()) {
         return Err(Error::NotImplemented("arange of complex numbers"));
     }
@@ -729,9 +738,7 @@ pub fn linspace_with(
             }
         }
     };
-    if target.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    target.numeric("linspace")?;
     if target.is_complex() {
         let s = start.to_c128();
         let e = stop.to_c128();
@@ -806,9 +813,7 @@ pub fn logspace(
             }
         }
     };
-    if target.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    target.numeric("logspace")?;
     if target.is_complex() {
         let s = start.to_c128();
         let e = stop.to_c128();
@@ -876,9 +881,7 @@ pub fn geomspace(
             }
         }
     };
-    if target.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    target.numeric("geomspace")?;
     if target.is_complex() {
         let s = start.to_c128();
         let e = stop.to_c128();
@@ -1298,7 +1301,12 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
     let dtype = match x.dtype() {
         DType::C64 | DType::C128 => DType::C128,
         DType::F32 | DType::F64 => DType::F64,
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => {
+            return Err(Error::NotYet {
+                op: "vander",
+                dtype: d,
+            });
+        }
         _ => INTP,
     };
     let x_cast = cast_checked_array(x, dtype)?;
@@ -1396,9 +1404,7 @@ pub fn indices(dims: &[usize], dtype: DType) -> Result<Array> {
     if ndim + 1 > MAX_NDIM {
         return Err(Error::TooManyDims(ndim + 1));
     }
-    if dtype.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    dtype.numeric("indices")?;
     let mut shape = Vec::with_capacity(ndim + 1);
     shape.push(ndim);
     shape.extend_from_slice(dims);
@@ -1429,9 +1435,7 @@ pub fn indices_sparse(dims: &[usize], dtype: DType) -> Result<Vec<Array>> {
     if ndim > MAX_NDIM {
         return Err(Error::TooManyDims(ndim));
     }
-    if dtype.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    dtype.numeric("indices_sparse")?;
     (0..ndim)
         .map(|axis| {
             let mut shape = vec![1usize; ndim];

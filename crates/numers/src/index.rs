@@ -43,6 +43,8 @@ pub enum IndexItem {
 pub enum IndexOutput {
     Array(Array),
     Scalar(Scalar),
+    /// One element of a dtype that [`Scalar`] does not hold (a string, a record), as a 0-d view.
+    Element(Array),
 }
 
 /// Value accepted by [`Array::set`].
@@ -259,6 +261,9 @@ fn fill_scalar(dst: &Array, val: Scalar) -> Result<()> {
         return dst.set_scalar(&[], val);
     }
     match val {
+        Scalar::Datetime(..) | Scalar::Timedelta(..) => {
+            copy_into(&Array::from_scalar(val)?.broadcast_to(dst.shape())?, dst)
+        }
         Scalar::Bool(v) => {
             let b = RawBool::from(v);
             dst.for_each_strided_mut::<RawBool>(|s| *s = b)
@@ -575,8 +580,12 @@ impl Array {
         if !is_advanced {
             let (view, used_int) = basic_view(self, &expanded)?;
             // NumPy: `a[()]` on a 0-d array (empty key) yields a scalar too; `a[...]` stays an array.
-            if view.ndim() == 0 && (used_int || key.is_empty()) && !self.dtype().is_opaque() {
-                return Ok(IndexOutput::Scalar(view.get_scalar(&[])?));
+            if view.ndim() == 0 && (used_int || key.is_empty()) {
+                let dtype = self.dtype();
+                if dtype.is_numeric() || dtype.is_time() {
+                    return Ok(IndexOutput::Scalar(view.get_scalar(&[])?));
+                }
+                return Ok(IndexOutput::Element(view));
             }
             return Ok(IndexOutput::Array(view));
         }
@@ -660,7 +669,7 @@ impl Array {
 
         if let Some(m) = lone_mask(self, key)
             && self.is_c_contiguous()
-            && !self.dtype().is_opaque()
+            && self.dtype().is_numeric()
             && let Some(count) = mask_count(m)
         {
             let mut shape = vec![count];
@@ -806,9 +815,19 @@ fn no_position(index: isize, len: usize) -> Error {
 /// ```
 pub fn flat_get(a: &Array, key: &IndexItem) -> Result<IndexOutput> {
     match key {
-        IndexItem::Int(i) => a
-            .item_flat(flat_position(*i, a.len())?)
-            .map(IndexOutput::Scalar),
+        IndexItem::Int(i) => {
+            let mut rest = flat_position(*i, a.len())?;
+            if a.dtype().is_numeric() {
+                return a.item_flat(rest).map(IndexOutput::Scalar);
+            }
+            let mut key = Vec::with_capacity(a.ndim());
+            for &n in a.shape().iter().rev() {
+                key.push(IndexItem::Int((rest % n) as isize));
+                rest /= n;
+            }
+            key.reverse();
+            a.get(&key)
+        }
         IndexItem::NewAxis => Err(Error::InvalidValue),
         IndexItem::BoolMask(m) if m.shape() != [a.len()] => Err(Error::ShapeMismatch),
         _ => Ok(
@@ -856,7 +875,7 @@ pub fn flat_set(a: &Array, key: &IndexItem, values: &Array) -> Result<()> {
         // ponytail: one position per element of `a`; walk the slice directly if this gets hot.
         _ => match flat_get(&intp_vec_to_array((0..len).collect(), &[len])?, key)? {
             IndexOutput::Array(p) => p,
-            IndexOutput::Scalar(_) => return Err(Error::InvalidValue),
+            _ => return Err(Error::InvalidValue),
         },
     };
     if values.is_empty() {
@@ -899,6 +918,7 @@ pub fn take(a: &Array, indices: &Array, axis: Option<isize>) -> Result<Array> {
     match src.get(&key)? {
         IndexOutput::Array(arr) => Ok(arr),
         IndexOutput::Scalar(s) => Array::from_scalar(s),
+        IndexOutput::Element(e) => Ok(e),
     }
 }
 
@@ -936,8 +956,8 @@ pub fn take_with(
 
 /// Counts how many elements of `a` are non-zero (truthy).
 pub fn count_nonzero(a: &Array) -> Result<usize> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
+    if !a.dtype().is_numeric() {
+        return count_nonzero(&a.astype(DType::Bool)?);
     }
     if a.is_empty() {
         return Ok(0);
@@ -967,7 +987,7 @@ pub fn count_nonzero(a: &Array) -> Result<usize> {
         DType::C128 => a.for_each_strided::<Complex<f64>>(|z| {
             count += usize::from(z.re != 0.0 || z.im != 0.0)
         })?,
-        DType::Opaque { .. } => unreachable!(),
+        crate::dtype::not_numeric!() => unreachable!(),
     }
     Ok(count)
 }
@@ -990,39 +1010,20 @@ pub fn nonzero(a: &Array) -> Result<Vec<Array>> {
              instead.",
         ));
     }
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
     let ndim = a.ndim();
-    if let Some(pos) = true_positions(a)? {
-        let count = pos.len();
-        if ndim == 1 {
-            return Ok(vec![intp_vec_to_array(pos, &[count])?]);
-        }
-        return unravel_positions(&pos, a.shape())
-            .into_iter()
-            .map(|c| intp_vec_to_array(c, &[count]))
-            .collect();
+    let pos = true_positions(a)?;
+    let count = pos.len();
+    if ndim == 1 {
+        return Ok(vec![intp_vec_to_array(pos, &[count])?]);
     }
-    let mut cols = vec![Vec::<usize>::new(); ndim];
-    a.for_each_scalar(|coord, val| {
-        if val.to_bool() {
-            for (col, &c) in cols.iter_mut().zip(coord) {
-                col.push(c);
-            }
-        }
-    })?;
-    let count = cols[0].len();
-    cols.into_iter()
+    unravel_positions(&pos, a.shape())
+        .into_iter()
         .map(|c| intp_vec_to_array(c, &[count]))
         .collect()
 }
 
 /// Returns the flat C-order indices of non-zero elements of `a`.
 pub fn flatnonzero(a: &Array) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
     let flat = a.ravel(Order::C)?;
     let mut cols = nonzero(&flat)?;
     Ok(cols.pop().expect("1-D nonzero returns one column"))
@@ -1040,7 +1041,7 @@ pub fn bincount(x: &Array, weights: Option<&Array>, minlength: usize) -> Result<
         });
     }
     if let Some(w) = weights
-        && (w.shape() != x.shape() || w.dtype().is_complex() || w.dtype().is_opaque())
+        && (w.shape() != x.shape() || w.dtype().is_complex() || !w.dtype().is_numeric())
     {
         return Err(Error::ShapeMismatch);
     }
@@ -1129,7 +1130,7 @@ mod tests {
         let a = arr((0..12i64).collect(), &[3, 4]);
         match a.get(&[IndexItem::Int(-1), IndexItem::Int(2)]).unwrap() {
             IndexOutput::Scalar(s) => assert_eq!(s, Scalar::I64(10)),
-            IndexOutput::Array(_) => panic!("expected scalar"),
+            _ => panic!("expected scalar"),
         }
 
         // With NewAxis it must stay an Array (1-D)
@@ -1141,7 +1142,7 @@ mod tests {
                 assert_eq!(v.shape(), &[1]);
                 assert_eq!(v.to_vec::<i64>().unwrap(), [6]);
             }
-            IndexOutput::Scalar(_) => panic!("expected array"),
+            _ => panic!("expected array"),
         }
 
         // Negative step slice + Ellipsis + NewAxis

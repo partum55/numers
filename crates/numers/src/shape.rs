@@ -654,8 +654,8 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
     if from == dtype {
         return Ok(a.clone());
     }
-    if from.is_opaque() || dtype.is_opaque() {
-        return Err(Error::CastError { from, to: dtype });
+    if !from.is_numeric() || !dtype.is_numeric() {
+        return crate::element::cast(a, dtype);
     }
     if dtype == DType::Bool {
         return match from {
@@ -679,7 +679,7 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
             DType::C128 => {
                 a.map_unary::<Complex<f64>, RawBool>(|z| RawBool::from(z.re != 0.0 || z.im != 0.0))
             }
-            DType::Opaque { .. } => unreachable!(),
+            crate::dtype::not_numeric!() => unreachable!(),
         };
     }
     if from.is_complex() && !dtype.is_complex() {
@@ -712,7 +712,7 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
                 DType::F64 => cast_real_to::<$src_ty, f64>(a),
                 DType::C64 => cast_real_to_c64::<$src_ty>(a),
                 DType::C128 => cast_real_to_c128::<$src_ty>(a),
-                DType::Bool | DType::F16 | DType::Opaque { .. } => unreachable!(),
+                DType::Bool | DType::F16 | crate::dtype::not_numeric!() => unreachable!(),
             }
         };
     }
@@ -728,14 +728,15 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
         DType::U64 => dispatch_to!(u64),
         DType::F32 => dispatch_to!(f32),
         DType::F64 => dispatch_to!(f64),
-        DType::F16 | DType::C64 | DType::C128 | DType::Opaque { .. } => unreachable!(),
+        DType::F16 | DType::C64 | DType::C128 | crate::dtype::not_numeric!() => unreachable!(),
     }
 }
 
 fn common_join_dtype(arrays: &[&Array]) -> Result<DType> {
     let mut common = arrays[0].dtype();
     for a in &arrays[1..] {
-        if a.dtype() != common {
+        // Records promote even with themselves: to the layout without gaps.
+        if a.dtype() != common || common.fields().is_some() {
             common = promote_types(common, a.dtype())?;
         }
     }

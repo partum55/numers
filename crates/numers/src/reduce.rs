@@ -93,7 +93,7 @@ pub type Options<'a> = ReduceOptions<'a>;
 /// The result dtype of `what` for elements of `dtype`, following NumPy rules.
 /// Returns `None` for unsupported combinations (such as bitwise on floats/complex or opaque dtypes).
 pub fn result_dtype(what: Reduction, dtype: DType) -> Option<DType> {
-    if dtype.is_opaque() {
+    if !dtype.is_numeric() {
         return None;
     }
     let is_complex = dtype.is_complex();
@@ -109,7 +109,7 @@ pub fn result_dtype(what: Reduction, dtype: DType) -> Option<DType> {
             | DType::U64 => dtype,
             DType::U8 | DType::U16 | DType::U32 => DType::U64,
             DType::Bool | DType::I8 | DType::I16 | DType::I32 => DType::I64,
-            DType::Opaque { .. } => return None,
+            crate::dtype::not_numeric!() => return None,
         },
         Max | Min | Fmax | Fmin => dtype,
         Mean => {
@@ -243,6 +243,9 @@ pub fn reduce_with(
     axes: Option<&[isize]>,
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
+    if !(a.dtype().is_numeric() && opts.dtype.is_none_or(DType::is_numeric)) {
+        return crate::element::reduce(a, what, axes, opts);
+    }
     let to_f16 = opts.dtype == Some(DType::F16)
         && !a.dtype().is_complex()
         && matches!(what, Sum | Prod | Mean | Var | Std);
@@ -379,9 +382,7 @@ fn reduce_cast_dtype(
     opts: ReduceOptions<'_>,
     dtype: DType,
 ) -> Result<Array> {
-    if dtype.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    dtype.numeric("reduce_cast_dtype")?;
     match what {
         Sum | Prod => {
             if dtype == DType::Bool {
@@ -566,7 +567,7 @@ fn check_out(out: &Array, shape: &[usize], what: Reduction) -> Result<()> {
     if !out.is_writeable() {
         return Err(Error::ReadOnly);
     }
-    if out.has_internal_overlap() || out.dtype().is_opaque() {
+    if out.has_internal_overlap() || !out.dtype().is_numeric() {
         return Err(Error::InvalidValue);
     }
     if matches!(what, Argmax | Argmin) && out.dtype() != INTP {
@@ -941,7 +942,10 @@ impl ArrayExt for Array {
                 Scalar::C128(v) => v,
                 _ => unreachable!(),
             }),
-            DType::Opaque { .. } => Err(Error::InvalidValue),
+            d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
+                op: "from_scalars",
+                dtype: d,
+            }),
         }
     }
 }
@@ -1258,7 +1262,10 @@ fn dispatch_reduce(
             perm_a, what, out_dtype, results, n_kept, inner_rows, ddof, initial, mask_rows,
         ),
         // float16 is reduced in float32 by `reduce_with`.
-        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ (DType::F16 | crate::dtype::not_numeric!()) => Err(Error::NotYet {
+            op: "dispatch_reduce",
+            dtype: d,
+        }),
     }
 }
 
@@ -2387,8 +2394,19 @@ fn cumulate_impl(
     out: Option<&Array>,
     skip_nan: bool,
 ) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
+    if !(a.dtype().is_numeric() && dtype.is_none_or(DType::is_numeric)) {
+        if multiply || include_initial || skip_nan {
+            return Err(Error::NotYet {
+                op: "this cumulative function",
+                dtype: a.dtype(),
+            });
+        }
+        let opts = ReduceOptions {
+            dtype,
+            out,
+            ..Default::default()
+        };
+        return crate::element::cumulate(a, axis, opts);
     }
     let default_dt = if skip_nan {
         match a.dtype() {
@@ -2400,9 +2418,6 @@ fn cumulate_impl(
         sum_dtype(a.dtype())?
     };
     let target_dt = dtype.unwrap_or(default_dt);
-    if target_dt.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
 
     let (src, ax) = match axis {
         None => {
@@ -2426,7 +2441,7 @@ fn cumulate_impl(
         if !o.is_writeable() {
             return Err(Error::ReadOnly);
         }
-        if o.has_internal_overlap() || o.dtype().is_opaque() {
+        if o.has_internal_overlap() || !o.dtype().is_numeric() {
             return Err(Error::InvalidValue);
         }
     }
@@ -2491,6 +2506,10 @@ fn fill_array_scalar(arr: &Array, val: Scalar) -> Result<()> {
         Scalar::F64(x) => go!(f64, x),
         Scalar::C64(x) => go!(Complex<f32>, x),
         Scalar::C128(x) => go!(Complex<f64>, x),
+        Scalar::Datetime(..) | Scalar::Timedelta(..) => Err(Error::NotYet {
+            op: "cumulative sums",
+            dtype: arr.dtype(),
+        }),
     }
 }
 
@@ -2618,7 +2637,10 @@ fn run_cumulate_typed(
             |a, b| a + b,
             |a, b| a * b
         ),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
+            op: "run_cumulate_typed",
+            dtype: d,
+        }),
     }
 }
 
@@ -2629,9 +2651,7 @@ pub fn average(
     axes: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<(Array, Array)> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("average")?;
     let Some(w) = weights else {
         let ReductionPlan {
             left_shape, count, ..
@@ -2643,9 +2663,7 @@ pub fn average(
         return Ok((avg, sow));
     };
 
-    if w.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    w.dtype().numeric("average")?;
     let ReductionPlan {
         lost,
         left_shape,
@@ -2764,9 +2782,7 @@ pub fn nan_reduce(
     ddof: i64,
 ) -> Result<Array> {
     let dtype = a.dtype();
-    if dtype.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    dtype.numeric("nan_reduce")?;
     if dtype == DType::F16 {
         return match what {
             NanOp::Mean | NanOp::Var | NanOp::Std => nan_moment_f16(a, what, axes, keepdims, ddof),
@@ -3327,9 +3343,7 @@ where
 /// or over the flattened array when `axis` is `None`. Returns [`Error::Empty`] on empty axes or
 /// all-NaN slices.
 pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("nan_arg")?;
     let orig_ndim = a.ndim();
     let (src, ax) = match axis {
         None => {
@@ -3454,7 +3468,12 @@ pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) ->
         DType::F64 => scan_real!(f64, true),
         DType::C64 => scan_complex!(f32),
         DType::C128 => scan_complex!(f64),
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => {
+            return Err(Error::NotYet {
+                op: "nan_arg",
+                dtype: d,
+            });
+        }
     }
 
     if !all_valid {
@@ -3506,7 +3525,7 @@ pub fn nan_quantile(
     if qs.is_empty() || qs.iter().any(|q| !(0.0..=1.0).contains(q)) {
         return Err(Error::InvalidValue);
     }
-    if a.dtype().is_complex() || a.dtype().is_opaque() {
+    if a.dtype().is_complex() || !a.dtype().is_numeric() {
         return Err(Error::InvalidValue);
     }
     let out_dtype = if a.dtype() == DType::F32 && !many {
@@ -3630,7 +3649,12 @@ pub fn nan_quantile(
         DType::F16 => collect_rows!(f16, f16::to_f64, f16::is_nan),
         DType::F32 => collect_rows!(f32, f64::from, f32::is_nan),
         DType::F64 => collect_rows!(f64, |v| v, f64::is_nan),
-        DType::C64 | DType::C128 | DType::Opaque { .. } => return Err(Error::InvalidValue),
+        d @ (DType::C64 | DType::C128 | crate::dtype::not_numeric!()) => {
+            return Err(Error::NotYet {
+                op: "nan_quantile",
+                dtype: d,
+            });
+        }
     }
 
     if all_nan_seen {

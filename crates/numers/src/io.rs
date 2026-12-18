@@ -229,7 +229,7 @@ fn descr(dtype: DType) -> Option<String> {
         DType::U16 | DType::U32 | DType::U64 => 'u',
         DType::F16 | DType::F32 | DType::F64 => 'f',
         DType::C64 | DType::C128 => 'c',
-        DType::Opaque { .. } => return None,
+        crate::dtype::not_numeric!() => return None,
     };
     let order = if cfg!(target_endian = "little") {
         '<'

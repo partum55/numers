@@ -2502,12 +2502,27 @@ fn clip_impl(
                 let hi_arr = materialize_input(hi, dtype)?;
                 macro_rules! go_real {
                     ($t:ty) => {
-                        a_arr.map_ternary_into::<$t, $t, $t, $t>(
-                            &lo_arr,
-                            &hi_arr,
-                            &target,
-                            Element::clip,
-                        )
+                        if let (None, Some(src), Some(&[l]), Some(&[h])) = (
+                            out,
+                            a_arr.as_slice::<$t>(),
+                            lo_arr.as_slice::<$t>(),
+                            hi_arr.as_slice::<$t>(),
+                        ) && target.is_c_contiguous()
+                            && src.len() == target.len()
+                        {
+                            // Scalar limits on contiguous data: one vectorized pass.
+                            let flat = target.reshape(&[target.len()]).expect("contiguous");
+                            flat.for_each_row_mut::<$t>(0, |_, d| {
+                                crate::kernels::extreme::clip(src, d, l, h)
+                            })
+                        } else {
+                            a_arr.map_ternary_into::<$t, $t, $t, $t>(
+                                &lo_arr,
+                                &hi_arr,
+                                &target,
+                                Element::clip,
+                            )
+                        }
                     };
                 }
                 match dtype {
@@ -3857,6 +3872,24 @@ fn two_out_unary(
             Some((o1, o2)) => (into_out(r1, Some(o1))?, into_out(r2, Some(o2))?),
             None => (r1, r2),
         });
+    }
+    if is_frexp && out.is_none() {
+        let shape = a.shape();
+        let n = a.len();
+        macro_rules! frexp_c {
+            ($t:ty, $f:ident) => {
+                if let Some(src) = a.as_slice::<$t>() {
+                    let (mut m, mut e) = (vec![0.0 as $t; n], vec![0i32; n]);
+                    crate::kernels::element::$f(src, &mut m, &mut e);
+                    return Ok((Array::from_vec(m, shape)?, Array::from_vec(e, shape)?));
+                }
+            };
+        }
+        match float_dtype {
+            DType::F64 => frexp_c!(f64, frexp_f64),
+            DType::F32 => frexp_c!(f32, frexp_f32),
+            _ => {}
+        }
     }
     let dtype2 = if is_frexp { DType::I32 } else { float_dtype };
     let shape = a.shape();

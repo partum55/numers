@@ -460,6 +460,11 @@ pub fn full(
         Some(d) => check_numeric(to_dtype(d)?)?,
         None => to_array(fill_value, None)?.0.dtype(),
     };
+    if infer(fill_value)?.is_some() {
+        let value = coerce(fill_value, dtype)?;
+        let out = guard(py, "full", || Array::full(dtype, &shape, value, order))?;
+        return new_array(py, out);
+    }
     let out = guard(py, "full", || Array::empty(dtype, &shape, order))?;
     set(py, &out, &[IndexItem::Ellipsis], fill_value)?;
     new_array(py, out)

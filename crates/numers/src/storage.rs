@@ -14,6 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Alignment of the storage that numers allocates: a cache line, enough for every SIMD load.
 pub const ALIGN: usize = 64;
 
+/// Bytes from which zeroed storage comes from `calloc` (see [`Storage::calloc`]).
+#[cfg(all(unix, not(miri)))]
+const CALLOC: usize = 1 << 16;
+
 /// A block of bytes that arrays point into.
 pub struct Storage {
     ptr: NonNull<u8>,
@@ -25,6 +29,9 @@ pub struct Storage {
 enum Owner {
     /// Allocated here with `Layout::from_size_align(len, ALIGN)`, unless `len` is 0.
     Own,
+    /// Allocated here by `calloc`, which starts at this address, `ALIGN` bytes more than `len`.
+    #[cfg(all(unix, not(miri)))]
+    Calloc(NonNull<u8>),
     /// Someone else's memory, kept alive by whatever is in the box: a NumPy array, a `Vec`.
     Foreign(#[allow(dead_code)] Box<dyn Any + Send + Sync>),
 }
@@ -38,6 +45,10 @@ unsafe impl Sync for Storage {}
 impl Storage {
     /// `len` zero bytes. Freshly allocated pages cost nothing until they are touched.
     pub fn zeroed(len: usize) -> Self {
+        #[cfg(all(unix, not(miri)))]
+        if len >= CALLOC {
+            return Self::calloc(len);
+        }
         let ptr = if len == 0 {
             // Nothing is ever read here, but views check the alignment of the address.
             NonNull::new(std::ptr::without_provenance_mut(ALIGN)).expect("not null")
@@ -51,6 +62,34 @@ impl Storage {
             ptr,
             len,
             owner: Owner::Own,
+            exports: AtomicUsize::new(0),
+        }
+    }
+
+    /// Large zeroed storage from `calloc`, which hands out fresh pages that the system has already
+    /// zeroed. Rust's allocator zeroes memory aligned beyond 16 bytes by writing it, which
+    /// touches every page once before the array is filled: twice the work of NumPy.
+    #[cfg(all(unix, not(miri)))]
+    fn calloc(len: usize) -> Self {
+        unsafe extern "C" {
+            fn calloc(count: usize, size: usize) -> *mut u8;
+        }
+        let size = len.checked_add(ALIGN).expect("size fits isize");
+        // SAFETY: plain call; the result is checked for null and freed with `free` in `drop`.
+        let base = unsafe { calloc(size, 1) };
+        let Some(base) = NonNull::new(base) else {
+            alloc::handle_alloc_error(Layout::from_size_align(len, ALIGN).expect("size fits"));
+        };
+        let skip = base.as_ptr().align_offset(ALIGN);
+        assert!(
+            skip < ALIGN,
+            "calloc returned an address that cannot be aligned"
+        );
+        Storage {
+            // `skip + len <= size`, so the whole range lies inside the allocation.
+            ptr: NonNull::new(base.as_ptr().wrapping_add(skip)).expect("not null"),
+            len,
+            owner: Owner::Calloc(base),
             exports: AtomicUsize::new(0),
         }
     }
@@ -126,6 +165,14 @@ impl Drop for Storage {
             // SAFETY: allocated in `zeroed` with this layout.
             unsafe { alloc::dealloc(self.ptr.as_ptr(), layout) };
         }
+        #[cfg(all(unix, not(miri)))]
+        if let Owner::Calloc(base) = self.owner {
+            unsafe extern "C" {
+                fn free(ptr: *mut u8);
+            }
+            // SAFETY: `base` came from `calloc` in `Storage::calloc` and is freed only here.
+            unsafe { free(base.as_ptr()) };
+        }
     }
 }
 
@@ -133,6 +180,8 @@ impl fmt::Debug for Storage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let owner = match self.owner {
             Owner::Own => "own",
+            #[cfg(all(unix, not(miri)))]
+            Owner::Calloc(_) => "own",
             Owner::Foreign(_) => "foreign",
         };
         write!(

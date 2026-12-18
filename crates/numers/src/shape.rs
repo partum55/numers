@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::array::Array;
-use crate::dtype::{DType, Item, promote_types};
+use crate::dtype::{Casting, DType, Item, can_cast, promote_types};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::{Cast, RawBool};
@@ -728,10 +728,52 @@ fn common_join_dtype(arrays: &[&Array]) -> Result<DType> {
 
 /// Joins `arrays` according to `mode`, promoting dtypes when needed.
 pub fn join(arrays: &[&Array], mode: JoinMode) -> Result<Array> {
+    join_with(arrays, mode, None, None, Casting::SameKind)
+}
+
+/// [`join`] with NumPy's `dtype=`, `out=` and `casting=`: every array is cast straight to `dtype`,
+/// or to that of `out` (give one of them at most), if `casting` allows it.
+///
+/// ```
+/// use numers::shape::{JoinMode, join_with};
+/// use numers::{Array, Casting, DType, Order};
+///
+/// let (a, b) = (Array::from_vec(vec![1u64 << 63], &[1])?, Array::from_vec(vec![1i8], &[1])?);
+/// let mode = JoinMode::Concatenate(Some(0));
+/// let out = Array::zeros(DType::U64, &[2], Order::C)?;
+/// join_with(&[&a, &b], mode, None, Some(&out), Casting::SameKind).unwrap_err();
+/// join_with(&[&a, &b], mode, None, Some(&out), Casting::Unsafe)?;
+/// assert_eq!(out.to_vec::<u64>(), Some(vec![1 << 63, 1]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn join_with(
+    arrays: &[&Array],
+    mode: JoinMode,
+    dtype: Option<DType>,
+    out: Option<&Array>,
+    casting: Casting,
+) -> Result<Array> {
     if arrays.is_empty() {
         return Err(Error::Empty);
     }
-    let common = common_join_dtype(arrays)?;
+    if dtype.is_some() && out.is_some() {
+        return Err(Error::InvalidValue);
+    }
+    let target = dtype.or(out.map(Array::dtype));
+    let common = match target {
+        Some(d) => d,
+        None => common_join_dtype(arrays)?,
+    };
+    if let Some(a) = arrays
+        .iter()
+        .find(|a| !can_cast(a.dtype(), common, casting))
+        && target.is_some()
+    {
+        return Err(Error::CastError {
+            from: a.dtype(),
+            to: common,
+        });
+    }
     let mut shaped = Vec::with_capacity(arrays.len());
     for &a in arrays {
         let a = match mode {
@@ -752,7 +794,15 @@ pub fn join(arrays: &[&Array], mode: JoinMode) -> Result<Array> {
                 _ => a.clone(),
             },
         };
-        shaped.push(cast_array(&a, common)?);
+        let a = if target.is_some() {
+            a.astype(common)?
+        } else {
+            cast_array(&a, common)?
+        };
+        shaped.push(match out {
+            Some(o) if a.may_overlap(o) => a.copy(Order::C),
+            _ => a,
+        });
     }
 
     let axis: usize;
@@ -834,7 +884,17 @@ pub fn join(arrays: &[&Array], mode: JoinMode) -> Result<Array> {
         }
     }
 
-    let out = Array::zeros(common, &out_shape, Order::C)?;
+    let out = match out {
+        Some(o) if o.shape() != out_shape => {
+            return Err(Error::LengthMismatch {
+                data: out_shape.iter().product(),
+                shape: o.len(),
+            });
+        }
+        Some(o) if !o.is_writeable() => return Err(Error::ReadOnly),
+        Some(o) => o.clone(),
+        None => Array::zeros(common, &out_shape, Order::C)?,
+    };
     if !out_shape.contains(&0) {
         let mut offset = 0usize;
         for a in &shaped {

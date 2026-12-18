@@ -6,10 +6,12 @@ use std::cmp::Ordering;
 
 use crate::array::Array;
 use crate::dtype::{DType, INTP, Item, promote_types};
+use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
 use crate::kernels::complex::{Complex, cmp_complex};
 use crate::kernels::element::RawBool;
-use crate::layout::{CopyOrder, MAX_NDIM, Order, resolve_axis};
+use crate::layout::{CopyOrder, MAX_NDIM, Order, normalize_axes, resolve_axis};
+use crate::scalar::Scalar;
 use crate::shape::cast_array;
 
 /// Sorting algorithm selection, matching NumPy's `kind=`.
@@ -28,14 +30,69 @@ pub enum SearchSide {
     Right,
 }
 
-/// Interpolation method for [`percentile`] and [`quantile`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Method of [`percentile`] and [`quantile`]: NumPy's nine from Hyndman and Fan (1996), and four
+/// variants of `Linear` that do not interpolate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QuantileMethod {
+    #[default]
     Linear,
     Lower,
     Higher,
     Midpoint,
     Nearest,
+    InvertedCdf,
+    AveragedInvertedCdf,
+    ClosestObservation,
+    InterpolatedInvertedCdf,
+    Hazen,
+    Weibull,
+    MedianUnbiased,
+    NormalUnbiased,
+}
+
+impl QuantileMethod {
+    /// NumPy's name of every method, in its order.
+    pub const ALL: [(&'static str, QuantileMethod); 13] = [
+        ("inverted_cdf", QuantileMethod::InvertedCdf),
+        ("averaged_inverted_cdf", QuantileMethod::AveragedInvertedCdf),
+        ("closest_observation", QuantileMethod::ClosestObservation),
+        ("interpolated_inverted_cdf", QuantileMethod::InterpolatedInvertedCdf),
+        ("hazen", QuantileMethod::Hazen),
+        ("weibull", QuantileMethod::Weibull),
+        ("linear", QuantileMethod::Linear),
+        ("median_unbiased", QuantileMethod::MedianUnbiased),
+        ("normal_unbiased", QuantileMethod::NormalUnbiased),
+        ("lower", QuantileMethod::Lower),
+        ("higher", QuantileMethod::Higher),
+        ("midpoint", QuantileMethod::Midpoint),
+        ("nearest", QuantileMethod::Nearest),
+    ];
+
+    /// The method that NumPy calls `name`.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.iter().find(|m| m.0 == name).map(|m| m.1)
+    }
+
+    /// Whether the result is always an element of the input, and so keeps its dtype.
+    pub fn is_discrete(self) -> bool {
+        use QuantileMethod::*;
+        matches!(self, Lower | Higher | Nearest | InvertedCdf | ClosestObservation)
+    }
+}
+
+/// Options of [`quantile_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QuantileOptions<'a> {
+    pub method: QuantileMethod,
+    /// `q` counts to 100, not to 1.
+    pub percent: bool,
+    pub keepdims: bool,
+    /// Leave NaNs out (`nanquantile`); otherwise a NaN makes its quantiles NaN.
+    pub ignore_nan: bool,
+    /// Weights in the shape of `a`, or of its reduced axes; only for `InvertedCdf`.
+    pub weights: Option<&'a Array>,
+    /// `q` was a plain number, whose precision does not widen the result (NEP 50).
+    pub weak_q: bool,
 }
 
 /// Output of [`unique`].
@@ -90,8 +147,18 @@ fn cmp_bool(a: RawBool, b: RawBool) -> Ordering {
 
 trait Sortable: Item {
     fn numpy_cmp(a: Self, b: Self) -> Ordering;
+    /// The order of `sort(descending=True)`: values reversed, but NaNs still last.
+    #[inline]
+    fn numpy_cmp_desc(a: Self, b: Self) -> Ordering {
+        let nan = a.nan_rank().cmp(&b.nan_rank());
+        nan.then_with(|| Self::numpy_cmp(b, a))
+    }
     fn is_nan_val(self) -> bool {
         false
+    }
+    /// 0 without a NaN; a higher rank sorts later whatever the values are.
+    fn nan_rank(self) -> u8 {
+        u8::from(self.is_nan_val())
     }
     fn to_f64_lossy(self) -> f64 {
         0.0
@@ -169,6 +236,9 @@ impl Sortable for f64 {
 }
 
 impl Sortable for Complex<f32> {
+    fn nan_rank(self) -> u8 {
+        2 * u8::from(self.re.is_nan()) + u8::from(self.im.is_nan())
+    }
     #[inline]
     fn numpy_cmp(a: Self, b: Self) -> Ordering {
         cmp_complex(&a, &b)
@@ -180,6 +250,9 @@ impl Sortable for Complex<f32> {
 }
 
 impl Sortable for Complex<f64> {
+    fn nan_rank(self) -> u8 {
+        2 * u8::from(self.re.is_nan()) + u8::from(self.im.is_nan())
+    }
     #[inline]
     fn numpy_cmp(a: Self, b: Self) -> Ordering {
         cmp_complex(&a, &b)
@@ -276,12 +349,14 @@ fn resolve_kth(kth: &[isize], len: usize) -> Result<Vec<usize>> {
     Ok(at)
 }
 
-fn sort_slice<T: Sortable>(row: &mut [T], kind: SortKind) {
+fn sort_slice<T: Sortable>(
+    row: &mut [T],
+    kind: SortKind,
+    cmp: impl Fn(T, T) -> Ordering + Copy,
+) {
     match kind {
-        SortKind::Quicksort | SortKind::Heapsort => {
-            row.sort_unstable_by(|&a, &b| T::numpy_cmp(a, b))
-        }
-        SortKind::Mergesort | SortKind::Stable => row.sort_by(|&a, &b| T::numpy_cmp(a, b)),
+        SortKind::Quicksort | SortKind::Heapsort => row.sort_unstable_by(|&a, &b| cmp(a, b)),
+        SortKind::Mergesort | SortKind::Stable => row.sort_by(|&a, &b| cmp(a, b)),
     }
 }
 
@@ -318,12 +393,45 @@ pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
 /// Sorts `a` in place along `axis`.
 pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
     with_numeric!(a.dtype(), T => {
-        a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind))
+        a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, T::numpy_cmp))
+    })
+}
+
+/// Sorts `a` in place along `axis`, largest first; NaNs stay last (`sort(descending=True)`).
+///
+/// ```
+/// use numers::Array;
+/// use numers::sort::{SortKind, sort_descending_in_place};
+///
+/// let a = Array::from_vec(vec![1.0, f64::NAN, 3.0], &[3])?;
+/// sort_descending_in_place(&a, -1, SortKind::Quicksort)?;
+/// let v = a.to_vec::<f64>().unwrap();
+/// assert!(v[..2] == [3.0, 1.0] && v[2].is_nan());
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn sort_descending_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
+    with_numeric!(a.dtype(), T => {
+        a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, T::numpy_cmp_desc))
     })
 }
 
 /// Returns indices that sort `a` along `axis`.
 pub fn argsort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
+    argsort_impl(a, axis, kind, false)
+}
+
+/// Returns indices that sort `a` along `axis`, largest first and NaNs last. Equal elements keep
+/// their order: this is not the reverse of [`argsort`].
+pub fn argsort_descending(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
+    argsort_impl(a, axis, kind, true)
+}
+
+fn argsort_impl(
+    a: &Array,
+    axis: Option<isize>,
+    kind: SortKind,
+    descending: bool,
+) -> Result<Array> {
     if a.dtype().is_opaque() {
         return Err(Error::InvalidValue);
     }
@@ -343,17 +451,18 @@ pub fn argsort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> 
     let mut pairs_buf = Vec::new();
     with_numeric!(src.dtype(), T => {
         let mut pairs: Vec<(usize, T)> = Vec::new();
+        let cmp = if descending { T::numpy_cmp_desc } else { T::numpy_cmp };
         src.for_each_row::<T>(ax as isize, |idx, row| {
             pairs.clear();
             pairs.extend(row.iter().copied().enumerate());
             match kind {
                 SortKind::Quicksort | SortKind::Heapsort => {
                     pairs.sort_unstable_by(|&(ia, va), &(ib, vb)| {
-                        T::numpy_cmp(va, vb).then_with(|| ia.cmp(&ib))
+                        cmp(va, vb).then_with(|| ia.cmp(&ib))
                     });
                 }
                 SortKind::Mergesort | SortKind::Stable => {
-                    pairs.sort_by(|&(_, va), &(_, vb)| T::numpy_cmp(va, vb));
+                    pairs.sort_by(|&(_, va), &(_, vb)| cmp(va, vb));
                 }
             }
             let base: usize = idx.iter().zip(&outer_strides).map(|(&c, &s)| c * s).sum();
@@ -554,53 +663,6 @@ fn prepare_quantile_layout(
     Ok((src, ax, out_shape, outer_len))
 }
 
-fn eval_quantile_f64(sorted: &[f64], q: f64, method: QuantileMethod) -> f64 {
-    let n = sorted.len();
-    if n == 1 {
-        return sorted[0];
-    }
-    if let Some(i) = discrete_index(n, q, method) {
-        return sorted[i];
-    }
-    let v_idx = (n - 1) as f64 * q;
-    let lo_f = v_idx.floor();
-    let hi_f = v_idx.ceil();
-    let lo = (lo_f as usize).min(n - 1);
-    let hi = (hi_f as usize).min(n - 1);
-    let g = v_idx - lo_f;
-    match method {
-        QuantileMethod::Linear => {
-            let a = sorted[lo];
-            let b = sorted[hi];
-            if a == b || g == 0.0 {
-                a
-            } else if g == 1.0 {
-                b
-            } else if g >= 0.5 {
-                b - (b - a) * (1.0 - g)
-            } else {
-                a + (b - a) * g
-            }
-        }
-        QuantileMethod::Midpoint => 0.5 * (sorted[lo] + sorted[hi]),
-        QuantileMethod::Lower | QuantileMethod::Higher | QuantileMethod::Nearest => {
-            unreachable!("handled by discrete_index")
-        }
-    }
-}
-
-/// Sorted-row index picked by the discrete methods, which keep the input dtype in NumPy.
-fn discrete_index(n: usize, q: f64, method: QuantileMethod) -> Option<usize> {
-    let v_idx = (n - 1) as f64 * q;
-    let i = match method {
-        QuantileMethod::Lower => v_idx.floor(),
-        QuantileMethod::Higher => v_idx.ceil(),
-        QuantileMethod::Nearest => v_idx.round_ties_even(),
-        _ => return None,
-    };
-    Some((i as usize).min(n - 1))
-}
-
 /// Computes the median along `axis` (or flattened when `None`).
 pub fn median(a: &Array, axis: Option<isize>, keepdims: bool) -> Result<Array> {
     if a.dtype().is_complex() || a.dtype().is_opaque() {
@@ -661,108 +723,279 @@ pub fn median(a: &Array, axis: Option<isize>, keepdims: bool) -> Result<Array> {
     }
 }
 
-fn quantiles_impl(
+/// Where a quantile lies in a sorted row.
+enum At {
+    /// On this element.
+    Element(usize),
+    /// Between two elements, this far from the first.
+    Between(usize, usize, f64),
+}
+
+/// NumPy's "virtual index" of `q` in a sorted row of `n`, computed in the precision of `q`.
+fn quantile_at(n: usize, q: f64, method: QuantileMethod, precision: DType) -> At {
+    use QuantileMethod::*;
+    let count = n as f64;
+    let hyndman_fan = |alpha: f64, beta: f64| count * q + (alpha + q * (1.0 - alpha - beta)) - 1.0;
+    let at = round_to(
+        precision,
+        match method {
+            Linear | Lower | Higher | Midpoint | Nearest => (count - 1.0) * q,
+            InvertedCdf | AveragedInvertedCdf => count * q - 1.0,
+            ClosestObservation => count * q - 1.5,
+            InterpolatedInvertedCdf => hyndman_fan(0.0, 1.0),
+            Hazen => hyndman_fan(0.5, 0.5),
+            Weibull => hyndman_fan(0.0, 0.0),
+            MedianUnbiased => hyndman_fan(1.0 / 3.0, 1.0 / 3.0),
+            NormalUnbiased => hyndman_fan(3.0 / 8.0, 3.0 / 8.0),
+        },
+    );
+    let low = at.floor();
+    let on_low = at == low;
+    let element = |i: f64| At::Element((i.max(0.0) as usize).min(n - 1));
+    match method {
+        Lower => element(low),
+        Higher => element(at.ceil()),
+        Nearest => element(at.round_ties_even()),
+        InvertedCdf => element(if on_low { low } else { low + 1.0 }),
+        ClosestObservation => {
+            let odd = low.rem_euclid(2.0) == 1.0;
+            element(if on_low && odd { low } else { low + 1.0 })
+        }
+        _ if at < 0.0 => At::Element(0),
+        _ if at >= count - 1.0 => At::Element(n - 1),
+        _ => {
+            let part = match method {
+                Midpoint if on_low => 0.0,
+                Midpoint => 0.5,
+                AveragedInvertedCdf if on_low => 0.5,
+                AveragedInvertedCdf => 1.0,
+                _ => at - low,
+            };
+            At::Between(low as usize, low as usize + 1, part)
+        }
+    }
+}
+
+fn round_to(precision: DType, x: f64) -> f64 {
+    match precision {
+        DType::F16 => crate::half::f16::from_f64(x).to_f64(),
+        DType::F32 => f64::from(x as f32),
+        _ => x,
+    }
+}
+
+fn interpolate(a: f64, b: f64, part: f64) -> f64 {
+    if a == b || part == 0.0 {
+        a
+    } else if part >= 0.5 {
+        b - (b - a) * (1.0 - part)
+    } else {
+        a + (b - a) * part
+    }
+}
+
+/// `a` with the axes `reduced` joined into one last axis.
+fn lanes_last(a: &Array, reduced: &[usize]) -> Result<Array> {
+    let kept = (0..a.ndim()).filter(|i| !reduced.contains(i));
+    let order: Vec<usize> = kept.chain(reduced.iter().copied()).collect();
+    let moved = a.permute(&order)?;
+    let outer = a.ndim() - reduced.len();
+    let len = moved.shape()[outer..].iter().product();
+    let shape: Vec<usize> = moved.shape()[..outer].iter().copied().chain([len]).collect();
+    crate::shape::reshape(&moved, &shape, Order::C, None)
+}
+
+/// `numpy.quantile` and its relatives, with all their options, over any number of `axes` (all of
+/// them when `None`). The axes of `q` (at most 2) come first in the result.
+///
+/// ```
+/// use numers::Array;
+/// use numers::sort::{QuantileMethod, QuantileOptions, quantile_with};
+///
+/// let a = Array::from_vec(vec![1.0, 2.0, 3.0, f64::NAN], &[4])?;
+/// let q = Array::from_vec(vec![0.4], &[])?;
+/// let mut opts = QuantileOptions { method: QuantileMethod::Hazen, ..Default::default() };
+/// assert!(quantile_with(&a, &q, None, opts)?.to_vec::<f64>().unwrap()[0].is_nan());
+/// opts.ignore_nan = true;
+/// assert_eq!(quantile_with(&a, &q, None, opts)?.to_vec::<f64>(), Some(vec![1.7000000000000002]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn quantile_with(
     a: &Array,
     q: &Array,
-    percent: bool,
-    axis: Option<isize>,
-    method: QuantileMethod,
-    keepdims: bool,
+    axes: Option<&[isize]>,
+    opts: QuantileOptions<'_>,
 ) -> Result<Array> {
-    if a.dtype() == DType::Bool
-        || a.dtype().is_complex()
-        || a.dtype().is_opaque()
+    let dtype = a.dtype();
+    let discrete = opts.method.is_discrete();
+    if dtype.is_complex()
+        || dtype.is_opaque()
+        || (dtype.is_bool() && !discrete)
         || q.dtype().is_complex()
         || q.dtype().is_opaque()
+        || q.ndim() > 2
+        || (opts.weights.is_some() && opts.method != QuantileMethod::InvertedCdf)
     {
         return Err(Error::InvalidValue);
     }
-    let q_f64 = cast_array(q, DType::F64)?;
-    let mut qs = Vec::with_capacity(q_f64.len());
-    let mut q_err = false;
-    q_f64.for_each_strided::<f64>(|raw| {
-        let norm = if percent { raw / 100.0 } else { raw };
-        if !(0.0..=1.0).contains(&norm) {
-            q_err = true;
-        }
-        qs.push(norm);
+    let mut precision = match q.dtype() {
+        d if d.is_float() => d,
+        _ => DType::F64,
+    };
+    if opts.percent && dtype.is_float() {
+        precision = promote_types(precision, dtype)?;
+    }
+    let mut qs = Vec::with_capacity(q.len());
+    cast_array(q, DType::F64)?.for_each_strided::<f64>(|raw| {
+        qs.push(if opts.percent { round_to(precision, raw / 100.0) } else { raw });
     })?;
-    if q_err || qs.is_empty() {
+    if qs.iter().any(|q| !(0.0..=1.0).contains(q)) {
         return Err(Error::InvalidValue);
     }
 
-    let (src, ax, out_shape, outer_len) = prepare_quantile_layout(a, axis, q.shape(), keepdims)?;
-    let n = src.shape()[ax];
-    if n == 0 {
-        return Err(Error::Empty);
-    }
-    if discrete_index(1, 0.0, method).is_some() {
-        // Pick from the typed row so integers keep their dtype and full 64-bit precision.
-        return with_numeric!(src.dtype(), T => {
-            let mut rows: Vec<T> = Vec::with_capacity(qs.len() * outer_len);
-            let mut work: Vec<T> = Vec::with_capacity(n);
-            src.for_each_row::<T>(ax as isize, |_, row| {
-                work.clear();
-                work.extend_from_slice(row);
-                work.sort_unstable_by(|&x, &y| T::numpy_cmp(x, y));
-                // NaN sorts last, so a NaN row yields NaN like NumPy.
-                let nan = work[n - 1].is_nan_val();
-                rows.extend(qs.iter().map(|&q| {
-                    if nan { work[n - 1] } else { work[discrete_index(n, q, method).expect("discrete")] }
-                }));
-            })?;
-            let q_len = qs.len();
-            let out: Vec<T> = (0..q_len * outer_len)
-                .map(|k| rows[(k % outer_len) * q_len + k / outer_len])
-                .collect();
-            Array::from_vec(out, &out_shape)
-        });
-    }
-    let out_dtype = if a.dtype() == DType::F32 {
-        DType::F32
-    } else {
-        DType::F64
+    let reduced: Vec<usize> = match axes {
+        None => (0..a.ndim()).collect(),
+        Some(axes) => normalize_axes(axes, a.ndim())?.to_vec(),
     };
-    let q_len = qs.len();
-    let mut out_buf = vec![0.0f64; q_len * outer_len];
-    let mut row_pos = 0usize;
-    let mut work: Vec<f64> = Vec::with_capacity(n);
+    let rest = a.shape().iter().enumerate().filter_map(|(i, &n)| {
+        match (reduced.contains(&i), opts.keepdims) {
+            (false, _) => Some(n),
+            (true, true) => Some(1),
+            (true, false) => None,
+        }
+    });
+    let out_shape: Vec<usize> = q.shape().iter().copied().chain(rest).collect();
+    let out_dtype = match dtype {
+        _ if discrete => dtype,
+        d if !d.is_float() => DType::F64,
+        d if opts.weak_q => d,
+        d => promote_types(d, precision)?,
+    };
+    let src = lanes_last(a, &reduced)?;
+    let n = src.shape()[src.ndim() - 1];
+    let count: usize = out_shape.iter().product();
+    if count == 0 {
+        return Array::zeros(out_dtype, &out_shape, Order::C);
+    }
+    if n == 0 {
+        if !opts.ignore_nan || !out_dtype.is_float() {
+            return Err(Error::Empty);
+        }
+        report(FpFlags::INVALID, "nanquantile")?;
+        let nan = Scalar::F64(f64::NAN).cast_unsafe(out_dtype)?;
+        return Array::full(out_dtype, &out_shape, nan, Order::C);
+    }
+    let weights = match opts.weights {
+        None => None,
+        Some(w) => Some(lane_weights(w, a, axes.map(|_| &reduced[..]))?),
+    };
 
-    macro_rules! run_q {
-        ($($d:ident $t:ty),*) => {
-            match src.dtype() {
-                $(DType::$d => {
-                    src.for_each_row::<$t>(ax as isize, |_, row| {
-                        if row.iter().any(|x| x.is_nan_val()) {
-                            for qi in 0..q_len {
-                                out_buf[qi * outer_len + row_pos] = f64::NAN;
-                            }
-                            row_pos += 1;
-                            return;
-                        }
-                        work.clear();
-                        work.extend(row.iter().map(|x| x.to_f64_lossy()));
-                        work.sort_unstable_by(|&x, &y| cmp_f64(x, y));
-                        for (qi, &q_val) in qs.iter().enumerate() {
-                            out_buf[qi * outer_len + row_pos] = eval_quantile_f64(&work, q_val, method);
-                        }
-                        row_pos += 1;
-                    })?;
-                })*
-                _ => return Err(Error::InvalidValue),
+    let outer = count / qs.len();
+    let mut all_nan = false;
+    let mut bad_weights = false;
+    let out = with_numeric!(dtype, T => {
+        // One value per quantile for each row: elements for the discrete methods, else numbers.
+        let mut picked: Vec<T> = Vec::new();
+        let mut numbers: Vec<f64> = Vec::new();
+        let mut row_at = 0;
+        let mut work: Vec<(T, f64)> = Vec::with_capacity(n);
+        src.for_each_row::<T>(-1, |_, row| {
+            let w = weights.as_ref().map(|w| &w[row_at * n..][..n]);
+            row_at += 1;
+            work.clear();
+            work.extend(row.iter().enumerate().map(|(i, &x)| (x, w.map_or(1.0, |w| w[i]))));
+            let nan = work.iter().copied().find(|x| x.0.is_nan_val());
+            if opts.ignore_nan {
+                work.retain(|x| !x.0.is_nan_val());
+                all_nan |= work.is_empty();
             }
-        };
+            if let Some((nan, _)) = nan.filter(|_| !opts.ignore_nan || work.is_empty()) {
+                picked.extend(qs.iter().filter(|_| discrete).map(|_| nan));
+                numbers.extend(qs.iter().filter(|_| !discrete).map(|_| f64::NAN));
+                return;
+            }
+            if w.is_some() {
+                work.sort_by(|x, y| T::numpy_cmp(x.0, y.0));
+                match weighted_cdf(&work, precision) {
+                    Some(cdf) => picked.extend(qs.iter().map(|&q| {
+                        work[cdf.partition_point(|&c| c < q).min(work.len() - 1)].0
+                    })),
+                    None => bad_weights = true,
+                }
+                return;
+            }
+            work.sort_unstable_by(|x, y| T::numpy_cmp(x.0, y.0));
+            for &q in &qs {
+                let at = quantile_at(work.len(), q, opts.method, precision);
+                let value = |i: usize| work[i].0.to_f64_lossy();
+                match at {
+                    At::Element(i) if discrete => picked.push(work[i].0),
+                    At::Element(i) => numbers.push(value(i)),
+                    At::Between(i, j, part) => {
+                        numbers.push(interpolate(value(i), value(j), part));
+                    }
+                }
+            }
+        })?;
+        if bad_weights {
+            return Err(Error::InvalidValue);
+        }
+        // Rows of quantiles to quantiles of rows.
+        let source = |k: usize| (k % outer) * qs.len() + k / outer;
+        if discrete {
+            Array::from_vec((0..count).map(|k| picked[source(k)]).collect(), &out_shape)?
+        } else {
+            Array::from_vec((0..count).map(|k| numbers[source(k)]).collect(), &out_shape)?
+        }
+    });
+    if all_nan {
+        report(FpFlags::INVALID, "nanquantile")?;
     }
-    run_q!(
-        I8 i8, U8 u8, I16 i16, U16 u16, I32 i32, U32 u32, I64 i64, U64 u64, F32 f32, F64 f64
-    );
+    out.astype(out_dtype)
+}
 
-    if out_dtype == DType::F32 {
-        let f32s: Vec<f32> = out_buf.into_iter().map(|v| v as f32).collect();
-        Array::from_vec(f32s, &out_shape)
+/// The weights of every element of `a`, in the order of the rows of [`lanes_last`].
+fn lane_weights(w: &Array, a: &Array, reduced: Option<&[usize]>) -> Result<Vec<f64>> {
+    let all: Vec<usize> = (0..a.ndim()).collect();
+    let full = if w.shape() == a.shape() {
+        w.clone()
     } else {
-        Array::from_vec(out_buf, &out_shape)
+        let axes = reduced.ok_or(Error::ShapeMismatch)?;
+        if !w.shape().iter().eq(axes.iter().map(|&ax| &a.shape()[ax])) {
+            return Err(Error::ShapeMismatch);
+        }
+        let mut order: Vec<usize> = (0..axes.len()).collect();
+        order.sort_by_key(|&i| axes[i]);
+        let mut shape = vec![1; a.ndim()];
+        for &ax in axes {
+            shape[ax] = a.shape()[ax];
+        }
+        crate::shape::reshape(&w.permute(&order)?, &shape, Order::C, None)?
+            .broadcast_to(a.shape())?
+    };
+    let rows = lanes_last(&full, reduced.unwrap_or(&all))?;
+    cast_array(&rows, DType::F64)?
+        .to_vec::<f64>()
+        .filter(|w| !w.iter().any(|&x| x < 0.0))
+        .ok_or(Error::InvalidValue)
+}
+
+/// The cumulative share of the weights of sorted elements, `None` if their sum is no positive
+/// finite number. Leading zeros become -1, so that the quantile 0 skips elements without weight.
+fn weighted_cdf<T>(sorted: &[(T, f64)], precision: DType) -> Option<Vec<f64>> {
+    let mut cdf = Vec::with_capacity(sorted.len());
+    let mut sum = 0.0;
+    for &(_, w) in sorted {
+        sum += w;
+        cdf.push(sum);
     }
+    if !sum.is_finite() || sum == 0.0 {
+        return None;
+    }
+    for c in &mut cdf {
+        *c = if *c == 0.0 { -1.0 } else { round_to(precision, *c / sum) };
+    }
+    Some(cdf)
 }
 
 /// Computes `q`-th percentiles (`0..=100`) along `axis` (or flattened when `None`).
@@ -773,7 +1006,14 @@ pub fn percentile(
     method: QuantileMethod,
     keepdims: bool,
 ) -> Result<Array> {
-    quantiles_impl(a, q, true, axis, method, keepdims)
+    let opts = QuantileOptions {
+        method,
+        percent: true,
+        keepdims,
+        weak_q: true,
+        ..Default::default()
+    };
+    quantile_with(a, q, axis.as_ref().map(std::slice::from_ref), opts)
 }
 
 /// Computes `q`-th quantiles (`0..=1`) along `axis` (or flattened when `None`).
@@ -784,7 +1024,13 @@ pub fn quantile(
     method: QuantileMethod,
     keepdims: bool,
 ) -> Result<Array> {
-    quantiles_impl(a, q, false, axis, method, keepdims)
+    let opts = QuantileOptions {
+        method,
+        keepdims,
+        weak_q: true,
+        ..Default::default()
+    };
+    quantile_with(a, q, axis.as_ref().map(std::slice::from_ref), opts)
 }
 
 fn intp_array(vals: Vec<usize>, shape: &[usize]) -> Result<Array> {

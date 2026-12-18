@@ -953,10 +953,57 @@ pub fn quantile_with(
         let mut picked: Vec<T> = Vec::new();
         let mut numbers: Vec<f64> = Vec::new();
         let mut row_at = 0;
-        let mut work: Vec<(T, f64)> = Vec::with_capacity(n);
+        let mut work: Vec<(T, f64)> = Vec::new();
+        let mut vals: Vec<T> = Vec::new();
+        let mut wanted: Vec<usize> = Vec::new();
         src.for_each_row::<T>(-1, |_, row| {
             let w = weights.as_ref().map(|w| &w[row_at * n..][..n]);
             row_at += 1;
+            if w.is_none() {
+                // Only the elements at the quantiles are put in place, as NumPy's partition does:
+                // a selection for each, each in what the one before left above it.
+                vals.clear();
+                vals.extend_from_slice(row);
+                let nan = vals.iter().copied().find(|x| x.is_nan_val());
+                if opts.ignore_nan && nan.is_some() {
+                    vals.retain(|x| !x.is_nan_val());
+                    all_nan |= vals.is_empty();
+                }
+                if let Some(nan) = nan.filter(|_| !opts.ignore_nan || vals.is_empty()) {
+                    picked.extend(qs.iter().filter(|_| discrete).map(|_| nan));
+                    numbers.extend(qs.iter().filter(|_| !discrete).map(|_| f64::NAN));
+                    return;
+                }
+                let ats: Vec<At> = qs
+                    .iter()
+                    .map(|&q| quantile_at(vals.len(), q, opts.method, precision))
+                    .collect();
+                wanted.clear();
+                for at in &ats {
+                    match *at {
+                        At::Element(i) => wanted.push(i),
+                        At::Between(i, j, _) => wanted.extend([i, j]),
+                    }
+                }
+                wanted.sort_unstable();
+                wanted.dedup();
+                let mut from = 0;
+                for &k in &wanted {
+                    vals[from..].select_nth_unstable_by(k - from, |x, y| T::numpy_cmp(*x, *y));
+                    from = k + 1;
+                }
+                for at in ats {
+                    let value = |i: usize| vals[i].to_f64_lossy();
+                    match at {
+                        At::Element(i) | At::Between(i, ..) if discrete => picked.push(vals[i]),
+                        At::Element(i) => numbers.push(value(i)),
+                        At::Between(i, j, part) => {
+                            numbers.push(interpolate(value(i), value(j), part));
+                        }
+                    }
+                }
+                return;
+            }
             work.clear();
             work.extend(row.iter().enumerate().map(|(i, &x)| (x, w.map_or(1.0, |w| w[i]))));
             let nan = work.iter().copied().find(|x| x.0.is_nan_val());
@@ -969,27 +1016,12 @@ pub fn quantile_with(
                 numbers.extend(qs.iter().filter(|_| !discrete).map(|_| f64::NAN));
                 return;
             }
-            if w.is_some() {
-                work.sort_by(|x, y| T::numpy_cmp(x.0, y.0));
-                match weighted_cdf(&work, precision) {
-                    Some(cdf) => picked.extend(qs.iter().map(|&q| {
-                        work[cdf.partition_point(|&c| c < q).min(work.len() - 1)].0
-                    })),
-                    None => bad_weights = true,
-                }
-                return;
-            }
-            work.sort_unstable_by(|x, y| T::numpy_cmp(x.0, y.0));
-            for &q in &qs {
-                let at = quantile_at(work.len(), q, opts.method, precision);
-                let value = |i: usize| work[i].0.to_f64_lossy();
-                match at {
-                    At::Element(i) | At::Between(i, ..) if discrete => picked.push(work[i].0),
-                    At::Element(i) => numbers.push(value(i)),
-                    At::Between(i, j, part) => {
-                        numbers.push(interpolate(value(i), value(j), part));
-                    }
-                }
+            work.sort_by(|x, y| T::numpy_cmp(x.0, y.0));
+            match weighted_cdf(&work, precision) {
+                Some(cdf) => picked.extend(qs.iter().map(|&q| {
+                    work[cdf.partition_point(|&c| c < q).min(work.len() - 1)].0
+                })),
+                None => bad_weights = true,
             }
         })?;
         if bad_weights {

@@ -631,7 +631,10 @@ mod tests {
         }
         for n in [1, 2, 4, 10, 15, 64, 202, 1000] {
             let x: Vec<f64> = (0..n).map(|j| (j as f64 * 0.73).sin() + 0.1).collect();
-            let full = dft(&x.iter().map(|&v| Complex::new(v, 0.0)).collect::<Vec<_>>(), false);
+            let full = dft(
+                &x.iter().map(|&v| Complex::new(v, 0.0)).collect::<Vec<_>>(),
+                false,
+            );
             let plan = IrfftPlan::<f64>::get(n);
             let mut buf = full[..plan.buf_len()].to_vec();
             let mut out = vec![0.0; n];

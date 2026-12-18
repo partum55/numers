@@ -30,6 +30,7 @@ use crate::error::{Error, Result};
 use crate::half::{f16, narrow, widen};
 use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
 use crate::kernels::element::{Bits, Cast, Element, Float, Number, RawBool, Reduce};
+use crate::kernels::extreme;
 use crate::kernels::reduce::NUMPY_BUFFER;
 use crate::layout::{MAX_NDIM, Order, axis_order, normalize_axes, resolve_axis};
 use crate::ufunc::assign;
@@ -1379,6 +1380,25 @@ where
                 Some(s) => Some(extract_item::<T>(s)?),
                 None => None,
             };
+            if mask_rows.is_none() {
+                let fast = match (largest, ignore_nan) {
+                    (true, false) => {
+                        fast_extreme(perm_a, n_kept, inner_rows, results, T::maximum, start)
+                    }
+                    (false, false) => {
+                        fast_extreme(perm_a, n_kept, inner_rows, results, T::minimum, start)
+                    }
+                    (true, true) => {
+                        fast_extreme(perm_a, n_kept, inner_rows, results, T::fmax, start)
+                    }
+                    (false, true) => {
+                        fast_extreme(perm_a, n_kept, inner_rows, results, T::fmin, start)
+                    }
+                };
+                if let Some(out) = fast {
+                    return Ok((Array::from_vec(out, &[results])?, flags));
+                }
+            }
             let mut out = vec![start.unwrap_or_default(); results];
             let mut counts = vec![0usize; results];
             let op = match (largest, ignore_nan) {
@@ -1534,35 +1554,43 @@ where
         }
         Argmax | Argmin => {
             let largest = what == Argmax;
+            let fast = mask_rows
+                .is_none()
+                .then(|| fast_arg::<T>(perm_a, n_kept, inner_rows, results, largest))
+                .flatten();
             let mut out = vec![0usize; results];
             let mut best = vec![T::default(); results];
-            let mut has = vec![false; results];
-            visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
-                for (j, &x) in row.iter().enumerate() {
-                    if mask.is_some_and(|m| !bool::from(m[j])) {
-                        continue;
+            let mut has = vec![fast.is_some(); results];
+            if let Some(fast) = fast {
+                out = fast;
+            } else {
+                visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
+                    for (j, &x) in row.iter().enumerate() {
+                        if mask.is_some_and(|m| !bool::from(m[j])) {
+                            continue;
+                        }
+                        if !has[slot] {
+                            best[slot] = x;
+                            out[slot] = j;
+                            has[slot] = true;
+                            continue;
+                        }
+                        if T::FLOAT && best[slot].is_nan() {
+                            continue;
+                        }
+                        let better = (T::FLOAT && x.is_nan())
+                            || if largest {
+                                x > best[slot]
+                            } else {
+                                x < best[slot]
+                            };
+                        if better {
+                            best[slot] = x;
+                            out[slot] = j;
+                        }
                     }
-                    if !has[slot] {
-                        best[slot] = x;
-                        out[slot] = j;
-                        has[slot] = true;
-                        continue;
-                    }
-                    if T::FLOAT && best[slot].is_nan() {
-                        continue;
-                    }
-                    let better = (T::FLOAT && x.is_nan())
-                        || if largest {
-                            x > best[slot]
-                        } else {
-                            x < best[slot]
-                        };
-                    if better {
-                        best[slot] = x;
-                        out[slot] = j;
-                    }
-                }
-            })?;
+                })?;
+            }
             if has.contains(&false) {
                 return Err(Error::Empty);
             }
@@ -2034,6 +2062,73 @@ fn extract_item<T: Item>(s: Scalar) -> Result<T> {
 fn extract_complex<T: ComplexFloat>(s: Scalar) -> Complex<T> {
     let c = s.to_c128();
     Complex::new(T::from_f64_val(c.re), T::from_f64_val(c.im))
+}
+
+/// `max`, `min`, `fmax` or `fmin` (as `op`) of contiguous data in one pass that vectorizes: the
+/// whole array (`n_kept == 0`), its rows when the reduced axis is the last in memory, or its
+/// columns when it is the first. `None` for other layouts.
+fn fast_extreme<T: Reduce + Item>(
+    perm_a: &Array,
+    n_kept: usize,
+    inner_rows: usize,
+    results: usize,
+    op: impl Fn(T, T) -> T + Copy + Sync,
+    start: Option<T>,
+) -> Option<Vec<T>> {
+    if perm_a.is_empty() || (n_kept > 0 && inner_rows != 1) {
+        return None;
+    }
+    let seed = |r: T| start.map_or(r, |s| op(s, r));
+    if let Some(v) = perm_a.as_slice::<T>() {
+        if results == 1 {
+            return Some(vec![seed(extreme::fold(v, op))]);
+        }
+        let mut out = vec![T::default(); results];
+        extreme::fold_each(v, &mut out, op);
+        return Some(out.into_iter().map(seed).collect());
+    }
+    let m = lost_axis_first(perm_a, n_kept)?;
+    let v = m.as_slice::<T>()?;
+    let mut out = v[..results].to_vec();
+    extreme::fold_rows(&v[results..], &mut out, op);
+    Some(out.into_iter().map(seed).collect())
+}
+
+/// `argmax` (`largest`) or `argmin` of contiguous data, laid out as for [`fast_extreme`].
+fn fast_arg<T: Reduce + Item>(
+    perm_a: &Array,
+    n_kept: usize,
+    inner_rows: usize,
+    results: usize,
+    largest: bool,
+) -> Option<Vec<usize>> {
+    if perm_a.is_empty() || (n_kept > 0 && inner_rows != 1) {
+        return None;
+    }
+    if let Some(v) = perm_a.as_slice::<T>() {
+        if results == 1 {
+            return Some(vec![extreme::arg(v, largest)]);
+        }
+        let mut at = vec![0; results];
+        extreme::arg_each(v, &mut at, largest);
+        return Some(at);
+    }
+    let m = lost_axis_first(perm_a, n_kept)?;
+    let v = m.as_slice::<T>()?;
+    let (mut best, mut at) = (vec![T::default(); results], vec![0; results]);
+    extreme::arg_rows(v, &mut best, &mut at, largest);
+    Some(at)
+}
+
+/// `perm_a`, whose one reduced axis is last, with that axis moved to the front: the array as laid
+/// out in memory when that axis is its first.
+fn lost_axis_first(perm_a: &Array, n_kept: usize) -> Option<Array> {
+    if n_kept == 0 {
+        return None;
+    }
+    let last = perm_a.ndim() - 1;
+    let back: Vec<usize> = std::iter::once(last).chain(0..last).collect();
+    perm_a.permute(&back).ok()
 }
 
 fn visit_permuted<T: Item>(
@@ -3024,8 +3119,25 @@ where
         }
         NanOp::Min | NanOp::Max => {
             let op = if what == NanOp::Max { T::fmax } else { T::fmin };
-            let out =
-                fold_permuted::<T, T>(perm_a, results, n_kept, inner_rows, nan_t, |x| x, op, None)?;
+            // `op` is a pointer here: give the fast path the functions themselves to inline.
+            let fast = if what == NanOp::Max {
+                fast_extreme(perm_a, n_kept, inner_rows, results, T::fmax, None)
+            } else {
+                fast_extreme(perm_a, n_kept, inner_rows, results, T::fmin, None)
+            };
+            let out = match fast {
+                Some(out) => out,
+                None => fold_permuted::<T, T>(
+                    perm_a,
+                    results,
+                    n_kept,
+                    inner_rows,
+                    nan_t,
+                    |x| x,
+                    op,
+                    None,
+                )?,
+            };
             if out.iter().any(|x| x.isnan()) {
                 flags.insert(FpFlags::INVALID);
             }

@@ -4,6 +4,7 @@ pub(crate) mod complex;
 pub(crate) mod create;
 pub(crate) mod element;
 pub(crate) mod extra;
+pub(crate) mod extreme;
 pub(crate) mod fft;
 pub(crate) mod gather;
 pub(crate) mod linalg_extra;

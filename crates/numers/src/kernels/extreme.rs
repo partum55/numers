@@ -1,0 +1,268 @@
+//! The largest and smallest elements (`max`, `min`, `nanmax`, `argmax`, ...) of contiguous data,
+//! folded in lanes that the compiler vectorizes, and on threads for long arrays.
+//!
+//! Every fold keeps the first of equal elements (`Element::maximum` and its kin do): lane `j`
+//! keeps the first extreme of the elements at positions `j`, `j + LANES`, ..., and the lanes are
+//! then combined pairwise in a fixed order. Threads take whole runs of lanes, which are combined
+//! lane by lane in order, so the result does not depend on the number of threads; it can differ
+//! from a plain loop only in which of `0.0` and `-0.0`, or of several NaNs, comes out. The
+//! positions (`argmax`, ...) are exact: the extreme is folded first and then looked for.
+
+use crate::kernels::element::Reduce;
+use crate::kernels::{par, walk};
+
+/// Lanes of a fold: a few vectors of the widest elements.
+const LANES: usize = 16;
+
+/// Elements from which a fold over the whole array is shared among threads.
+const GRAIN: usize = 1 << 17;
+
+/// The lanes of `v`, at least `LANES` long, each folded with `op`.
+#[inline(always)]
+fn lanes<T: Copy>(v: &[T], op: impl Fn(T, T) -> T) -> [T; LANES] {
+    let mut acc: [T; LANES] = std::array::from_fn(|j| v[j]);
+    let mut chunks = v[LANES..].chunks_exact(LANES);
+    for c in &mut chunks {
+        for j in 0..LANES {
+            acc[j] = op(acc[j], c[j]);
+        }
+    }
+    for (a, &x) in acc.iter_mut().zip(chunks.remainder()) {
+        *a = op(*a, x);
+    }
+    acc
+}
+
+/// `v` (not empty) folded with `op`, which keeps the first of equal elements.
+pub(crate) fn fold<T: Reduce>(v: &[T], op: impl Fn(T, T) -> T + Copy + Sync) -> T {
+    if v.len() < 2 * LANES {
+        return v[1..].iter().fold(v[0], |a, &x| op(a, x));
+    }
+    let blocks = v.len() / LANES;
+    let parts = par::map_pieces(blocks, GRAIN / LANES, |from, to| {
+        let end = if to == blocks { v.len() } else { to * LANES };
+        let part = &v[from * LANES..end];
+        walk::simd(
+            #[inline(always)]
+            || lanes(part, op),
+        )
+    });
+    let mut acc = parts[0];
+    for p in &parts[1..] {
+        for j in 0..LANES {
+            acc[j] = op(acc[j], p[j]);
+        }
+    }
+    combine(acc, op)
+}
+
+/// `row` (not empty) folded with `op` on this thread, in lanes as [`fold`] does.
+#[inline(always)]
+fn fold_one<T: Copy>(row: &[T], op: impl Fn(T, T) -> T + Copy) -> T {
+    if row.len() < 2 * LANES {
+        return row[1..].iter().fold(row[0], |a, &x| op(a, x));
+    }
+    combine(lanes(row, op), op)
+}
+
+/// The lanes folded into one, pairwise: lane `j` with lane `j + w` for halving `w`.
+#[inline(always)]
+fn combine<T: Copy>(mut acc: [T; LANES], op: impl Fn(T, T) -> T) -> T {
+    let mut w = LANES / 2;
+    while w > 0 {
+        for j in 0..w {
+            acc[j] = op(acc[j], acc[j + w]);
+        }
+        w /= 2;
+    }
+    acc[0]
+}
+
+/// Each of the `out.len()` rows of `v`, in C order and not empty, folded with `op`: a reduction
+/// over the last axis. Threads take whole rows, so each row comes out as one [`fold`] on one
+/// thread would give it.
+pub(crate) fn fold_each<T: Reduce>(v: &[T], out: &mut [T], op: impl Fn(T, T) -> T + Copy + Sync) {
+    let len = v.len() / out.len();
+    let parts = par::map_pieces(out.len(), (GRAIN / len).max(1), |from, to| {
+        walk::simd(
+            #[inline(always)]
+            || {
+                // A plain loop: iterator adapters would be compiled apart, without the features.
+                let mut part = Vec::with_capacity(to - from);
+                for row in v[from * len..to * len].chunks_exact(len) {
+                    part.push(fold_one(row, op));
+                }
+                part
+            },
+        )
+    });
+    for (o, x) in out.iter_mut().zip(parts.into_iter().flatten()) {
+        *o = x;
+    }
+}
+
+/// `out[j] = op(out[j], row[j])` for each row of the `rows x out.len()` matrix `m` in C order:
+/// a reduction over the first axis.
+pub(crate) fn fold_rows<T: Reduce>(m: &[T], out: &mut [T], op: impl Fn(T, T) -> T + Copy) {
+    let cols = out.len();
+    walk::simd(
+        #[inline(always)]
+        || {
+            for row in m.chunks_exact(cols) {
+                for (o, &x) in out.iter_mut().zip(row) {
+                    *o = op(*o, x);
+                }
+            }
+        },
+    )
+}
+
+/// Whether `x` comes before `best` in an `argmax` (`largest`) or `argmin`: NaN is the most
+/// extreme, and the first of equals stays.
+#[inline(always)]
+fn beats<T: Reduce>(x: T, best: T, largest: bool) -> bool {
+    if T::FLOAT && best.is_nan() {
+        return false;
+    }
+    (T::FLOAT && x.is_nan()) || if largest { x > best } else { x < best }
+}
+
+/// The position of the first element of `v` that equals `m`, or is NaN when `m` is.
+#[inline(always)]
+fn find<T: Reduce>(v: &[T], m: T) -> Option<usize> {
+    #[inline(always)]
+    fn first_hit<T: Copy>(v: &[T], hit: impl Fn(T) -> bool) -> Option<usize> {
+        // Whole chunks are tested without branches, which vectorizes; the hit is then found
+        // in its chunk.
+        for (k, c) in v.chunks(256).enumerate() {
+            if c.iter().fold(false, |h, &x| h | hit(x)) {
+                for (q, d) in c.chunks(16).enumerate() {
+                    if d.iter().fold(false, |h, &x| h | hit(x)) {
+                        return d.iter().position(|&x| hit(x)).map(|i| k * 256 + q * 16 + i);
+                    }
+                }
+            }
+        }
+        None
+    }
+    if T::FLOAT && m.is_nan() {
+        first_hit(v, |x: T| x.is_nan())
+    } else {
+        first_hit(v, |x: T| x == m)
+    }
+}
+
+/// The position of the first largest (`largest`) or smallest element of `v` (not empty), NaN
+/// counting as the most extreme: `numpy.argmax` and `numpy.argmin`. The extreme is folded first
+/// and then looked for, two passes that vectorize, where one pass keeping positions does not.
+pub(crate) fn arg<T: Reduce>(v: &[T], largest: bool) -> usize {
+    let m = if largest {
+        fold(v, T::maximum)
+    } else {
+        fold(v, T::minimum)
+    };
+    // Long arrays are searched a window at a time, each window shared among threads; the first
+    // window that holds the extreme ends the search.
+    let window = 4 * GRAIN;
+    for (k, w) in v.chunks(window).enumerate() {
+        let hits = par::map_pieces(w.len(), GRAIN, |from, to| {
+            walk::simd(
+                #[inline(always)]
+                || find(&w[from..to], m).map(|i| from + i),
+            )
+        });
+        if let Some(i) = hits.into_iter().flatten().next() {
+            return k * window + i;
+        }
+    }
+    unreachable!("the extreme is an element")
+}
+
+/// [`arg`] of each of the `at.len()` rows of `v`, in C order and not empty: an `argmax` or
+/// `argmin` over the last axis, with threads taking whole rows.
+pub(crate) fn arg_each<T: Reduce>(v: &[T], at: &mut [usize], largest: bool) {
+    let len = v.len() / at.len();
+    let parts = par::map_pieces(at.len(), (GRAIN / len).max(1), |from, to| {
+        walk::simd(
+            #[inline(always)]
+            || {
+                let mut part = Vec::with_capacity(to - from);
+                for row in v[from * len..to * len].chunks_exact(len) {
+                    let m = if largest {
+                        fold_one(row, T::maximum)
+                    } else {
+                        fold_one(row, T::minimum)
+                    };
+                    part.push(find(row, m).expect("the extreme is an element"));
+                }
+                part
+            },
+        )
+    });
+    for (o, x) in at.iter_mut().zip(parts.into_iter().flatten()) {
+        *o = x;
+    }
+}
+
+/// For each column of the `rows x best.len()` matrix `m` in C order, the row of its first
+/// largest (`largest`) or smallest element: an `argmax` or `argmin` over the first axis.
+pub(crate) fn arg_rows<T: Reduce>(m: &[T], best: &mut [T], at: &mut [usize], largest: bool) {
+    let cols = best.len();
+    best.copy_from_slice(&m[..cols]);
+    at.fill(0);
+    walk::simd(
+        #[inline(always)]
+        || {
+            for (i, row) in m.chunks_exact(cols).enumerate().skip(1) {
+                for ((b, a), &x) in best.iter_mut().zip(at.iter_mut()).zip(row) {
+                    if beats(x, *b, largest) {
+                        *b = x;
+                        *a = i;
+                    }
+                }
+            }
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::element::Element;
+
+    #[test]
+    fn folds_and_finds_the_first_extreme() {
+        let mut v: Vec<f64> = (0..1000).map(|i| ((i * 37) % 101) as f64).collect();
+        assert_eq!(fold(&v, <f64 as Element>::maximum), 100.0);
+        assert_eq!(fold(&v, <f64 as Element>::minimum), 0.0);
+        assert_eq!(arg(&v, true), v.iter().position(|&x| x == 100.0).unwrap());
+        assert_eq!(arg(&v, false), 0);
+        v[500] = f64::NAN;
+        v[700] = f64::NAN;
+        assert!(fold(&v, <f64 as Element>::maximum).is_nan());
+        assert_eq!(fold(&v, <f64 as Element>::fmax), 100.0);
+        assert_eq!(arg(&v, true), 500);
+        assert_eq!(arg(&v, false), 500);
+        let ints: Vec<i32> = (0..100).map(|i| (i * 7) % 13).collect();
+        assert_eq!(fold(&ints, i32::maximum), 12);
+        assert_eq!(arg(&ints, true), 11);
+        let rows: Vec<f64> = (0..300).map(|i| ((i * 37) % 101) as f64).collect();
+        let (mut each, mut at) = ([0.0; 3], [0usize; 3]);
+        fold_each(&rows, &mut each, <f64 as Element>::maximum);
+        arg_each(&rows, &mut at, false);
+        for (r, row) in rows.chunks(100).enumerate() {
+            assert_eq!(each[r], fold(row, <f64 as Element>::maximum));
+            assert_eq!(at[r], arg(row, false));
+        }
+        let mut out = [0.0, 5.0];
+        fold_rows(
+            &[1.0, 2.0, 3.0, 1.0, -1.0, 9.0],
+            &mut out,
+            <f64 as Element>::maximum,
+        );
+        assert_eq!(out, [3.0, 9.0]);
+        let (mut best, mut at) = ([0.0; 2], [0usize; 2]);
+        arg_rows(&[1.0, 2.0, 3.0, 1.0, 3.0, 9.0], &mut best, &mut at, true);
+        assert_eq!(at, [1, 2]);
+    }
+}

@@ -119,6 +119,38 @@ pub(crate) unsafe fn pieces(n: usize, grain: usize, run: impl Fn(usize, usize)) 
     raise(mine | errors.into_inner());
 }
 
+/// `f(from, to)` for pieces of `0..n` cut as [`pieces`] cuts them, on several threads when there
+/// is more than one piece, and their results in the order of the pieces. Errors they raise are
+/// raised here.
+pub(crate) fn map_pieces<R: Send>(
+    n: usize,
+    grain: usize,
+    f: impl Fn(usize, usize) -> R + Sync,
+) -> Vec<R> {
+    let pool = match pool() {
+        Some(pool) if n >= 2 * grain => pool,
+        _ => return vec![f(0, n)],
+    };
+    let count = (n / grain).min(pool.current_num_threads());
+    let mine = take_errors();
+    let errors = AtomicU32::new(0);
+    let mut out: Vec<Option<R>> = (0..count).map(|_| None).collect();
+    pool.scope(|s| {
+        for (i, slot) in out.iter_mut().enumerate() {
+            let (f, errors) = (&f, &errors);
+            s.spawn(move |_| {
+                take_errors();
+                *slot = Some(f(n * i / count, n * (i + 1) / count));
+                errors.fetch_or(take_errors(), Ordering::Relaxed);
+            });
+        }
+    });
+    raise(mine | errors.into_inner());
+    out.into_iter()
+        .map(|r| r.expect("every piece ran"))
+        .collect()
+}
+
 /// Multiplications in a matrix product from which threads pay off: 1024 x 1024 x 1024. Below,
 /// waking every thread of the pool (see `faer`) can cost a time slice of the system's scheduler
 /// on a busy machine, more than the work saves, the more so with NumPy's BLAS threads beside.

@@ -3,6 +3,9 @@
     python bench/charts.py                       bench/results.json -> docs/assets/*.svg and bench/results.md
     python bench/charts.py my-machine.json --size 10000000
 
+The bar chart shows the operations people use most (POPULAR below), chosen before any timing and kept whether
+numers is faster or slower on them; bench/results.md has every case.
+
 Each chart comes in a light and a dark file, for GitHub's two themes:
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-sizes-dark.svg">
@@ -20,7 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("results", nargs="?", default=str(ROOT / "bench" / "results.json"))
 parser.add_argument("--size", type=int, default=1_000_000, help="array size for the bar chart")
-parser.add_argument("--lines", default="np.cumsum(a),a.std(),a + b,np.sort(a)", help="cases for the size chart, at most 4")
+parser.add_argument("--lines", default="a + b,a.sum(),np.sort(a),np.exp(a)", help="cases for the size chart, at most 4")
 parser.add_argument("--assets", default=str(ROOT / "docs" / "assets"))
 args = parser.parse_args()
 
@@ -32,6 +35,33 @@ THEMES = {
               "series": ["#257de0", "#f47230", "#00b894", "#f2a600"], "faster": "#257de0", "slower": "#ec4647"},
     "dark": {"surface": "#0d1117", "text": "#e6edf3", "muted": "#9198a1", "grid": "#3d444d", "axis": "#656c76",
              "series": ["#338ced", "#e76624", "#00a888", "#d28e05"], "faster": "#338ced", "slower": "#eb6263"},
+}
+
+
+# The most used operations, in the order a NumPy user meets them, with the label each gets on the chart.
+POPULAR = {
+    "a + b": "a + b",
+    "a * b": "a * b",
+    "a.sum()": "a.sum()",
+    "a.mean()": "a.mean()",
+    "a.std()": "a.std()",
+    "a.max()": "a.max()",
+    "np.where(a > b, a, b)": "np.where(a > b, a, b)",
+    "a[a > 0.5]": "a[a > 0.5]",
+    "np.cumsum(a)": "np.cumsum(a)",
+    "np.sort(a)": "np.sort(a)",
+    "np.median(a)": "np.median(a)",
+    "np.unique(a)": "np.unique(a)",
+    "np.exp(a)": "np.exp(a)",
+    "np.log(a)": "np.log(a)",
+    "np.sin(a)": "np.sin(a)",
+    "np.sqrt(a)": "np.sqrt(a)",
+    "a @ b": "A @ B",
+    "np.linalg.solve(A, B)": "linalg.solve(A, B)",
+    "np.linalg.inv(A)": "linalg.inv(A)",
+    "np.linalg.svd(A)": "linalg.svd(A)",
+    "np.fft.fft(a)": "np.fft.fft(a)",
+    "rng.normal(0.0, 1.0, size=n)": "rng.normal(size=n)",
 }
 
 
@@ -64,7 +94,8 @@ def log2_domain(values, pad=0):
 
 def footer(m):
     threads = "both on all of them" if m.get("numpy_blas_threads") == "default" else "both on 1"
-    return (f"{m['cpu']}, {m['logical_cpus']} threads ({threads}) · Python {m['python']} · "
+    vm = ", virtual machine" if m.get("virtual_machine") else ""
+    return (f"{m['cpu']}, {m['logical_cpus']} threads ({threads}{vm}) · Python {m['python']} · "
             f"NumPy {m['numpy']} · numers {m['numers']} ({m.get('numers_commit') or '?'}) · {m['date']}")
 
 
@@ -118,19 +149,24 @@ def sizes_chart(data, t, machine):
     return svg(W, H, body, "Speedup of numers over NumPy by array size")
 
 
-def bars_chart(data, t, machine):
-    """Every case at one size, as bars from 1×: right is faster, left is slower."""
-    rows = sorted(((r["case"], speedup(r)) for r in data if r["size"] == args.size), key=lambda r: -r[1])
-    if not rows:
+def bars_chart(results, t, machine):
+    """The popular operations at one size, as bars from 1×: right is faster, left is slower."""
+    data = {r["case"]: speedup(r) for r in results["results"] if r["size"] == args.size}
+    differs = {m["case"] for m in results["mismatches"] if m["size"] == args.size}
+    rows = [(label, data.get(case)) for case, label in POPULAR.items() if case in data or case in differs]
+    rows.sort(key=lambda r: -(r[1] or 0))
+    if not any(v for _, v in rows):
         raise SystemExit(f"no results at size {args.size:,}")
     W, row_h, left, right, top = 820, 26, 230, 760, 100
     H = top + row_h * len(rows) + 58
-    lo, hi = log2_domain([v for _, v in rows])
+    lo, hi = log2_domain([v for _, v in rows if v])
     x = lambda v: left + (math.log2(v) - lo) / (hi - lo) * (right - left)
     bottom = top + row_h * len(rows)
-    slower = sum(v < 1 for _, v in rows)
-    body = heading(t, f"Speedup over NumPy, {args.size:,} float64 elements",
-                   f"Median of repeated runs. {len(rows) - slower} of {len(rows)} faster, {slower} slower.", W)
+    timed = [v for _, v in rows if v]
+    slower = sum(v < 1 for v in timed)
+    side = round(math.sqrt(args.size))
+    body = heading(t, f"Speedup over NumPy, {args.size:,} float64 elements ({side}×{side} for matrices)",
+                   f"The {len(rows)} most used operations. Median of repeated runs. {len(timed) - slower} faster, {slower} slower.", W)
     body.append(f'<text x="{x(1) - 8:.1f}" y="{top - 12}" font-size="12" text-anchor="end" fill="{t["muted"]}">← numers slower</text>')
     body.append(f'<text x="{x(1) + 8:.1f}" y="{top - 12}" font-size="12" fill="{t["muted"]}">numers faster →</text>')
     for k in range(lo, hi + 1):
@@ -145,6 +181,9 @@ def bars_chart(data, t, machine):
         x0, x1 = x(1), x(v)
         color = t["faster"] if v >= 1 else t["slower"]
         body.append(f'<text x="{left - 14}" y="{cy + 4:.1f}" font-size="13" font-family="{MONO}" text-anchor="end" fill="{t["text"]}">{escape(case)}</text>')
+        if v is None:
+            body.append(f'<text x="{x(1) + 8:.1f}" y="{cy + 4:.1f}" font-size="12" fill="{t["muted"]}">not timed: the result differs from NumPy\'s</text>')
+            continue
         r = min(4, abs(x1 - x0))
         if v >= 1:  # rounded at the data end only, square at the 1× baseline
             d = f"M{x0:.1f} {cy - h / 2:.1f} H{x1 - r:.1f} Q{x1:.1f} {cy - h / 2:.1f} {x1:.1f} {cy - h / 2 + r:.1f} V{cy + h / 2 - r:.1f} Q{x1:.1f} {cy + h / 2:.1f} {x1 - r:.1f} {cy + h / 2:.1f} H{x0:.1f} Z"
@@ -156,26 +195,66 @@ def bars_chart(data, t, machine):
         body.append(label)
     body.append(f'<line x1="{x(1):.1f}" x2="{x(1):.1f}" y1="{top - 4}" y2="{bottom}" stroke="{t["axis"]}" stroke-width="1.5"/>')
     body.append(f'<text x="24" y="{H - 14}" font-size="11" fill="{t["muted"]}">{escape(footer(machine))}</text>')
-    return svg(W, H, body, f"Speedup of numers over NumPy at {args.size:,} elements")
+    return svg(W, H, body, f"Speedup of numers over NumPy for the most used operations at {args.size:,} elements")
+
+
+def table(rows, sizes, head):
+    out = [f"| {head} | " + " | ".join(head_size(s, head) for s in sizes) + " |", "|---|" + "---:|" * len(sizes)]
+    for case in dict.fromkeys(r["case"] for r in rows):
+        cells = {r["size"]: speedup(r) for r in rows if r["case"] == case}
+        out.append(f"| `{case}` | " + " | ".join(times(cells[s]) if s in cells else "" for s in sizes) + " |")
+    return out
+
+
+def head_size(s, head):
+    return f"{round(math.sqrt(s))}×{round(math.sqrt(s))}" if head.endswith("matrix") else f"{s:,}"
 
 
 def tables(results):
     m = results["machine"]
-    out = [f"Machine: {footer(m)}, {m['ram']} RAM, {m['os']}.", "",
-           "NumPy time divided by numers time, median of repeated runs; above 1 numers is faster.", ""]
-    sizes = sorted({r["size"] for r in results["arrays"]})
-    out.append("| float64 | " + " | ".join(f"{s:,}" for s in sizes) + " |")
-    out.append("|---|" + "---:|" * len(sizes))
-    for case in dict.fromkeys(r["case"] for r in results["arrays"]):
-        cells = {r["size"]: speedup(r) for r in results["arrays"] if r["case"] == case}
-        out.append(f"| `{case}` | " + " | ".join(times(cells[s]) if s in cells else "" for s in sizes) + " |")
-    if results["matrices"]:
-        sides = sorted({r["side"] for r in results["matrices"]})
-        out += ["", "| square matrix, side | " + " | ".join(str(s) for s in sides) + " |", "|---|" + "---:|" * len(sides)]
-        for case in dict.fromkeys(r["case"] for r in results["matrices"]):
-            cells = {r["side"]: speedup(r) for r in results["matrices"] if r["case"] == case}
-            out.append(f"| `{case}` | " + " | ".join(times(cells[s]) if s in cells else "" for s in sides) + " |")
-    return "\n".join(out) + "\n"
+    out = ["# numers against NumPy", "",
+           f"Machine: {footer(m)}, {m['ram']} RAM, {m['os']}, Rust {m.get('rustc') or '?'}, numers built with "
+           f"`{m.get('build', 'maturin develop --release')}`.", ""]
+    if results.get("runs"):
+        scores = ", ".join(f"{r['geomean_speedup']:.3f}{' (kept)' if r['kept'] else ''}" for r in results["runs"])
+        out += [f"{len(results['runs'])} full runs, each in a fresh process; the one whose geometric-mean speedup is the "
+                f"median was kept. Geometric means: {scores}.", ""]
+    out += ["Each cell is NumPy's median time divided by numers' on the same data; above 1× numers is faster. "
+            "Each result was checked against NumPy before it was timed. Inputs are float64 in [0.05, 0.95) "
+            "unless the name says otherwise (`i` int64, `m` bool, `z` complex128, `A` a square matrix).", ""]
+    rows = results["results"]
+    for group in dict.fromkeys(r["group"] for r in rows):
+        g = [r for r in rows if r["group"] == group]
+        mat = {r["case"] for r in g if r["size"] in (1_024, 99_856)}  # sizes of square matrices, side 32 and 316
+        out += [f"## {group}", ""]
+        flat = [r for r in g if r["case"] not in mat]
+        if flat:
+            out += table(flat, sorted({r["size"] for r in flat}), "elements") + [""]
+        sq = [r for r in g if r["case"] in mat]
+        if sq:
+            out += table(sq, sorted({r["size"] for r in sq}), "square matrix") + [""]
+    if results["mismatches"]:
+        out += ["## Not timed: the result differs from NumPy's", "",
+                "| case | sizes | how |", "|---|---|---|"]
+        for case in dict.fromkeys(x["case"] for x in results["mismatches"]):
+            ms = [x for x in results["mismatches"] if x["case"] == case]
+            why = ms[0]["why"].replace("|", "\\|").replace("\n", " ")
+            sizes = ", ".join(f"{x['size']:,}" for x in ms)
+            out.append(f"| `{case}` | {sizes} | {why} |")
+        out.append("")
+    notes = results.get("notes") or {}
+    if notes:
+        out += ["## Notes", ""] + [f"- `{k}`: {v}." for k, v in notes.items()] + [""]
+    if results.get("aliases"):
+        out += ["## Aliases", "", "The same function under another name, timed once: " +
+                ", ".join(f"`{k}` is `{v}`" for k, v in results["aliases"].items()) + ".", ""]
+    if results.get("skipped"):
+        out += ["## Not timed: nothing to time", ""]
+        by = {}
+        for name, why in results["skipped"].items():
+            by.setdefault(why, []).append(name)
+        out += [f"- {why[0].upper() + why[1:]}: " + ", ".join(f"`{n}`" for n in names) + "." for why, names in by.items()] + [""]
+    return "\n".join(out)
 
 
 def main():
@@ -183,8 +262,8 @@ def main():
     assets = pathlib.Path(args.assets)
     assets.mkdir(parents=True, exist_ok=True)
     for mode, t in THEMES.items():
-        (assets / f"bench-sizes-{mode}.svg").write_text(sizes_chart(results["arrays"], t, results["machine"]))
-        (assets / f"bench-ops-{mode}.svg").write_text(bars_chart(results["arrays"], t, results["machine"]))
+        (assets / f"bench-sizes-{mode}.svg").write_text(sizes_chart(results["results"], t, results["machine"]))
+        (assets / f"bench-ops-{mode}.svg").write_text(bars_chart(results, t, results["machine"]))
     md = pathlib.Path(args.results).with_suffix(".md")
     md.write_text(tables(results))
     print(f"Wrote {assets}/bench-{{sizes,ops}}-{{light,dark}}.svg and {md}")

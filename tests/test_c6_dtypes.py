@@ -574,7 +574,8 @@ def test_dtypes(spec, align):
     ([("a", "i4"), ("a", "f8")], ValueError), ([("a",)], TypeError), ([(5, "i4")], TypeError), (["i4"], TypeError),
     ({"names": ["a"], "formats": ["i4"], "itemsize": 2}, ValueError), (">U5", NotImplementedError),
     ("3i4", NotImplementedError), (("f8", (2, 3)), NotImplementedError), ([("a", ">i4")], NotImplementedError),
-    ([("a", "O")], TypeError), ("O", TypeError),
+    ([("a", "O")], TypeError), ("O", TypeError), ({"names": ["a"], "formats": {"i4"}}, TypeError),
+    ({"names": {"a"}, "formats": ["i4"]}, TypeError),  # sets have no order
 ], ids=str)
 def test_dtype_errors(spec, error):
     with pytest.raises(error):

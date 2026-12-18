@@ -8,8 +8,8 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyMappingProxy, PyString, PyTuple,
-    PyType,
+    PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyMappingProxy, PySequence,
+    PyString, PyTuple, PyType,
 };
 
 use numers::{DType, Field, INTP, StructLayout};
@@ -262,8 +262,16 @@ fn from_dict(d: &Bound<'_, PyDict>, align: bool) -> PyResult<DType> {
         Some(a) => a.is_truthy()? || align,
         None => align,
     };
-    let names: Vec<String> = names.extract()?;
-    let formats: Vec<Bound<'_, PyAny>> = formats.try_iter()?.collect::<PyResult<_>>()?;
+    // Sequences only: a set has no order to give the fields.
+    let names = names
+        .cast::<PySequence>()?
+        .try_iter()?
+        .map(|n| n?.extract())
+        .collect::<PyResult<Vec<String>>>()?;
+    let formats = formats
+        .cast::<PySequence>()?
+        .try_iter()?
+        .collect::<PyResult<Vec<_>>>()?;
     let offsets: Option<Vec<usize>> = get("offsets")?.map(|o| o.extract()).transpose()?;
     let titles: Option<Vec<Option<String>>> = get("titles")?.map(|t| t.extract()).transpose()?;
     if formats.len() != names.len()

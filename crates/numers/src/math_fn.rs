@@ -2113,7 +2113,9 @@ pub fn histogramdd(
     }
 
     let sample_vecs: Vec<Vec<f64>> = samples.iter().map(to_f64_vec).collect::<Result<_>>()?;
-    let total_bins: usize = nbins.iter().product();
+    let total_bins = crate::layout::checked_count(&nbins)
+        .filter(|n| n.checked_mul(8).is_some_and(|b| isize::try_from(b).is_ok()))
+        .ok_or_else(|| Error::value("histogramdd: too many bins"))?;
     let mut hist = vec![0.0f64; total_bins];
     let mut strides = vec![1usize; d];
     for i in (0..d - 1).rev() {

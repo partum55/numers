@@ -38,7 +38,7 @@ from ._poly import poly, poly1d, polyadd, polyder, polydiv, polyfit, polyint, po
 from ._products import cross, dot, einsum, einsum_path, inner, kron, matvec, outer, tensordot, vdot, vecdot, vecmat
 from ._io import (frombuffer, fromfile, fromstring, genfromtxt, load, loadtxt, save, savetxt, savez,
                   savez_compressed)
-from ._numers import (Array, arange, dtype, empty, frexp, from_dlpack, full, ldexp, may_share_memory, min_scalar_type,
+from ._numers import (Array, __version__, arange, dtype, empty, frexp, from_dlpack, full, ldexp, may_share_memory, min_scalar_type,
                       modf, ones, shares_memory, ufunc, zeros)
 from ._scalars import (bool, complex64, complex128, complexfloating, float16, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,

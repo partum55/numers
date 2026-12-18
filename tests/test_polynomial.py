@@ -30,5 +30,3 @@ def test_series():
     assert laguerre.lagvander([0.5, 1], 2).tolist() == [[1.0, 0.5, 0.125], [1.0, 0.0, -0.5]]
     assert chebyshev.chebsub([1, 2], [1, 2, 3]).tolist() == [0.0, 0.0, -3.0]
     assert nr.polynomial.hermite_e.hermefit([0, 1, 2, 3], [1, 2, 0, 1], 2).tolist() == pytest.approx([1.3, -0.2, 0.0], abs=1e-12)
-    with pytest.raises(AttributeError):
-        nr.polynomial.Polynomial

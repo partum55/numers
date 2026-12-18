@@ -336,6 +336,7 @@ macro_rules! with_numeric {
 fn prep_axis(a: &Array, axis: Option<isize>) -> Result<(Array, usize)> {
     match axis {
         None => Ok((a.ravel(Order::C)?, 0)),
+        Some(0 | -1) if a.ndim() == 0 => Ok((a.ravel(Order::C)?, 0)),
         Some(ax) => Ok((a.clone(), resolve_axis(ax, a.ndim())?)),
     }
 }

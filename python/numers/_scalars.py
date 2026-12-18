@@ -6,6 +6,8 @@ Python's ``float`` and ``complex``, as in NumPy.
 """
 
 import builtins as _b
+import numbers as _numbers
+import types as _types
 
 from . import _numers as _n
 
@@ -22,6 +24,31 @@ def _binary(name):
         return _n._ufunc(name, b, a)
 
     return op, rop
+
+
+def _scalar(r):
+    """A 0-d array as a scalar, as NumPy's scalar methods return it; anything else as it is."""
+    return r[()] if isinstance(r, _n.Array) and r.ndim == 0 else r
+
+
+def _frozen(x):
+    """``x`` as a read-only 0-d array."""
+    a = _n._asarray(x)
+    a.setflags(write=False)
+    return a
+
+
+def _delegate(name):
+    """The method or attribute ``name`` of a scalar: that of the 0-d array with its value."""
+    of_array = getattr(_n.Array, name)
+    if not callable(of_array):
+        return property(lambda self: _scalar(getattr(_frozen(self), name)), doc=of_array.__doc__)
+
+    def method(self, *args, **kwargs):
+        return _scalar(getattr(_n._asarray(self), name)(*args, **kwargs))
+
+    method.__name__, method.__qualname__, method.__doc__ = name, f"generic.{name}", of_array.__doc__
+    return method
 
 
 class _NumpyDType:
@@ -55,8 +82,26 @@ class generic:
     def nbytes(self):
         return self.dtype.itemsize
 
-    def item(self):
-        return self._v
+    def item(self, *args):
+        return _n._asarray(self).item(*args) if args else self._v
+
+    __array_priority__ = -1000000.0
+    __iter__ = None  # ``__getitem__`` alone would make scalars iterable
+
+    def __getitem__(self, key):
+        try:
+            return _n._asarray(self)[key]
+        except (IndexError, TypeError):
+            raise IndexError("invalid index to scalar variable.") from None
+
+    def __buffer__(self, flags):
+        return memoryview(_frozen(self))
+
+    @property
+    def __array_interface__(self):
+        a = _frozen(self)
+        # A buffer, which keeps the memory alive, where arrays give a bare pointer.
+        return a.__array_interface__ | {"data": memoryview(a), "strides": ()}
 
     def __repr__(self):
         if type(self).__name__ == "bool":
@@ -89,10 +134,6 @@ class generic:
 
     def __reduce__(self):
         return type(self), (self._v,)
-
-    def view(self, dtype=None):
-        """The same bytes as a scalar of another dtype of this size."""
-        return _n._asarray(self).view(dtype)[()]
 
     __add__, __radd__ = _binary("add")
     __sub__, __rsub__ = _binary("subtract")
@@ -132,8 +173,18 @@ class generic:
         return _n._ufunc("invert", self)
 
 
+# What NumPy's scalars do not have stays with arrays.
+_ARRAY_ONLY = {"argpartition", "dot", "mT", "partition", "to_numpy"}
+for _name in dir(_n.Array):
+    if not (_name.startswith("_") or _name in _ARRAY_ONLY or _name in vars(generic)):
+        setattr(generic, _name, _delegate(_name))
+for _name in ("__array__", "__array_namespace__", "__copy__", "__deepcopy__"):
+    setattr(generic, _name, _delegate(_name))
+
+
 class number(generic):
     __slots__ = ()
+    __class_getitem__ = classmethod(_types.GenericAlias)
 
 
 def _round(self, ndigits=None):
@@ -144,9 +195,18 @@ def _round(self, ndigits=None):
 class integer(number):
     __slots__ = ()
     __round__ = _round
+    numerator = property(lambda self: self)
+    denominator = property(lambda self: 1)
 
     def __index__(self):
         return self._v
+
+    def bit_count(self):
+        """The number of ones in the binary representation of the absolute value."""
+        return self._v.bit_count()
+
+    def is_integer(self):
+        return True
 
 
 class signedinteger(integer):
@@ -164,6 +224,12 @@ class inexact(number):
 class floating(inexact):
     __slots__ = ()
     __round__ = _round
+
+    def is_integer(self):
+        return self._v.is_integer()
+
+    def as_integer_ratio(self):
+        return self._v.as_integer_ratio()
 
 
 class complexfloating(inexact):
@@ -192,6 +258,11 @@ float32 = _concrete("float32", floating)
 float64 = _concrete("float64", floating, float)
 complex64 = _concrete("complex64", complexfloating)
 complex128 = _concrete("complex128", complexfloating, complex)
+
+_numbers.Integral.register(integer)
+_numbers.Real.register(floating)
+_numbers.Complex.register(inexact)
+_numbers.Number.register(number)
 
 for _cls in (generic, number, integer, signedinteger, unsignedinteger, inexact, floating, complexfloating):
     _cls.__module__ = "numers"

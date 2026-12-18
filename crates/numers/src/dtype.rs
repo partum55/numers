@@ -156,6 +156,45 @@ impl DType {
         }
     }
 
+    /// NumPy's type number (`numpy.dtype.num`): 12 for `float64`.
+    pub fn num(self) -> usize {
+        "?bBhHiIlLqQfdgFDGOSUVMme"
+            .find(self.char_code())
+            .expect("every code is listed")
+    }
+
+    /// This dtype in another byte order (`numpy.dtype.newbyteorder`), read from the first letter of
+    /// `order`: `S`wap, `<` or `L`ittle, `>` or `B`ig, `=` or `N`ative, `|` or `I`gnore. Arrays hold
+    /// native elements only, so an order that differs from the host's is an error for elements of
+    /// several bytes.
+    ///
+    /// ```
+    /// use numers::DType;
+    ///
+    /// assert_eq!(DType::F64.newbyteorder("="), Ok(DType::F64));
+    /// assert_eq!(DType::I8.newbyteorder("S"), Ok(DType::I8));
+    /// assert!(DType::F64.newbyteorder("S").is_err());
+    /// ```
+    pub fn newbyteorder(self, order: &str) -> Result<Self> {
+        let little = cfg!(target_endian = "little");
+        let native = match order.bytes().next().map(|b| b.to_ascii_uppercase()) {
+            Some(b'=' | b'N' | b'|' | b'I') => true,
+            Some(b'<' | b'L') => little,
+            Some(b'>' | b'B') => !little,
+            Some(b'S') => false,
+            _ => {
+                return Err(Error::Value(format!(
+                    "byteorder not recognized (got '{order}')"
+                )));
+            }
+        };
+        if native || self.size() == 1 {
+            Ok(self)
+        } else {
+            Err(Error::NotImplemented("dtypes in non-native byte order"))
+        }
+    }
+
     /// PEP-3118 buffer-protocol format string (`None` for opaque elements).
     pub const fn buffer_format(self) -> Option<&'static CStr> {
         Some(match self {
@@ -619,6 +658,24 @@ mod tests {
         );
         assert_eq!(DType::Bool.typestr(), "|b1");
         assert!(DType::parse(">i4").is_err() || cfg!(target_endian = "big"));
+    }
+
+    #[test]
+    fn byte_orders() {
+        let (host, other) = if cfg!(target_endian = "little") {
+            (["<", "little", "L"], [">", "big", "S"])
+        } else {
+            ([">", "big", "B"], ["<", "little", "S"])
+        };
+        for order in host.into_iter().chain(["=", "native", "|"]) {
+            assert_eq!(DType::C64.newbyteorder(order), Ok(DType::C64));
+        }
+        for order in other {
+            assert!(DType::I16.newbyteorder(order).is_err());
+            assert_eq!(DType::Bool.newbyteorder(order), Ok(DType::Bool));
+        }
+        assert!(matches!(DType::U8.newbyteorder("x"), Err(Error::Value(_))));
+        assert_eq!((DType::F16.num(), DType::C128.num()), (23, 15));
     }
 
     #[test]

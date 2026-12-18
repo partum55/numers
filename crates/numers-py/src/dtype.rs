@@ -4,7 +4,9 @@
 
 use std::hash::{Hash, Hasher};
 
-use pyo3::exceptions::{PyAttributeError, PyTypeError};
+use pyo3::exceptions::{
+    PyAttributeError, PyKeyError, PyNotImplementedError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyComplex, PyDict, PyFloat, PyInt, PyMappingProxy, PyString, PyTuple, PyType,
@@ -14,7 +16,7 @@ use numers::{DType, INTP};
 
 use crate::error::repr;
 
-#[pyclass(name = "dtype", module = "numers", frozen)]
+#[pyclass(name = "dtype", module = "numers", frozen, mapping)]
 pub struct PyDType(pub DType, Option<Py<PyDict>>);
 
 impl From<DType> for PyDType {
@@ -218,6 +220,118 @@ impl PyDType {
         } else {
             "="
         }
+    }
+
+    #[getter]
+    fn num(&self) -> usize {
+        self.0.num()
+    }
+
+    #[getter]
+    fn isnative(&self) -> bool {
+        true
+    }
+
+    #[getter]
+    fn isbuiltin(&self) -> i32 {
+        1
+    }
+
+    #[getter]
+    fn isalignedstruct(&self) -> bool {
+        false
+    }
+
+    #[getter]
+    fn hasobject(&self) -> bool {
+        false
+    }
+
+    #[getter]
+    fn flags(&self) -> i32 {
+        0
+    }
+
+    #[getter]
+    fn names(&self) -> Option<bool> {
+        None
+    }
+
+    #[getter]
+    fn fields(&self) -> Option<bool> {
+        None
+    }
+
+    #[getter]
+    fn subdtype(&self) -> Option<bool> {
+        None
+    }
+
+    #[getter]
+    fn base(slf: Bound<'_, Self>) -> Bound<'_, Self> {
+        slf
+    }
+
+    #[getter]
+    fn ndim(&self) -> usize {
+        0
+    }
+
+    #[getter]
+    fn shape<'py>(&self, py: Python<'py>) -> Bound<'py, PyTuple> {
+        PyTuple::empty(py)
+    }
+
+    /// This dtype in another byte order; numers has the native one only.
+    #[pyo3(signature = (new_order=None, /))]
+    fn newbyteorder<'py>(
+        slf: Bound<'py, Self>,
+        new_order: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, Self>> {
+        let order = match new_order {
+            None => "S".to_string(),
+            Some(o) => o
+                .cast::<PyString>()
+                .map_err(|_| match o.get_type().name() {
+                    Ok(t) => PyTypeError::new_err(format!("byteorder must be str, not {t}")),
+                    Err(e) => e,
+                })?
+                .to_string(),
+        };
+        slf.get()
+            .0
+            .newbyteorder(&order)
+            .map_err(|e| crate::error::to_py(slf.py(), e, "newbyteorder"))?;
+        Ok(slf)
+    }
+
+    // No fields, as there are no structured dtypes; still true, unlike other empty containers.
+    fn __len__(&self) -> usize {
+        0
+    }
+
+    fn __bool__(&self) -> bool {
+        true
+    }
+
+    fn __getitem__(&self, _key: &Bound<'_, PyAny>) -> PyResult<()> {
+        Err(PyKeyError::new_err(format!(
+            "There are no fields in dtype {}.",
+            self.0.name()
+        )))
+    }
+
+    /// `dtype * n` is a subarray dtype in NumPy.
+    fn __mul__(&self, n: isize) -> PyResult<()> {
+        Err(if n < 0 {
+            PyValueError::new_err(format!("Array length must be >= 0, not {n}"))
+        } else {
+            PyNotImplementedError::new_err("numers has no subarray dtypes")
+        })
+    }
+
+    fn __rmul__(&self, n: isize) -> PyResult<()> {
+        self.__mul__(n)
     }
 
     /// The scalar type: `numers.float64` for `dtype('float64')`.

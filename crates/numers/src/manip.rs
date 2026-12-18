@@ -785,9 +785,6 @@ pub fn choose(idx: &Array, choices: &[Array], mode: IndexMode) -> Result<Array> 
         shapes.push(c.shape());
     }
     let out_shape = broadcast_many(&shapes)?;
-    if out_shape.is_empty() {
-        return Err(Error::InvalidValue);
-    }
 
     let b_idx = idx.broadcast_to(&out_shape)?;
     let b_choices: Vec<Array> = cast

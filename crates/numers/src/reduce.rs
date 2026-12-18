@@ -563,6 +563,8 @@ fn plan_reduction(a: &Array, axes: Option<&[isize]>, keepdims: bool) -> Result<R
     let mut lost = [false; MAX_NDIM];
     match axes {
         None => lost[..ndim].fill(true),
+        // As NumPy's reductions, which take axis 0 and -1 of a 0-d array.
+        Some([0 | -1]) if ndim == 0 => {}
         Some(ax) => {
             let norm = normalize_axes(ax, ndim)?;
             for &i in norm.iter() {
@@ -716,45 +718,42 @@ fn reduce_inner(
         .map(|m| prepare_where_mask(m, a.shape()))
         .transpose()?;
 
-    // Special case: 0 axes reduced (e.g. `axes = Some(&[])`).
-    if gone == 0 && !is_arg {
-        let mut res = if a.dtype() == dtype {
-            a.copy(Order::C)
-        } else {
-            a.astype(dtype)?
-        };
-        if let Some(m) = &mask_bcast {
-            let m_vec = m.to_vec::<RawBool>().ok_or(Error::InvalidValue)?;
-            let mut flags = FpFlags::NONE;
-            let fill_val = if matches!(what, Max | Min | Fmax | Fmin) && opts.initial.is_none() {
-                if !m_vec.iter().all(|b| bool::from(*b)) {
-                    return Err(Error::Empty);
-                }
-                Scalar::zero(dtype)?
-            } else if matches!(what, Mean | Var | Std) {
-                Scalar::from_nan_of(dtype)?
-            } else if let Some(s) = init_scalar {
-                s
+    // No axis reduced (`axes = Some(&[])`): every element is a reduction of its own.
+    if gone == 0 && ndim > 0 && !is_arg {
+        let plain = mask_bcast.is_none() && init_scalar.is_none();
+        let res = if plain && !matches!(what, Var | Std | Norm) {
+            if a.dtype() == dtype {
+                a.copy(Order::C)
             } else {
-                default_identity(what, dtype)?
+                a.astype(dtype)?
+            }
+        } else {
+            let mask = match &mask_bcast {
+                Some(m) => Some(m.to_vec::<RawBool>().ok_or(Error::InvalidValue)?),
+                None => None,
             };
-            let mut out_vec = Vec::with_capacity(res.len());
-            let mut idx = 0usize;
-            res.for_each_scalar(|_, v| {
-                let keep = bool::from(m_vec[idx]);
-                idx += 1;
-                if keep {
-                    out_vec.push(v);
-                } else {
-                    if matches!(what, Mean | Var | Std) {
-                        flags.insert(FpFlags::INVALID);
+            let mut flags = FpFlags::NONE;
+            let mut vals = Vec::with_capacity(a.len());
+            let mut failed = None;
+            a.for_each_scalar(|_, v| {
+                let active = mask.as_ref().is_none_or(|m| bool::from(m[vals.len()]));
+                match reduce_0d(what, v, active, init_scalar, opts.ddof, dtype) {
+                    Ok((v, f)) => {
+                        flags.insert(f);
+                        vals.push(v);
                     }
-                    out_vec.push(fill_val);
+                    Err(e) => {
+                        failed = Some(e);
+                        vals.push(v);
+                    }
                 }
             })?;
+            if let Some(e) = failed {
+                return Err(e);
+            }
             report(flags, op_name(what))?;
-            res = Array::from_scalars(&out_vec, res.shape(), dtype)?;
-        }
+            Array::from_scalars(&vals, a.shape(), dtype)?
+        };
         return write_out_or_return(res, opts.out, what);
     }
 
@@ -975,8 +974,10 @@ fn reduce_0d(
         },
         Mean => val.cast_unsafe(dtype)?,
         Var | Std => {
-            if ddof >= 1 {
-                flags.insert(FpFlags::INVALID);
+            if ddof >= 1 || !val.is_finite() {
+                if !val.is_nan() {
+                    flags.insert(FpFlags::INVALID);
+                }
                 Scalar::from_nan_of(dtype)?
             } else {
                 Scalar::zero(dtype)?

@@ -2002,6 +2002,10 @@ fn clip_impl(
         (Some(lo), Some(hi)) => {
             let args = [Input::Array(a), lo, hi];
             let dtype = common_inputs(Ufunc::Maximum, &args).ok_or(Error::InvalidValue)?;
+            if dtype == DType::F16 {
+                let raised = clip_impl(a, Some(lo), None, None)?;
+                return clip_impl(&raised, None, Some(hi), out);
+            }
             let shape = broadcast_many(&[a.shape(), input_shape(lo), input_shape(hi)])?;
             if let Some(o) = out {
                 if o.shape() != &*shape {

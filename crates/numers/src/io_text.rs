@@ -445,18 +445,18 @@ fn load_rows<S: AsRef<str>>(
         _ => converter_of(converters, width, usecols)?,
     };
     let mut values = Vec::with_capacity(rows.len() * width);
-    for (line, fields) in rows {
+    for (i, (_, fields)) in rows.iter().enumerate() {
         for (j, t) in fields.iter().enumerate() {
             let t = t.as_ref();
             let value = match of[j] {
-                Some(i) => converters[i].1(t).ok(),
+                Some(c) => converters[c].1(t).ok(),
                 None => parse_token(t, o.dtype),
             };
             values.push(value.ok_or_else(|| {
-                Error::Io(format!(
-                    "line {line}, column {}: could not convert {t:?} to {}",
-                    j + 1,
-                    o.dtype.name()
+                Error::Value(format!(
+                    "could not convert string '{t}' to {} at row {i}, column {}.",
+                    o.dtype.name(),
+                    j + 1
                 ))
             })?);
         }

@@ -596,14 +596,23 @@ impl PyArray {
         }
         let (a, o) = (inner(slf), out_inner(&out));
         let (lo, hi) = (clip_bound(min, &a, false)?, clip_bound(max, &a, true)?);
-        let r = guard(slf.py(), "clip", || {
+        let r = crate::error::run(slf.py(), "clip", || {
             a.clip(
                 lo.as_ref().map(|l| l.input(None)),
                 hi.as_ref().map(|h| h.input(None)),
                 o.as_ref(),
             )
         })?;
-        result(slf.py(), r, out)
+        match r {
+            // `out` cannot take the dtype of the result, or overlaps itself.
+            Err(numers::Error::InvalidValue) if out.is_some() && casting.is_none() => {
+                Self::clip(slf, min, max, out, Some("same_kind"))
+            }
+            r => {
+                let r = r.map_err(|e| crate::error::to_py(slf.py(), e, "clip"))?;
+                result(slf.py(), r, out)
+            }
+        }
     }
 
     #[pyo3(signature = (decimals=0, out=None))]

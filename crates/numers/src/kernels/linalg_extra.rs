@@ -192,6 +192,15 @@ pub fn parse_subscripts(subscripts: &str, shapes: &[&[usize]]) -> Result<EinsumS
             ids.push(id);
             s.push(ch);
         }
+        for (i, id) in ids.iter().enumerate() {
+            let first = ids.iter().position(|x| x == id).unwrap_or(i);
+            if sh[first] != sh[i] {
+                return Err(Error::Value(format!(
+                    "dimensions in operand {idx} for collapsing index '{}' don't match ({} != {})",
+                    label_chars[*id], sh[first], sh[i]
+                )));
+            }
+        }
         inputs.push(ids);
         input_strs.push(s);
     }
@@ -287,7 +296,10 @@ fn intern_char_label(
         label_chars.push(ch);
         Ok(new_id)
     } else {
-        if dim_sizes[id] != size {
+        // A length of 1 broadcasts, as between the operands of a ufunc.
+        if dim_sizes[id] == 1 {
+            dim_sizes[id] = size;
+        } else if size != 1 && size != dim_sizes[id] {
             return Err(Error::ShapeMismatch);
         }
         Ok(id)

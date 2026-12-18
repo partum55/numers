@@ -3152,17 +3152,18 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
 
     if a.is_empty() {
         // Without singular vectors the square factors are identities.
-        let identity = |shape: &[usize]| match full_matrices {
-            true => Ok(crate::create::identity(shape[nd - 1], work_dt)?
-                .broadcast_to(shape)?
-                .copy(Order::C)),
-            false => Array::zeros(work_dt, shape, Order::C),
+        let (u, vh) = if full_matrices {
+            (
+                identity_stack(work_dt, batch, m)?,
+                identity_stack(work_dt, batch, n)?,
+            )
+        } else {
+            (
+                Array::zeros(work_dt, &u_shape, Order::C)?,
+                Array::zeros(work_dt, &vh_shape, Order::C)?,
+            )
         };
-        return Ok((
-            identity(&u_shape)?,
-            Array::zeros(real_dt, &s_shape, Order::C)?,
-            identity(&vh_shape)?,
-        ));
+        return Ok((u, Array::zeros(real_dt, &s_shape, Order::C)?, vh));
     }
 
     let batch_count: usize = batch.iter().product();

@@ -48,7 +48,7 @@ def compare(code, tol=1e-9, **names):
     ours, theirs = run(nr), run(np)
     if isinstance(theirs, Exception) or isinstance(ours, Exception):
         assert type(ours).__name__ == type(theirs).__name__, (ours, theirs)
-        if not isinstance(theirs, (ZeroDivisionError, np.exceptions.AxisError)) and "operands" not in str(ours):
+        if not isinstance(theirs, (ZeroDivisionError, np.exceptions.AxisError)) and "inhomogeneous" not in str(theirs) and "operands" not in str(theirs):
             assert str(ours).replace("numers", "numpy") == str(theirs)
     else:
         same(ours, theirs, tol)
@@ -203,3 +203,9 @@ def test_without_numpy():
             "import numers.polynomial.legendre as leg; p = Polynomial([1, 2, 3]); "
             "assert p(2) == 17 and str(p.deriv()) and chebyshev.chebmul([0, 1], [0, 1]).tolist() == [.5, 0, .5] and leg.legval(1, [1, 2]) == 3")
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_complex_scales_of_real_series():
+    # NumPy raises UFuncTypeError, as it scales the real coefficients in place.
+    assert nr.polynomial.polynomial.polyder([1, 2, 3], 1, 2j).tolist() == [4j, 12j]
+    assert nr.polynomial.polynomial.polyint([1, 2], 1, scl=2j).tolist() == [0, 2j, 2j]

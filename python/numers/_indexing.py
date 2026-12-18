@@ -103,7 +103,7 @@ def pad(array, pad_width, mode="constant", **kwargs):
     pad_width = asarray(pad_width)
     if pad_width.dtype.kind != "i":
         raise TypeError("`pad_width` must be of integral type.")
-    widths = _pairs(pad_width, a.ndim, True).tolist()
+    widths = _pairs(pad_width, a.ndim, True)
     if callable(mode):
         return _pad_by(a, widths, mode, kwargs)
     if mode not in _PAD_OPTIONS:
@@ -114,7 +114,7 @@ def pad(array, pad_width, mode="constant", **kwargs):
     values = kwargs.get("constant_values", kwargs.get("end_values"))
     length = kwargs.get("stat_length")
     return _n._pad(a, widths, mode, None if values is None else _pairs(values, a.ndim),
-                   None if length is None else _pairs(length, a.ndim, True).tolist(),
+                   None if length is None else _pairs(length, a.ndim, True),
                    kwargs.get("reflect_type") == "odd")
 
 
@@ -125,18 +125,19 @@ def _pad_by(a, widths, function, kwargs):
     for axis, width in enumerate(widths):
         lines = moveaxis(out, axis, -1)
         for i in ndindex(lines.shape[:-1]):
-            function(lines[i + (Ellipsis,)], tuple(width), axis, kwargs)
+            function(lines[i + (Ellipsis,)], width, axis, kwargs)
     return out
 
 
 def _pairs(x, ndim, index=False):
-    """``x`` as an array of one ``(before, after)`` pair per axis."""
+    """One ``(before, after)`` pair per axis from ``x``: an array, or a list of widths with ``index``."""
     from . import asarray, broadcast_to
     x = asarray(x)
-    if index:
-        x = x.round().astype(int)
-        if (x < 0).any():
-            raise ValueError("index can't contain negative values")
     if x.ndim < 3 and (x.size == 1 or x.size == 2 and x.shape != (2, 1)):
         x = x.ravel()
-    return broadcast_to(x, (ndim, 2))
+    if not index:
+        return broadcast_to(x, (ndim, 2))
+    x = x.round().astype(int)
+    if (x < 0).any():
+        raise ValueError("index can't contain negative values")
+    return [tuple(p) for p in broadcast_to(x, (ndim, 2)).tolist()]

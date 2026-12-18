@@ -45,6 +45,11 @@ def test_queries(code):
     check(code)
 
 
+def test_can_cast_takes_foreign_arrays():
+    assert nr.can_cast(np.ones(2, "i2"), "i4") and not nr.can_cast(np.ones(2), "f4")
+    assert nr.can_cast(np.int8, np.int64) and not nr.can_cast(np.float64, nr.int64)
+
+
 def test_bufsize():
     assert nr.getbufsize() == 8192
     try:

@@ -4,7 +4,7 @@
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt};
+use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt, PyType};
 
 use numers::misc::{self, FloatPos, FloatSci, Kind, Trim};
 use numers::{Array, Casting, DType, testing};
@@ -158,7 +158,7 @@ fn dtype_arg(o: &Obj<'_>) -> PyResult<DType> {
         return Ok(s.dtype());
     }
     // Arrays of other libraries: what counts is their dtype.
-    if o.hasattr("__array_interface__")? {
+    if !o.is_instance_of::<PyType>() && o.hasattr("__array_interface__")? {
         return to_dtype(&o.getattr("dtype")?);
     }
     to_dtype(o)

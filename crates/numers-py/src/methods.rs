@@ -98,12 +98,14 @@ fn sort_kind(kind: Option<&str>, order: Option<&Obj<'_>>) -> PyResult<SortKind> 
             "Cannot specify order when the array has no fields.",
         ));
     }
-    Ok(match kind.unwrap_or("quicksort") {
-        "quicksort" | "q" => SortKind::Quicksort,
-        "mergesort" | "m" => SortKind::Mergesort,
-        "heapsort" | "h" => SortKind::Heapsort,
-        "stable" | "s" => SortKind::Stable,
-        k => {
+    // NumPy reads the first letter only: 'quick', 'quicksort' and 'Q' are the same.
+    let k = kind.unwrap_or("quicksort");
+    Ok(match k.as_bytes().first().map(u8::to_ascii_lowercase) {
+        Some(b'q') => SortKind::Quicksort,
+        Some(b'm') => SortKind::Mergesort,
+        Some(b'h') => SortKind::Heapsort,
+        Some(b's') => SortKind::Stable,
+        _ => {
             return Err(PyValueError::new_err(format!(
                 "sort kind must be one of 'quick', 'heap', or 'stable' (got '{k}')"
             )));

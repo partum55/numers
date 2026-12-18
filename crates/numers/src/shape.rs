@@ -1331,7 +1331,7 @@ mod tests {
         let m3 = arr(vec![7i32, 8, 9], &[1, 3]);
         let blk = block(&Block::List(vec![
             Block::List(vec![Block::Array(&m1), Block::Array(&m2)]),
-            Block::Array(&m3),
+            Block::List(vec![Block::Array(&m3)]),
         ]))
         .unwrap();
         assert_eq!(blk.shape(), &[3, 3]);

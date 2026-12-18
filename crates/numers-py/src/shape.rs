@@ -19,7 +19,10 @@ type Obj<'py> = Bound<'py, PyAny>;
 
 /// `obj` as a `numers.Array` object (itself if it is one), so views can keep it as `base`.
 pub fn arr<'py>(obj: &Obj<'py>) -> PyResult<Bound<'py, PyArray>> {
-    Ok(crate::convert::_asarray(obj, None, None, None, 0, numers::MAX_NDIM as isize)?.cast_into()?)
+    Ok(
+        crate::convert::_asarray(obj, None, None, None, 0, numers::MAX_NDIM as isize)?
+            .cast_into()?,
+    )
 }
 
 fn view(parent: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {

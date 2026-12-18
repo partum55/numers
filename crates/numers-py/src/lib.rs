@@ -128,7 +128,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(indexing::intersect1d, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::_setop, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::argwhere, m)?)?;
-    m.add_function(wrap_pyfunction!(indexing::bincount, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::_bincount, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::extract, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::place, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::putmask, m)?)?;

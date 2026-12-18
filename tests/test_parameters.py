@@ -64,7 +64,9 @@ def test_joins(code):
 
 
 def test_join_into_its_own_input():
-    check("a = xp.arange(6); xp.concatenate([a[3:], a[:3]], out=a)")
+    a = nr.arange(6)
+    nr.concatenate([a[3:], a[:3]], out=a)  # NumPy reads elements it has already overwritten
+    assert a.tolist() == [3, 4, 5, 0, 1, 2]
     out = nr.zeros(4)
     assert nr.concatenate(([1, 2], [3, 4]), 0, out) is out and nr.stack(([1, 2], [3, 4]), out=nr.zeros((2, 2))).sum() == 10
 
@@ -76,7 +78,7 @@ QS = [0, 0.1, 0.25, 0.3, 1 / 3, 0.5, 0.65, 0.75, 0.9, 1]
 
 def close(ours, theirs):
     assert (ours.shape, ours.dtype.name) == (theirs.shape, theirs.dtype.name)
-    np.testing.assert_allclose(np.asarray(ours), theirs, rtol=1e-3 if theirs.dtype == "f2" else 1e-6 if theirs.dtype == "f4" else 1e-14)
+    np.testing.assert_allclose(np.asarray(nr.asarray(ours)), theirs, rtol=1e-3 if theirs.dtype == "f2" else 1e-6 if theirs.dtype == "f4" else 1e-14)
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -122,9 +124,10 @@ def test_quantile_axes_and_weights():
             close(nr.percentile(a, [20, 80], axis=axis, weights=part, method="inverted_cdf"),
                   np.percentile(a, [20, 80], axis=axis, weights=part, method="inverted_cdf"))
     a[0, 0, 0] = np.nan
-    for f in ("quantile", "nanquantile"):
+    for f in ("quantile", "nanquantile"):  # NumPy's nanquantile fails on 1-d weights here
+        full = np.broadcast_to(np.array([1, 0, 2]).reshape(3, 1, 1), a.shape)
         close(getattr(nr, f)(a, QS, axis=0, weights=[1, 0, 2], method="inverted_cdf"),
-              getattr(np, f)(a, QS, axis=0, weights=[1, 0, 2], method="inverted_cdf"))
+              getattr(np, f)(a, QS, axis=0, weights=full, method="inverted_cdf"))
 
 
 @pytest.mark.parametrize("code", [

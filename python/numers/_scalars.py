@@ -193,13 +193,13 @@ float64 = _concrete("float64", floating, float)
 complex64 = _concrete("complex64", complexfloating)
 complex128 = _concrete("complex128", complexfloating, complex)
 
-# One object each, so that ``x is numers.True_`` works, as in NumPy.
-_TRUE, _FALSE = generic.__new__(bool, True), generic.__new__(bool, False)
-bool.__new__ = staticmethod(lambda cls, value=False: _TRUE if _n._scalar_value(cls.dtype, value) else _FALSE)
-
 for _cls in (generic, number, integer, signedinteger, unsignedinteger, inexact, floating, complexfloating):
     _cls.__module__ = "numers"
 
 _n._register_scalars(generic, {c.__name__: c for c in (bool, int8, int16, int32, int64, uint8, uint16, uint32,
                                                        uint64, float16, float32, float64, complex64,
                                                        complex128)})
+
+# One object each, so that ``x is numers.True_`` works, as in NumPy.
+_TRUE, _FALSE = generic.__new__(bool, True), generic.__new__(bool, False)
+bool.__new__ = staticmethod(lambda cls, value=False: _TRUE if _n._scalar_value(cls.dtype, value) else _FALSE)

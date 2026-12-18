@@ -4,9 +4,7 @@
 use std::ffi::CStr;
 
 use pyo3::class::basic::CompareOp;
-use pyo3::exceptions::{
-    PyAttributeError, PyDeprecationWarning, PyIndexError, PyTypeError, PyValueError,
-};
+use pyo3::exceptions::{PyDeprecationWarning, PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyList, PySlice, PyTuple};
 
@@ -55,10 +53,13 @@ fn flat_key(key: &Obj<'_>, len: usize) -> PyResult<IndexItem> {
             c"Indexing flat iterators with a 0-dimensional boolean index is deprecated and may be \
               removed in a future version. (Deprecated NumPy 2.4)",
         )?;
-        return Ok(IndexItem::Slice {
-            start: Some(0),
-            stop: Some(b.is_true().into()),
-            step: None,
+        return Ok(match b.is_true() {
+            true => IndexItem::Int(0),
+            false => IndexItem::Slice {
+                start: Some(0),
+                stop: Some(0),
+                step: None,
+            },
         });
     }
     let item = index_item(key).or_else(|e| {
@@ -193,9 +194,15 @@ impl FlatIter {
         }
         let key = flat_key(key, a.len())?;
         let single = || PyValueError::new_err("Error setting single item of array.");
+        if !a.is_writeable() {
+            return Err(PyValueError::new_err("underlying array is read-only"));
+        }
         let one = matches!(key, IndexItem::Int(_));
+        if one {
+            guard(py, "flat", || flat_get(&a, &key)).map_err(|e| self.bounds(py, e))?;
+        }
         let v = match to_array(value, Some(a.dtype())) {
-            Ok((v, _)) if !one || v.len() == 1 => v,
+            Ok((v, _)) if !one || v.ndim() == 0 => v,
             Err(e) if !one => return Err(e),
             _ => return Err(single()),
         };
@@ -253,9 +260,7 @@ impl PyArray {
 
     /// `a.flat = values`: `values` in C order, repeated as often as needed.
     #[setter(flat)]
-    fn set_flat(slf: &Bound<'_, Self>, value: Option<&Obj<'_>>) -> PyResult<()> {
-        let value =
-            value.ok_or_else(|| PyAttributeError::new_err("Cannot delete array flat iterator"))?;
+    fn set_flat(slf: &Bound<'_, Self>, value: &Obj<'_>) -> PyResult<()> {
         let a = slf.borrow().inner.clone();
         let v = to_array(value, Some(a.dtype()))?.0;
         guard(slf.py(), "flat", || flat_set(&a, &IndexItem::Ellipsis, &v))

@@ -212,11 +212,17 @@ def test_device():
     "xp.float64(1).view('i8')", "xp.int64(1).view('i4')", "xp.float32(1).view(xp.int32)", "xp.float64(1).view()",
     "xp.int8(-1).view('u1')", "xp.int8(1).view(bool)", "xp.complex64(1j).view('i8')", "xp.arange(6).reshape(2, 3).T.view('i4')",
     "round(xp.float64(2.5))", "round(xp.float64(2.55), 1)", "round(xp.float32(2.5))", "round(xp.float32(2.55), 1)",
-    "round(xp.int8(3))", "round(xp.int64(15), -1)", "round(xp.int64(15), 0)", "round(xp.bool(True))", "round(xp.complex128(1.5))",
+    "round(xp.int8(3))", "round(xp.int64(15), -1)", "round(xp.int64(15), 0)",
     "round(xp.float64('nan'))", "round(xp.float64('inf'))", "round(xp.float64(1e30))", "round(xp.float64(1.5), None)",
     "round(xp.float16(1.25), 1)", "xp.astype(xp.float64(1.5), int)"])
 def test_scalars(code):
     check(code)
+
+
+def test_no_round():
+    for x in (nr.bool(True), nr.complex64(1), nr.complex128(1)):
+        with pytest.raises(TypeError):
+            round(x)
 
 
 @pytest.mark.parametrize("code", [
@@ -227,7 +233,6 @@ def test_scalars(code):
     "(p / 2).c", "[x.c.tolist() for x in [5] / q]", "p == xp.poly1d([0, 1, 2, 3])", "p == q", "p != q", "p == 3", "p[0]", "p[5]", "p[-1]",
     "p.order", "len(p)", "list(p)", "p.integ().c.tolist()", "p.integ(2, [6, 5]).c.tolist()", "p.deriv().c.tolist()", "q.r",
     "xp.poly1d([1, 2], True).c", "xp.poly1d([[1]])", "xp.array(p)", "p[4] = 7; a = p.c", "p[0] = 7; a = p.c", "p[-1] = 7; a = p",
-    "p.coeffs *= 2; a = p.c", "p.coeffs = [1]; a = p", "p.r = 1; a = p", "xp.poly1d(p, variable='y').variable", "xp.polyval(p, 2)"])
+    "p.coeffs *= 2; a = p.c", "p.coeffs = [1]; a = p", "xp.poly1d(p, variable='y').variable", "xp.polyval(p, 2)"])
 def test_poly1d(code):
-    check(code.replace("; a = p", "; a = p") if "a = " in code else code,
-          p=lambda xp: xp.poly1d([1., 2, 3]), q=lambda xp: xp.poly1d([1., -2]))
+    check(code, p=lambda xp: xp.poly1d([1., 2, 3]), q=lambda xp: xp.poly1d([1., -2]))

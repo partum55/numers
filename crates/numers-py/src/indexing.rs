@@ -153,21 +153,17 @@ pub fn argwhere(py: Python<'_>, a: &Obj<'_>) -> PyResult<Py<PyAny>> {
 
 /// Counts of each value in `x`, or sums of `weights`.
 #[pyfunction]
-#[pyo3(signature = (x, /, weights=None, minlength=None))]
-pub fn bincount(
+pub fn _bincount(
     py: Python<'_>,
     x: &Obj<'_>,
     weights: Option<&Obj<'_>>,
-    minlength: Option<&Obj<'_>>,
+    minlength: &Obj<'_>,
 ) -> PyResult<Py<PyAny>> {
-    let minlength = match minlength {
-        Some(m) if m.is_none() => {
-            return Err(PyTypeError::new_err("use 0 instead of None for minlength"));
-        }
-        Some(m) => usize::try_from(m.extract::<isize>()?)
-            .map_err(|_| PyValueError::new_err("'minlength' must not be negative"))?,
-        None => 0,
-    };
+    if minlength.is_none() {
+        return Err(PyTypeError::new_err("use 0 instead of None for minlength"));
+    }
+    let minlength = usize::try_from(minlength.extract::<isize>()?)
+        .map_err(|_| PyValueError::new_err("'minlength' must not be negative"))?;
     let mut a = arr(x)?;
     if a.is_empty() && !x.is_instance_of::<PyArray>() {
         a = guard(py, "bincount", || a.astype(numers::INTP))?; // `[]` is no float array here

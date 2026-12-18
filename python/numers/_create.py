@@ -73,7 +73,7 @@ def kaiser(M, beta):
 
 def asfortranarray(a, dtype=None):
     """``a`` as an array in Fortran (column-major) order."""
-    return _n._asarray(a, dtype, None, "F")
+    return _n._asarray(a, dtype, None, "F", 1)
 
 
 _REQUIRE = {"C": "C", "C_CONTIGUOUS": "C", "CONTIGUOUS": "C", "F": "F", "F_CONTIGUOUS": "F", "FORTRAN": "F", "A": "A",

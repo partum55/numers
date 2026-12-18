@@ -1,7 +1,7 @@
 """Set routines, searching and indexing helpers."""
 
 from . import _numers as _n
-from ._numers import (argwhere, bincount, copyto, fill_diagonal, intersect1d, isin, ix_, lexsort, packbits, ravel_multi_index,
+from ._numers import (argwhere, copyto, fill_diagonal, intersect1d, isin, ix_, lexsort, packbits, ravel_multi_index,
                       select, unpackbits, unravel_index)
 
 
@@ -58,6 +58,10 @@ def setdiff1d(ar1, ar2, assume_unique=False):
 
 def setxor1d(ar1, ar2, assume_unique=False):
     return _n._setop("setxor1d", ar1, ar2, assume_unique)
+
+
+def bincount(x, /, weights=None, minlength=0):
+    return _n._bincount(x, weights, minlength)
 
 
 def flatnonzero(a):

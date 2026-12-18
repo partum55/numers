@@ -731,21 +731,23 @@ enum At {
 /// NumPy's "virtual index" of `q` in a sorted row of `n`, computed in the precision of `q`.
 fn quantile_at(n: usize, q: f64, method: QuantileMethod, precision: DType) -> At {
     use QuantileMethod::*;
+    // Every step rounds, as NumPy's arithmetic on an array of this precision does.
+    let r = |x: f64| round_to(precision, x);
     let count = n as f64;
-    let hyndman_fan = |alpha: f64, beta: f64| count * q + (alpha + q * (1.0 - alpha - beta)) - 1.0;
-    let at = round_to(
-        precision,
-        match method {
-            Linear | Lower | Higher | Midpoint | Nearest => (count - 1.0) * q,
-            InvertedCdf | AveragedInvertedCdf => count * q - 1.0,
-            ClosestObservation => count * q - 1.5,
-            InterpolatedInvertedCdf => hyndman_fan(0.0, 1.0),
-            Hazen => hyndman_fan(0.5, 0.5),
-            Weibull => hyndman_fan(0.0, 0.0),
-            MedianUnbiased => hyndman_fan(1.0 / 3.0, 1.0 / 3.0),
-            NormalUnbiased => hyndman_fan(3.0 / 8.0, 3.0 / 8.0),
-        },
-    );
+    let hyndman_fan = |alpha: f64, beta: f64| {
+        let shift = r(r(alpha) + r(q * r(1.0 - alpha - beta)));
+        r(r(r(count * q) + shift) - 1.0)
+    };
+    let at = match method {
+        Linear | Lower | Higher | Midpoint | Nearest => r((count - 1.0) * q),
+        InvertedCdf | AveragedInvertedCdf => r(r(count * q) - 1.0),
+        ClosestObservation => r(r(r(count * q) - 1.0) - 0.5),
+        InterpolatedInvertedCdf => hyndman_fan(0.0, 1.0),
+        Hazen => hyndman_fan(0.5, 0.5),
+        Weibull => hyndman_fan(0.0, 0.0),
+        MedianUnbiased => hyndman_fan(1.0 / 3.0, 1.0 / 3.0),
+        NormalUnbiased => hyndman_fan(3.0 / 8.0, 3.0 / 8.0),
+    };
     let low = at.floor();
     let on_low = at == low;
     let element = |i: f64| At::Element((i.max(0.0) as usize).min(n - 1));
@@ -828,7 +830,9 @@ pub fn quantile_with(
     opts: QuantileOptions<'_>,
 ) -> Result<Array> {
     let dtype = a.dtype();
-    let discrete = opts.method.is_discrete();
+    // Whole quantiles (the minimum and the maximum) need no interpolation either.
+    let whole = q.dtype().is_integer() && !opts.percent;
+    let discrete = opts.method.is_discrete() || (opts.method == QuantileMethod::Linear && whole);
     if dtype.is_complex()
         || dtype.is_opaque()
         || (dtype.is_bool() && !discrete)
@@ -872,9 +876,9 @@ pub fn quantile_with(
     let out_shape: Vec<usize> = q.shape().iter().copied().chain(rest).collect();
     let out_dtype = match dtype {
         _ if discrete => dtype,
-        d if !d.is_float() => DType::F64,
-        d if opts.weak_q => d,
-        d => promote_types(d, precision)?,
+        d if !opts.weak_q => promote_types(d, precision)?,
+        d if d.is_float() => d,
+        _ => DType::F64,
     };
     let src = lanes_last(a, &reduced)?;
     let n = src.shape()[src.ndim() - 1];
@@ -934,7 +938,7 @@ pub fn quantile_with(
                 let at = quantile_at(work.len(), q, opts.method, precision);
                 let value = |i: usize| work[i].0.to_f64_lossy();
                 match at {
-                    At::Element(i) if discrete => picked.push(work[i].0),
+                    At::Element(i) | At::Between(i, ..) if discrete => picked.push(work[i].0),
                     At::Element(i) => numbers.push(value(i)),
                     At::Between(i, j, part) => {
                         numbers.push(interpolate(value(i), value(j), part));

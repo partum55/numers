@@ -1273,6 +1273,9 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
     if axes_to_sum.is_empty() {
         return Ok(a.clone());
     }
+    if a.dtype() == DType::F16 {
+        return sum_axes(&a.astype(DType::F32)?, axes_to_sum)?.astype(DType::F16);
+    }
     let nd = a.ndim();
     let mut is_sum = vec![false; nd];
     for &ax in axes_to_sum {
@@ -1321,7 +1324,8 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
         DType::F64 => sum_t!(f64, |a: f64, b: f64| a + b),
         DType::C64 => sum_t!(Complex<f32>, |a: Complex<f32>, b: Complex<f32>| a + b),
         DType::C128 => sum_t!(Complex<f64>, |a: Complex<f64>, b: Complex<f64>| a + b),
-        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
+        DType::F16 => unreachable!("summed as f32"),
+        DType::Opaque { .. } => Err(Error::InvalidValue),
     }
 }
 

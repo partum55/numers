@@ -182,6 +182,23 @@ fn quotes_and_converters() {
 }
 
 #[test]
+fn numbers_with_float16_arrays() {
+    use numers::ufunc::Input;
+    let a = floats(&[1.0, 5.0, 9.0], &[3]).astype(DType::F16).unwrap();
+    let r = a
+        .clip(Some(Input::Int(2)), Some(Input::Float(6.5)), None)
+        .unwrap();
+    assert_eq!((r.dtype(), values(&r)), (DType::F16, vec![2.0, 5.0, 6.5]));
+    let r = a.where_select(Input::Array(&a), Input::Int(0)).unwrap();
+    assert_eq!((r.dtype(), values(&r)), (DType::F16, vec![1.0, 5.0, 9.0]));
+    let square = floats(&[1.0, 2.0, 3.0, 4.0], &[2, 2])
+        .astype(DType::F16)
+        .unwrap();
+    let t = linalg::trace(&square, 0, 0, 1, None).unwrap();
+    assert_eq!((t.dtype(), values(&t)), (DType::F16, vec![5.0]));
+}
+
+#[test]
 fn linear_algebra() {
     let (u, s, vh) = linalg::svd(&floats(&[], &[2, 0]), true).unwrap();
     assert_eq!(

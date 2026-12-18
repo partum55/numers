@@ -66,13 +66,18 @@ impl From<io::Error> for NpyError {
     }
 }
 
+/// Whether [`write_npy`] can write elements of `dtype`: an error for dtypes other than numbers.
+pub fn check_npy(dtype: DType) -> crate::Result<()> {
+    dtype.numeric(".npy files")
+}
+
 /// Writes `a` as `numpy.save` does, byte for byte: format 1.0, in native byte order. A C- or
 /// F-contiguous array is written as it lies; any other is copied to C order first.
 pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
     let descr = descr(a.dtype()).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "opaque elements have no .npy dtype",
+            "numers writes only numbers to .npy files yet",
         )
     })?;
     // Test C first: 0-d, 1-d and empty arrays are both, and NumPy writes them as C.

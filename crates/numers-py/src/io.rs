@@ -53,6 +53,7 @@ pub fn _load_npy(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
 #[pyfunction]
 pub fn _save_npy<'py>(py: Python<'py>, arr: &Obj<'py>) -> PyResult<Bound<'py, PyBytes>> {
     let a = to_array(arr, None)?.0;
+    guard(py, "save", || numers::io::check_npy(a.dtype()))?;
     let mut out = Vec::new();
     numers::write_npy(&mut out, &a).map_err(|e| PyOSError::new_err(e.to_string()))?;
     Ok(PyBytes::new(py, &out))
@@ -82,6 +83,9 @@ pub fn _savez<'py>(
     let refs: Vec<(&str, &Array)> = held.iter().map(|(n, a)| (*n, a)).collect();
     let mut out = Vec::new();
     guard(py, "savez", || {
+        for (_, a) in &refs {
+            numers::io::check_npy(a.dtype())?;
+        }
         if compressed {
             io_npz::savez_compressed(&mut out, &refs)
         } else {

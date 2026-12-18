@@ -199,6 +199,9 @@ pub fn tofile(mut w: impl Write, a: &Array, sep: &str, format: &str) -> Result<(
     if sep.is_empty() {
         return w.write_all(&encode(a)?).map_err(io_err);
     }
+    if !a.dtype().is_time() {
+        a.dtype().numeric("writing as text")?;
+    }
     let flat = a.copy(crate::layout::Order::C);
     let mut out = String::new();
     for i in 0..flat.len() {

@@ -6,6 +6,23 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- The dtypes `str_`, `bytes_`, `datetime64`, `timedelta64`, `void` and structured dtypes: arrays of them can be
+  created, copied, indexed, joined, reshaped, printed, pickled and exchanged with NumPy. Computing with them (casts to
+  numbers, comparisons, ufuncs, sorting, fields) is not there yet and raises `NotImplementedError`.
+- `exceptions.DTypePromotionError`.
+
+### Changed
+
+- **Breaking, Rust:** `DType`, `Scalar`, `Error` and `IndexOutput` have new variants, `DType::is_numeric` is true for
+  numbers and booleans only, and `Scalar::to_c128` returns an `Option`.
+
+### Fixed
+
+- `view` to a smaller dtype whose size does not divide the old one raises.
+- Complex fields of NumPy records whose size is no multiple of the field's are copied, not misread.
+
 ## [1.0.0-rc.3] - 2026-12-18
 
 ### Added

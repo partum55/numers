@@ -6,6 +6,7 @@ each call must give NumPy's result or raise. What works today is listed in ``MUS
 
 import copy
 import datetime as dt
+import io
 import pickle
 import re
 
@@ -730,6 +731,18 @@ def test_times_are_not_taken_for_numbers():
                  lambda: numers.arange(0, t, dtype="f8"), lambda: numers.pad(numers.ones(2), 1, constant_values=t)):
         with pytest.raises((TypeError, NotImplementedError)):
             call()
+
+
+@params
+def test_files(name):
+    a, b = numers.array(SAMPLES[name]), io.BytesIO()
+    text = io.StringIO("1 2")
+    for call in (lambda: numers.save(b, a), lambda: numers.savez(b, a), lambda: numers.savetxt(b, a),
+                 lambda: numers.loadtxt(text, a.dtype), lambda: numers.genfromtxt(text, a.dtype),
+                 lambda: numers.fromstring("1 2", a.dtype, sep=" ")):
+        with pytest.raises(NotImplementedError):
+            call()
+    assert b.getvalue() == b""
 
 
 def test_errors_say_whose_they_are():

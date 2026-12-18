@@ -76,19 +76,22 @@ pip builds from source, which needs Rust 1.89+.
 ## Benchmarks
 
 Each bar is NumPy's median time divided by numers' on the same array, and each result is checked against NumPy
-before it is timed. These charts were measured on numers 0.1.5.
+before it is timed. The charts show the 22 most used operations, picked by how common they are, not by the result.
+Measured on numers 1.0.0-rc.1 against NumPy 2.5.5, in a cloud container (KVM virtual machine, 4 cores of an
+Intel Xeon at 2.3 GHz, 16 GiB RAM, Linux, Python 3.13), not on a quiet desktop. The median of three full runs is kept.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-dark.svg">
-  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-light.svg" alt="Speedup of numers over NumPy for 20 operations on 1,000,000 float64 elements: up to 5.9 times faster for where, 0.41 times for sort">
+  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-light.svg" alt="Speedup of numers 1.0.0-rc.1 over NumPy for the 22 most used operations on 1,000,000 float64 elements and 1000 by 1000 matrices: 4.2 times faster for where, 0.07 times for max; 7 faster, 15 slower">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-dark.svg">
-  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-light.svg" alt="Speedup of numers over NumPy from 100 to 10 million elements for std, cumsum, add and sort">
+  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-light.svg" alt="Speedup of numers 1.0.0-rc.1 over NumPy from 100 to 10 million elements for a + b, sum, sort and exp">
 </picture>
 
-All numbers are in [`bench/results.md`](https://github.com/partum55/numers/blob/main/bench/results.md). To measure on your machine,
+All 527 timed cases, the results that differ from NumPy and the skipped names are in
+[`bench/results.md`](https://github.com/partum55/numers/blob/main/bench/results.md). To measure on your machine,
 see [Development](#development).
 
 ## Usage

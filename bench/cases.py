@@ -632,14 +632,12 @@ def coverage(numers):
         else:
             out["missing"].append(full)
 
-    seen = {}
+    timed_by_id = {id(getattr(numers, n)): n for n in _shared(numers, numpy) if f"np.{n}(" in timed_text}
     for name in _shared(numers, numpy):
         obj = getattr(numers, name)
-        if callable(obj) and name not in SKIP_TOP and f"np.{name}(" not in timed_text and id(obj) in seen:
-            out["aliases"][f"np.{name}"] = f"np.{seen[id(obj)]}"
+        if callable(obj) and name not in SKIP_TOP and f"np.{name}(" not in timed_text and id(obj) in timed_by_id:
+            out["aliases"][f"np.{name}"] = f"np.{timed_by_id[id(obj)]}"  # the same function, timed under that name
             continue
-        if callable(obj):
-            seen.setdefault(id(obj), name)
         place("np.", name, obj, SKIP_TOP, lambda n: f"np.{n}(")
     for name in _shared(numers.linalg, numpy.linalg):
         place("np.linalg.", name, None, SKIP_LINALG, lambda n: f"np.linalg.{n}(")

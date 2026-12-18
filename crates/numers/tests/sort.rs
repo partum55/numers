@@ -243,10 +243,11 @@ fn error_variants() {
     let q = i64s(&[1], &[1]);
     assert_eq!(
         searchsorted(&two_d, &q, SearchSide::Left).err(),
-        Some(Error::InvalidValue)
+        Some(Error::Value("object too deep for desired array".into()))
     );
     let c = Array::from_vec(vec![Complex::new(1.0, 0.0)], &[1]).unwrap();
-    assert_eq!(median(&c, None, false).err(), Some(Error::InvalidValue));
+    let m = median(&c, None, false).unwrap();
+    assert_eq!(v::<Complex<f64>>(&m), [Complex::new(1.0, 0.0)]);
     assert!(matches!(
         sort(&two_d, Some(2), SortKind::Quicksort),
         Err(Error::AxisOutOfRange { .. })
@@ -262,7 +263,7 @@ fn error_variants() {
     let sorter = i64s(&[0], &[1]);
     assert_eq!(
         searchsorted_with_sorter(&i64s(&[1, 2], &[2]), &q, SearchSide::Left, Some(&sorter)).err(),
-        Some(Error::ShapeMismatch)
+        Some(Error::Value("sorter.size must equal a.size".into()))
     );
 }
 

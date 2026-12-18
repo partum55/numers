@@ -4,14 +4,16 @@
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyString, PyTuple};
 
-use numers::{Array, BitOrder, Casting, PadMode, manip, math_fn};
+use numers::manip::PadOptions;
+use numers::sort::UniqueOptions;
+use numers::{Array, BitOrder, Casting, IndexMode, PadMode, manip, math_fn};
 
 use crate::array::{PyArray, result};
 use crate::convert::to_array;
 use crate::error::{cast_error, guard};
-use crate::methods::index_mode;
+use crate::methods::{common_arrays, index_mode};
 use crate::scalar::{coerce, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -42,17 +44,26 @@ fn target(a: &Bound<'_, PyArray>) -> Array {
 
 /// `unique` with the requested extras; `(values, index, inverse, counts)` with `None` gaps.
 #[pyfunction]
+#[pyo3(signature = (ar, index, inverse, counts, equal_nan=true, axis=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn _unique(
     py: Python<'_>,
     ar: &Obj<'_>,
     index: bool,
     inverse: bool,
     counts: bool,
+    equal_nan: bool,
+    axis: Option<isize>,
 ) -> PyResult<Py<PyAny>> {
     let a = arr(ar)?;
-    let r = guard(py, "unique", || {
-        numers::sort::unique(&a, index, inverse, counts)
-    })?;
+    let opts = UniqueOptions {
+        index,
+        inverse,
+        counts,
+        equal_nan,
+        axis,
+    };
+    let r = guard(py, "unique", || numers::sort::unique_with(&a, opts))?;
     let opt = |x: Option<Array>| -> PyResult<Py<PyAny>> {
         match x {
             Some(x) => new(py, x),
@@ -70,14 +81,6 @@ pub fn _unique(
     )?
     .into_any()
     .unbind())
-}
-
-/// `unique_all`: `(values, indices, inverse_indices, counts)`.
-#[pyfunction]
-pub fn _unique_all(py: Python<'_>, x: &Obj<'_>) -> PyResult<Py<PyAny>> {
-    let a = arr(x)?;
-    let r = guard(py, "unique_all", || math_fn::unique_all(&a))?;
-    tuple(py, vec![r.values, r.indices, r.inverse, r.counts])
 }
 
 #[pyfunction]
@@ -98,7 +101,15 @@ pub fn isin(
     kind: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
     let (e, t) = (arr(element)?, arr(test_elements)?);
-    let table = kind == Some("table");
+    let table = match kind {
+        None | Some("sort") => false,
+        Some("table") => true,
+        Some(k) => {
+            return Err(PyValueError::new_err(format!(
+                "Invalid kind: '{k}'. Please use None, 'sort' or 'table'."
+            )));
+        }
+    };
     result(
         py,
         guard(py, "isin", || {
@@ -200,10 +211,6 @@ pub fn _bincount(
     }
     let r = guard(py, "bincount", || {
         numers::index::bincount(&a, w.as_ref(), minlength)
-    })
-    .map_err(|e| match e.value(py).to_string() == "invalid value" {
-        true => PyValueError::new_err("'list' argument must have no negative elements"),
-        false => e,
     })?;
     new(py, r)
 }
@@ -246,17 +253,19 @@ pub fn select(
     choicelist: &Obj<'_>,
     default: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let (c, ch) = (arrays(condlist)?, arrays(choicelist)?);
-    if c.len() != ch.len() {
-        return Err(PyValueError::new_err(
-            "list of cases must be same length as list of conditions",
-        ));
-    }
-    let d = match default {
-        Some(d) => infer(d)?.ok_or_else(|| PyValueError::new_err("default must be a number"))?,
-        None => numers::Scalar::I64(0),
-    };
-    new(py, guard(py, "select", || manip::select(&c, &ch, d))?)
+    let c = arrays(condlist)?;
+    // The default takes part in the common dtype like one more choice.
+    let mut ch: Vec<Obj<'_>> = choicelist.try_iter()?.collect::<PyResult<_>>()?;
+    ch.push(match default {
+        Some(d) => d.clone(),
+        None => 0i64.into_pyobject(py)?.into_any(),
+    });
+    let mut ch = common_arrays(py, &ch)?;
+    let d = ch.pop().expect("the default");
+    new(
+        py,
+        guard(py, "select", || manip::select_with(&c, &ch, &d))?,
+    )
 }
 
 #[pyfunction]
@@ -282,28 +291,61 @@ pub fn put_along_axis(
     arr_: &Bound<'_, PyArray>,
     indices: &Obj<'_>,
     values: &Obj<'_>,
-    axis: isize,
+    axis: Option<isize>,
 ) -> PyResult<()> {
     let a = target(arr_);
     let (i, v) = (arr(indices)?, to_array(values, Some(a.dtype()))?.0);
+    let Some(axis) = axis else {
+        if i.ndim() != 1 {
+            return Err(PyValueError::new_err(
+                "when axis=None, `indices` must have a single dimension.",
+            ));
+        }
+        return guard(py, "put_along_axis", || {
+            let v = v.broadcast_to(i.shape())?;
+            manip::put(&a, &i, &v, IndexMode::Raise)
+        });
+    };
     guard(py, "put_along_axis", || {
         manip::put_along_axis(&a, &i, &v, axis)
     })
 }
 
+/// One array of coordinates; the empty list, which would be a float array, gets NumPy's refusal.
+fn coordinates(o: &Obj<'_>) -> PyResult<Array> {
+    let a = arr(o)?;
+    if a.is_empty() && a.dtype().is_float() && !o.is_instance_of::<PyArray>() {
+        return Err(PyTypeError::new_err(
+            "indices must be integral: the provided empty sequence was inferred as float. Wrap it \
+             with 'np.array(indices, dtype=np.intp)'",
+        ));
+    }
+    Ok(a)
+}
+
 #[pyfunction]
-#[pyo3(signature = (multi_index, dims, mode="raise", order="C"))]
+#[pyo3(signature = (multi_index, dims, mode=None, order="C"))]
 pub fn ravel_multi_index(
     py: Python<'_>,
     multi_index: &Obj<'_>,
     dims: Vec<usize>,
-    mode: &str,
+    mode: Option<&Obj<'_>>,
     order: &str,
 ) -> PyResult<Py<PyAny>> {
-    let m = arrays(multi_index)?;
-    let mode = index_mode(mode)?;
+    let parts = multi_index.try_iter()?;
+    let m = parts
+        .map(|x| coordinates(&x?))
+        .collect::<PyResult<Vec<_>>>()?;
+    let modes = match mode {
+        None => vec![IndexMode::Raise],
+        Some(m) if m.is_instance_of::<PyString>() => vec![index_mode(&m.extract::<String>()?)?],
+        Some(all) => {
+            let names: Vec<String> = all.extract()?;
+            names.iter().map(|m| index_mode(m)).collect::<PyResult<_>>()?
+        }
+    };
     let r = guard(py, "ravel_multi_index", || {
-        manip::ravel_multi_index(&m, &dims, mode, order == "F")
+        manip::ravel_multi_index_with(&m, &dims, &modes, order == "F")
     })?;
     result(py, r, None)
 }
@@ -316,7 +358,7 @@ pub fn unravel_index(
     shape: &Obj<'_>,
     order: &str,
 ) -> PyResult<Py<PyAny>> {
-    let i = arr(indices)?;
+    let i = coordinates(indices)?;
     let dims: Vec<usize> = shape
         .extract::<usize>()
         .map(|n| vec![n])
@@ -334,7 +376,14 @@ pub fn unravel_index(
 #[pyfunction]
 #[pyo3(name = "ix_", signature = (*args))]
 pub fn ix(py: Python<'_>, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
-    let a = args.iter().map(|x| arr(&x)).collect::<PyResult<Vec<_>>>()?;
+    let index = |x: Obj<'_>| {
+        let a = arr(&x)?;
+        match a.is_empty() && !x.is_instance_of::<PyArray>() {
+            true => guard(py, "ix_", || a.astype(numers::INTP)), // `[]` is no float array here
+            false => Ok(a),
+        }
+    };
+    let a = args.iter().map(index).collect::<PyResult<Vec<_>>>()?;
     tuple(py, guard(py, "ix_", || manip::ix(&a))?)
 }
 
@@ -418,14 +467,18 @@ pub fn unpackbits(
     )
 }
 
-/// `pad` with `pad_width` already one `(before, after)` pair per axis.
+/// `pad` with one `(before, after)` pair per axis in `pad_width`, `values` (`constant_values` or
+/// `end_values`) and `stat_length`.
 #[pyfunction]
+#[pyo3(signature = (array, pad_width, mode, values=None, stat_length=None, odd=false))]
 pub fn _pad(
     py: Python<'_>,
     array: &Obj<'_>,
     pad_width: Vec<(usize, usize)>,
     mode: &str,
-    constant: &Obj<'_>,
+    values: Option<&Obj<'_>>,
+    stat_length: Option<Vec<(Option<usize>, Option<usize>)>>,
+    odd: bool,
 ) -> PyResult<Py<PyAny>> {
     let a = arr(array)?;
     let mode = match mode {
@@ -434,15 +487,32 @@ pub fn _pad(
         "reflect" => PadMode::Reflect,
         "symmetric" => PadMode::Symmetric,
         "wrap" => PadMode::Wrap,
+        "maximum" => PadMode::Maximum,
+        "mean" => PadMode::Mean,
+        "median" => PadMode::Median,
+        "minimum" => PadMode::Minimum,
+        "linear_ramp" => PadMode::LinearRamp,
+        "empty" => PadMode::Empty,
         m => {
-            return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
-                "numers: pad mode '{m}' is not supported"
+            return Err(PyValueError::new_err(format!(
+                "mode '{m}' is not supported"
             )));
         }
     };
-    let c = coerce(constant, a.dtype())?;
+    let mut flat = Vec::new();
+    if let Some(v) = values {
+        let v = arr(v)?;
+        guard(py, "pad", || v.for_each_scalar(|_, s| flat.push(s)))?;
+    }
+    let values: Vec<_> = flat.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+    let stat_length = stat_length.unwrap_or_default();
+    let opts = PadOptions {
+        values: &values,
+        stat_length: &stat_length,
+        odd,
+    };
     new(
         py,
-        guard(py, "pad", || manip::pad(&a, &pad_width, mode, c))?,
+        guard(py, "pad", || manip::pad_with(&a, &pad_width, mode, opts))?,
     )
 }

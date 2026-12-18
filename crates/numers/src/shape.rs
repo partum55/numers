@@ -13,7 +13,8 @@ use crate::layout::{
     normalize_axes, resolve_axis,
 };
 
-/// Resolves a shape specification that may contain a single `-1` wildcard against `total` elements.
+/// Resolves a shape specification that may contain a single `-1` wildcard (or any other negative
+/// number, as in NumPy) against `total` elements.
 pub fn resolve_shape(raw: &[i64], total: usize) -> Result<Vec<usize>> {
     if raw.len() > MAX_NDIM {
         return Err(Error::TooManyDims(raw.len()));
@@ -23,8 +24,8 @@ pub fn resolve_shape(raw: &[i64], total: usize) -> Result<Vec<usize>> {
     let mut out = vec![0usize; raw.len()];
     for (i, &d) in raw.iter().enumerate() {
         if d < 0 {
-            if d != -1 || neg_idx.is_some() {
-                return Err(Error::InvalidValue);
+            if neg_idx.is_some() {
+                return Err(Error::value("can only specify one unknown dimension"));
             }
             neg_idx = Some(i);
         } else {
@@ -198,7 +199,9 @@ pub fn reshape(a: &Array, shape: &[usize], order: Order, copy: Option<bool>) -> 
         return a.view(0, shape, &strides);
     }
     if copy == Some(false) {
-        return Err(Error::InvalidValue);
+        return Err(Error::value(
+            "Unable to avoid creating a copy while reshaping.",
+        ));
     }
     let copied = a.copy(order);
     let strides = contiguous_strides(shape, a.dtype().size(), order)?;
@@ -300,10 +303,13 @@ impl Array {
         } else {
             start
         };
-        let start = usize::try_from(start).map_err(|_| Error::InvalidValue)?;
-        if start > ndim {
-            return Err(Error::AxisOutOfRange { axis: start, ndim });
-        }
+        let start = usize::try_from(start)
+            .ok()
+            .filter(|&s| s <= ndim)
+            .ok_or(Error::AxisOutOfRange {
+                axis: start.unsigned_abs(),
+                ndim,
+            })?;
         if ax == start || ax + 1 == start {
             return Ok(self.clone());
         }
@@ -330,7 +336,9 @@ impl Array {
                 let norm = normalize_axes(ax_list, ndim)?;
                 for &ax in norm.iter() {
                     if shape[ax] != 1 {
-                        return Err(Error::InvalidValue);
+                        return Err(Error::value(
+                            "cannot select an axis to squeeze out which has size not equal to one",
+                        ));
                     }
                     drop[ax] = true;
                 }
@@ -355,7 +363,10 @@ impl Array {
         if out_ndim > MAX_NDIM {
             return Err(Error::TooManyDims(out_ndim));
         }
-        let norm = normalize_axes(axes, out_ndim)?;
+        let norm = normalize_axes(axes, out_ndim).map_err(|e| match e {
+            Error::InvalidValue => Error::value("repeated axis"),
+            e => e,
+        })?;
         let mut inserted = [false; MAX_NDIM];
         for &pos in norm.iter() {
             inserted[pos] = true;
@@ -411,7 +422,7 @@ impl Array {
         let a0 = resolve_axis(axes.0, ndim)?;
         let a1 = resolve_axis(axes.1, ndim)?;
         if a0 == a1 {
-            return Err(Error::NotAPermutation);
+            return Err(Error::value("Axes must be different."));
         }
         let mut shape = self.shape().to_vec();
         let mut strides = self.strides().to_vec();
@@ -488,7 +499,11 @@ impl Array {
         };
         let shape = src.shape();
         if repeats.len() != 1 && repeats.len() != shape[ax] {
-            return Err(Error::ShapeMismatch);
+            return Err(Error::Value(format!(
+                "operands could not be broadcast together with shape ({},) ({},)",
+                shape[ax],
+                repeats.len()
+            )));
         }
         let new_len = if repeats.len() == 1 {
             shape[ax]
@@ -1056,12 +1071,14 @@ pub fn split_sections(
     equal_only: bool,
 ) -> Result<Vec<Array>> {
     if sections == 0 {
-        return Err(Error::InvalidValue);
+        return Err(Error::value("number sections must be larger than 0."));
     }
     let ax = resolve_axis(axis, a.ndim())?;
     let len = a.shape()[ax];
     if equal_only && !len.is_multiple_of(sections) {
-        return Err(Error::ShapeMismatch);
+        return Err(Error::value(
+            "array split does not result in an equal division",
+        ));
     }
     let base_sz = len / sections;
     let rem = len % sections;

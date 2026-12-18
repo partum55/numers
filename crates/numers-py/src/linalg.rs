@@ -1,11 +1,11 @@
 //! Products (`dot`, `einsum`, `tensordot`, ...) and `numers.linalg` on the core.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 
-use numers::linalg::{self as la, EinsumOptimize, MatrixNormOrd, NormOrd};
+use numers::linalg::{self as la, EinsumOptimize, MatrixNormOrd, NormOrd, Tolerance};
 use numers::{Array, Casting};
 
 use crate::array::{PyArray, axes_of, result};
@@ -73,10 +73,17 @@ pub fn _vecdot(py: Python<'_>, x1: &Obj<'_>, x2: &Obj<'_>, axis: isize) -> PyRes
 }
 
 #[pyfunction]
-#[pyo3(signature = (a, b, axis=-1))]
-pub fn _cross(py: Python<'_>, a: &Obj<'_>, b: &Obj<'_>, axis: isize) -> PyResult<Py<PyAny>> {
+pub fn _cross(
+    py: Python<'_>,
+    a: &Obj<'_>,
+    b: &Obj<'_>,
+    axes: (isize, isize, isize),
+) -> PyResult<Py<PyAny>> {
     let (x, y) = (arr(a)?, arr(b)?);
-    new(py, guard(py, "cross", || la::cross(&x, &y, axis))?)
+    let r = guard(py, "cross", || {
+        la::cross_axes(&x, &y, axes.0, axes.1, axes.2)
+    })?;
+    new(py, r)
 }
 
 fn axis_list(o: &Obj<'_>, nd: usize) -> PyResult<Vec<usize>> {
@@ -139,12 +146,54 @@ fn optimize_of(o: Option<&Obj<'_>>) -> PyResult<EinsumOptimize> {
     })
 }
 
+/// The subscripts and operands of `einsum`: a string and the operands, or operands that are each
+/// followed by a list of labels (integers and `...`), with the labels of the output last.
+fn einsum_args<'py>(args: &Bound<'py, PyTuple>) -> PyResult<(String, Vec<Array>)> {
+    if args.is_empty() {
+        return Err(PyValueError::new_err(
+            "must specify the einstein sum subscripts string and at least one operand, or at least \
+             one operand and its corresponding subscripts list",
+        ));
+    }
+    let all = |items: Vec<Obj<'py>>| items.iter().map(arr).collect::<PyResult<Vec<_>>>();
+    if let Ok(s) = args.get_item(0)?.cast::<PyString>() {
+        return Ok((s.to_string(), all(args.iter().skip(1).collect())?));
+    }
+    let term = |labels: Obj<'py>| -> PyResult<String> {
+        let mut s = String::new();
+        for l in labels.try_iter()? {
+            let l = l?;
+            if l.is(args.py().Ellipsis()) {
+                s.push_str("...");
+                continue;
+            }
+            let i: usize = l.extract().map_err(|_| {
+                PyTypeError::new_err("each subscript must be either an integer or an ellipsis")
+            })?;
+            let letters = (b'A'..=b'Z').chain(b'a'..=b'z');
+            s.push(letters.map(char::from).nth(i).ok_or_else(|| {
+                PyValueError::new_err("subscript is not within the valid range [0, 52)")
+            })?);
+        }
+        Ok(s)
+    };
+    let (mut operands, mut terms) = (Vec::new(), Vec::new());
+    for i in (0..args.len() - 1).step_by(2) {
+        operands.push(args.get_item(i)?);
+        terms.push(term(args.get_item(i + 1)?)?);
+    }
+    let mut subscripts = terms.join(",");
+    if args.len() % 2 == 1 {
+        subscripts = format!("{subscripts}->{}", term(args.get_item(args.len() - 1)?)?);
+    }
+    Ok((subscripts, all(operands)?))
+}
+
 #[pyfunction]
-#[pyo3(signature = (subscripts, *operands, out=None, dtype=None, order="K", casting="safe", optimize=None))]
+#[pyo3(signature = (*operands, out=None, dtype=None, order="K", casting="safe", optimize=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn einsum(
     py: Python<'_>,
-    subscripts: &str,
     operands: &Bound<'_, PyTuple>,
     out: Option<Bound<'_, PyArray>>,
     dtype: Option<&Obj<'_>>,
@@ -152,10 +201,7 @@ pub fn einsum(
     casting: &str,
     optimize: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let ops = operands
-        .iter()
-        .map(|o| arr(&o))
-        .collect::<PyResult<Vec<_>>>()?;
+    let (subscripts, ops) = einsum_args(operands)?;
     let refs: Vec<&Array> = ops.iter().collect();
     let (dtype, order, opt) = (
         dtype_opt(dtype)?,
@@ -168,31 +214,27 @@ pub fn einsum(
         )
     })?;
     let r = guard(py, "einsum", || {
-        la::einsum(subscripts, &refs, opt, order, dtype, rule)
+        la::einsum(&subscripts, &refs, opt, order, dtype, rule)
     })?;
     into_out(py, r, out)
 }
 
 /// `einsum_path`: `(['einsum_path', (0, 1), ...], report)`.
 #[pyfunction]
-#[pyo3(signature = (subscripts, *operands, optimize=None))]
+#[pyo3(signature = (*operands, optimize=None))]
 pub fn einsum_path(
     py: Python<'_>,
-    subscripts: &str,
     operands: &Bound<'_, PyTuple>,
     optimize: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let ops = operands
-        .iter()
-        .map(|o| arr(&o))
-        .collect::<PyResult<Vec<_>>>()?;
+    let (subscripts, ops) = einsum_args(operands)?;
     let shapes: Vec<&[usize]> = ops.iter().map(Array::shape).collect();
     let opt = match optimize {
         None => EinsumOptimize::Greedy,
         o => optimize_of(o)?,
     };
     let p = guard(py, "einsum_path", || {
-        la::einsum_path(subscripts, &shapes, opt)
+        la::einsum_path(&subscripts, &shapes, opt)
     })?;
     let mut path: Vec<Py<PyAny>> = vec![PyString::new(py, "einsum_path").into_any().unbind()];
     for s in p.steps {
@@ -202,10 +244,16 @@ pub fn einsum_path(
 }
 
 #[pyfunction]
-pub fn multi_dot(py: Python<'_>, arrays: Vec<Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (arrays, *, out=None))]
+pub fn multi_dot(
+    py: Python<'_>,
+    arrays: Vec<Bound<'_, PyAny>>,
+    out: Option<Bound<'_, PyArray>>,
+) -> PyResult<Py<PyAny>> {
     let ops = arrays.iter().map(arr).collect::<PyResult<Vec<_>>>()?;
     let refs: Vec<&Array> = ops.iter().collect();
-    new(py, guard(py, "multi_dot", || la::multi_dot(&refs))?)
+    let r = guard(py, "multi_dot", || la::multi_dot(&refs))?;
+    into_out(py, r, out)
 }
 
 fn matrix_ord(o: &Obj<'_>) -> PyResult<MatrixNormOrd> {
@@ -243,7 +291,12 @@ pub fn norm(
         Some(o) => Some(match o.extract::<String>().as_deref() {
             Ok("fro") => NormOrd::Fro,
             Ok("nuc") => NormOrd::Nuc,
-            Ok(_) => return Err(PyValueError::new_err("Invalid norm order for vectors.")),
+            Ok(s) => {
+                return Err(PyValueError::new_err(match a.ndim() {
+                    1 => format!("Invalid norm order '{s}' for vectors"),
+                    _ => "Invalid norm order for matrices.".into(),
+                }));
+            }
             Err(_) => NormOrd::P(o.extract()?),
         }),
     };
@@ -300,8 +353,12 @@ pub fn cond(py: Python<'_>, x: &Obj<'_>, p: Option<&Obj<'_>>) -> PyResult<Py<PyA
 }
 
 #[pyfunction]
-pub fn matrix_power(py: Python<'_>, a: &Obj<'_>, n: i64) -> PyResult<Py<PyAny>> {
+pub fn matrix_power(py: Python<'_>, a: &Obj<'_>, n: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let x = arr(a)?;
+    let n: i64 = n.extract().map_err(|e| match e.is_instance_of::<PyTypeError>(py) {
+        true => PyTypeError::new_err("exponent must be an integer"),
+        false => e,
+    })?;
     new(py, guard(py, "matrix_power", || la::matrix_power(&x, n))?)
 }
 
@@ -311,19 +368,26 @@ pub fn matrix_power(py: Python<'_>, a: &Obj<'_>, n: i64) -> PyResult<Py<PyAny>> 
 pub fn matrix_rank(
     py: Python<'_>,
     A: &Obj<'_>,
-    tol: Option<f64>,
+    tol: Option<&Obj<'_>>,
     hermitian: bool,
-    rtol: Option<f64>,
+    rtol: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    if rtol.is_some() {
-        return Err(PyNotImplementedError::new_err(
-            "numers: matrix_rank takes no rtol=",
+    if tol.is_some() && rtol.is_some() {
+        return Err(PyValueError::new_err(
+            "`tol` and `rtol` can't be both set.",
         ));
     }
     let x = arr(A)?;
+    let (tol, rtol) = (tol.map(arr).transpose()?, rtol.map(arr).transpose()?);
+    let limit = tol
+        .as_ref()
+        .map(Tolerance::Absolute)
+        .or(rtol.as_ref().map(Tolerance::Relative));
     new(
         py,
-        guard(py, "matrix_rank", || la::matrix_rank(&x, tol, hermitian))?,
+        guard(py, "matrix_rank", || {
+            la::matrix_rank_with(&x, limit, hermitian)
+        })?,
     )
 }
 
@@ -335,9 +399,10 @@ pub fn _decomp(
     kind: &str,
     a: &Obj<'_>,
     flag: bool,
-    rcond: Option<f64>,
+    rcond: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let x = arr(a)?;
+    let rcond = rcond.map(arr).transpose()?;
     match kind {
         "inv" => new(py, guard(py, kind, || la::inv(&x))?),
         "det" => new(py, guard(py, kind, || la::det(&x))?),
@@ -345,7 +410,7 @@ pub fn _decomp(
         "svdvals" => new(py, guard(py, kind, || la::svdvals(&x))?),
         "eigvalsh" => new(py, guard(py, kind, || la::eigvalsh(&x, flag))?),
         "eigvals" => new(py, guard(py, kind, || la::eigvals(&x))?),
-        "pinv" => new(py, guard(py, kind, || la::pinv(&x, rcond, flag))?),
+        "pinv" => new(py, guard(py, kind, || la::pinv_with(&x, rcond.as_ref(), flag))?),
         "slogdet" => {
             let (s, l) = guard(py, kind, || la::slogdet(&x))?;
             Ok(PyTuple::new(py, [new(py, s)?, new(py, l)?])?
@@ -355,6 +420,10 @@ pub fn _decomp(
         "qr" => {
             let (q, r) = guard(py, kind, || la::qr(&x, flag))?;
             tuple(py, vec![q, r])
+        }
+        "qr_raw" => {
+            let (h, tau) = guard(py, kind, || la::qr_raw(&x))?;
+            tuple(py, vec![h, tau])
         }
         "svd" => {
             let (u, s, vh) = guard(py, kind, || la::svd(&x, flag))?;
@@ -408,7 +477,9 @@ pub fn tensorsolve(
 
 #[pyfunction]
 #[pyo3(signature = (a, ind=2))]
-pub fn tensorinv(py: Python<'_>, a: &Obj<'_>, ind: usize) -> PyResult<Py<PyAny>> {
+pub fn tensorinv(py: Python<'_>, a: &Obj<'_>, ind: isize) -> PyResult<Py<PyAny>> {
     let x = arr(a)?;
+    let ind = usize::try_from(ind).unwrap_or(0); // 0 is refused
+
     new(py, guard(py, "tensorinv", || la::tensorinv(&x, ind))?)
 }

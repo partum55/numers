@@ -122,7 +122,6 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(math::histogram_bin_edges, m)?)?;
     m.add_function(wrap_pyfunction!(math::_histogramdd, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::_unique, m)?)?;
-    m.add_function(wrap_pyfunction!(indexing::_unique_all, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::lexsort, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::isin, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::intersect1d, m)?)?;

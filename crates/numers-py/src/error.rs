@@ -59,9 +59,9 @@ fn warn(py: Python<'_>, msg: &str) -> PyResult<()> {
 pub fn to_py(py: Python<'_>, e: Error, op: &str) -> PyErr {
     let msg = e.to_string();
     match e {
-        Error::IndexOutOfRange { index, len } => PyIndexError::new_err(format!(
-            "index {index} is out of bounds for axis with size {len}"
-        )),
+        Error::IndexOutOfRange { .. } | Error::Index(_) => PyIndexError::new_err(msg),
+        Error::Type(_) | Error::UnsupportedDType { .. } => PyTypeError::new_err(msg),
+        Error::LinAlg(_) => numers_error(py, "linalg", "LinAlgError", msg),
         Error::AxisOutOfRange { axis, ndim } => numers_error(
             py,
             "exceptions",
@@ -93,7 +93,7 @@ pub fn to_py(py: Python<'_>, e: Error, op: &str) -> PyErr {
 }
 
 /// An exception class that numers defines in Python (`numers.linalg.LinAlgError`), made lazily.
-fn numers_error(py: Python<'_>, module: &str, class: &str, msg: String) -> PyErr {
+pub fn numers_error(py: Python<'_>, module: &str, class: &str, msg: String) -> PyErr {
     match py
         .import(format!("numers.{module}"))
         .and_then(|m| m.getattr(class))

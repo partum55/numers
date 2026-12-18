@@ -2,7 +2,9 @@
 //! `average`, `ptp`, `cumulative_sum`/`prod`.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyIndexError, PyRuntimeWarning, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyIndexError, PyRuntimeWarning, PyTypeError, PyValueError, PyZeroDivisionError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyTuple};
 
@@ -117,19 +119,42 @@ pub fn _cumulative(
 pub fn _median(
     py: Python<'_>,
     a: &Obj<'_>,
-    axis: Option<isize>,
+    axis: Option<&Obj<'_>>,
     keepdims: bool,
     nan: bool,
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
-    let x = to_array(a, None)?.0;
-    let r = guard(py, "median", || {
-        if nan {
-            numers::reduce::nan_median(&x, axis, keepdims)
-        } else {
-            numers::sort::median(&x, axis, keepdims)
+    let (x, axes) = (to_array(a, None)?.0, axes_of(axis)?);
+    let (r, events) = py.detach(|| {
+        numers::capture_events(|| {
+            numers::sort::median_with(&x, axes.as_deref(), keepdims, nan)
+        })
+    });
+    let r = r.map_err(|e| crate::error::to_py(py, e, "divide"))?;
+    if !events.is_empty() {
+        let lanes_empty = x.is_empty();
+        let category = py.get_type::<PyRuntimeWarning>();
+        PyErr::warn(
+            py,
+            &category,
+            match lanes_empty {
+                true => c"Mean of empty slice",
+                false => c"All-NaN slice encountered",
+            },
+            1,
+        )?;
+        if !nan {
+            PyErr::warn(
+                py,
+                &category,
+                match r.ndim() {
+                    0 => c"invalid value encountered in scalar divide",
+                    _ => c"invalid value encountered in divide",
+                },
+                1,
+            )?;
         }
-    })?;
+    }
     into_out(py, r, out)
 }
 
@@ -227,7 +252,6 @@ pub fn _quantile(
         Error::InvalidValue if weights.is_some() => {
             PyValueError::new_err("Weights included NaN, inf or were all zero.")
         }
-        Error::InvalidValue => PyValueError::new_err("repeated axis"),
         e => crate::error::to_py(py, e, "quantile"),
     })?;
     if !events.is_empty() {
@@ -270,6 +294,21 @@ pub fn average(
     let axes = axes_of(axis)?;
     let (avg, sum) = guard(py, "average", || {
         numers::reduce::average(&x, w.as_ref(), axes.as_deref(), keepdims)
+    })
+    .map_err(|e| {
+        let Some(w) = &w else { return e };
+        match e.value(py).to_string().as_str() {
+            _ if w.shape() != x.shape() && axes.is_none() => PyTypeError::new_err(
+                "Axis must be specified when shapes of a and weights differ.",
+            ),
+            "operands could not be broadcast together" => PyValueError::new_err(
+                "Shape of weights must be consistent with shape of a along specified axis.",
+            ),
+            "invalid value" => {
+                PyZeroDivisionError::new_err("Weights sum to zero, can't be normalized")
+            }
+            _ => e,
+        }
     })?;
     let avg = result(py, avg, None)?;
     if returned {

@@ -10,7 +10,7 @@ use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
 use crate::kernels::complex::{Complex, cmp_complex};
 use crate::kernels::element::RawBool;
-use crate::layout::{CopyOrder, MAX_NDIM, Order, normalize_axes, resolve_axis};
+use crate::layout::{CopyOrder, Order, normalize_axes, resolve_axis};
 use crate::scalar::Scalar;
 use crate::shape::cast_array;
 
@@ -335,19 +335,24 @@ macro_rules! with_numeric {
 
 fn prep_axis(a: &Array, axis: Option<isize>) -> Result<(Array, usize)> {
     match axis {
+        None | Some(0 | -1) if a.ndim() == 0 => Ok((a.ravel(Order::C)?, 0)),
         None => Ok((a.ravel(Order::C)?, 0)),
         Some(ax) => Ok((a.clone(), resolve_axis(ax, a.ndim())?)),
     }
 }
 
-fn resolve_kth(kth: &[isize], len: usize) -> Result<Vec<usize>> {
+/// The positions `kth` of an axis of `len`; an array without elements takes any.
+fn resolve_kth(kth: &[isize], len: usize, empty: bool) -> Result<Vec<usize>> {
+    if empty {
+        return Ok(Vec::new());
+    }
     let mut at = Vec::with_capacity(kth.len());
     for &i in kth {
         let pos = if i < 0 { i + len as isize } else { i };
         let pos = usize::try_from(pos)
             .ok()
             .filter(|&p| p < len)
-            .ok_or(Error::IndexOutOfRange { index: i, len })?;
+            .ok_or_else(|| Error::Value(format!("kth(={pos}) out of bounds ({len})")))?;
         at.push(pos);
     }
     at.sort_unstable();
@@ -506,7 +511,7 @@ pub fn partition_in_place(a: &Array, kth: &[isize], axis: isize) -> Result<()> {
         return Err(Error::InvalidValue);
     }
     let ax = resolve_axis(axis, a.ndim())?;
-    let positions = resolve_kth(kth, a.shape()[ax])?;
+    let positions = resolve_kth(kth, a.shape()[ax], a.is_empty())?;
     with_numeric!(a.dtype(), T => {
         a.for_each_row_mut::<T>(axis, |_, row| partition_slice(row, &positions))
     })
@@ -518,7 +523,7 @@ pub fn argpartition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Arr
         return Err(Error::InvalidValue);
     }
     let (src, ax) = prep_axis(a, axis)?;
-    let positions = resolve_kth(kth, src.shape()[ax])?;
+    let positions = resolve_kth(kth, src.shape()[ax], src.is_empty())?;
     if src.is_empty() {
         return Array::zeros(INTP, src.shape(), Order::C);
     }
@@ -586,16 +591,31 @@ pub fn searchsorted_with_sorter(
     side: SearchSide,
     sorter: Option<&Array>,
 ) -> Result<Array> {
-    if a.ndim() != 1 || a.dtype().is_opaque() || v.dtype().is_opaque() {
+    if a.ndim() != 1 {
+        return Err(Error::value(match a.ndim() {
+            0 => "object of too small depth for desired array",
+            _ => "object too deep for desired array",
+        }));
+    }
+    if a.dtype().is_opaque() || v.dtype().is_opaque() {
         return Err(Error::InvalidValue);
     }
     let ordered_a = match sorter {
         None => a.clone(),
         Some(s) => {
-            if s.ndim() != 1 || s.shape() != a.shape() {
-                return Err(Error::ShapeMismatch);
+            if s.ndim() != 1 {
+                return Err(Error::dtype("could not parse sorter argument"));
             }
-            a.take(s, Some(0))?
+            if !s.dtype().is_integer() {
+                return Err(Error::dtype("sorter must only contain integers"));
+            }
+            if s.len() != a.len() {
+                return Err(Error::value("sorter.size must equal a.size"));
+            }
+            a.take(s, Some(0)).map_err(|e| match e {
+                Error::IndexOutOfRange { .. } => Error::value("Sorter index out of range."),
+                e => e,
+            })?
         }
     };
     let common = promote_types(ordered_a.dtype(), v.dtype())?;
@@ -623,101 +643,127 @@ pub fn searchsorted_with_sorter(
     }
 }
 
-fn prepare_quantile_layout(
-    a: &Array,
-    axis: Option<isize>,
-    q_shape: &[usize],
-    keepdims: bool,
-) -> Result<(Array, usize, Vec<usize>, usize)> {
-    let (src, ax, reduced_shape) = match axis {
-        None => {
-            let flat = a.ravel(Order::C)?;
-            let rshape = if keepdims {
-                vec![1; a.ndim()]
-            } else {
-                Vec::new()
-            };
-            (flat, 0usize, rshape)
-        }
-        Some(raw_ax) => {
-            let ax = resolve_axis(raw_ax, a.ndim())?;
-            let mut rshape = a.shape().to_vec();
-            if keepdims {
-                rshape[ax] = 1;
-            } else {
-                rshape.remove(ax);
-            }
-            (a.clone(), ax, rshape)
-        }
+/// The axes of `a` that `axes` names (all of them when `None`).
+fn reduced_axes(axes: Option<&[isize]>, ndim: usize) -> Result<Vec<usize>> {
+    let Some(axes) = axes else {
+        return Ok((0..ndim).collect());
     };
-    let mut out_shape = Vec::with_capacity(q_shape.len() + reduced_shape.len());
-    out_shape.extend_from_slice(q_shape);
-    out_shape.extend_from_slice(&reduced_shape);
-    if out_shape.len() > MAX_NDIM {
-        return Err(Error::TooManyDims(out_shape.len()));
+    match normalize_axes(axes, ndim) {
+        Ok(axes) => Ok(axes.to_vec()),
+        Err(Error::InvalidValue) => Err(Error::value("repeated axis")),
+        Err(e) => Err(e),
     }
-    let outer_len: usize = reduced_shape.iter().product();
-    Ok((src, ax, out_shape, outer_len))
+}
+
+/// The shape of `a` without the axes `reduced`, or with them kept as 1.
+fn reduced_shape(a: &Array, reduced: &[usize], keepdims: bool) -> Vec<usize> {
+    let sizes = a.shape().iter().enumerate();
+    sizes
+        .filter_map(|(i, &n)| match (reduced.contains(&i), keepdims) {
+            (false, _) => Some(n),
+            (true, true) => Some(1),
+            (true, false) => None,
+        })
+        .collect()
 }
 
 /// Computes the median along `axis` (or flattened when `None`).
 pub fn median(a: &Array, axis: Option<isize>, keepdims: bool) -> Result<Array> {
-    if a.dtype().is_complex() || a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
+    median_with(a, axis.as_ref().map(std::slice::from_ref), keepdims, false)
+}
+
+/// The middle of the sorted `row`, or the two elements around it.
+fn middle<T: Copy>(row: &mut [T], cmp: impl Fn(T, T) -> Ordering) -> (T, T) {
+    let lo = (row.len() - 1) / 2;
+    let (_, &mut a, right) = row.select_nth_unstable_by(lo, |&x, &y| cmp(x, y));
+    let next = right.iter().copied().min_by(|&x, &y| cmp(x, y));
+    match next {
+        Some(b) if row.len() % 2 == 0 => (a, b),
+        _ => (a, a),
     }
-    let (src, ax, out_shape, _outer_len) = prepare_quantile_layout(a, axis, &[], keepdims)?;
-    let n = src.shape()[ax];
-    if n == 0 {
-        return Err(Error::Empty);
-    }
-    let out_dtype = if a.dtype() == DType::F32 {
-        DType::F32
+}
+
+/// `numpy.median` over any number of `axes` (all of them when `None`), and `numpy.nanmedian` with
+/// `ignore_nan`. The median of no elements is NaN, reported as an invalid operation.
+///
+/// ```
+/// use numers::{Array, sort::median_with};
+///
+/// let a = Array::from_vec(vec![1.0, 2.0, f64::NAN, 5.0], &[2, 2])?;
+/// assert_eq!(median_with(&a, Some(&[0, 1]), false, true)?.to_vec::<f64>(), Some(vec![2.0]));
+/// assert!(median_with(&a, None, false, false)?.to_vec::<f64>().unwrap()[0].is_nan());
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn median_with(
+    a: &Array,
+    axes: Option<&[isize]>,
+    keepdims: bool,
+    ignore_nan: bool,
+) -> Result<Array> {
+    let dtype = a.dtype();
+    let reduced = reduced_axes(axes, a.ndim())?;
+    let out_shape = reduced_shape(a, &reduced, keepdims);
+    let out_dtype = if dtype.is_float() || dtype.is_complex() {
+        dtype
     } else {
         DType::F64
     };
-    let mut vals = Vec::with_capacity(out_shape.iter().product());
-    let lo = (n - 1) / 2;
-    let hi = n / 2;
-    let mut work: Vec<f64> = Vec::with_capacity(n);
-
-    macro_rules! run_median {
-        ($($d:ident $t:ty),*) => {
-            match src.dtype() {
-                $(DType::$d => {
-                    src.for_each_row::<$t>(ax as isize, |_, row| {
-                        if row.iter().any(|x| x.is_nan_val()) {
-                            vals.push(f64::NAN);
-                            return;
-                        }
-                        work.clear();
-                        work.extend(row.iter().map(|x| x.to_f64_lossy()));
-                        work.select_nth_unstable_by(lo, |&x, &y| cmp_f64(x, y));
-                        let a_val = work[lo];
-                        let m = if lo == hi {
-                            a_val
-                        } else {
-                            let (_, right) = work.split_at_mut(lo + 1);
-                            let b_val = *right.iter().min_by(|&&x, &&y| cmp_f64(x, y)).expect("hi > lo");
-                            0.5 * (a_val + b_val)
-                        };
-                        vals.push(m);
-                    })?;
-                })*
-                _ => return Err(Error::InvalidValue),
-            }
-        };
+    let count: usize = out_shape.iter().product();
+    let n: usize = reduced.iter().map(|&ax| a.shape()[ax]).product();
+    if count == 0 {
+        return Array::zeros(out_dtype, &out_shape, Order::C);
     }
-    run_median!(
-        Bool RawBool, I8 i8, U8 u8, I16 i16, U16 u16, I32 i32, U32 u32, I64 i64, U64 u64, F32 f32,
-        F64 f64
-    );
-
-    if out_dtype == DType::F32 {
-        let f32s: Vec<f32> = vals.into_iter().map(|v| v as f32).collect();
-        Array::from_vec(f32s, &out_shape)
-    } else {
-        Array::from_vec(vals, &out_shape)
+    if n == 0 {
+        report(FpFlags::INVALID, "divide")?;
+        let nan = Scalar::F64(f64::NAN).cast_unsafe(out_dtype)?;
+        return Array::full(out_dtype, &out_shape, nan, Order::C);
     }
+    let (src, ax) = match reduced[..] {
+        [ax] => (a.clone(), ax as isize),
+        _ => (lanes_last(a, &reduced)?, -1),
+    };
+
+    let mut all_nan = false;
+    let out = match dtype {
+        DType::C64 | DType::C128 => {
+            let nan = Complex::new(f64::NAN, f64::NAN);
+            let mut vals = Vec::with_capacity(count);
+            src.astype(DType::C128)?
+                .for_each_row_mut::<Complex<f64>>(ax, |_, row| {
+                    let mut work: Vec<_> = row.iter().copied().filter(|z| !z.is_nan()).collect();
+                    all_nan |= work.is_empty();
+                    vals.push(if work.is_empty() || !ignore_nan && work.len() < row.len() {
+                        nan
+                    } else {
+                        let (x, y) = middle(&mut work, |x, y| cmp_complex(&x, &y));
+                        (x + y) * 0.5
+                    });
+                })?;
+            Array::from_vec(vals, &out_shape)?
+        }
+        _ => {
+            let mut vals = Vec::with_capacity(count);
+            let mut work: Vec<f64> = Vec::with_capacity(n);
+            with_numeric!(dtype, T => {
+                src.for_each_row::<T>(ax, |_, row| {
+                    work.clear();
+                    work.extend(row.iter().filter(|x| !x.is_nan_val()).map(|x| x.to_f64_lossy()));
+                    all_nan |= work.is_empty();
+                    vals.push(if work.is_empty() || !ignore_nan && work.len() < row.len() {
+                        f64::NAN
+                    } else {
+                        let (x, y) = middle(&mut work, cmp_f64);
+                        if x == y { x } else { 0.5 * (x + y) }
+                    });
+                })?;
+            });
+            Array::from_vec(vals, &out_shape)?
+        }
+    };
+    if all_nan && ignore_nan {
+        report(FpFlags::INVALID, "nanmedian")?;
+    }
+    out.astype(out_dtype)
 }
 
 /// Where a quantile lies in a sorted row.
@@ -868,17 +914,8 @@ pub fn quantile_with(
         return Err(Error::InvalidValue);
     }
 
-    let reduced: Vec<usize> = match axes {
-        None => (0..a.ndim()).collect(),
-        Some(axes) => normalize_axes(axes, a.ndim())?.to_vec(),
-    };
-    let rest = a.shape().iter().enumerate().filter_map(|(i, &n)| {
-        match (reduced.contains(&i), opts.keepdims) {
-            (false, _) => Some(n),
-            (true, true) => Some(1),
-            (true, false) => None,
-        }
-    });
+    let reduced = reduced_axes(axes, a.ndim())?;
+    let rest = reduced_shape(a, &reduced, opts.keepdims);
     let out_shape: Vec<usize> = q.shape().iter().copied().chain(rest).collect();
     let out_dtype = match dtype {
         _ if discrete => dtype,
@@ -1062,6 +1099,34 @@ fn intp_array(vals: Vec<usize>, shape: &[usize]) -> Result<Array> {
     }
 }
 
+/// What [`unique_with`] computes and how.
+#[derive(Clone, Copy, Debug)]
+pub struct UniqueOptions {
+    /// Also the position of the first of each unique element.
+    pub index: bool,
+    /// Also the position in the result of every input element.
+    pub inverse: bool,
+    /// Also how many times each unique element occurs.
+    pub counts: bool,
+    /// All NaNs are one element (the default). It has no effect with `axis`: rows with a NaN always
+    /// differ.
+    pub equal_nan: bool,
+    /// Finds the unique slices along this axis, not elements.
+    pub axis: Option<isize>,
+}
+
+impl Default for UniqueOptions {
+    fn default() -> Self {
+        UniqueOptions {
+            index: false,
+            inverse: false,
+            counts: false,
+            equal_nan: true,
+            axis: None,
+        }
+    }
+}
+
 /// Finds sorted unique elements (and optionally first-occurrence indices, inverse, and counts)
 /// of flattened `a`.
 pub fn unique(
@@ -1070,8 +1135,36 @@ pub fn unique(
     return_inverse: bool,
     return_counts: bool,
 ) -> Result<UniqueResult> {
+    let opts = UniqueOptions {
+        index: return_index,
+        inverse: return_inverse,
+        counts: return_counts,
+        ..Default::default()
+    };
+    unique_with(a, opts)
+}
+
+/// `numpy.unique` with all its options. With `axis`, slices are ordered element by element and the
+/// inverse is 1-d; without it, the inverse has the shape of `a`.
+///
+/// ```
+/// use numers::Array;
+/// use numers::sort::{UniqueOptions, unique_with};
+///
+/// let a = Array::from_vec(vec![1i64, 2, 0, 5, 1, 2], &[3, 2])?;
+/// let opts = UniqueOptions { axis: Some(0), counts: true, ..Default::default() };
+/// let u = unique_with(&a, opts)?;
+/// assert_eq!(u.values.to_vec::<i64>(), Some(vec![0, 5, 1, 2]));
+/// assert_eq!(u.counts.unwrap().to_vec::<i64>(), Some(vec![1, 2]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn unique_with(a: &Array, opts: UniqueOptions) -> Result<UniqueResult> {
+    let (return_index, return_inverse, return_counts) = (opts.index, opts.inverse, opts.counts);
     if a.dtype().is_opaque() {
         return Err(Error::InvalidValue);
+    }
+    if let Some(axis) = opts.axis {
+        return unique_slices(a, resolve_axis(axis, a.ndim())?, opts);
     }
     let orig_shape = a.shape().to_vec();
     let flat = a.ravel(Order::C)?;
@@ -1096,11 +1189,9 @@ pub fn unique(
         for (idx, val) in pairs {
             let is_new = match last {
                 None => true,
-                // NumPy's equal_nan: every NaN (complex: either part) collapses into one entry.
-                Some(prev) => {
-                    T::numpy_cmp(prev, val) != Ordering::Equal
-                        && !(prev.is_nan_val() && val.is_nan_val())
-                }
+                // With equal_nan every NaN (complex: either part) collapses into one entry.
+                Some(prev) if prev.is_nan_val() && val.is_nan_val() => !opts.equal_nan,
+                Some(prev) => T::numpy_cmp(prev, val) != Ordering::Equal,
             };
             if is_new {
                 last = Some(val);
@@ -1138,6 +1229,50 @@ pub fn unique(
         indices,
         inverse,
         counts,
+    })
+}
+
+/// The unique slices of `a` along `axis`.
+fn unique_slices(a: &Array, axis: usize, opts: UniqueOptions) -> Result<UniqueResult> {
+    let n = a.shape()[axis];
+    let rest = a.shape().iter().enumerate().filter(|&(i, _)| i != axis);
+    let width: usize = rest.map(|(_, &d)| d).product();
+    let rows = a.moveaxis(&[axis as isize], &[0])?.copy(Order::C);
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut first = Vec::new();
+    let mut counts = Vec::new();
+    let mut inverse = vec![0usize; n];
+    with_numeric!(a.dtype(), T => {
+        let data = rows.to_vec::<T>().expect("the dtype of `a`");
+        let row = |i: usize| &data[i * width..(i + 1) * width];
+        let cmp = |i: usize, j: usize| {
+            let mut pairs = row(i).iter().zip(row(j)).map(|(&x, &y)| T::numpy_cmp(x, y));
+            pairs.find(|&o| o != Ordering::Equal).unwrap_or(Ordering::Equal)
+        };
+        order.sort_by(|&i, &j| cmp(i, j));
+        for (at, &i) in order.iter().enumerate() {
+            let same = at > 0
+                && cmp(order[at - 1], i) == Ordering::Equal
+                && !row(i).iter().any(|x| x.is_nan_val());
+            if same {
+                *counts.last_mut().expect("a row before") += 1;
+            } else {
+                first.push(i);
+                counts.push(1);
+            }
+            inverse[i] = first.len() - 1;
+        }
+    });
+    let len = first.len();
+    let first = intp_array(first, &[len])?;
+    let values = a.take(&first, Some(axis as isize))?;
+    let inverse = opts.inverse.then(|| intp_array(inverse, &[n]));
+    let counts = opts.counts.then(|| intp_array(counts, &[len]));
+    Ok(UniqueResult {
+        values,
+        indices: opts.index.then_some(first),
+        inverse: inverse.transpose()?,
+        counts: counts.transpose()?,
     })
 }
 

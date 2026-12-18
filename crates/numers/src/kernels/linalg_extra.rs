@@ -47,7 +47,8 @@ pub struct EinsumSpec {
 // Einstein summation (`einsum` and `einsum_path`)
 // =========================================================================
 
-fn parse_term_chars(term: &str) -> Result<(Vec<char>, Vec<char>, bool)> {
+/// The letters of `term` before and after its ellipsis; `place` ends the messages.
+fn parse_term_chars(term: &str, place: &str) -> Result<(Vec<char>, Vec<char>, bool)> {
     let mut left = Vec::new();
     let mut right = Vec::new();
     let mut saw_ellipsis = false;
@@ -61,14 +62,20 @@ fn parse_term_chars(term: &str) -> Result<(Vec<char>, Vec<char>, bool)> {
         }
         if c == '.' {
             if bytes.get(i..i + 3) != Some(b"...") || saw_ellipsis {
-                return Err(Error::InvalidValue);
+                return Err(Error::Value(format!(
+                    "einstein sum subscripts string contains a '.' that is not part of an ellipsis \
+                     ('...') {place}"
+                )));
             }
             saw_ellipsis = true;
             i += 3;
             continue;
         }
         if !c.is_ascii_alphabetic() {
-            return Err(Error::InvalidValue);
+            return Err(Error::Value(format!(
+                "invalid subscript '{c}' in einstein sum subscripts string, subscripts must be \
+                 letters"
+            )));
         }
         if saw_ellipsis {
             right.push(c);
@@ -85,33 +92,52 @@ pub fn parse_subscripts(subscripts: &str, shapes: &[&[usize]]) -> Result<EinsumS
     let (lhs, rhs_opt) = match subscripts.split_once("->") {
         Some((l, r)) => {
             if r.contains("->") {
-                return Err(Error::InvalidValue);
+                return Err(Error::value(
+                    "Subscripts can only contain one '->'.",
+                ));
             }
             (l, Some(r))
         }
         None => (subscripts, None),
     };
     let terms: Vec<&str> = lhs.split(',').collect();
-    if terms.len() != shapes.len() || terms.is_empty() {
-        return Err(Error::ShapeMismatch);
+    if shapes.is_empty() {
+        return Err(Error::value(
+            "must specify the einstein sum subscripts string and at least one operand",
+        ));
+    }
+    if terms.len() != shapes.len() {
+        let (what, than) = if terms.len() > shapes.len() {
+            ("fewer", "than specified in the subscripts string")
+        } else {
+            ("more", "than specified in the subscripts string")
+        };
+        return Err(Error::Value(format!(
+            "{what} operands provided to einstein sum function {than}"
+        )));
     }
 
     let mut parsed_terms = Vec::with_capacity(terms.len());
     let mut ell_shapes: Vec<&[usize]> = Vec::new();
     let mut max_ell = 0usize;
-    for (t, &sh) in terms.iter().zip(shapes) {
-        let (l, r, has_ell) = parse_term_chars(t)?;
+    for (i, (t, &sh)) in terms.iter().zip(shapes).enumerate() {
+        let (l, r, has_ell) = parse_term_chars(t, &format!("in operand {i}"))?;
         let explicit_len = l.len() + r.len();
+        if sh.len() < explicit_len {
+            return Err(Error::Value(format!(
+                "einstein sum subscripts string contains too many subscripts for operand {i}"
+            )));
+        }
         if has_ell {
-            if sh.len() < explicit_len {
-                return Err(Error::ShapeMismatch);
-            }
             let ell_nd = sh.len() - explicit_len;
             max_ell = max_ell.max(ell_nd);
             ell_shapes.push(&sh[l.len()..l.len() + ell_nd]);
         } else {
             if sh.len() != explicit_len {
-                return Err(Error::ShapeMismatch);
+                return Err(Error::Value(format!(
+                    "operand has more dimensions than subscripts given in einstein sum, but no \
+                     '...' ellipsis provided to broadcast the extra dimensions. (operand {i})"
+                )));
             }
             ell_shapes.push(&[]);
         }
@@ -175,15 +201,26 @@ pub fn parse_subscripts(subscripts: &str, shapes: &[&[usize]]) -> Result<EinsumS
     let mut output = Vec::new();
     let mut output_str = String::new();
     if let Some(rhs) = rhs_opt {
-        let (rl, rr, r_ell) = parse_term_chars(rhs)?;
+        let (rl, rr, r_ell) = parse_term_chars(rhs, "in the output")?;
         if !r_ell && max_ell > 0 {
-            return Err(Error::ShapeMismatch);
+            return Err(Error::value(
+                "output has fewer dimensions than the broadcast of the operands: an ellipsis \
+                 ('...') of the inputs is missing from the output subscripts",
+            ));
         }
         let mut seen_out = vec![false; dim_sizes.len()];
         for &ch in &rl {
             let id = char_to_id[ch as usize];
-            if id == usize::MAX || std::mem::replace(&mut seen_out[id], true) {
-                return Err(Error::InvalidValue);
+            if id == usize::MAX {
+                return Err(Error::Value(format!(
+                    "einstein sum subscripts string included output subscript '{ch}' which never \
+                     appeared in an input"
+                )));
+            }
+            if std::mem::replace(&mut seen_out[id], true) {
+                return Err(Error::Value(format!(
+                    "einstein sum subscripts string includes output subscript '{ch}' multiple times"
+                )));
             }
             output.push(id);
             output_str.push(ch);
@@ -196,8 +233,16 @@ pub fn parse_subscripts(subscripts: &str, shapes: &[&[usize]]) -> Result<EinsumS
         }
         for &ch in &rr {
             let id = char_to_id[ch as usize];
-            if id == usize::MAX || std::mem::replace(&mut seen_out[id], true) {
-                return Err(Error::InvalidValue);
+            if id == usize::MAX {
+                return Err(Error::Value(format!(
+                    "einstein sum subscripts string included output subscript '{ch}' which never \
+                     appeared in an input"
+                )));
+            }
+            if std::mem::replace(&mut seen_out[id], true) {
+                return Err(Error::Value(format!(
+                    "einstein sum subscripts string includes output subscript '{ch}' multiple times"
+                )));
             }
             output.push(id);
             output_str.push(ch);

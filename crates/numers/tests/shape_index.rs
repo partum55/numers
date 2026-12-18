@@ -268,7 +268,11 @@ fn flat_reads_and_writes_in_c_order() {
     );
     assert_eq!(
         get(IndexItem::Int(12)).unwrap_err(),
-        Error::IndexOutOfRange { index: 12, len: 12 }
+        Error::IndexOutOfRange {
+            index: 12,
+            axis: 0,
+            len: 12
+        }
     );
     // A contiguous array gives a copy too.
     assert!(!arr(flat_get(&base, &IndexItem::Ellipsis).unwrap()).shares_storage(&base));

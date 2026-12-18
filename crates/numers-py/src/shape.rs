@@ -2,9 +2,9 @@
 //! converts its arguments and calls one core function.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
+use pyo3::types::{PyInt, PyList, PyTuple};
 
 use numers::shape::{Block, JoinMode};
 use numers::{Array, Casting, Error};
@@ -203,13 +203,7 @@ pub fn _split<'py>(
         Ok(n) => guard(a.py(), "split", || {
             numers::shape::split_sections(&x, n, axis, !uneven)
         })
-        .map_err(|e| {
-            if e.is_instance_of::<PyValueError>(a.py()) && !uneven {
-                PyValueError::new_err("array split does not result in an equal division")
-            } else {
-                e
-            }
-        })?,
+        ?,
         Err(_) => {
             let idx = ints(sections)?;
             guard(a.py(), "split", || {
@@ -236,10 +230,38 @@ pub fn expand_dims(a: &Obj<'_>, axis: &Obj<'_>) -> PyResult<Py<PyAny>> {
     view(&p, guard(a.py(), "expand_dims", || x.expand_dims(&axes))?)
 }
 
+/// Checks `axes`, the argument `name`, with its name in the messages.
+fn check_axes(py: Python<'_>, axes: &[isize], ndim: usize, name: &str) -> PyResult<()> {
+    match numers::normalize_axes(axes, ndim) {
+        Ok(_) => Ok(()),
+        Err(Error::AxisOutOfRange { .. }) => {
+            let nd = ndim as isize;
+            let bad = axes.iter().find(|&&a| a < -nd || a >= nd).unwrap_or(&0);
+            Err(crate::error::numers_error(
+                py,
+                "exceptions",
+                "AxisError",
+                format!("{name}: axis {bad} is out of bounds for array of dimension {ndim}"),
+            ))
+        }
+        Err(Error::InvalidValue) => Err(PyValueError::new_err(format!(
+            "repeated axis in `{name}` argument"
+        ))),
+        Err(e) => Err(crate::error::to_py(py, e, name)),
+    }
+}
+
 #[pyfunction]
 pub fn moveaxis(a: &Obj<'_>, source: &Obj<'_>, destination: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let p = arr(a)?;
     let (x, s, d) = (p.borrow().inner.clone(), ints(source)?, ints(destination)?);
+    check_axes(a.py(), &s, x.ndim(), "source")?;
+    check_axes(a.py(), &d, x.ndim(), "destination")?;
+    if s.len() != d.len() {
+        return Err(PyValueError::new_err(
+            "`source` and `destination` arguments must have the same number of elements",
+        ));
+    }
     view(&p, guard(a.py(), "moveaxis", || x.moveaxis(&s, &d))?)
 }
 
@@ -260,10 +282,20 @@ pub fn flip(m: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (m, k=1, axes=(0, 1)))]
-pub fn rot90(m: &Obj<'_>, k: isize, axes: (isize, isize)) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (m, k=1, axes=vec![0, 1]))]
+pub fn rot90(m: &Obj<'_>, k: isize, axes: Vec<isize>) -> PyResult<Py<PyAny>> {
     let p = arr(m)?;
     let x = p.borrow().inner.clone();
+    let [a0, a1] = axes[..] else {
+        return Err(PyValueError::new_err("len(axes) must be 2."));
+    };
+    let nd = x.ndim() as isize;
+    if a0 != a1 && [a0, a1].iter().any(|&a| a < -nd || a >= nd) {
+        return Err(PyValueError::new_err(format!(
+            "Axes=({a0}, {a1}) out of range for array of ndim={nd}."
+        )));
+    }
+    let axes = (a0, a1);
     view(&p, guard(m.py(), "rot90", || x.rot90(k, axes))?)
 }
 
@@ -388,7 +420,15 @@ pub fn broadcast_arrays<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, 
 #[pyfunction]
 #[pyo3(signature = (a, shift, axis=None))]
 pub fn roll(a: &Obj<'_>, shift: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
-    let (x, shift, axes) = (to_array(a, None)?.0, ints(shift)?, axes_of(axis)?);
+    let (x, axes) = (to_array(a, None)?.0, axes_of(axis)?);
+    let shift = match ints(shift) {
+        Ok(s) => s,
+        // An integer past `isize` shifts by its remainder; any length divides that of the array.
+        Err(_) if shift.is_instance_of::<PyInt>() => {
+            vec![shift.call_method1("__mod__", (x.len().max(1),))?.extract()?]
+        }
+        Err(e) => return Err(e),
+    };
     let r = guard(a.py(), "roll", || x.roll(&shift, axes.as_deref()))?;
     result(a.py(), r, None)
 }
@@ -422,60 +462,100 @@ pub fn _atleast(a: &Obj<'_>, n: usize) -> PyResult<Py<PyAny>> {
 #[pyo3(signature = (arr, values, axis=None))]
 pub fn append(arr: &Obj<'_>, values: &Obj<'_>, axis: Option<isize>) -> PyResult<Py<PyAny>> {
     let (a, v) = (to_array(arr, None)?.0, to_array(values, None)?.0);
-    let r = guard(arr.py(), "append", || numers::manip::append(&a, &v, axis))?;
+    let r = guard(arr.py(), "append", || numers::manip::append(&a, &v, axis)).map_err(|e| {
+        match axis {
+            Some(ax) if e.is_instance_of::<PyValueError>(arr.py()) && (-1..a.ndim() as isize).contains(&ax) => {
+                let at = ax.rem_euclid(a.ndim().max(1) as isize) as usize;
+                join_mismatch(&[a.shape().to_vec(), v.shape().to_vec()], Some(at))
+            }
+            _ => e,
+        }
+    })?;
     result(arr.py(), r, None)
+}
+
+/// The length of `axis` of `a` (its size for `None`), and the axis as NumPy's messages show it.
+fn axis_len(py: Python<'_>, a: &Array, axis: Option<isize>) -> PyResult<(isize, isize)> {
+    let Some(ax) = axis else {
+        return Ok((a.len() as isize, 0));
+    };
+    let at = numers::resolve_axis(ax, a.ndim())
+        .map_err(|e| crate::error::to_py(py, e, "axis"))?;
+    Ok((a.shape()[at] as isize, at as isize))
 }
 
 #[pyfunction]
 #[pyo3(signature = (arr, obj, axis=None))]
 pub fn delete(arr: &Obj<'_>, obj: &Obj<'_>, axis: Option<isize>) -> PyResult<Py<PyAny>> {
     let a = to_array(arr, None)?.0;
-    let len = match axis {
-        Some(ax) => {
-            let nd = a.ndim() as isize;
-            let ax = if ax < 0 { ax + nd } else { ax };
-            *a.shape().get(ax as usize).unwrap_or(&0) as isize
-        }
-        None => a.len() as isize,
-    };
-    let drop = index_list(obj, len)?;
+    let len = axis_len(arr.py(), &a, axis)?;
+    let drop = index_list(obj, len, "delete")?.0;
     let r = guard(arr.py(), "delete", || {
         numers::manip::delete(&a, &drop, axis)
     })?;
     result(arr.py(), r, None)
 }
 
-/// Positions (`int`, sequence or `slice`) against an axis of `len`, negatives counted from the end.
-fn index_list(obj: &Obj<'_>, len: isize) -> PyResult<Vec<usize>> {
+/// Positions (`int`, sequence, mask or `slice`) against an axis of `len`, negatives counted from the
+/// end, and whether they are a single number. `what` (`delete` or `insert`) is in the messages.
+fn index_list(
+    obj: &Obj<'_>,
+    (len, axis): (isize, isize),
+    what: &str,
+) -> PyResult<(Vec<usize>, bool)> {
+    let py = obj.py();
+    let mut one = false;
     let raw: Vec<isize> = if let Ok(s) = obj.cast::<pyo3::types::PySlice>() {
         let i = s.indices(len)?;
         (0..i.slicelength)
             .map(|k| i.start + k as isize * i.step)
             .collect()
     } else {
-        to_array(obj, None)?
-            .0
-            .astype(numers::INTP)
-            .map_err(|e| crate::error::to_py(obj.py(), e, "index"))?
-            .to_vec::<i64>()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|v| v as isize)
-            .collect()
+        let mut at = to_array(obj, None)?.0;
+        if at.dtype().is_bool() {
+            if at.ndim() != 1 || (what == "delete" && at.len() as isize != len) {
+                return Err(PyValueError::new_err(match what {
+                    "delete" => format!(
+                        "boolean array argument obj to delete must be one dimensional and match \
+                         the axis length of {len}"
+                    ),
+                    _ => "boolean array argument obj to insert must be one dimensional".into(),
+                }));
+            }
+            at = guard(py, what, || at.flatnonzero())?;
+        } else if at.is_empty() && !obj.is_instance_of::<PyArray>() {
+            at = guard(py, what, || at.astype(numers::INTP))?; // `[]` is no float array here
+        }
+        if !at.dtype().is_integer() {
+            return Err(PyIndexError::new_err(
+                "arrays used as indices must be of integer (or boolean) type",
+            ));
+        }
+        if what == "insert" && at.ndim() > 1 {
+            return Err(PyValueError::new_err(
+                "index array argument obj to insert must be one dimensional or scalar",
+            ));
+        }
+        one = at.ndim() == 0;
+        let mut raw = Vec::with_capacity(at.len());
+        guard(py, what, || {
+            at.for_each_scalar(|_, s| raw.push(s.to_i64().map_or(isize::MAX, |v| v as isize)))
+        })?;
+        raw
     };
-    raw.into_iter()
-        .map(|i| {
-            let j = if i < 0 { i + len } else { i };
-            usize::try_from(j)
-                .ok()
-                .filter(|&j| j as isize <= len)
-                .ok_or_else(|| {
-                    pyo3::exceptions::PyIndexError::new_err(format!(
-                        "index {i} is out of bounds for axis 0 with size {len}"
-                    ))
-                })
-        })
-        .collect()
+    let last = if what == "insert" { len } else { len - 1 };
+    let at = raw.into_iter().map(|i| {
+        let j = if i < 0 { i + len } else { i };
+        usize::try_from(j)
+            .ok()
+            .filter(|&j| j as isize <= last)
+            .ok_or_else(|| {
+                PyIndexError::new_err(format!(
+                    "index {i} is out of bounds for axis {axis} with size {len}"
+                ))
+            })
+    });
+    Ok((at.collect::<PyResult<_>>()?, one))
 }
 
 #[pyfunction]
@@ -488,16 +568,8 @@ pub fn insert(
 ) -> PyResult<Py<PyAny>> {
     let a = to_array(arr, None)?.0;
     let v = to_array(values, Some(a.dtype()))?.0;
-    let len = match axis {
-        Some(ax) => {
-            let nd = a.ndim() as isize;
-            let ax = if ax < 0 { ax + nd } else { ax };
-            *a.shape().get(ax as usize).unwrap_or(&0) as isize
-        }
-        None => a.len() as isize,
-    };
-    let one = obj.extract::<isize>().is_ok();
-    let at = index_list(obj, len)?;
+    let len = axis_len(arr.py(), &a, axis)?;
+    let (at, one) = index_list(obj, len, "insert")?;
     let r = guard(arr.py(), "insert", || {
         numers::manip::insert(&a, &at, one, &v, axis)
     })?;
@@ -523,12 +595,12 @@ pub fn trim_zeros(filt: &Obj<'_>, trim: &str, axis: Option<&Obj<'_>>) -> PyResul
         )));
     }
     let axes = match axes_of(axis)? {
-        Some(axes) => numers::normalize_axes(&axes, x.ndim())
-            .map_err(|e| match e {
-                Error::InvalidValue => PyValueError::new_err("repeated axis in `axis` argument"),
-                e => crate::error::to_py(filt.py(), e, "trim_zeros"),
-            })?
-            .to_vec(),
+        Some(axes) => {
+            check_axes(filt.py(), &axes, x.ndim(), "axis")?;
+            let norm = numers::normalize_axes(&axes, x.ndim());
+            norm.map_err(|e| crate::error::to_py(filt.py(), e, "trim_zeros"))?
+                .to_vec()
+        }
         None => (0..x.ndim()).collect(),
     };
     if axes.is_empty() {

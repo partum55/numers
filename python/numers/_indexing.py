@@ -7,9 +7,7 @@ from ._numers import (argwhere, copyto, fill_diagonal, intersect1d, isin, ix_, l
 
 def unique(ar, return_index=False, return_inverse=False, return_counts=False, axis=None, *, equal_nan=True,
            sorted=True):
-    if axis is not None:
-        raise NotImplementedError("numers: unique takes no axis=")
-    values, index, inverse, counts = _n._unique(ar, return_index, return_inverse, return_counts)
+    values, index, inverse, counts = _n._unique(ar, return_index, return_inverse, return_counts, equal_nan, axis)
     extra = [x for x, want in ((index, return_index), (inverse, return_inverse), (counts, return_counts)) if want]
     return (values, *extra) if extra else values
 
@@ -30,22 +28,21 @@ class _Result(tuple):
 
 
 def unique_all(x):
-    return _Result(("values", "indices", "inverse_indices", "counts"), _n._unique_all(x))
+    return _Result(("values", "indices", "inverse_indices", "counts"), _n._unique(x, True, True, True, False))
 
 
 def unique_counts(x):
-    values, _, _, counts = _n._unique(x, False, False, True)
+    values, _, _, counts = _n._unique(x, False, False, True, False)
     return _Result(("values", "counts"), (values, counts))
 
 
 def unique_inverse(x):
-    from . import asarray
-    values, _, inverse, _ = _n._unique(x, False, True, False)
-    return _Result(("values", "inverse_indices"), (values, inverse.reshape(asarray(x).shape)))
+    values, _, inverse, _ = _n._unique(x, False, True, False, False)
+    return _Result(("values", "inverse_indices"), (values, inverse))
 
 
 def unique_values(x):
-    return _n._unique(x, False, False, False)[0]
+    return _n._unique(x, False, False, False, False)[0]
 
 
 def union1d(ar1, ar2):
@@ -89,29 +86,57 @@ def put_along_axis(arr, indices, values, axis):
     _n.put_along_axis(arr, indices, values, axis)
 
 
+_PAD_OPTIONS = {"empty": (), "edge": (), "wrap": (), "constant": ("constant_values",), "linear_ramp": ("end_values",),
+                "maximum": ("stat_length",), "mean": ("stat_length",), "median": ("stat_length",),
+                "minimum": ("stat_length",), "reflect": ("reflect_type",), "symmetric": ("reflect_type",)}
+
+
 def pad(array, pad_width, mode="constant", **kwargs):
+    """``array`` with ``pad_width`` elements added before and after each axis, made by ``mode``."""
     from . import asarray
     a = asarray(array)
-    if callable(mode) or set(kwargs) - {"constant_values"}:
-        raise NotImplementedError("numers: pad supports constant/edge/reflect/symmetric/wrap and constant_values only")
-    pw = _pairs(pad_width, a.ndim)
-    cv = kwargs.get("constant_values", 0)
-    if not isinstance(cv, (int, float, complex)) and hasattr(cv, "__len__"):
-        cvs = _pairs(cv, a.ndim)
-        if len({v for p in cvs for v in p}) > 1:
-            raise NotImplementedError("numers: pad takes one constant value")
-        cv = cvs[0][0]
-    return _n._pad(a, pw, mode, cv)
+    if isinstance(pad_width, dict):
+        widths = [(0, 0)] * a.ndim
+        for axis, width in pad_width.items():
+            widths[axis] = (width, width) if isinstance(width, int) else tuple(width)
+        pad_width = widths
+    pad_width = asarray(pad_width)
+    if pad_width.dtype.kind != "i":
+        raise TypeError("`pad_width` must be of integral type.")
+    widths = _pairs(pad_width, a.ndim, True).tolist()
+    if callable(mode):
+        return _pad_by(a, widths, mode, kwargs)
+    if mode not in _PAD_OPTIONS:
+        raise ValueError(f"mode '{mode}' is not supported")
+    unsupported = set(kwargs) - set(_PAD_OPTIONS[mode])
+    if unsupported:
+        raise ValueError(f"unsupported keyword arguments for mode '{mode}': {unsupported}")
+    values = kwargs.get("constant_values", kwargs.get("end_values"))
+    length = kwargs.get("stat_length")
+    return _n._pad(a, widths, mode, None if values is None else _pairs(values, a.ndim),
+                   None if length is None else _pairs(length, a.ndim, True).tolist(),
+                   kwargs.get("reflect_type") == "odd")
 
 
-def _pairs(width, ndim):
-    from . import asarray
-    w = asarray(width)
-    if w.ndim == 0:
-        w = w.reshape(1, 1)
-    elif w.ndim == 1:
-        w = w.reshape(1, -1)
-    w = w.tolist()
-    if len(w) == 1:
-        w = w * ndim
-    return [(p[0], p[-1]) for p in w]
+def _pad_by(a, widths, function, kwargs):
+    """``a`` in zeros, with ``function(vector, width, axis, kwargs)`` called on every line of every axis."""
+    from . import moveaxis, ndindex
+    out = _n._pad(a, widths, "constant")
+    for axis, width in enumerate(widths):
+        lines = moveaxis(out, axis, -1)
+        for i in ndindex(lines.shape[:-1]):
+            function(lines[i + (Ellipsis,)], tuple(width), axis, kwargs)
+    return out
+
+
+def _pairs(x, ndim, index=False):
+    """``x`` as an array of one ``(before, after)`` pair per axis."""
+    from . import asarray, broadcast_to
+    x = asarray(x)
+    if index:
+        x = x.round().astype(int)
+        if (x < 0).any():
+            raise ValueError("index can't contain negative values")
+    if x.ndim < 3 and (x.size == 1 or x.size == 2 and x.shape != (2, 1)):
+        x = x.ravel()
+    return broadcast_to(x, (ndim, 2))

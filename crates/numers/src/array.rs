@@ -480,6 +480,7 @@ impl Array {
         if len > 0 && (start >= n || last.is_none_or(|l| l < 0 || l >= n as isize)) {
             return Err(Error::IndexOutOfRange {
                 index: last.unwrap_or(start as isize),
+                axis,
                 len: n,
             });
         }
@@ -535,6 +536,7 @@ impl Array {
         if flat >= total {
             return Err(Error::IndexOutOfRange {
                 index: flat as isize,
+                axis: 0,
                 len: total,
             });
         }

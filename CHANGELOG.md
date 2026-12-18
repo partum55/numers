@@ -6,6 +6,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [1.0.0-rc.3] - 2026-12-18
+
 ### Added
 
 - `numers.__version__`.
@@ -143,7 +145,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.2...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.3...HEAD
+[1.0.0-rc.3]: https://github.com/partum55/numers/compare/v1.0.0-rc.2...v1.0.0-rc.3
 [1.0.0-rc.2]: https://github.com/partum55/numers/compare/v1.0.0-rc.1...v1.0.0-rc.2
 [1.0.0-rc.1]: https://github.com/partum55/numers/compare/v0.1.7...v1.0.0-rc.1
 [0.1.7]: https://github.com/partum55/numers/compare/v0.1.6...v0.1.7

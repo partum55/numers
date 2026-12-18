@@ -1,5 +1,42 @@
 # Phase D: NumPy's test suite against numers v2
 
+## 1.0.0-rc.1, 2026-12-18
+
+NumPy 2.5.5 passes 27,309 of its own tests in these 20 modules. numers passes **20,698 (75.8%)**. 6,396 fail, of
+which 1,681 by design (`tests/numpy_suite_known.txt`), and 215 do not run. Without the by-design ones it is 80.8%.
+Measured at 5ae3272; `test_multiarray` again at f698e92, after the `sort(kind='quick')` fix, which only that module needed.
+
+| module | NumPy passes | numers passes | broken | not run |
+|---|---|---|---|---|
+| _core/test_array_coercion (lenient) | 225 | 18 | 207 | 0 |
+| _core/test_einsum | 78 | 44 | 34 | 0 |
+| _core/test_errstate | 8 | 5 | 3 | 0 |
+| _core/test_function_base | 40 | 17 | 23 | 0 |
+| _core/test_half | 39 | 9 | 30 | 0 |
+| _core/test_indexing | 106 | 40 | 66 | 0 |
+| _core/test_item_selection | 294 | 87 | 207 | 0 |
+| _core/test_multiarray (lenient) | 14260 | 13104 | 1156 | 0 |
+| _core/test_nep50_promotions (lenient) | 442 | 21 | 421 | 0 |
+| _core/test_numeric (lenient) | 1706 | 231 | 1476 | 0 |
+| _core/test_scalarmath (lenient) | 1581 | 1271 | 310 | 0 |
+| _core/test_shape_base | 213 | 96 | 117 | 0 |
+| _core/test_ufunc (lenient) | 867 | 133 | 522 | 212 |
+| _core/test_umath (lenient) | 4727 | 4279 | 448 | 0 |
+| fft/test_pocketfft | 151 | 73 | 78 | 0 |
+| lib/test_function_base (lenient) | 1425 | 523 | 903 | 0 |
+| lib/test_index_tricks | 66 | 50 | 16 | 0 |
+| lib/test_shape_base | 77 | 58 | 19 | 0 |
+| lib/test_twodim_base | 37 | 28 | 9 | 0 |
+| linalg/test_linalg (lenient) | 503 | 204 | 299 | 0 |
+| random/test_generator_mt19937 | 322 | 283 | 39 | 0 |
+| random/test_random | 142 | 127 | 13 | 3 |
+
+Largest causes left: dtypes numers lacks (strings, dates, `object`, structured, `longdouble`), `dtype.newbyteorder` (440),
+harness noise in `test_nep50_promotions` (384), `ufunc.at` on a non-array (213), and the names and parameters planned
+for rc.2.
+
+The rest of this file is the first run, before `random`, `fft`, `linalg` and I/O landed.
+
 Run on 2026-12-17, branch `v2/phase-d-suite` (= `v2/phase-c` at b506111), NumPy 2.5.5, one full run of
 `python tests/numpy_suite.py --json out.json` (all 20 modules ran; about 10 minutes on 8 cores).
 This is a measurement only. No numers code was changed. linalg, fft, random and I/O are still being built by

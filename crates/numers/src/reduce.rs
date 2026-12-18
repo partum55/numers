@@ -181,6 +181,116 @@ pub(crate) fn pairwise_fold<T: Copy>(slice: &[T], mut op: impl FnMut(T, T) -> T)
     rec(slice, &mut op)
 }
 
+/// The leaf of [`pairwise_fold`] (at most 128 elements, not empty), loading each with `load`.
+#[inline(always)]
+fn pairwise_leaf<T: Copy, R: Copy>(s: &[T], load: &impl Fn(T) -> R, op: &impl Fn(R, R) -> R) -> R {
+    if s.len() < 8 {
+        return s[1..].iter().fold(load(s[0]), |a, &x| op(a, load(x)));
+    }
+    let mut r: [R; 8] = std::array::from_fn(|j| load(s[j]));
+    let even = s.len() - (s.len() % 8);
+    for chunk in s[8..even].as_chunks::<8>().0 {
+        for j in 0..8 {
+            r[j] = op(r[j], load(chunk[j]));
+        }
+    }
+    for j in 0..4 {
+        r[j] = op(r[2 * j], r[2 * j + 1]);
+    }
+    for j in 0..2 {
+        r[j] = op(r[2 * j], r[2 * j + 1]);
+    }
+    let mut acc = op(r[0], r[1]);
+    for &x in &s[even..] {
+        acc = op(acc, load(x));
+    }
+    acc
+}
+
+/// Where [`pairwise_fold`] splits `len` elements, down to its leaves or `depth` levels, whichever
+/// comes first.
+fn pairwise_nodes(at: usize, len: usize, depth: u32, out: &mut Vec<(usize, usize)>) {
+    if len <= 128 || depth == 0 {
+        out.push((at, len));
+    } else {
+        let mid = len / 2 - (len / 2) % 8;
+        pairwise_nodes(at, mid, depth - 1, out);
+        pairwise_nodes(at + mid, len - mid, depth - 1, out);
+    }
+}
+
+/// Combines the sums of the nodes [`pairwise_nodes`] gave for `len` and `depth`, as
+/// [`pairwise_fold`] does.
+fn pairwise_combine<R: Copy>(
+    len: usize,
+    depth: u32,
+    sums: &mut impl Iterator<Item = R>,
+    op: &impl Fn(R, R) -> R,
+) -> R {
+    if len <= 128 || depth == 0 {
+        return sums.next().expect("one sum per node");
+    }
+    let mid = len / 2 - (len / 2) % 8;
+    let a = pairwise_combine(mid, depth - 1, sums, op);
+    let b = pairwise_combine(len - mid, depth - 1, sums, op);
+    op(a, b)
+}
+
+/// [`pairwise_fold`] of `s` (not empty) with each element loaded by `load`. The leaves are bound by
+/// the latency of their additions, not by the width of the registers, so plain code is as fast
+/// here as vectorized code.
+fn pairwise_tree<T: Copy, R: Copy>(s: &[T], load: &impl Fn(T) -> R, op: &impl Fn(R, R) -> R) -> R {
+    if s.len() <= 128 {
+        return pairwise_leaf(s, load, op);
+    }
+    let mid = s.len() / 2 - (s.len() / 2) % 8;
+    op(
+        pairwise_tree(&s[..mid], load, op),
+        pairwise_tree(&s[mid..], load, op),
+    )
+}
+
+/// `start` combined with `s` (contiguous, its elements loaded with `load`) as NumPy sums it:
+/// pairwise over the whole slice when `whole` (no cast, so NumPy hands its loop the whole array),
+/// otherwise in blocks of [`NUMPY_BUFFER`] (NumPy's cast buffer) each summed pairwise and added in
+/// order. Large inputs are cut into a fixed number of subtrees summed on threads and combined in
+/// the same order, so the result does not depend on the number of threads.
+pub(crate) fn pairwise_slice<T: Copy + Sync, R: Copy + Send>(
+    s: &[T],
+    whole: bool,
+    start: R,
+    load: impl Fn(T) -> R + Sync,
+    op: impl Fn(R, R) -> R + Sync,
+) -> R {
+    const PIECE: usize = 1 << 17;
+    if s.is_empty() {
+        return start;
+    }
+    if !whole {
+        let blocks = s.len().div_ceil(NUMPY_BUFFER);
+        let sums = crate::kernels::par::map_pieces(blocks, PIECE / NUMPY_BUFFER, |from, to| {
+            (from..to)
+                .map(|b| {
+                    let end = ((b + 1) * NUMPY_BUFFER).min(s.len());
+                    pairwise_tree(&s[b * NUMPY_BUFFER..end], &load, &op)
+                })
+                .collect::<Vec<R>>()
+        });
+        return sums.into_iter().flatten().fold(start, |acc, x| op(acc, x));
+    }
+    let depth = if s.len() >= 2 * PIECE { 4 } else { 0 };
+    let mut nodes = Vec::new();
+    pairwise_nodes(0, s.len(), depth, &mut nodes);
+    let sums = crate::kernels::par::map_pieces(nodes.len(), 1, |from, to| {
+        nodes[from..to]
+            .iter()
+            .map(|&(at, len)| pairwise_tree(&s[at..at + len], &load, &op))
+            .collect::<Vec<R>>()
+    });
+    let total = pairwise_combine(s.len(), depth, &mut sums.into_iter().flatten(), &op);
+    op(start, total)
+}
+
 /// Accumulates elements in chunks of [`NUMPY_BUFFER`] and reduces each chunk pairwise.
 struct BufferedAcc<T: Copy> {
     acc: T,
@@ -1426,8 +1536,14 @@ where
             Ok((Array::from_vec(out, &[results])?, flags))
         }
         Mean => {
-            let (sums, counts) =
-                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, mask_rows, |_x| false)?;
+            let (sums, counts) = sum_and_counts::<T>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                mask_rows,
+                None::<fn(T) -> bool>,
+            )?;
             let mut out = Vec::with_capacity(results);
             for (&sum, &cnt) in sums.iter().zip(counts.iter()) {
                 if cnt == 0 {
@@ -1445,8 +1561,14 @@ where
             Ok((Array::from_vec(out, &[results])?, flags))
         }
         Var | Std => {
-            let (sums, counts) =
-                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, mask_rows, |_x| false)?;
+            let (sums, counts) = sum_and_counts::<T>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                mask_rows,
+                None::<fn(T) -> bool>,
+            )?;
             let means: Vec<T::Mean> = sums
                 .iter()
                 .zip(counts.iter())
@@ -1465,7 +1587,7 @@ where
                 n_kept,
                 inner_rows,
                 mask_rows,
-                |_x| false,
+                None::<fn(T) -> bool>,
             )?;
             let mut out = Vec::with_capacity(results);
             for (&sq, &cnt) in sq_sums.iter().zip(counts.iter()) {
@@ -2187,18 +2309,25 @@ fn fold_permuted<T: Item, R: Copy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fold_permuted_pairwise<T: Item, R: Copy>(
+fn fold_permuted_pairwise<T: Item + 'static, R: Copy + Send + 'static>(
     perm_a: &Array,
     results: usize,
     n_kept: usize,
     inner_rows: usize,
     start: R,
-    load: impl Fn(T) -> R,
-    op: impl Fn(R, R) -> R,
+    load: impl Fn(T) -> R + Sync,
+    op: impl Fn(R, R) -> R + Sync,
     mask_rows: Option<&[RawBool]>,
 ) -> Result<Vec<R>> {
     let mut out = vec![start; results];
     if n_kept == 0 && mask_rows.is_none() {
+        if results > 0
+            && let Some(s) = perm_a.as_slice::<T>()
+        {
+            let whole = std::any::TypeId::of::<T>() == std::any::TypeId::of::<R>();
+            out[0] = pairwise_slice(s, whole, start, load, op);
+            return Ok(out);
+        }
         if results > 0 {
             let mut acc = BufferedAcc::new(start);
             perm_a.for_each_strided::<T>(|x| acc.push(load(x), &op))?;
@@ -2232,15 +2361,36 @@ fn sum_and_counts<T: Reduce + Item>(
     n_kept: usize,
     inner_rows: usize,
     mask_rows: Option<&[RawBool]>,
-    skip: impl Fn(T) -> bool,
+    skip: Option<impl Fn(T) -> bool + Sync>,
 ) -> Result<(Vec<T::Mean>, Vec<usize>)>
 where
-    T::Mean: Default,
+    T::Mean: Default + Send,
 {
     let mut sums = vec![T::Mean::default(); results];
     let mut counts = vec![0usize; results];
     if n_kept == 0 && mask_rows.is_none() {
+        if results > 0
+            && let Some(s) = perm_a.as_slice::<T>()
+        {
+            // NumPy's nan functions sum a copy with the skipped elements replaced by zero.
+            let skipped = |x| skip.as_ref().is_some_and(|f| f(x));
+            let whole = std::any::TypeId::of::<T>() == std::any::TypeId::of::<T::Mean>();
+            let load = |x: T| {
+                if skipped(x) {
+                    T::Mean::default()
+                } else {
+                    x.cast()
+                }
+            };
+            sums[0] = pairwise_slice(s, whole, T::Mean::default(), load, T::Mean::add);
+            counts[0] = match &skip {
+                Some(f) => s.iter().filter(|&&x| !f(x)).count(),
+                None => s.len(),
+            };
+            return Ok((sums, counts));
+        }
         if results > 0 {
+            let skip = |x| skip.as_ref().is_some_and(|f| f(x));
             let mut acc = BufferedAcc::new(T::Mean::default());
             let mut cnt = 0usize;
             perm_a.for_each_strided::<T>(|x| {
@@ -2254,6 +2404,7 @@ where
         }
         return Ok((sums, counts));
     }
+    let skip = |x| skip.as_ref().is_some_and(|f| f(x));
     let mut tmp = Vec::new();
     visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
         tmp.clear();
@@ -2278,12 +2429,30 @@ fn sum_sq_devs<T: Reduce + Item>(
     n_kept: usize,
     inner_rows: usize,
     mask_rows: Option<&[RawBool]>,
-    skip: impl Fn(T) -> bool,
+    skip: Option<impl Fn(T) -> bool + Sync>,
 ) -> Result<Vec<T::Mean>>
 where
-    T::Mean: Default,
+    T::Mean: Default + Send + Sync,
 {
     let mut sq = vec![T::Mean::default(); results];
+    if n_kept == 0 && mask_rows.is_none() {
+        if results > 0
+            && let Some(s) = perm_a.as_slice::<T>()
+        {
+            let m = means[0];
+            let dev = |x: T| {
+                if skip.as_ref().is_some_and(|f| f(x)) {
+                    return T::Mean::default();
+                }
+                let d = Cast::<T::Mean>::cast(x).subtract(m);
+                d.multiply(d)
+            };
+            // NumPy sums an array of the deviations (zero where skipped), which needs no cast.
+            sq[0] = pairwise_slice(s, true, T::Mean::default(), dev, T::Mean::add);
+            return Ok(sq);
+        }
+    }
+    let skip = |x| skip.as_ref().is_some_and(|f| f(x));
     if n_kept == 0 && mask_rows.is_none() {
         if results > 0 {
             let m = means[0];
@@ -3144,8 +3313,14 @@ where
             Ok((Array::from_vec(out, &[results])?, flags))
         }
         NanOp::Mean => {
-            let (sums, counts) =
-                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, None, |x| x.isnan())?;
+            let (sums, counts) = sum_and_counts::<T>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                None,
+                Some(|x: T| x.isnan()),
+            )?;
             let mut out = Vec::with_capacity(results);
             for (&s, &c) in sums.iter().zip(counts.iter()) {
                 if c == 0 {
@@ -3158,8 +3333,14 @@ where
             Ok((Array::from_vec(out, &[results])?, flags))
         }
         NanOp::Var | NanOp::Std => {
-            let (sums, counts) =
-                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, None, |x| x.isnan())?;
+            let (sums, counts) = sum_and_counts::<T>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                None,
+                Some(|x: T| x.isnan()),
+            )?;
             let means: Vec<T::Mean> = sums
                 .iter()
                 .zip(counts.iter())
@@ -3171,10 +3352,15 @@ where
                     }
                 })
                 .collect();
-            let sq_sums =
-                sum_sq_devs::<T>(perm_a, &means, results, n_kept, inner_rows, None, |x| {
-                    x.isnan()
-                })?;
+            let sq_sums = sum_sq_devs::<T>(
+                perm_a,
+                &means,
+                results,
+                n_kept,
+                inner_rows,
+                None,
+                Some(|x: T| x.isnan()),
+            )?;
             let mut out = Vec::with_capacity(results);
             for (&sq, &c) in sq_sums.iter().zip(counts.iter()) {
                 let denom = c as i64 - ddof;

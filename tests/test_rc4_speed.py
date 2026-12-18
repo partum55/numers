@@ -153,3 +153,23 @@ def test_histogram(code):
 ])
 def test_rc3_costs(code):
     check(code, **data(u=U, i=I, f=F32[13:], n=NAN, m=M, U2=A))
+
+
+BIG = R.standard_normal(100_003) * 1e3
+BIG32 = BIG.astype(np.float32)
+BIGI = R.integers(-2**62, 2**62, 100_003)
+BIGN = BIG.copy()
+BIGN[R.random(100_003) < 0.1] = np.nan
+
+
+@pytest.mark.parametrize("n", [7, 8, 129, 8191, 8192, 8193, 16385, 100_003])
+@pytest.mark.parametrize("code", [
+    "x.sum()", "x.mean()", "x.var()", "x.std()", "xp.add.reduce(x)", "xp.nansum(x)", "xp.nanmean(x)",
+    "xp.nanvar(x)", "f.sum()", "f.mean()", "f.var()", "f.sum(dtype=xp.float64)", "i.mean()", "i.var()",
+    "x.sum(initial=5.0)", "xp.average(x)", "xp.nansum(y)", "xp.nanmean(y)", "xp.nanvar(y)", "xp.nanstd(y)",
+    "xp.nanmean(g)", "xp.nanvar(g)",
+])
+def test_sums(code, n):
+    """Bit for bit: NumPy sums a whole array pairwise when it needs no cast, and in blocks of 8192
+    when it casts (an integer mean); the threads must not change either."""
+    check(code, **data(x=BIG[:n], f=BIG32[:n], i=BIGI[:n], y=BIGN[:n], g=BIGN[:n].astype(np.float32)))

@@ -99,7 +99,7 @@ type Raised = Mutex<Option<PyErr>>;
 /// array (NumPy makes a structured array of other ones).
 fn converters<'a>(
     obj: Option<&Obj<'_>>,
-    dtype: DType,
+    dtype: Option<DType>,
     bytes: bool,
     same_type: bool,
     raised: &'a Raised,
@@ -115,6 +115,14 @@ fn converters<'a>(
                 f.bind(py).call1((PyBytes::new(py, &latin1),))?
             } else {
                 f.bind(py).call1((s,))?
+            };
+            let Some(dtype) = dtype else {
+                return infer(&r)?.ok_or_else(|| {
+                    PyNotImplementedError::new_err(
+                        "numers: with dtype=None the converters must return numbers or booleans \
+                         (NumPy makes a structured array of other values, which numers does not have)",
+                    )
+                });
             };
             if same_type && infer(&r)?.map(Scalar::dtype) != Some(dtype) {
                 return Err(PyNotImplementedError::new_err(format!(
@@ -213,7 +221,7 @@ pub fn _loadtxt(
     let raised = Raised::default();
     let mut with = converters(
         convert,
-        o.dtype,
+        Some(o.dtype),
         encoding_name == Some("bytes"),
         false,
         &raised,
@@ -264,7 +272,10 @@ pub fn _genfromtxt(
         None => None,
     };
     let o = GenFromTxt {
-        dtype: dtype_or_f64(dtype)?,
+        dtype: dtype
+            .filter(|d| !d.is_none())
+            .map(to_dtype)
+            .transpose()?,
         comments,
         delimiter,
         skip_header,

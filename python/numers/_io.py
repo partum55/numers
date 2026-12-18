@@ -98,6 +98,10 @@ def loadtxt(fname, dtype=float, comments="#", delimiter=None, converters=None, s
                        unpack, ndmin, encoding, max_rows, quotechar, converters)
 
 
+class ConverterError(Exception):
+    """A converter of ``genfromtxt(dtype=None)`` failed on a field (NumPy's ``lib._iotools.ConverterError``)."""
+
+
 def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, skip_footer=0, converters=None,
                missing_values=None, filling_values=None, usecols=None, names=None, ndmin=0, encoding=None, **kw):
     if names is not None or any(v not in (None, False) for v in kw.values()):
@@ -111,8 +115,13 @@ def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, 
         missing = missing_values.split(",")
     else:
         missing = [str(m) for m in missing_values]
-    return _n._genfromtxt(_read(fname, encoding or "utf-8"), dtype, comments or "", delimiter, skip_header,
-                          skip_footer, _cols(usecols), missing, filling_values, ndmin, encoding, converters)
+    try:
+        return _n._genfromtxt(_read(fname, encoding or "utf-8"), dtype, comments or "", delimiter, skip_header,
+                              skip_footer, _cols(usecols), missing, filling_values, ndmin, encoding, converters)
+    except ValueError as e:
+        if dtype is None and str(e).startswith("Converter #"):
+            raise ConverterError(str(e)) from None
+        raise
 
 
 def savetxt(fname, X, fmt="%.18e", delimiter=" ", newline="\n", header="", footer="", comments="# ",

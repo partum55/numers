@@ -66,7 +66,8 @@ How these are checked:
 - **`frombuffer` copies a borrowed slice.** `frombuffer_owned` takes over an owned buffer without copying when its elements are aligned, and returns a read-only array in that case. The Python layer is responsible for zero-copy views of Python buffers.
 - **`fromstring` supports text mode only.** An element that cannot be parsed is an error. NumPy instead stops at that element with a `DeprecationWarning`. The binary mode (`sep=""`) is `frombuffer`.
 - **`savez` refuses duplicate names.** It writes ZIP64 records only where sizes need them, whereas NumPy forces them on every entry. NumPy reads both forms.
-- **`genfromtxt` has no `names` or structured output**, and its `converters` must return the array's dtype. `dtype=None` gives float64 where NumPy infers the type of each column. Missing, empty and unparseable fields become `filling_values`. The defaults are NaN for floats, `-1` for integers and `False` for booleans.
+- **`genfromtxt` has no `names` or structured output**, and its `converters` must return the array's dtype. Missing, empty and unparseable fields become `filling_values`. The defaults are NaN for floats, `-1` for integers and `False` for booleans.
+- **`genfromtxt(dtype=None)` infers the type as NumPy does** (bool, int64, float64, complex128, per column) where all columns come out alike. Where NumPy would return a structured array (columns of different types, a string or `longdouble` column, a converter that returns another type, empty input), it raises `NotImplementedError`.
 - **The printf formatter used by `savetxt` and `tofile` is a subset.** It supports conversions `d i u f F e E g G x X o s` with flags `-+ 0#`, width and precision. It does not support `%r`, `%c` or mapping keys.
 
 ### Polynomials

@@ -469,7 +469,8 @@ fn load_rows<S: AsRef<str>>(
 /// Options of [`genfromtxt`], with NumPy's defaults.
 #[derive(Clone, Debug)]
 pub struct GenFromTxt {
-    pub dtype: DType,
+    /// `None` is NumPy's `dtype=None`: the type is read off the data, see [`genfromtxt`].
+    pub dtype: Option<DType>,
     pub comments: String,
     /// The field separator; `None` splits on runs of whitespace.
     pub delimiter: Option<String>,
@@ -491,7 +492,7 @@ pub struct GenFromTxt {
 impl Default for GenFromTxt {
     fn default() -> Self {
         GenFromTxt {
-            dtype: DType::F64,
+            dtype: Some(DType::F64),
             comments: "#".into(),
             delimiter: None,
             skip_header: 0,
@@ -507,6 +508,10 @@ impl Default for GenFromTxt {
 
 /// `numpy.genfromtxt` without field names: like [`loadtxt`], but empty, missing and unreadable
 /// fields take the filling value instead of failing.
+///
+/// With `dtype: None` each column takes the first of bool, int64, float64 and complex128 that
+/// reads all its fields, as NumPy's `dtype=None` does. NumPy gives a structured array when the
+/// columns differ or one needs a string or `longdouble`; that is [`Error::NotImplemented`] here.
 pub fn genfromtxt(r: impl Read, o: &GenFromTxt) -> Result<Array> {
     genfromtxt_with(r, o, &mut [])
 }
@@ -528,16 +533,19 @@ pub fn genfromtxt_with(
         o.delimiter.as_deref(),
         usecols,
     )?;
-    rows.truncate(rows.len().saturating_sub(o.skip_footer));
     let width = check_width(&rows)?;
+    let Some(dtype) = o.dtype else {
+        return infer_table(rows, width, o, converters);
+    };
+    rows.truncate(rows.len().saturating_sub(o.skip_footer));
     let fill = match o.filling_values {
-        Some(v) => v.cast_checked(o.dtype)?,
-        None => match o.dtype {
+        Some(v) => v.cast_checked(dtype)?,
+        None => match dtype {
             DType::F32 | DType::F64 | DType::C64 | DType::C128 => {
-                Scalar::F64(f64::NAN).cast_unsafe(o.dtype)?
+                Scalar::F64(f64::NAN).cast_unsafe(dtype)?
             }
             DType::Bool => Scalar::Bool(false),
-            _ => Scalar::I64(-1).cast_unsafe(o.dtype)?,
+            _ => Scalar::I64(-1).cast_unsafe(dtype)?,
         },
     };
     let missing = |t: &str| t.is_empty() || o.missing_values.iter().any(|m| m.trim() == t);
@@ -554,11 +562,192 @@ pub fn genfromtxt_with(
                     v => v?,
                 },
                 None if missing(t.trim()) => fill,
-                None => parse_token(t, o.dtype).unwrap_or(fill),
+                None => parse_token(t, dtype).unwrap_or(fill),
             });
         }
     }
-    let a = from_scalars(&values, o.dtype, &table_shape(rows.len(), width, usecols))?;
+    let a = from_scalars(&values, dtype, &table_shape(rows.len(), width, usecols))?;
+    ensure_ndmin(a, o.ndmin)
+}
+
+/// The kinds a `dtype=None` column of [`genfromtxt`] tries, in NumPy's order. `Other` is
+/// `longdouble` or a string, which numers does not have.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Guess {
+    Bool,
+    Int,
+    Float,
+    Complex,
+    Other,
+}
+
+impl Guess {
+    fn dtype(self) -> Option<DType> {
+        match self {
+            Guess::Bool => Some(DType::Bool),
+            Guess::Int => Some(DType::I64),
+            Guess::Float => Some(DType::F64),
+            Guess::Complex => Some(DType::C128),
+            Guess::Other => None,
+        }
+    }
+
+    /// NumPy's default for a missing field of this kind.
+    fn missing(self) -> Scalar {
+        match self {
+            Guess::Int => Scalar::I64(-1),
+            Guess::Float => Scalar::F64(f64::NAN),
+            Guess::Complex => Scalar::C128(Complex::new(f64::NAN, 0.0)),
+            Guess::Bool | Guess::Other => Scalar::Bool(false),
+        }
+    }
+
+    /// `t` read as Python's `str2bool`, `int`, `float` or `complex` reads it.
+    fn read(self, t: &str) -> Option<Scalar> {
+        match self {
+            Guess::Bool if t.eq_ignore_ascii_case("true") => Some(Scalar::Bool(true)),
+            Guess::Bool if t.eq_ignore_ascii_case("false") => Some(Scalar::Bool(false)),
+            Guess::Bool | Guess::Other => None,
+            Guess::Int => {
+                let t = python_digits(t.trim())?;
+                let digits = t.strip_prefix(['+', '-']).unwrap_or(&t);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                t.parse().ok().map(Scalar::I64)
+            }
+            Guess::Float => real(&python_digits(t.trim())?).map(Scalar::F64),
+            Guess::Complex => complex(&python_digits(t.trim())?).map(Scalar::C128),
+        }
+    }
+}
+
+/// `t` without the underscores that Python allows between two digits of a number, or `None`
+/// if one stands anywhere else.
+fn python_digits(t: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if !t.contains('_') {
+        return Some(t.into());
+    }
+    let b = t.as_bytes();
+    let between_digits =
+        |i: usize| i > 0 && i + 1 < b.len() && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit();
+    (0..b.len())
+        .all(|i| b[i] != b'_' || between_digits(i))
+        .then(|| t.replace('_', "").into())
+}
+
+/// A value of a `dtype=None` table as an element of the table's dtype, as NumPy's `np.array`
+/// stores the Python value: floats are truncated into integers, but NaN, infinity and complex
+/// numbers are errors there.
+fn store(v: Scalar, dtype: DType) -> Result<Scalar> {
+    if dtype.is_integer() || dtype.is_float() {
+        if let Scalar::C64(_) | Scalar::C128(_) = v {
+            let kind = if dtype.is_integer() { "int" } else { "float" };
+            return Err(Error::Type(format!(
+                "{kind}() argument must be a string, a bytes-like object or a real number, not \
+                 'complex'"
+            )));
+        }
+    }
+    if dtype.is_integer() {
+        match v.to_f64() {
+            Some(x) if x.is_nan() => {
+                return Err(Error::Value("cannot convert float NaN to integer".into()));
+            }
+            Some(x) if x.is_infinite() => return Err(Error::Overflow),
+            _ => {}
+        }
+    }
+    v.cast_unsafe(dtype)
+}
+
+/// [`genfromtxt_with`] for `dtype: None`, on all rows: NumPy reads the type off the rows that
+/// `skip_footer` drops too. A column's kind is the first that reads each of its fields or finds
+/// it missing; a converter's is that of what it gives for the first row, or of the filling value.
+/// Only columns that NumPy marks as checked set the dtype: a bool column with a missing field
+/// does not, nor does a converter's that failed on one.
+fn infer_table(
+    mut rows: Vec<(usize, Vec<&str>)>,
+    width: usize,
+    o: &GenFromTxt,
+    converters: &mut [(Option<isize>, Converter<'_>)],
+) -> Result<Array> {
+    const STRUCTURED: Error = Error::NotImplemented(
+        "genfromtxt(dtype=None) with no data, with columns of different types or with a column of \
+         strings or longdouble: NumPy returns a structured array there, which numers does not have",
+    );
+    if rows.is_empty() {
+        return Err(STRUCTURED);
+    }
+    let usecols = o.usecols.as_deref();
+    let missing = |t: &str| t.is_empty() || o.missing_values.iter().any(|m| m.trim() == t);
+    let of = converter_of(converters, width, usecols)?;
+    let mut columns = Vec::with_capacity(width);
+    for (j, converter) in of.iter().enumerate() {
+        let mut values = Vec::with_capacity(rows.len());
+        let mut checked = true;
+        match converter {
+            Some(c) => {
+                let f = &mut converters[*c].1;
+                let first = match f(rows[0].1[j]) {
+                    Err(Error::InvalidValue | Error::Value(_)) => return Err(STRUCTURED),
+                    v => v?,
+                };
+                let kind = o.filling_values.unwrap_or(first).dtype();
+                let fill = o.filling_values.unwrap_or(Scalar::Bool(false));
+                for (k, (_, fields)) in rows.iter().enumerate() {
+                    let t = fields[j];
+                    values.push(match f(t) {
+                        Err(Error::InvalidValue | Error::Value(_)) if missing(t.trim()) => {
+                            checked = false;
+                            fill
+                        }
+                        Err(Error::InvalidValue | Error::Value(_)) => {
+                            return Err(Error::Value(format!(
+                                "Converter #{j} is locked and cannot be upgraded: (occurred line \
+                                 #{} for value '{t}')",
+                                k + 1 + o.skip_header
+                            )));
+                        }
+                        v => v?,
+                    });
+                }
+                columns.push((Some(kind), checked, values));
+            }
+            None => {
+                let column = || rows.iter().map(|r| r.1[j]);
+                let guess = [Guess::Bool, Guess::Int, Guess::Float, Guess::Complex]
+                    .into_iter()
+                    .find(|g| column().all(|t| g.read(t).is_some() || missing(t.trim())))
+                    .unwrap_or(Guess::Other);
+                let fill = match (o.filling_values, guess) {
+                    (Some(v), _) => v,
+                    (None, g) => g.missing(),
+                };
+                for t in column() {
+                    values.push(guess.read(t).unwrap_or_else(|| {
+                        checked &= guess != Guess::Bool;
+                        fill
+                    }));
+                }
+                columns.push((guess.dtype(), checked, values));
+            }
+        }
+    }
+    let mut kinds: Vec<_> = columns.iter().filter(|c| c.1).map(|c| c.0).collect();
+    kinds.dedup();
+    let dtype = match kinds[..] {
+        [Some(d)] => d,
+        _ => return Err(STRUCTURED),
+    };
+    rows.truncate(rows.len().saturating_sub(o.skip_footer));
+    let mut values = Vec::with_capacity(rows.len() * width);
+    for i in 0..rows.len() {
+        for c in &columns {
+            values.push(store(c.2[i], dtype)?);
+        }
+    }
+    let a = from_scalars(&values, dtype, &table_shape(rows.len(), width, usecols))?;
     ensure_ndmin(a, o.ndmin)
 }
 
@@ -1083,12 +1272,67 @@ mod tests {
         let i = genfromtxt(
             "1,,3".as_bytes(),
             &GenFromTxt {
-                dtype: DType::I64,
+                dtype: Some(DType::I64),
                 ..o
             },
         )
         .unwrap();
         assert_eq!(i.to_vec::<i64>().unwrap(), vec![1, -1, 3]);
+    }
+
+    #[test]
+    fn genfromtxt_infers_dtype() {
+        let infer = |text: &str, delimiter: Option<&str>| {
+            let o = GenFromTxt {
+                dtype: None,
+                delimiter: delimiter.map(Into::into),
+                ..Default::default()
+            };
+            genfromtxt(text.as_bytes(), &o)
+        };
+        let a = infer("1 2\n3 4", None).unwrap();
+        assert_eq!((a.dtype(), a.shape()), (DType::I64, &[2, 2][..]));
+        assert_eq!(a.to_vec::<i64>().unwrap(), vec![1, 2, 3, 4]);
+        let a = infer("TRUE False\ntRuE false", None).unwrap();
+        let v: Vec<_> = (0..4).map(|i| a.item_flat(i).unwrap()).collect();
+        assert_eq!(v, [true, false, true, false].map(Scalar::Bool));
+        let a = infer("1_000 +2\n-3 nan", None);
+        assert!(matches!(a, Err(Error::NotImplemented(_))), "int and float columns");
+        let a = infer("1_000 2.5\n-3 nan", None);
+        assert!(matches!(a, Err(Error::NotImplemented(_))));
+        let a = infer("1.5 inf\n-Infinity 2", None).unwrap();
+        assert_eq!(a.dtype(), DType::F64);
+        let a = infer("1j 2j\n(1-2j) 3", None).unwrap();
+        assert_eq!(a.dtype(), DType::C128);
+        // Missing fields: -1 in integer columns, and a bool column with one is not counted.
+        let a = infer("1,,3\n4,5,6", Some(",")).unwrap();
+        assert_eq!(a.to_vec::<i64>().unwrap(), vec![1, -1, 3, 4, 5, 6]);
+        let a = infer("1.5,\n2.5,", Some(",")).unwrap();
+        assert_eq!(a.to_vec::<f64>().unwrap(), vec![1.5, 0.0, 2.5, 0.0]);
+        for text in ["", ",\n,", "true,\n,false", "a 1", "0x10 1", "1__0 2", "99999999999999999999 1"] {
+            assert!(matches!(infer(text, Some(",").filter(|_| text.contains(','))), Err(Error::NotImplemented(_))), "{text:?}");
+        }
+        let a = infer("5", None).unwrap();
+        assert_eq!((a.dtype(), a.shape()), (DType::I64, &[][..]));
+        // skip_footer drops rows, but NumPy reads the type off them too.
+        let o = GenFromTxt {
+            dtype: None,
+            skip_footer: 1,
+            ..Default::default()
+        };
+        let a = genfromtxt("1 2\n3.5 4".as_bytes(), &o);
+        assert!(matches!(a, Err(Error::NotImplemented(_))));
+        let a = genfromtxt("1 2\n3 4.5".as_bytes(), &GenFromTxt { skip_footer: 0, ..o.clone() });
+        assert!(a.is_err());
+        let a = genfromtxt("1 2\n3 4".as_bytes(), &o).unwrap();
+        assert_eq!(a.to_vec::<i64>().unwrap(), vec![1, 2]);
+        let fill = GenFromTxt {
+            dtype: None,
+            delimiter: Some(",".into()),
+            filling_values: Some(Scalar::F64(f64::NAN)),
+            ..Default::default()
+        };
+        assert!(matches!(genfromtxt("1,\n2,3".as_bytes(), &fill), Err(Error::Value(_))));
     }
 
     #[test]

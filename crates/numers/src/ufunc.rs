@@ -139,6 +139,12 @@ fn float_underflow<F: Float + SubnormalCheck + Copy>(x: F) -> bool {
 
 trait SubnormalCheck {
     fn subnormal_val(self) -> bool;
+    /// Whether `p`, the rounded product `a * b` of finite numbers, is tiny (zero or subnormal) and
+    /// not exact. The smaller factor is scaled up first, so that the residual is not tiny too.
+    fn mul_inexact(a: Self, b: Self, p: Self) -> bool;
+    /// Whether `q`, the rounded quotient `a / b` of finite numbers, is not exact, `a` scaled up as
+    /// in [`SubnormalCheck::mul_inexact`].
+    fn div_inexact(a: Self, b: Self, q: Self) -> bool;
 }
 
 impl SubnormalCheck for f32 {
@@ -146,12 +152,36 @@ impl SubnormalCheck for f32 {
     fn subnormal_val(self) -> bool {
         self.is_subnormal()
     }
+    #[inline]
+    fn mul_inexact(a: Self, b: Self, p: Self) -> bool {
+        let s = (2.0 as Self).powi(64);
+        let (small, big) = if a.abs() < b.abs() { (a, b) } else { (b, a) };
+        // A product of nonzero numbers is never exactly zero.
+        p == 0.0 || (small * s).mul_add(big, -(p * s)) != 0.0
+    }
+    #[inline]
+    fn div_inexact(a: Self, b: Self, q: Self) -> bool {
+        let s = (2.0 as Self).powi(64);
+        q == 0.0 || (-(q * s)).mul_add(b, a * s) != 0.0
+    }
 }
 
 impl SubnormalCheck for f64 {
     #[inline(always)]
     fn subnormal_val(self) -> bool {
         self.is_subnormal()
+    }
+    #[inline]
+    fn mul_inexact(a: Self, b: Self, p: Self) -> bool {
+        let s = (2.0 as Self).powi(600);
+        let (small, big) = if a.abs() < b.abs() { (a, b) } else { (b, a) };
+        // A product of nonzero numbers is never exactly zero.
+        p == 0.0 || (small * s).mul_add(big, -(p * s)) != 0.0
+    }
+    #[inline]
+    fn div_inexact(a: Self, b: Self, q: Self) -> bool {
+        let s = (2.0 as Self).powi(600);
+        q == 0.0 || (-(q * s)).mul_add(b, a * s) != 0.0
     }
 }
 
@@ -164,13 +194,9 @@ fn check_unary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, x: F, out: F
         } else if out.isinf() && x.isfinite() {
             if matches!(
                 op,
-                Ufunc::Log
-                    | Ufunc::Log2
-                    | Ufunc::Log10
-                    | Ufunc::Log1p
-                    | Ufunc::Reciprocal
-                    | Ufunc::Arctanh
-            ) {
+                Ufunc::Log | Ufunc::Log2 | Ufunc::Log10 | Ufunc::Log1p | Ufunc::Arctanh
+            ) || (op == Ufunc::Reciprocal && x == F::default())
+            {
                 f |= FpFlags::DIVIDE.bits();
             } else {
                 f |= FpFlags::OVER.bits();
@@ -178,7 +204,7 @@ fn check_unary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, x: F, out: F
         } else if x.isfinite()
             && x != F::default()
             && (float_underflow(out)
-                || (out == F::default() && matches!(op, Ufunc::Exp | Ufunc::Exp2)))
+                || (out == F::default() && matches!(op, Ufunc::Exp | Ufunc::Exp2 | Ufunc::Square)))
         {
             f |= FpFlags::UNDER.bits();
         }
@@ -210,13 +236,20 @@ fn check_binary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, a: F, b: F,
             } else {
                 f |= FpFlags::OVER.bits();
             }
-        } else if a.isfinite()
-            && b.isfinite()
-            && float_underflow(out)
-            && !float_underflow(a)
-            && !float_underflow(b)
-        {
-            f |= FpFlags::UNDER.bits();
+        } else if a.isfinite() && b.isfinite() && (out == F::default() || out.subnormal_val()) {
+            // IEEE flags an underflow for a tiny result that is also inexact. Sums and differences
+            // that are tiny are always exact.
+            let zero = F::default();
+            let under = match op {
+                Ufunc::Add | Ufunc::Subtract => false,
+                Ufunc::Multiply => a != zero && b != zero && F::mul_inexact(a, b, out),
+                Ufunc::Divide | Ufunc::TrueDivide => a != zero && F::div_inexact(a, b, out),
+                Ufunc::Power | Ufunc::FloatPower => a != zero,
+                _ => out != zero && !float_underflow(a) && !float_underflow(b),
+            };
+            if under {
+                f |= FpFlags::UNDER.bits();
+            }
         }
     }
     f
@@ -314,6 +347,11 @@ fn int_power_flag<T: Number>(_a: T, b: T, _out: T) -> u8 {
 
 trait RealLoopReport: Element + Sized {
     const IS_REAL_FLOAT: bool;
+    /// Whether `out` of `op` cannot carry a floating-point flag (a normal number, or a zero
+    /// where only a subnormal underflows), so the exact checks can be skipped.
+    fn quiet(_op: Ufunc, _out: Self) -> bool {
+        false
+    }
     fn check_unary_fp(_op: Ufunc, _a: Self, _out: Self) -> u8 {
         0
     }
@@ -324,6 +362,22 @@ trait RealLoopReport: Element + Sized {
 
 impl RealLoopReport for f32 {
     const IS_REAL_FLOAT: bool = true;
+    #[inline(always)]
+    fn quiet(op: Ufunc, out: Self) -> bool {
+        out.is_normal()
+            || (out == 0.0
+                && !matches!(
+                    op,
+                    Ufunc::Exp
+                        | Ufunc::Exp2
+                        | Ufunc::Square
+                        | Ufunc::Multiply
+                        | Ufunc::Divide
+                        | Ufunc::TrueDivide
+                        | Ufunc::Power
+                        | Ufunc::FloatPower
+                ))
+    }
     #[inline]
     fn check_unary_fp(op: Ufunc, a: Self, out: Self) -> u8 {
         check_unary_fp_real(op, a, out)
@@ -336,6 +390,22 @@ impl RealLoopReport for f32 {
 
 impl RealLoopReport for f64 {
     const IS_REAL_FLOAT: bool = true;
+    #[inline(always)]
+    fn quiet(op: Ufunc, out: Self) -> bool {
+        out.is_normal()
+            || (out == 0.0
+                && !matches!(
+                    op,
+                    Ufunc::Exp
+                        | Ufunc::Exp2
+                        | Ufunc::Square
+                        | Ufunc::Multiply
+                        | Ufunc::Divide
+                        | Ufunc::TrueDivide
+                        | Ufunc::Power
+                        | Ufunc::FloatPower
+                ))
+    }
     #[inline]
     fn check_unary_fp(op: Ufunc, a: Self, out: Self) -> u8 {
         check_unary_fp_real(op, a, out)
@@ -409,15 +479,15 @@ macro_rules! ufuncs {
     (@loop $op:ident one $f:expr) => { |c| one::<T, _>(c, $f) };
     (@loop $op:ident two $f:expr) => { |c| two::<T, _>(c, $f) };
     (@loop $op:ident one_fp $f:expr) => {
-        |c| one_fp::<T, _>(c, $f, |a, o| T::check_unary_fp(Ufunc::$op, a, o))
+        |c| one_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
     };
     (@loop $op:ident two_fp $f:expr) => {
-        |c| two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+        |c| two_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
     };
     (@loop $op:ident two_num_fp $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 two::<T, _>(c, $f)
             }
@@ -426,7 +496,7 @@ macro_rules! ufuncs {
     (@loop $op:ident one_num_fp $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                one_fp::<T, _>(c, $f, |a, o| T::check_unary_fp(Ufunc::$op, a, o))
+                one_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
             } else {
                 one::<T, _>(c, $f)
             }
@@ -435,7 +505,7 @@ macro_rules! ufuncs {
     (@loop $op:ident division $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_div_flag, $f)
             }
@@ -444,7 +514,7 @@ macro_rules! ufuncs {
     (@loop $op:ident fmod $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_fmod_flag, $f)
             }
@@ -453,7 +523,7 @@ macro_rules! ufuncs {
     (@loop $op:ident power $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_power_flag, $f)
             }
@@ -885,9 +955,12 @@ where
         ($op_kind:ident, $f:expr) => {
             (
                 |c| {
-                    one_fp::<Complex<T>, Complex<T>>(c, $f, |a, o| {
-                        check_unary_fp_complex(Ufunc::$op_kind, a, o)
-                    })
+                    one_fp::<Complex<T>, Complex<T>>(
+                        c,
+                        $f,
+                        |_| false,
+                        |a, o| check_unary_fp_complex(Ufunc::$op_kind, a, o),
+                    )
                 },
                 Out::Same,
             )
@@ -897,9 +970,12 @@ where
         ($op_kind:ident, $f:expr) => {
             (
                 |c| {
-                    two_fp::<Complex<T>, Complex<T>>(c, $f, |a, b, o| {
-                        check_binary_fp_complex(Ufunc::$op_kind, a, b, o)
-                    })
+                    two_fp::<Complex<T>, Complex<T>>(
+                        c,
+                        $f,
+                        |_| false,
+                        |a, b, o| check_binary_fp_complex(Ufunc::$op_kind, a, b, o),
+                    )
                 },
                 Out::Same,
             )
@@ -1056,7 +1132,7 @@ where
                 true => FpFlags::DIVIDE.bits(),
                 false => 0,
             };
-            one_fp(c, inverse, flag)
+            one_fp(c, inverse, |_| false, flag)
         },
         Out::Same,
     ))

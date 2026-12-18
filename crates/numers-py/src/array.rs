@@ -301,6 +301,25 @@ fn unary(a: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
     Ok(ufunc(py, op, &[a], None)?.unwrap_or_else(|| py.NotImplemented()))
 }
 
+/// The ufunc NumPy's `a ** b` calls in place of `power` when `a` is a float or complex array and
+/// `b` is exactly the Python int 2 or -1 or the Python float 0.5 (NumPy's `fast_scalar_power`): the
+/// result is the same, but the warnings name that ufunc, and it is faster.
+fn fast_scalar_power(a: &Bound<'_, PyArray>, b: &Bound<'_, PyAny>) -> Option<Ufunc> {
+    let op = if b.is_exact_instance_of::<pyo3::types::PyInt>() {
+        match b.extract::<i64>().ok()? {
+            2 => Ufunc::Square,
+            -1 => Ufunc::Reciprocal,
+            _ => return None,
+        }
+    } else if b.is_exact_instance_of::<pyo3::types::PyFloat>() && b.extract::<f64>().ok()? == 0.5 {
+        Ufunc::Sqrt
+    } else {
+        return None;
+    };
+    let dtype = a.borrow().inner.dtype();
+    (dtype.is_float() || dtype.is_complex()).then_some(op)
+}
+
 fn inplace(slf: &Bound<'_, PyArray>, other: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<()> {
     let done = ufunc(slf.py(), op, &[slf.as_any(), other], Some(slf.clone()))?;
     done.map(drop).ok_or_else(|| {
@@ -613,6 +632,9 @@ impl PyArray {
         if !modulo.is_none() {
             return Ok(slf.py().NotImplemented());
         }
+        if let Some(op) = fast_scalar_power(slf, other) {
+            return unary(slf.as_any(), op);
+        }
         binary(slf.as_any(), other, Ufunc::Power)
     }
 
@@ -624,6 +646,10 @@ impl PyArray {
     }
 
     fn __ipow__(slf: &Bound<'_, Self>, other: &Obj<'_>, _modulo: &Obj<'_>) -> PyResult<()> {
+        if let Some(op) = fast_scalar_power(slf, other) {
+            ufunc(slf.py(), op, &[slf.as_any()], Some(slf.clone()))?;
+            return Ok(());
+        }
         inplace(slf, other, Ufunc::Power)
     }
 

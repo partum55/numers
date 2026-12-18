@@ -3,7 +3,8 @@ quantiles and boolean masks, on the shapes, dtypes and layouts that took the new
 
 import pytest
 
-from test_tricks import check
+import numers as nr
+from test_tricks import check, same
 
 np = pytest.importorskip("numpy")
 
@@ -173,3 +174,32 @@ def test_sums(code, n):
     """Bit for bit: NumPy sums a whole array pairwise when it needs no cast, and in blocks of 8192
     when it casts (an integer mean); the threads must not change either."""
     check(code, **data(x=BIG[:n], f=BIG32[:n], i=BIGI[:n], y=BIGN[:n], g=BIGN[:n].astype(np.float32)))
+
+
+FLAGGED = np.concatenate([R.standard_normal(700), [1e200, -1e200, 0.0, -0.0, 1e-310, np.inf, -np.inf, np.nan, 1e-160]])
+
+
+@pytest.mark.parametrize("code", [
+    "x * x", "x + x", "x - y", "x / y", "xp.square(x)", "xp.sqrt(x)", "x ** 2", "x ** -1", "x ** 0.5", "x ** 2.0",
+    "xp.reciprocal(x)", "xp.log(x)", "xp.multiply(x[::-3], y[::3])", "xp.add(x, 1e308)",
+    "xp.subtract(x[5], x)", "f * f", "xp.sqrt(f)", "xp.divide(f, 0.0)",
+])
+@pytest.mark.parametrize("cut", [slice(None), slice(0, 700), slice(300, None), slice(1, None, 2), slice(700, None), slice(704, 705)])
+def test_float_errors(code, cut):
+    """The checks of floating-point errors, now made per block of results, still raise exactly what
+    NumPy raises, with the ufunc NumPy names (`x ** 2` is `square`)."""
+    def run(xp):
+        x = xp.asarray(FLAGGED[cut])
+        y = xp.asarray(FLAGGED[::-1][cut])
+        f = xp.asarray(FLAGGED[cut].astype(np.float32))
+        with xp.errstate(all="raise"):
+            try:
+                return eval(code)
+            except (FloatingPointError, IndexError) as e:
+                return e
+    ours, theirs = run(nr), run(np)
+    if isinstance(theirs, Exception):
+        assert type(ours) is type(theirs)
+        assert not isinstance(theirs, FloatingPointError) or str(ours) == str(theirs)
+    else:
+        same(ours, theirs)

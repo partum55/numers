@@ -448,6 +448,7 @@ pub(crate) fn two<A: Item, O: Item>(c: &Call, f: impl Fn(A, A) -> O + Sync) -> (
 pub(crate) fn one_fp<A: Item, O: Item>(
     c: &Call,
     f: impl Fn(A) -> O + Sync,
+    quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, O) -> u8 + Sync,
 ) -> (bool, u8) {
     c.check::<A, O>();
@@ -479,27 +480,24 @@ pub(crate) fn one_fp<A: Item, O: Item>(
         }
         return (true, flags.into_inner());
     }
-    unsafe {
-        unary::<A, O>(
+    // SAFETY: `run_loop` validated shapes, strides and output; `check` the dtypes.
+    let flags = unsafe {
+        crate::kernels::walk::unary_fp::<A, O>(
             c.shape,
             (c.a.0.cast(), c.a.1),
             (c.out.0.cast::<O>(), c.out.1),
-            |x| {
-                let y = f(x);
-                let fl = fp(x, y);
-                if fl != 0 {
-                    flags.fetch_or(fl, Ordering::Relaxed);
-                }
-                y
-            },
-        );
-    }
-    (true, flags.into_inner())
+            f,
+            quiet,
+            fp,
+        )
+    };
+    (true, flags)
 }
 
 pub(crate) fn two_fp<A: Item, O: Item>(
     c: &Call,
     f: impl Fn(A, A) -> O + Sync,
+    quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, A, O) -> u8 + Sync,
 ) -> (bool, u8) {
     c.check::<A, O>();
@@ -533,23 +531,19 @@ pub(crate) fn two_fp<A: Item, O: Item>(
         }
         return (true, flags.into_inner());
     }
-    unsafe {
-        binary::<A, A, O>(
+    // SAFETY: `run_loop` validated shapes, strides and output; `check` the dtypes.
+    let flags = unsafe {
+        crate::kernels::walk::binary_fp::<A, A, O>(
             c.shape,
             (c.a.0.cast(), c.a.1),
             (c.b.0.cast(), c.b.1),
             (c.out.0.cast::<O>(), c.out.1),
-            |a, b| {
-                let y = f(a, b);
-                let fl = fp(a, b, y);
-                if fl != 0 {
-                    flags.fetch_or(fl, Ordering::Relaxed);
-                }
-                y
-            },
-        );
-    }
-    (true, flags.into_inner())
+            f,
+            quiet,
+            fp,
+        )
+    };
+    (true, flags)
 }
 
 /// A binary loop that checks integer or float failure conditions and records FP flags.

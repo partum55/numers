@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/partum55/numers/actions/workflows/ci.yml"><img src="https://github.com/partum55/numers/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://pypi.org/project/numers/"><img src="https://img.shields.io/pypi/v/numers" alt="PyPI"></a>
+  <a href="https://pypi.org/project/numers/"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fpypi.org%2Fsimple%2Fnumers%2F%3Fformat%3Dapplication%2Fvnd.pypi.simple.v1%2Bjson&amp;query=%24.versions%5B-1%3A%5D&amp;label=pypi&amp;prefix=v&amp;color=orange" alt="PyPI"></a>
   <a href="https://crates.io/crates/numers"><img src="https://img.shields.io/crates/v/numers" alt="crates.io"></a>
   <img src="https://img.shields.io/badge/python-3.12%E2%80%933.15-3776ab" alt="Python 3.12 to 3.15">
   <img src="https://img.shields.io/badge/numpy-2.x-013243" alt="NumPy 2">

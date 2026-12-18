@@ -326,6 +326,17 @@ pub fn pad_with(
     {
         return Err(Error::InvalidValue);
     }
+    if mode == PadMode::Constant && dt.is_integer() {
+        for s in opts.values.iter().flat_map(|&(b, e)| [b, e]) {
+            match s.to_f64() {
+                Some(v) if v.is_nan() => {
+                    return Err(Error::value("cannot convert float NaN to integer"));
+                }
+                Some(v) if v.is_infinite() => return Err(Error::Overflow),
+                _ => {}
+            }
+        }
+    }
     let mut out_shape = Vec::with_capacity(ndim);
     for (&dim, &(before, after)) in a.shape().iter().zip(pad_width) {
         out_shape.push(
@@ -365,14 +376,15 @@ pub fn pad_with(
     // 2. Pad outermost to innermost to match NumPy corner overwrite semantics.
     for ax in 0..ndim {
         let (before, after) = pad_width[ax];
-        if before == 0 && after == 0 {
+        let checks_length = matches!(mode, PadMode::Maximum | PadMode::Minimum);
+        if before == 0 && after == 0 && !checks_length {
             continue;
         }
         let len = a.shape()[ax];
         // The axes after this one are still without padding.
         let mut roi = out.clone();
-        for later in ax + 1..ndim {
-            roi = roi.slice(later, pad_width[later].0, 1, a.shape()[later])?;
+        for (later, &(at, _)) in pad_width.iter().enumerate().skip(ax + 1) {
+            roi = roi.slice(later, at, 1, a.shape()[later])?;
         }
         match mode {
             PadMode::Empty => {}
@@ -1144,9 +1156,7 @@ pub fn put(a: &Array, ind: &Array, vals: &Array, mode: IndexMode) -> Result<()> 
     }
     let total = a.len();
     if total == 0 {
-        return Err(Error::index(
-            "cannot replace elements of an empty array",
-        ));
+        return Err(Error::index("cannot replace elements of an empty array"));
     }
     let resolved: Vec<usize> = flat_ind
         .iter()
@@ -1181,9 +1191,7 @@ pub fn put_scalar(a: &Array, ind: &Array, val: Scalar, mode: IndexMode) -> Resul
 pub fn place(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
     check_writable(a)?;
     if mask.len() != a.len() {
-        return Err(Error::value(
-            "place: mask and data must be the same size",
-        ));
+        return Err(Error::value("place: mask and data must be the same size"));
     }
     let mask = &reshape(mask, a.shape(), Order::C, None)?;
     if a.dtype().is_opaque() || mask.dtype().is_opaque() {
@@ -1227,9 +1235,7 @@ pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
     } else if mask.len() == a.len() {
         reshape(mask, a.shape(), Order::C, None)?
     } else {
-        return Err(Error::value(
-            "putmask: mask and data must be the same size",
-        ));
+        return Err(Error::value("putmask: mask and data must be the same size"));
     };
     let safe_mask = detach_if_shares(a, &b_mask);
     let bool_mask = cast_checked_array(&safe_mask, DType::Bool)?;
@@ -1361,6 +1367,8 @@ pub fn put_along_axis(a: &Array, idx: &Array, vals: &Array, axis: isize) -> Resu
             ih[d]
         } else if ih[d] == sh[d] || ih[d] == 1 {
             sh[d]
+        } else if sh[d] == 1 {
+            ih[d]
         } else {
             return Err(Error::ShapeMismatch);
         });
@@ -1393,7 +1401,9 @@ pub fn put_along_axis(a: &Array, idx: &Array, vals: &Array, axis: isize) -> Resu
             });
             return;
         }
-        dst_coord.copy_from_slice(coord);
+        for (d, at) in dst_coord.iter_mut().enumerate() {
+            *at = coord[d].min(sh[d] - 1);
+        }
         dst_coord[ax] = i as usize;
         match b_vals.get_scalar(coord) {
             Ok(v) => {
@@ -1468,6 +1478,11 @@ pub fn unravel_index(idx: &Array, dims: &[usize], fortran: bool) -> Result<Vec<A
         return Err(Error::Value(format!(
             "index {i} is out of bounds for array with size {size}"
         )));
+    }
+    if dims.is_empty() && idx.ndim() > 0 {
+        return Err(Error::value(
+            "multiple indices are not supported for 0d arrays",
+        ));
     }
     let mut cols = vec![Vec::new(); dims.len()];
     unravel_index_raw(&flat, dims, fortran, &mut cols).map_err(|_| Error::InvalidValue)?;

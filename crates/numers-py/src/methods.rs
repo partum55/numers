@@ -197,8 +197,8 @@ pub fn common_arrays(py: Python<'_>, objs: &[Obj<'_>]) -> PyResult<Vec<Array>> {
     if ops.is_empty() {
         return Ok(arrays);
     }
-    let dtype = numers::dtype::result_type(&ops)
-        .map_err(|e| crate::error::to_py(py, e, "result_type"))?;
+    let dtype =
+        numers::dtype::result_type(&ops).map_err(|e| crate::error::to_py(py, e, "result_type"))?;
     guard(py, "astype", || {
         arrays.iter().map(|a| a.astype(dtype)).collect()
     })
@@ -212,7 +212,11 @@ fn clip_bound(b: Option<&Obj<'_>>, a: &Array, upper: bool) -> PyResult<Option<Op
     };
     if b.is_exact_instance_of::<PyInt>() {
         if let Ok(info) = a.dtype().iinfo() {
-            if if upper { b.ge(info.max)? } else { b.le(info.min)? } {
+            if if upper {
+                b.ge(info.max)?
+            } else {
+                b.le(info.min)?
+            } {
                 return Ok(None);
             }
             if b.lt(info.min)? || b.gt(info.max)? {
@@ -417,12 +421,14 @@ macro_rules! arg_extreme {
                         }
                     }
                 })
-                .map_err(|e| match e.value(slf.py()).to_string() == "nothing is given" {
-                    true => PyValueError::new_err(format!(
-                        "attempt to get {} of an empty sequence",
-                        $op
-                    )),
-                    false => e,
+                .map_err(|e| {
+                    match e.value(slf.py()).to_string() == "nothing is given" {
+                        true => PyValueError::new_err(format!(
+                            "attempt to get {} of an empty sequence",
+                            $op
+                        )),
+                        false => e,
+                    }
                 })?;
                 result(slf.py(), r, out)
             }

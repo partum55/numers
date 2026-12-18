@@ -100,8 +100,12 @@ def pad(array, pad_width, mode="constant", **kwargs):
         for axis, width in pad_width.items():
             widths[axis] = (width, width) if isinstance(width, int) else tuple(width)
         pad_width = widths
-    pad_width = asarray(pad_width)
-    if pad_width.dtype.kind != "i":
+    try:
+        pad_width = asarray(pad_width)
+        integral = pad_width.dtype.kind == "i"
+    except TypeError:
+        integral = False
+    if not integral:
         raise TypeError("`pad_width` must be of integral type.")
     widths = _pairs(pad_width, a.ndim, True)
     if callable(mode):

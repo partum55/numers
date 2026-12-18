@@ -92,9 +92,7 @@ pub fn parse_subscripts(subscripts: &str, shapes: &[&[usize]]) -> Result<EinsumS
     let (lhs, rhs_opt) = match subscripts.split_once("->") {
         Some((l, r)) => {
             if r.contains("->") {
-                return Err(Error::value(
-                    "Subscripts can only contain one '->'.",
-                ));
+                return Err(Error::value("Subscripts can only contain one '->'."));
             }
             (l, Some(r))
         }

@@ -745,11 +745,7 @@ fn flat_position(i: isize, len: usize) -> Result<usize> {
     usize::try_from(p)
         .ok()
         .filter(|&p| p < len)
-        .ok_or(Error::IndexOutOfRange {
-            index: i,
-            axis: 0,
-            len,
-        })
+        .ok_or_else(|| Error::Index(format!("index {i} is out of bounds for size {len}")))
 }
 
 /// `a.flat[key]`: indexes `a` as if it were 1-d in C order, whatever its layout. Everything but an

@@ -1084,17 +1084,15 @@ pub fn geomspace_arrays(start: &Array, stop: &Array, space: Space) -> Result<Arr
     if has_zero(start)? || has_zero(stop)? {
         return Err(Error::value("Geometric sequence cannot include zero"));
     }
-    let mut dt = result_type(&[
+    let dt = result_type(&[
         Operand::Array(start.dtype()),
         Operand::Array(stop.dtype()),
         Operand::Float(space.num as f64),
     ])?;
-    if let Some(d) = space.dtype {
-        dt = promote_types(dt, d)?;
-    }
+    let dt = promote_types(dt, space.dtype.unwrap_or(DType::F64))?;
     let (start, stop) = (start.astype(dt)?, stop.astype(dt)?);
     // Between positive numbers: real negative ones and the phase of complex ones come back last.
-    let sign = unary(Ufunc::Sign, &start)?;
+    let sign = binary(Ufunc::TrueDivide, &start, &unary(Ufunc::Absolute, &start)?)?;
     let start = binary(Ufunc::TrueDivide, &start, &sign)?;
     let stop = binary(Ufunc::TrueDivide, &stop, &sign)?;
     let logs = Space {

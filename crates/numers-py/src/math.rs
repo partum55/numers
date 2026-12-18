@@ -85,7 +85,12 @@ pub fn _compare(
     }
     let close = guard(py, kind, || match (rt.ndim(), at.ndim()) {
         (0, 0) => {
-            let number = |t: &Array| t.astype(DType::F64)?.get_scalar(&[])?.to_f64().ok_or(numers::Error::InvalidValue);
+            let number = |t: &Array| {
+                t.astype(DType::F64)?
+                    .get_scalar(&[])?
+                    .to_f64()
+                    .ok_or(numers::Error::InvalidValue)
+            };
             math_fn::isclose(&x, &y, number(&rt)?, number(&at)?, equal_nan)
         }
         _ => math_fn::isclose_with(&x, &y, &rt, &at, equal_nan),
@@ -94,7 +99,11 @@ pub fn _compare(
         return new(py, close);
     }
     let mut all = true;
-    flag(close.for_each_scalar(|_, s| all &= s.to_bool()).map(|()| all))
+    flag(
+        close
+            .for_each_scalar(|_, s| all &= s.to_bool())
+            .map(|()| all),
+    )
 }
 
 /// One-array elementwise helpers: `isposinf`, `isneginf`, `sinc`, `i0`, `fix`, `iscomplex`,
@@ -370,9 +379,7 @@ pub fn interp(
 ) -> PyResult<Py<PyAny>> {
     for points in [xp, fp] {
         if arr(points)?.ndim() != 1 {
-            return Err(PyValueError::new_err(
-                "Data points must be 1-D sequences",
-            ));
+            return Err(PyValueError::new_err("Data points must be 1-D sequences"));
         }
     }
     let (xa, xp, values) = (arr(x)?, floats(xp)?, arr(fp)?);
@@ -404,10 +411,7 @@ pub fn interp(
 }
 
 /// Runs `f`, with NumPy's warning if there were no degrees of freedom to divide by.
-fn covariance(
-    py: Python<'_>,
-    f: impl FnOnce() -> numers::Result<Array> + Send,
-) -> PyResult<Array> {
+fn covariance(py: Python<'_>, f: impl FnOnce() -> numers::Result<Array> + Send) -> PyResult<Array> {
     let (r, events) = py.detach(|| numers::capture_events(f));
     let category = py.get_type::<PyRuntimeWarning>();
     let flags = events.iter().map(|e| e.flags);
@@ -449,7 +453,13 @@ pub fn cov(
     };
     let samples = match *x.shape() {
         [n] => n,
-        [r, c] => if rowvar { c } else { r },
+        [r, c] => {
+            if rowvar {
+                c
+            } else {
+                r
+            }
+        }
         _ => 1,
     };
     let weights = |w: Option<&Obj<'_>>, name: &str| -> PyResult<Option<Vec<f64>>> {
@@ -474,7 +484,10 @@ pub fn cov(
         }
         Ok(Some(v))
     };
-    let (fw, aw) = (weights(fweights, "fweights")?, weights(aweights, "aweights")?);
+    let (fw, aw) = (
+        weights(fweights, "fweights")?,
+        weights(aweights, "aweights")?,
+    );
     let dtype = dtype_opt(dtype)?;
     let r = covariance(py, || {
         math_fn::cov(

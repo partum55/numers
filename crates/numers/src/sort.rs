@@ -678,7 +678,7 @@ fn middle<T: Copy>(row: &mut [T], cmp: impl Fn(T, T) -> Ordering) -> (T, T) {
     let (_, &mut a, right) = row.select_nth_unstable_by(lo, |&x, &y| cmp(x, y));
     let next = right.iter().copied().min_by(|&x, &y| cmp(x, y));
     match next {
-        Some(b) if row.len() % 2 == 0 => (a, b),
+        Some(b) if row.len().is_multiple_of(2) => (a, b),
         _ => (a, a),
     }
 }
@@ -732,12 +732,14 @@ pub fn median_with(
                 .for_each_row_mut::<Complex<f64>>(ax, |_, row| {
                     let mut work: Vec<_> = row.iter().copied().filter(|z| !z.is_nan()).collect();
                     all_nan |= work.is_empty();
-                    vals.push(if work.is_empty() || !ignore_nan && work.len() < row.len() {
-                        nan
-                    } else {
-                        let (x, y) = middle(&mut work, |x, y| cmp_complex(&x, &y));
-                        (x + y) * 0.5
-                    });
+                    vals.push(
+                        if work.is_empty() || !ignore_nan && work.len() < row.len() {
+                            nan
+                        } else {
+                            let (x, y) = middle(&mut work, |x, y| cmp_complex(&x, &y));
+                            (x + y) * 0.5
+                        },
+                    );
                 })?;
             Array::from_vec(vals, &out_shape)?
         }
@@ -1164,7 +1166,10 @@ pub fn unique_with(a: &Array, opts: UniqueOptions) -> Result<UniqueResult> {
         return Err(Error::InvalidValue);
     }
     if let Some(axis) = opts.axis {
-        return unique_slices(a, resolve_axis(axis, a.ndim())?, opts);
+        let axis = resolve_axis(axis, a.ndim())?;
+        if a.ndim() > 1 {
+            return unique_slices(a, axis, opts);
+        }
     }
     let orig_shape = a.shape().to_vec();
     let flat = a.ravel(Order::C)?;
@@ -1524,7 +1529,7 @@ mod tests {
         );
 
         // 64D sort along axis -1
-        let mut s64 = [1usize; MAX_NDIM];
+        let mut s64 = [1usize; crate::layout::MAX_NDIM];
         s64[0] = 2;
         s64[63] = 3;
         let a64 = Array::from_vec(vec![3i32, 1, 2, 6, 4, 5], &s64).unwrap();

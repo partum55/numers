@@ -473,7 +473,17 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
         return guard(py, "setitem", || a.set(key, IndexValue::Scalar(s)));
     }
     let v = to_array(value, Some(a.dtype()))?.0;
+    if v.ndim() > 0 && key.len() == a.ndim() && key.iter().all(|k| matches!(k, IndexItem::Int(_))) {
+        return Err(PyValueError::new_err(
+            "setting an array element with a sequence.",
+        ));
+    }
     guard(py, "setitem", || a.set(key, IndexValue::Array(&v)))
+}
+
+/// `axis` of an array with `ndim` axes, counted from the first.
+pub fn axis_index(py: Python<'_>, axis: isize, ndim: usize) -> PyResult<usize> {
+    numers::layout::resolve_axis(axis, ndim).map_err(|e| crate::error::to_py(py, e, ""))
 }
 
 #[pyfunction]

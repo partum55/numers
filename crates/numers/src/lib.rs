@@ -66,7 +66,7 @@ pub use layout::{
 };
 pub use limits::{FloatInfo, IntInfo};
 pub use print::{
-    FloatMode, PrintOptions, Sign, array_repr, array_str, array2string, get_printoptions,
+    FloatMode, Formatter, PrintOptions, Sign, array_repr, array_str, array2string, get_printoptions,
     set_printoptions, with_printoptions,
 };
 pub use random::{Generator, MvNormMethod, Pcg64, RandomState, SeedSequence};

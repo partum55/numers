@@ -116,6 +116,8 @@ def ndindex(*shape):
     import itertools
     if len(shape) == 1 and isinstance(shape[0], tuple):
         shape = shape[0]
+    if any(n < 0 for n in shape):
+        raise ValueError("negative dimensions are not allowed")
     return itertools.product(*(_b.range(n) for n in shape))
 
 

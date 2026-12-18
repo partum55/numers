@@ -684,9 +684,7 @@ pub fn dot(a: &Array, b: &Array) -> Result<Array> {
     }
     match (a.ndim(), b.ndim()) {
         (0, _) | (_, 0) => multiply_broadcast(a, b, run),
-        (1, 1) => {
-            flat_dot_sum(a, b, run, false)
-        }
+        (1, 1) => flat_dot_sum(a, b, run, false),
         (2, 2) => matmul(a, b),
         (na, 1) => tensordot(a, b, &[na - 1], &[0]),
         (na, nb) => tensordot(a, b, &[na - 1], &[nb - 2]),
@@ -1577,6 +1575,9 @@ fn real_scalar_to_array(val: f64, dt: DType, shape: &[usize], data: Vec<f64>) ->
 
 /// `numpy.linalg.vector_norm`: vector norm along `axes` (`None` => all axes).
 pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) -> Result<Array> {
+    if x.dtype() == DType::F16 {
+        return vector_norm(&x.astype(DType::F32)?, axes, keepdims, ord)?.astype(DType::F16);
+    }
     let (work_dt, real_dt) = linalg_float_dtype(&[x])?;
     let nd = x.ndim();
     let axes_resolved: Dims = match axes {
@@ -1710,6 +1711,14 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
     let nd = x.ndim();
     if nd < 2 {
         return Err(Error::ShapeMismatch);
+    }
+    // The orders that need singular values reject float16 below, as NumPy does.
+    let by_svd = matches!(
+        ord,
+        MatrixNormOrd::P2 | MatrixNormOrd::Neg2 | MatrixNormOrd::Nuc
+    );
+    if x.dtype() == DType::F16 && !by_svd {
+        return matrix_norm(&x.astype(DType::F32)?, ord, keepdims)?.astype(DType::F16);
     }
     let (work_dt, real_dt) = linalg_float_dtype(&[x])?;
     let (m, n) = (x.shape()[nd - 2], x.shape()[nd - 1]);
@@ -2077,7 +2086,9 @@ pub fn matrix_power(a: &Array, n: i64) -> Result<Array> {
 
 /// `numpy.linalg.matrix_rank`: numerical rank using SVD (or EVD when `hermitian = true`).
 pub fn matrix_rank(a: &Array, tol: Option<f64>, hermitian: bool) -> Result<Array> {
-    let tol = tol.map(|t| Array::from_scalar(Scalar::F64(t))).transpose()?;
+    let tol = tol
+        .map(|t| Array::from_scalar(Scalar::F64(t)))
+        .transpose()?;
     matrix_rank_with(a, tol.as_ref().map(Tolerance::Absolute), hermitian)
 }
 
@@ -2091,11 +2102,7 @@ pub enum Tolerance<'a> {
 }
 
 /// [`matrix_rank`] with a tolerance for every matrix of a stack.
-pub fn matrix_rank_with(
-    a: &Array,
-    tol: Option<Tolerance<'_>>,
-    hermitian: bool,
-) -> Result<Array> {
+pub fn matrix_rank_with(a: &Array, tol: Option<Tolerance<'_>>, hermitian: bool) -> Result<Array> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let _ = work_dt;
     let nd = a.ndim();
@@ -2511,14 +2518,14 @@ fn solve_ieee<T: SolverScalar>(a: &[T], b: &[T], m: usize, nrhs: usize) -> Resul
         for i in 0..m {
             let mut v = b[rows[i] * nrhs + c];
             for j in 0..i {
-                v = v - lu[i * m + j] * x[j * nrhs + c];
+                v -= lu[i * m + j] * x[j * nrhs + c];
             }
             x[i * nrhs + c] = v;
         }
         for i in (0..m).rev() {
             let mut v = x[i * nrhs + c];
             for j in i + 1..m {
-                v = v - lu[i * m + j] * x[j * nrhs + c];
+                v -= lu[i * m + j] * x[j * nrhs + c];
             }
             x[i * nrhs + c] = v / lu[i * m + i];
         }
@@ -2580,7 +2587,11 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
         (b.shape()[nb - 2], b.shape()[nb - 1], &b.shape()[..nb - 2])
     };
     if b_m != m {
-        let (name, b_dims) = if b_is_1d { ("solve1", "(m)") } else { ("solve", "(m,n)") };
+        let (name, b_dims) = if b_is_1d {
+            ("solve1", "(m)")
+        } else {
+            ("solve", "(m,n)")
+        };
         return Err(Error::Value(format!(
             "{name}: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature \
              (m,m),{b_dims}->{b_dims} (size {b_m} is different from {m})"
@@ -2961,10 +2972,7 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
         } else {
             Array::zeros(work_dt, &q_shape, Order::C)?
         };
-        return Ok((
-            q,
-            Array::zeros(work_dt, &r_shape, Order::C)?,
-        ));
+        return Ok((q, Array::zeros(work_dt, &r_shape, Order::C)?));
     }
     let batch_count: usize = batch.iter().product();
     let solver_dt = solver_work_dtype(work_dt);
@@ -3095,26 +3103,24 @@ fn qr_raw_impl<T: SolverScalar>(a: &Array, work_dt: DType) -> Result<(Array, Arr
                 continue;
             }
             let beta = -alpha.abs_val().hypot(tail).copysign(alpha.real_part());
-            let t = T::from_re_im(
-                (beta - alpha.real_part()) / beta,
-                -alpha.imag_part() / beta,
-            );
+            let t = T::from_re_im((beta - alpha.real_part()) / beta, -alpha.imag_part() / beta);
             let scale = alpha - T::from_real(beta);
             for x in &mut v[1..] {
-                *x = *x / scale;
+                *x /= scale;
             }
             v[0] = T::from_real(beta);
             for col in rest.chunks_mut(m) {
                 let w = &mut col[i..];
                 // w -= conj(tau) v (v^H w), where v[0] counts as 1.
                 let zero = T::from_real(0.0);
-                let dot = v[1..].iter().zip(&w[1..]).fold(zero - w[0], |s, (x, y)| {
-                    s - x.conj_val() * *y
-                });
+                let dot = v[1..]
+                    .iter()
+                    .zip(&w[1..])
+                    .fold(zero - w[0], |s, (x, y)| s - x.conj_val() * *y);
                 let f = t.conj_val() * dot;
-                w[0] = w[0] - (zero - f);
+                w[0] -= zero - f;
                 for (x, y) in v[1..].iter().zip(&mut w[1..]) {
-                    *y = *y - (zero - f * *x);
+                    *y -= zero - f * *x;
                 }
             }
             tau.push(t);
@@ -3145,10 +3151,17 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
     vh_shape.extend([vh_rows, n]);
 
     if a.is_empty() {
+        // Without singular vectors the square factors are identities.
+        let identity = |shape: &[usize]| match full_matrices {
+            true => Ok(crate::create::identity(shape[nd - 1], work_dt)?
+                .broadcast_to(shape)?
+                .copy(Order::C)),
+            false => Array::zeros(work_dt, shape, Order::C),
+        };
         return Ok((
-            Array::zeros(work_dt, &u_shape, Order::C)?,
+            identity(&u_shape)?,
             Array::zeros(real_dt, &s_shape, Order::C)?,
-            Array::zeros(work_dt, &vh_shape, Order::C)?,
+            identity(&vh_shape)?,
         ));
     }
 
@@ -3728,8 +3741,12 @@ pub fn lstsq(a: &Array, b: &Array, rcond: Option<f64>) -> Result<Lstsq> {
         work_dt: DType,
         real_dt: DType,
     ) -> Result<Lstsq> {
-        let va = load_solver_vec::<T>(a, solver_dt, || Error::linalg("SVD did not converge in Linear Least Squares"))?;
-        let vb = load_solver_vec::<T>(b, solver_dt, || Error::linalg("SVD did not converge in Linear Least Squares"))?;
+        let va = load_solver_vec::<T>(a, solver_dt, || {
+            Error::linalg("SVD did not converge in Linear Least Squares")
+        })?;
+        let vb = load_solver_vec::<T>(b, solver_dt, || {
+            Error::linalg("SVD did not converge in Linear Least Squares")
+        })?;
         let (x_vec, res_vec, rank, s_vec) = par::faer(big, || -> Result<LstsqRaw<T>> {
             let am = mat_from_row_major(&va, m, n);
             let bm = mat_from_row_major(&vb, m, nrhs);
@@ -3793,7 +3810,9 @@ pub fn lstsq(a: &Array, b: &Array, rcond: Option<f64>) -> Result<Lstsq> {
 
 /// `numpy.linalg.pinv`: Moore-Penrose pseudo-inverse of a matrix (or stack).
 pub fn pinv(a: &Array, rcond: Option<f64>, hermitian: bool) -> Result<Array> {
-    let rcond = rcond.map(|r| Array::from_scalar(Scalar::F64(r))).transpose()?;
+    let rcond = rcond
+        .map(|r| Array::from_scalar(Scalar::F64(r)))
+        .transpose()?;
     pinv_with(a, rcond.as_ref(), hermitian)
 }
 

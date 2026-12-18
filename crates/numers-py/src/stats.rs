@@ -126,9 +126,7 @@ pub fn _median(
 ) -> PyResult<Py<PyAny>> {
     let (x, axes) = (to_array(a, None)?.0, axes_of(axis)?);
     let (r, events) = py.detach(|| {
-        numers::capture_events(|| {
-            numers::sort::median_with(&x, axes.as_deref(), keepdims, nan)
-        })
+        numers::capture_events(|| numers::sort::median_with(&x, axes.as_deref(), keepdims, nan))
     });
     let r = r.map_err(|e| crate::error::to_py(py, e, "divide"))?;
     if !events.is_empty() {
@@ -293,14 +291,26 @@ pub fn average(
         .transpose()?;
     let axes = axes_of(axis)?;
     let (avg, sum) = guard(py, "average", || {
-        numers::reduce::average(&x, w.as_ref(), axes.as_deref(), keepdims)
+        let aligned = match (&w, &axes) {
+            (Some(w), Some(axes)) if w.shape() != x.shape() => {
+                numers::math_fn::weights_along(w, &x, axes)?
+            }
+            _ => None,
+        };
+        let aligned = aligned.map(|w| w.broadcast_to(x.shape())).transpose()?;
+        numers::reduce::average(
+            &x,
+            aligned.as_ref().or(w.as_ref()),
+            axes.as_deref(),
+            keepdims,
+        )
     })
     .map_err(|e| {
         let Some(w) = &w else { return e };
         match e.value(py).to_string().as_str() {
-            _ if w.shape() != x.shape() && axes.is_none() => PyTypeError::new_err(
-                "Axis must be specified when shapes of a and weights differ.",
-            ),
+            _ if w.shape() != x.shape() && axes.is_none() => {
+                PyTypeError::new_err("Axis must be specified when shapes of a and weights differ.")
+            }
             "operands could not be broadcast together" => PyValueError::new_err(
                 "Shape of weights must be consistent with shape of a along specified axis.",
             ),

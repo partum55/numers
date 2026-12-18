@@ -355,10 +355,12 @@ pub fn cond(py: Python<'_>, x: &Obj<'_>, p: Option<&Obj<'_>>) -> PyResult<Py<PyA
 #[pyfunction]
 pub fn matrix_power(py: Python<'_>, a: &Obj<'_>, n: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let x = arr(a)?;
-    let n: i64 = n.extract().map_err(|e: PyErr| match e.is_instance_of::<PyTypeError>(py) {
-        true => PyTypeError::new_err("exponent must be an integer"),
-        false => e,
-    })?;
+    let n: i64 = n
+        .extract()
+        .map_err(|e: PyErr| match e.is_instance_of::<PyTypeError>(py) {
+            true => PyTypeError::new_err("exponent must be an integer"),
+            false => e,
+        })?;
     new(py, guard(py, "matrix_power", || la::matrix_power(&x, n))?)
 }
 
@@ -373,9 +375,7 @@ pub fn matrix_rank(
     rtol: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     if tol.is_some() && rtol.is_some() {
-        return Err(PyValueError::new_err(
-            "`tol` and `rtol` can't be both set.",
-        ));
+        return Err(PyValueError::new_err("`tol` and `rtol` can't be both set."));
     }
     let x = arr(A)?;
     let (tol, rtol) = (tol.map(arr).transpose()?, rtol.map(arr).transpose()?);
@@ -410,7 +410,10 @@ pub fn _decomp(
         "svdvals" => new(py, guard(py, kind, || la::svdvals(&x))?),
         "eigvalsh" => new(py, guard(py, kind, || la::eigvalsh(&x, flag))?),
         "eigvals" => new(py, guard(py, kind, || la::eigvals(&x))?),
-        "pinv" => new(py, guard(py, kind, || la::pinv_with(&x, rcond.as_ref(), flag))?),
+        "pinv" => new(
+            py,
+            guard(py, kind, || la::pinv_with(&x, rcond.as_ref(), flag))?,
+        ),
         "slogdet" => {
             let (s, l) = guard(py, kind, || la::slogdet(&x))?;
             Ok(PyTuple::new(py, [new(py, s)?, new(py, l)?])?

@@ -303,13 +303,14 @@ impl Array {
         } else {
             start
         };
-        let start = usize::try_from(start)
-            .ok()
-            .filter(|&s| s <= ndim)
-            .ok_or(Error::AxisOutOfRange {
-                axis: start.unsigned_abs(),
-                ndim,
-            })?;
+        let start =
+            usize::try_from(start)
+                .ok()
+                .filter(|&s| s <= ndim)
+                .ok_or(Error::AxisOutOfRange {
+                    axis: start.unsigned_abs(),
+                    ndim,
+                })?;
         if ax == start || ax + 1 == start {
             return Ok(self.clone());
         }

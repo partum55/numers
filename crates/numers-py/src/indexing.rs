@@ -262,10 +262,7 @@ pub fn select(
     });
     let mut ch = common_arrays(py, &ch)?;
     let d = ch.pop().expect("the default");
-    new(
-        py,
-        guard(py, "select", || manip::select_with(&c, &ch, &d))?,
-    )
+    new(py, guard(py, "select", || manip::select_with(&c, &ch, &d))?)
 }
 
 #[pyfunction]
@@ -341,7 +338,10 @@ pub fn ravel_multi_index(
         Some(m) if m.is_instance_of::<PyString>() => vec![index_mode(&m.extract::<String>()?)?],
         Some(all) => {
             let names: Vec<String> = all.extract()?;
-            names.iter().map(|m| index_mode(m)).collect::<PyResult<_>>()?
+            names
+                .iter()
+                .map(|m| index_mode(m))
+                .collect::<PyResult<_>>()?
         }
     };
     let r = guard(py, "ravel_multi_index", || {
@@ -504,7 +504,7 @@ pub fn _pad(
         let v = arr(v)?;
         guard(py, "pad", || v.for_each_scalar(|_, s| flat.push(s)))?;
     }
-    let values: Vec<_> = flat.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+    let values: Vec<_> = flat.as_chunks().0.iter().map(|&[b, e]| (b, e)).collect();
     let stat_length = stat_length.unwrap_or_default();
     let opts = PadOptions {
         values: &values,

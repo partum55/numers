@@ -15,11 +15,11 @@ def allclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
 
 
 def array_equal(a1, a2, equal_nan=False):
-    return _n._compare("array_equal", a1, a2, equal_nan=equal_nan)
+    return _n._compare("array_equal", a1, a2, 0, 0, equal_nan)
 
 
 def array_equiv(a1, a2):
-    return _n._compare("array_equiv", a1, a2)
+    return _n._compare("array_equiv", a1, a2, 0, 0)
 
 
 def _unary(kind):

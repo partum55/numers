@@ -20,8 +20,7 @@ def test_unique_and_sets():
     assert [x.tolist() for x in nr.intersect1d([1, 3, 4], [3, 1, 2], return_indices=True)] == [[1, 3], [0, 1], [1, 0]]
     assert nr.union1d([1, 3], [2, 3]).tolist() == [1, 2, 3] and nr.setdiff1d([1, 2, 3], [2]).tolist() == [1, 3]
     assert nr.setxor1d([1, 2], [2, 3]).tolist() == [1, 3]
-    with pytest.raises(NotImplementedError):
-        nr.unique([[1]], axis=0)
+    assert nr.unique([[1], [1]], axis=0).tolist() == [[1]]
 
 
 def test_searching_and_selection():

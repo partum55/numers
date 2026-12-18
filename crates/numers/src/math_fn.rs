@@ -98,21 +98,21 @@ fn to_c128_vec(a: &Array) -> Result<Vec<Complex<f64>>> {
 /// Rounds elements of `a` to `decimals` decimal places (`numpy.round`), supporting `C64`/`C128`.
 pub fn round(a: &Array, decimals: i32) -> Result<Array> {
     let dtype = a.dtype();
-    let refused = match dtype {
-        DType::Bool => decimals < 0,
-        DType::F32 | DType::C64 => decimals.abs() > 35,
-        DType::F64 | DType::C128 => decimals.abs() > 300,
-        DType::Opaque { .. } => true,
-        // Integers round through f64 and wrap back like NumPy, for any `decimals`.
-        _ => false,
-    };
-    if refused {
+    if dtype.is_opaque() {
         return Err(Error::InvalidValue);
     }
+    if dtype == DType::Bool && decimals < 0 {
+        return Err(Error::dtype(
+            "Cannot cast ufunc 'divide' output from dtype('float64') to dtype('bool') with casting \
+             rule 'same_kind'",
+        ));
+    }
+    // Past the range of the dtype the factor is infinite and, as in NumPy, the result NaN. Integers
+    // round through f64 and wrap back.
     if dtype == DType::Bool || (decimals >= 0 && dtype.is_integer()) {
         return Ok(a.copy_with(CopyOrder::K));
     }
-    let factor = 10f64.powi(decimals.abs());
+    let factor = 10f64.powf(f64::from(decimals).abs());
     match dtype {
         DType::I8 => a.map_unary::<i8, i8>(|x| x.round_decimals(decimals, factor)),
         DType::U8 => a.map_unary::<u8, u8>(|x| x.round_decimals(decimals, factor)),
@@ -663,6 +663,11 @@ pub fn diff(
     append: Option<&Array>,
 ) -> Result<Array> {
     let nd = a.ndim();
+    if nd == 0 {
+        return Err(Error::value(
+            "diff requires input that is at least one dimensional",
+        ));
+    }
     let ax = resolve_axis(axis, nd)?;
     if a.dtype().is_opaque() {
         return Err(Error::InvalidValue);
@@ -702,6 +707,23 @@ pub fn diff(
         at += k;
     }
     diff_compute(&all, n, ax)
+}
+
+/// `weights` of [`crate::reduce::average`] that have one axis for each of `axes`, in their order, as an
+/// array that broadcasts over `a`; `None` if their shape does not fit.
+pub fn weights_along(weights: &Array, a: &Array, axes: &[isize]) -> Result<Option<Array>> {
+    let axes = crate::layout::normalize_axes(axes, a.ndim())?;
+    if weights.ndim() != axes.len()
+        || (0..axes.len()).any(|i| weights.shape()[i] != a.shape()[axes[i]])
+    {
+        return Ok(None);
+    }
+    let (mut shape, mut strides) = (vec![1; a.ndim()], vec![0; a.ndim()]);
+    for (i, &ax) in axes.iter().enumerate() {
+        shape[ax] = weights.shape()[i];
+        strides[ax] = weights.strides()[i];
+    }
+    weights.view(0, &shape, &strides).map(Some)
 }
 
 /// Differences between consecutive elements of flattened `a`, optionally bounded by `to_begin` and
@@ -1410,9 +1432,7 @@ fn cov_matrix_impl(
         Some(wv) => wv.iter().sum::<f64>(),
     };
     if w_sum == 0.0 && w.is_some() {
-        return Err(Error::value(
-            "Weights sum to zero, can't be normalized",
-        ));
+        return Err(Error::value("Weights sum to zero, can't be normalized"));
     }
     let ddof_f = ddof as f64;
     let fact = match (&w, aweights) {
@@ -1677,7 +1697,13 @@ fn outer_edges_f64(data: &[f64], range: Option<(f64, f64)>) -> Result<(f64, f64)
             hi = if v > hi || v.is_nan() { v } else { hi };
         }
         if !lo.is_finite() || !hi.is_finite() {
-            let name = |x: f64| if x.is_nan() { "nan".into() } else { x.to_string() };
+            let name = |x: f64| {
+                if x.is_nan() {
+                    "nan".into()
+                } else {
+                    x.to_string()
+                }
+            };
             return Err(Error::Value(format!(
                 "autodetected range of [{}, {}] is not finite",
                 name(lo),

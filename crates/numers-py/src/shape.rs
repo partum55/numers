@@ -2,7 +2,7 @@
 //! converts its arguments and calls one core function.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyTuple};
 
@@ -202,8 +202,7 @@ pub fn _split<'py>(
     let parts = match sections.extract::<usize>() {
         Ok(n) => guard(a.py(), "split", || {
             numers::shape::split_sections(&x, n, axis, !uneven)
-        })
-        ?,
+        })?,
         Err(_) => {
             let idx = ints(sections)?;
             guard(a.py(), "split", || {
@@ -425,7 +424,11 @@ pub fn roll(a: &Obj<'_>, shift: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py
         Ok(s) => s,
         // An integer past `isize` shifts by its remainder; any length divides that of the array.
         Err(_) if shift.is_instance_of::<PyInt>() => {
-            vec![shift.call_method1("__mod__", (x.len().max(1),))?.extract()?]
+            vec![
+                shift
+                    .call_method1("__mod__", (x.len().max(1),))?
+                    .extract()?,
+            ]
         }
         Err(e) => return Err(e),
     };
@@ -462,15 +465,19 @@ pub fn _atleast(a: &Obj<'_>, n: usize) -> PyResult<Py<PyAny>> {
 #[pyo3(signature = (arr, values, axis=None))]
 pub fn append(arr: &Obj<'_>, values: &Obj<'_>, axis: Option<isize>) -> PyResult<Py<PyAny>> {
     let (a, v) = (to_array(arr, None)?.0, to_array(values, None)?.0);
-    let r = guard(arr.py(), "append", || numers::manip::append(&a, &v, axis)).map_err(|e| {
-        match axis {
-            Some(ax) if e.is_instance_of::<PyValueError>(arr.py()) && (-1..a.ndim() as isize).contains(&ax) => {
-                let at = ax.rem_euclid(a.ndim().max(1) as isize) as usize;
-                join_mismatch(&[a.shape().to_vec(), v.shape().to_vec()], Some(at))
-            }
-            _ => e,
-        }
-    })?;
+    let r =
+        guard(arr.py(), "append", || numers::manip::append(&a, &v, axis)).map_err(
+            |e| match axis {
+                Some(ax)
+                    if e.is_instance_of::<PyValueError>(arr.py())
+                        && (-1..a.ndim() as isize).contains(&ax) =>
+                {
+                    let at = ax.rem_euclid(a.ndim().max(1) as isize) as usize;
+                    join_mismatch(&[a.shape().to_vec(), v.shape().to_vec()], Some(at))
+                }
+                _ => e,
+            },
+        )?;
     result(arr.py(), r, None)
 }
 
@@ -479,8 +486,7 @@ fn axis_len(py: Python<'_>, a: &Array, axis: Option<isize>) -> PyResult<(isize, 
     let Some(ax) = axis else {
         return Ok((a.len() as isize, 0));
     };
-    let at = numers::resolve_axis(ax, a.ndim())
-        .map_err(|e| crate::error::to_py(py, e, "axis"))?;
+    let at = numers::resolve_axis(ax, a.ndim()).map_err(|e| crate::error::to_py(py, e, "axis"))?;
     Ok((a.shape()[at] as isize, at as isize))
 }
 
@@ -621,6 +627,22 @@ pub fn _where(condition: &Obj<'_>, x: &Obj<'_>, y: &Obj<'_>) -> PyResult<Py<PyAn
         Operand::of(o)?.ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("unsupported operand"))
     };
     let (x, y) = (op(x)?, op(y)?);
+    for (number, other) in [(&x, &y), (&y, &x)] {
+        let dtype = match other {
+            Operand::Array(a) => a.dtype(),
+            Operand::Scalar(s) => s.dtype(),
+            _ => continue,
+        };
+        if let Operand::Int(v) = *number
+            && dtype.is_integer()
+            && !dtype.holds_int(v)
+        {
+            return Err(PyOverflowError::new_err(format!(
+                "Python integer {v} out of bounds for {}",
+                dtype.name()
+            )));
+        }
+    }
     let r = guard(py, "where", || {
         cond.where_select(x.input(None), y.input(None))
     })?;

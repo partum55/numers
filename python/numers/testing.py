@@ -5,6 +5,9 @@ import unittest as _unittest
 from . import _numers as _n
 
 
+_PLAIN = (dict, str, bytes, type, type(None), _n.dtype)  # compared as a whole, never as arrays
+
+
 def _check(msg, err_msg):
     if msg is not None:
         raise AssertionError(msg if not err_msg else f"{msg}\n {err_msg}")
@@ -15,7 +18,7 @@ def assert_array_equal(actual, desired, err_msg="", verbose=True, *, strict=Fals
 
 
 def assert_equal(actual, desired, err_msg="", verbose=True, *, strict=False):
-    if isinstance(desired, dict) or isinstance(actual, dict):
+    if isinstance(desired, _PLAIN) or isinstance(actual, _PLAIN):
         if actual != desired:
             raise AssertionError(err_msg or f"{actual!r} != {desired!r}")
         return

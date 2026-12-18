@@ -15,18 +15,16 @@ def allclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
 
 
 def array_equal(a1, a2, equal_nan=False):
-    return _n._compare("array_equal", a1, a2, equal_nan=equal_nan)
+    return _n._compare("array_equal", a1, a2, 0, 0, equal_nan)
 
 
 def array_equiv(a1, a2):
-    return _n._compare("array_equiv", a1, a2)
+    return _n._compare("array_equiv", a1, a2, 0, 0)
 
 
 def _unary(kind):
     def f(x, out=None):
-        if out is not None:
-            raise NotImplementedError(f"numers: {kind} takes no out=")
-        return _n._unary(kind, x)
+        return _n._unary(kind, x, out=out)
     f.__name__ = kind
     return f
 
@@ -74,10 +72,14 @@ def histogramdd(sample, bins=10, range=None, density=None, weights=None):
     cols = [s[:, k] for k in builtins_range(s.shape[1])] if s.ndim == 2 else list(sample)
     if isinstance(bins, (int, str)):
         bins = [bins] * len(cols)
+    range = None if range is None else list(range)
     return _n._histogramdd(cols, list(bins), range, bool(density), weights)
 
 
 def histogram2d(x, y, bins=10, range=None, density=None, weights=None):
+    if len(x) != len(y):
+        raise ValueError("x and y must have the same length.")
+    range = None if range is None else list(range)
     if isinstance(bins, (int, str)) or (hasattr(bins, "__len__") and len(bins) != 2):
         bins = [bins, bins]
     h, (ex, ey) = _n._histogramdd([x, y], list(bins), range, bool(density), weights)

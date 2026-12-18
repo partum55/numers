@@ -5,14 +5,16 @@
 //! exact formatting for Dragon4's rounding to a precision.
 
 use std::cell::RefCell;
-use std::fmt::{Display, LowerExp};
+use std::fmt::{self, Debug, Display, LowerExp};
 use std::ops::Div;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use crate::array::Array;
 use crate::dtype::{DType, Item};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
+use crate::scalar::Scalar;
 
 /// How floats show their sign: NumPy's `sign` print option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +40,52 @@ pub enum FloatMode {
     MaxPrecEqual,
 }
 
+/// NumPy's `formatter` print option: writes an element, or gives `None` if elements like it keep
+/// their usual format. The words are printed as they are, without aligning them.
+///
+/// ```
+/// use numers::{Array, Formatter, PrintOptions, array_repr};
+///
+/// let hex = Formatter::new(|x| x.to_i64().map(|i| format!("{i:#x}")));
+/// let o = PrintOptions { formatter: Some(hex), ..Default::default() };
+/// let a = Array::from_vec(vec![10i64, 255], &[2])?;
+/// assert_eq!(array_repr(&a, &o), "array([0xa, 0xff])");
+/// # Ok::<(), numers::Error>(())
+/// ```
+#[derive(Clone)]
+pub struct Formatter(Arc<dyn Fn(Scalar) -> Option<String> + Send + Sync>);
+
+impl Formatter {
+    pub fn new(f: impl Fn(Scalar) -> Option<String> + Send + Sync + 'static) -> Self {
+        Formatter(Arc::new(f))
+    }
+
+    /// The shown elements of `a` in row-major order, if it writes them all.
+    fn words(&self, a: &Array, shown: &[Vec<usize>]) -> Option<Vec<String>> {
+        let mut at = vec![Vec::new()];
+        for list in shown {
+            at = at
+                .iter()
+                .flat_map(|p| list.iter().map(move |&i| [&p[..], &[i]].concat()))
+                .collect();
+        }
+        at.iter().map(|i| (self.0)(a.get_scalar(i).ok()?)).collect()
+    }
+}
+
+impl Debug for Formatter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Formatter")
+    }
+}
+
+/// Only clones of one formatter are equal.
+impl PartialEq for Formatter {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// NumPy's print options, as `numpy.set_printoptions` takes them. `Default` is NumPy's default.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrintOptions {
@@ -53,6 +101,7 @@ pub struct PrintOptions {
     pub infstr: String,
     pub sign: Sign,
     pub floatmode: FloatMode,
+    pub formatter: Option<Formatter>,
     /// Only `false`, NumPy 2.x printing, is ported: the functions panic if it is `true`.
     pub legacy: bool,
 }
@@ -69,6 +118,7 @@ impl Default for PrintOptions {
             infstr: "inf".into(),
             sign: Sign::Minus,
             floatmode: FloatMode::MaxPrec,
+            formatter: None,
             legacy: false,
         }
     }
@@ -205,6 +255,9 @@ fn format_array(a: &Array, o: &PrintOptions, sep: &str, prefix: &str, width: isi
 
 /// The shown elements, formatted, in row-major order: `shown` lists the indices on each axis.
 fn words(a: &Array, shown: &[Vec<usize>], o: &PrintOptions) -> Vec<String> {
+    if let Some(words) = o.formatter.as_ref().and_then(|f| f.words(a, shown)) {
+        return words;
+    }
     let ints = |v: Vec<i128>| int_words(&v, o.sign);
     match a.dtype() {
         DType::Bool => {

@@ -151,12 +151,12 @@ fn fields<'a>(line: &'a str, delimiter: Option<&str>) -> Vec<&'a str> {
     match delimiter {
         None => line.split_whitespace().collect(),
         Some(_) if line.trim().is_empty() => Vec::new(),
-        Some(d) => line.split(d).map(str::trim).collect(),
+        Some(d) => line.split(d).collect(),
     }
 }
 
 /// The fields named by `usecols` (negative from the end), or all of them.
-fn pick<'a>(fields: Vec<&'a str>, usecols: Option<&[isize]>, line: usize) -> Result<Vec<&'a str>> {
+fn pick<S: Clone>(fields: Vec<S>, usecols: Option<&[isize]>, line: usize) -> Result<Vec<S>> {
     let Some(cols) = usecols else {
         return Ok(fields);
     };
@@ -166,7 +166,7 @@ fn pick<'a>(fields: Vec<&'a str>, usecols: Option<&[isize]>, line: usize) -> Res
             let i = if c < 0 { n + c } else { c };
             (0..n)
                 .contains(&i)
-                .then(|| fields[i as usize])
+                .then(|| fields[i as usize].clone())
                 .ok_or_else(|| {
                     Error::Io(format!(
                         "line {line}: column {c} is out of range for {n} columns"
@@ -194,8 +194,145 @@ fn rows<'a>(
     Ok(out)
 }
 
+/// [`rows`] of a text in which `quote`s around a field keep delimiters, comments and line ends in it,
+/// and a doubled quote inside them stands for one. A missing closing quote is no error.
+fn quoted_rows(text: &str, o: &LoadTxt, quote: char) -> Result<Vec<(usize, Vec<String>)>> {
+    let one_char = |s: &str| {
+        let mut c = s.chars();
+        c.next().filter(|_| c.next().is_none())
+    };
+    let comment = match &o.comments[..] {
+        [] => None,
+        [c] if one_char(c).is_some() => one_char(c),
+        _ => {
+            return Err(Error::value(
+                "when multiple comments or a multi-character comment is given, quotes are not \
+                 supported.  In this case quotechar must be set to None.",
+            ));
+        }
+    };
+    let delimiter = match &o.delimiter {
+        None => None,
+        Some(d) => Some(one_char(d).ok_or_else(|| {
+            Error::dtype(format!(
+                "Text reading control character must be a single unicode character or None; but \
+                 got: '{d}'"
+            ))
+        })?),
+    };
+    if matches!(quote, '\n' | '\r') {
+        return Err(Error::dtype(
+            "control character 'quotechar' cannot be a newline (`\\r` or `\\n`).",
+        ));
+    }
+    let clash = match delimiter {
+        _ if comment == Some(quote) => Some("'comment' and 'quotechar'"),
+        Some(d) if d == quote => Some("'quotechar' and 'delimiter'"),
+        None if quote.is_whitespace() => Some("'delimiter' and 'quotechar'"),
+        _ => None,
+    };
+    if let Some(names) = clash {
+        return Err(Error::dtype(format!(
+            "The values for control characters {names} are incompatible"
+        )));
+    }
+
+    let skipped = text.split_inclusive('\n').take(o.skiprows);
+    let mut chars = text[skipped.map(str::len).sum()..].chars().peekable();
+    let mut line = o.skiprows + 1;
+    let mut out = Vec::new();
+    while chars.peek().is_some() && o.max_rows.is_none_or(|max| out.len() < max) {
+        let (first_line, mut quoted) = (line, false);
+        let mut row: Vec<String> = Vec::new();
+        'row: loop {
+            if delimiter.is_none() {
+                while chars
+                    .next_if(|c| c.is_whitespace() && !matches!(c, '\n' | '\r'))
+                    .is_some()
+                {}
+            }
+            let mut field = String::new();
+            let mut inside = chars.next_if_eq(&quote).is_some();
+            let started = inside;
+            quoted |= inside;
+            let ends_row = loop {
+                let Some(c) = chars.next() else { break true };
+                if inside {
+                    if c != quote {
+                        line += usize::from(c == '\n');
+                        field.push(c);
+                    } else if chars.next_if_eq(&quote).is_some() {
+                        field.push(quote);
+                    } else {
+                        inside = false;
+                    }
+                } else if Some(c) == comment {
+                    while chars.next_if(|c| !matches!(c, '\n' | '\r')).is_some() {}
+                } else if matches!(c, '\n' | '\r') {
+                    if c == '\r' {
+                        chars.next_if_eq(&'\n');
+                    }
+                    line += 1;
+                    break true;
+                } else if delimiter.map_or(c.is_whitespace(), |d| c == d) {
+                    break false;
+                } else {
+                    field.push(c);
+                }
+            };
+            // The end of a line after whitespace starts no field.
+            if delimiter.is_some() || started || !field.is_empty() {
+                row.push(field);
+            }
+            if ends_row {
+                break 'row;
+            }
+        }
+        if quoted || row.len() > 1 || row.iter().any(|f| !f.trim().is_empty()) {
+            out.push((first_line, pick(row, o.usecols.as_deref(), first_line)?));
+        }
+    }
+    Ok(out)
+}
+
+/// What turns the fields of a column into elements in place of the usual parsing.
+pub type Converter<'a> = Box<dyn FnMut(&str) -> Result<Scalar> + Send + 'a>;
+
+/// Which of `converters` reads each of the `width` columns. A converter is for every column
+/// (`None`) or for one, named as in `usecols` if that is given and else counted from either end.
+fn converter_of(
+    converters: &[(Option<isize>, Converter<'_>)],
+    width: usize,
+    usecols: Option<&[isize]>,
+) -> Result<Vec<Option<usize>>> {
+    let mut of = vec![None; width];
+    for (i, (column, _)) in converters.iter().enumerate() {
+        match (*column, usecols) {
+            (None, _) => of.fill(Some(i)),
+            (Some(c), Some(cols)) => {
+                if let Some(j) = cols.iter().position(|&u| u == c) {
+                    of[j] = Some(i);
+                }
+            }
+            (Some(c), None) => {
+                let j = if c < 0 { c + width as isize } else { c };
+                match usize::try_from(j).ok().and_then(|j| of.get_mut(j)) {
+                    Some(slot) => *slot = Some(i),
+                    None => {
+                        return Err(Error::Value(format!(
+                            "converter specified for column {c}, which is invalid for the number \
+                             of fields {width}."
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(of)
+}
+
 /// Checks that every row has as many fields as the first.
-fn check_width(rows: &[(usize, Vec<&str>)]) -> Result<usize> {
+fn check_width<S>(rows: &[(usize, Vec<S>)]) -> Result<usize> {
     let width = rows.first().map_or(0, |r| r.1.len());
     match rows.iter().find(|r| r.1.len() != width) {
         Some((line, f)) => Err(Error::Io(format!(
@@ -234,6 +371,9 @@ pub struct LoadTxt {
     pub encoding: Encoding,
     /// At most this many rows of data, not counting comments and blank lines.
     pub max_rows: Option<usize>,
+    /// The character that quotes a field; inside quotes delimiters, comments and line ends are
+    /// text.
+    pub quotechar: Option<char>,
 }
 
 impl Default for LoadTxt {
@@ -248,13 +388,37 @@ impl Default for LoadTxt {
             ndmin: 0,
             encoding: Encoding::Utf8,
             max_rows: None,
+            quotechar: None,
         }
     }
 }
 
 /// `numpy.loadtxt`: a table of numbers, every row with the same number of fields.
 pub fn loadtxt(r: impl Read, o: &LoadTxt) -> Result<Array> {
+    loadtxt_with(r, o, &mut [])
+}
+
+/// [`loadtxt`] with `converters`: what reads the fields of one column, or of all for `None`.
+///
+/// ```
+/// use numers::Scalar;
+/// use numers::io_text::{Converter, LoadTxt, loadtxt_with};
+///
+/// let percent: Converter = Box::new(|s| Ok(Scalar::F64(s.trim_end_matches('%').len() as f64)));
+/// let o = LoadTxt { delimiter: Some(",".into()), ..Default::default() };
+/// let a = loadtxt_with("1,50%\n2,7%".as_bytes(), &o, &mut [(Some(-1), percent)])?;
+/// assert_eq!(a.to_vec::<f64>(), Some(vec![1.0, 2.0, 2.0, 1.0]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn loadtxt_with(
+    r: impl Read,
+    o: &LoadTxt,
+    converters: &mut [(Option<isize>, Converter<'_>)],
+) -> Result<Array> {
     let text = read_text(r, o.encoding)?;
+    if let Some(quote) = o.quotechar {
+        return load_rows(&quoted_rows(&text, o, quote)?, o, converters);
+    }
     let usecols = o.usecols.as_deref();
     let mut rows = rows(
         &text,
@@ -266,15 +430,33 @@ pub fn loadtxt(r: impl Read, o: &LoadTxt) -> Result<Array> {
     if let Some(max) = o.max_rows {
         rows.truncate(max);
     }
-    let width = check_width(&rows)?;
+    load_rows(&rows, o, converters)
+}
+
+fn load_rows<S: AsRef<str>>(
+    rows: &[(usize, Vec<S>)],
+    o: &LoadTxt,
+    converters: &mut [(Option<isize>, Converter<'_>)],
+) -> Result<Array> {
+    let usecols = o.usecols.as_deref();
+    let width = check_width(rows)?;
+    let of = match rows.len() {
+        0 => Vec::new(),
+        _ => converter_of(converters, width, usecols)?,
+    };
     let mut values = Vec::with_capacity(rows.len() * width);
-    for (line, fields) in &rows {
+    for (i, (_, fields)) in rows.iter().enumerate() {
         for (j, t) in fields.iter().enumerate() {
-            values.push(parse_token(t, o.dtype).ok_or_else(|| {
-                Error::Io(format!(
-                    "line {line}, column {}: could not convert {t:?} to {}",
-                    j + 1,
-                    o.dtype.name()
+            let t = t.as_ref();
+            let value = match of[j] {
+                Some(c) => converters[c].1(t).ok(),
+                None => parse_token(t, o.dtype),
+            };
+            values.push(value.ok_or_else(|| {
+                Error::Value(format!(
+                    "could not convert string '{t}' to {} at row {i}, column {}.",
+                    o.dtype.name(),
+                    j + 1
                 ))
             })?);
         }
@@ -326,6 +508,16 @@ impl Default for GenFromTxt {
 /// `numpy.genfromtxt` without field names: like [`loadtxt`], but empty, missing and unreadable
 /// fields take the filling value instead of failing.
 pub fn genfromtxt(r: impl Read, o: &GenFromTxt) -> Result<Array> {
+    genfromtxt_with(r, o, &mut [])
+}
+
+/// [`genfromtxt`] with `converters`, as in [`loadtxt_with`]. They get missing fields too; where one
+/// fails with [`Error::InvalidValue`] or [`Error::Value`] the element is the filling value.
+pub fn genfromtxt_with(
+    r: impl Read,
+    o: &GenFromTxt,
+    converters: &mut [(Option<isize>, Converter<'_>)],
+) -> Result<Array> {
     let text = read_text(r, o.encoding)?;
     let usecols = o.usecols.as_deref();
     let comments = [o.comments.clone()];
@@ -349,18 +541,23 @@ pub fn genfromtxt(r: impl Read, o: &GenFromTxt) -> Result<Array> {
         },
     };
     let missing = |t: &str| t.is_empty() || o.missing_values.iter().any(|m| m.trim() == t);
-    let values: Vec<Scalar> = rows
-        .iter()
-        .flat_map(|(_, f)| f.iter())
-        .map(|t| {
-            let t = t.trim();
-            if missing(t) {
-                fill
-            } else {
-                parse_token(t, o.dtype).unwrap_or(fill)
-            }
-        })
-        .collect();
+    let of = match rows.len() {
+        0 => Vec::new(),
+        _ => converter_of(converters, width, usecols)?,
+    };
+    let mut values = Vec::with_capacity(rows.len() * width);
+    for (_, fields) in &rows {
+        for (t, converter) in fields.iter().zip(&of) {
+            values.push(match converter {
+                Some(i) => match converters[*i].1(t) {
+                    Err(Error::InvalidValue | Error::Value(_)) => fill,
+                    v => v?,
+                },
+                None if missing(t.trim()) => fill,
+                None => parse_token(t, o.dtype).unwrap_or(fill),
+            });
+        }
+    }
     let a = from_scalars(&values, o.dtype, &table_shape(rows.len(), width, usecols))?;
     ensure_ndmin(a, o.ndmin)
 }

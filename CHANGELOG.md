@@ -6,6 +6,44 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [1.0.0-rc.3] - 2026-12-18
+
+### Added
+
+- `numers.__version__`.
+- NumPy's methods and attributes on scalars: `a.mean().round(2)`, `.astype()`, `.reshape()` and the rest.
+- dtype attributes `num`, `names`, `fields`, `isnative`, `base`, `shape`, `newbyteorder` and others.
+- The classes `Polynomial`, `Chebyshev`, `Legendre`, `Laguerre`, `Hermite` and `HermiteE`, the remaining
+  `numpy.polynomial` functions, `polyutils`, complex fits and `exceptions.RankWarning`.
+- `reduce`, `accumulate` and `reduceat` for every binary ufunc except `ldexp`; `identity`, `types`, `ntypes`,
+  `signature` and `resolve_dtypes`.
+- `matmul`, `divmod`, `frexp`, `modf`, `ldexp`, `vecdot`, `matvec` and `vecmat` are ufuncs, with `out=`, `dtype=` and
+  `casting=`.
+- `dtype=`, `out=`, `where=` and `initial=` for the `nan*` functions, and `out=` for `ptp`.
+- Parameters of popular functions: `unique(axis=, equal_nan=)`, `median` and `nanmedian` along several axes and with
+  `out=`, `take(mode=, out=)`, array endpoints and `axis=` for `linspace`, `logspace` and `geomspace`, all modes of
+  `pad`, `vectorize(signature=, excluded=, cache=)`, `qr(mode='raw')`, `cross(axisa=, axisb=, axisc=)`,
+  `matrix_rank(rtol=)`, `formatter=` in print options, and `converters=` and `quotechar=` for text files.
+- `einsum` broadcasts labels of length 1, and `average` takes weights of several dimensions.
+- `__array_ufunc__` and `__array_function__`: NumPy functions called on numers arrays run in numers.
+- Integer input for `floor`, `ceil`, `trunc`, `rint`, `isnan`, `isinf`, `isfinite` and `reciprocal`.
+
+### Changed
+
+- `np.ones(3) + numers_array` gives a numers array; it was a NumPy array.
+- Errors have NumPy's types and messages where they said only `invalid value`.
+- **Breaking, Rust:** `Error::IndexOutOfRange` has an `axis`, `LoadTxt` a `quotechar` and `PrintOptions` a `formatter`;
+  many `InvalidValue` and `ShapeMismatch` errors are now `Value`, `Type`, `Index` or `LinAlg`.
+
+### Fixed
+
+- `var` and `std` with `axis=()`, and reductions and `argsort` of 0-d arrays along axis 0 or -1.
+- `choose` on 0-d arrays, and `clip` of float16 with both bounds.
+- Comparing int64 with uint64 arrays, `vecmat` of complex vectors (it conjugates them), and powers of complex zero.
+- `power.outer` with negative integer exponents raises; it gave 0.
+- `svd` of an empty matrix gives identities, and `vectorize` passes `excluded` arguments through unchanged.
+- `clip`, `where`, `trace` and `norm` of float16 arrays.
+
 ## [1.0.0-rc.2] - 2026-12-18
 
 ### Added
@@ -107,7 +145,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.2...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.3...HEAD
+[1.0.0-rc.3]: https://github.com/partum55/numers/compare/v1.0.0-rc.2...v1.0.0-rc.3
 [1.0.0-rc.2]: https://github.com/partum55/numers/compare/v1.0.0-rc.1...v1.0.0-rc.2
 [1.0.0-rc.1]: https://github.com/partum55/numers/compare/v0.1.7...v1.0.0-rc.1
 [0.1.7]: https://github.com/partum55/numers/compare/v0.1.6...v0.1.7

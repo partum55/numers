@@ -4,67 +4,60 @@ from . import _numers as _n
 from ._numers import average
 
 
-def _plain(name, dtype=None, out=None):
-    if dtype is not None or out is not None:
-        raise NotImplementedError(f"numers: {name} takes no dtype= or out=")
+def nansum(a, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=None):
+    return _n._nan("nansum", a, axis, keepdims, 0, dtype, out, initial, where)
 
 
-def _nan(name):
-    def f(a, axis=None, dtype=None, out=None, keepdims=False, **kw):
-        _plain(name, dtype, out)
-        if kw.get("initial") is not None or kw.get("where") is not None:
-            raise NotImplementedError(f"numers: {name} takes no initial= or where=")
-        return _n._nan(name, a, axis, keepdims)
-    f.__name__ = name
-    return f
+def nanprod(a, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=None):
+    return _n._nan("nanprod", a, axis, keepdims, 0, dtype, out, initial, where)
 
 
-nansum, nanprod, nanmean = _nan("nansum"), _nan("nanprod"), _nan("nanmean")
+def nanmean(a, axis=None, dtype=None, out=None, keepdims=False, *, where=None):
+    return _n._nan("nanmean", a, axis, keepdims, 0, dtype, out, None, where)
 
 
 def nanmin(a, axis=None, out=None, keepdims=False, initial=None, where=None):
-    _plain("nanmin", None, out)
-    return _n._nan("nanmin", a, axis, keepdims)
+    return _n._nan("nanmin", a, axis, keepdims, 0, None, out, initial, where)
 
 
 def nanmax(a, axis=None, out=None, keepdims=False, initial=None, where=None):
-    _plain("nanmax", None, out)
-    return _n._nan("nanmax", a, axis, keepdims)
+    return _n._nan("nanmax", a, axis, keepdims, 0, None, out, initial, where)
 
 
-def nanvar(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
-    _plain("nanvar", dtype, out)
-    return _n._nan("nanvar", a, axis, keepdims, ddof if correction is None else correction)
+def _spread(name):
+    def f(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
+        if mean is not None:
+            raise NotImplementedError(f"numers: {name} takes no mean=")
+        if correction is not None:
+            if ddof != 0:
+                raise ValueError("ddof and correction can't be provided simultaneously.")
+            ddof = correction
+        return _n._nan(name, a, axis, keepdims, ddof, dtype, out, None, where)
+    f.__name__ = f.__qualname__ = name
+    return f
 
 
-def nanstd(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
-    _plain("nanstd", dtype, out)
-    return _n._nan("nanstd", a, axis, keepdims, ddof if correction is None else correction)
+nanvar, nanstd = _spread("nanvar"), _spread("nanstd")
 
 
 def ptp(a, axis=None, out=None, keepdims=False):
-    _plain("ptp", None, out)
-    return _n._nan("ptp", a, axis, keepdims)
+    return _n._nan("ptp", a, axis, keepdims, 0, None, out)
 
 
 def nanargmin(a, axis=None, out=None, *, keepdims=False):
-    _plain("nanargmin", None, out)
-    return _n._nanarg(a, axis, keepdims, False)
+    return _n._nanarg(a, axis, keepdims, False, out)
 
 
 def nanargmax(a, axis=None, out=None, *, keepdims=False):
-    _plain("nanargmax", None, out)
-    return _n._nanarg(a, axis, keepdims, True)
+    return _n._nanarg(a, axis, keepdims, True, out)
 
 
 def nancumsum(a, axis=None, dtype=None, out=None):
-    _plain("nancumsum", dtype, out)
-    return _n._nancum(a, axis, False)
+    return _n._nancum(a, axis, False, dtype, out)
 
 
 def nancumprod(a, axis=None, dtype=None, out=None):
-    _plain("nancumprod", dtype, out)
-    return _n._nancum(a, axis, True)
+    return _n._nancum(a, axis, True, dtype, out)
 
 
 def cumulative_sum(x, /, *, axis=None, dtype=None, out=None, include_initial=False):

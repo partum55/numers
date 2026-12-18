@@ -4,18 +4,20 @@
 
 use std::io::Cursor;
 
-use pyo3::exceptions::{PyOSError, PyValueError};
-use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList, PyString};
+use std::sync::Mutex;
 
-use numers::io_text::{self, Encoding, Fmt, GenFromTxt, LoadTxt, SaveTxt};
-use numers::{Array, DType, io_binary, io_npz};
+use pyo3::exceptions::{PyNotImplementedError, PyOSError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+
+use numers::io_text::{self, Converter, Encoding, Fmt, GenFromTxt, LoadTxt, SaveTxt};
+use numers::{Array, DType, Error, Scalar, io_binary, io_npz};
 
 use crate::array::PyArray;
 use crate::convert::to_array;
 use crate::dtype::to_dtype;
 use crate::error::guard;
-use crate::scalar::infer;
+use crate::scalar::{coerce, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -89,8 +91,87 @@ pub fn _savez<'py>(
     Ok(PyBytes::new(py, &out))
 }
 
+/// The first exception that a Python converter raised, which the core does not see.
+type Raised = Mutex<Option<PyErr>>;
+
+/// `converters=`: a dict of callables by column, or one for every column. They get the field as `str`,
+/// or as `bytes` with `encoding='bytes'`. With `same_type` their results must have the dtype of the
+/// array (NumPy makes a structured array of other ones).
+fn converters<'a>(
+    obj: Option<&Obj<'_>>,
+    dtype: DType,
+    bytes: bool,
+    same_type: bool,
+    raised: &'a Raised,
+) -> PyResult<Vec<(Option<isize>, Converter<'a>)>> {
+    let Some(obj) = obj.filter(|o| !o.is_none()) else {
+        return Ok(Vec::new());
+    };
+    let converter = |f: Bound<'_, PyAny>| -> Converter<'a> {
+        let f = f.unbind();
+        let call = move |py: Python<'_>, s: &str| -> PyResult<Scalar> {
+            let r = if bytes {
+                let latin1: Vec<u8> = s.chars().map(|c| c as u8).collect();
+                f.bind(py).call1((PyBytes::new(py, &latin1),))?
+            } else {
+                f.bind(py).call1((s,))?
+            };
+            if same_type && infer(&r)?.map(Scalar::dtype) != Some(dtype) {
+                return Err(PyNotImplementedError::new_err(format!(
+                    "numers: the converters must return dtype={} (there are no structured arrays)",
+                    dtype.name()
+                )));
+            }
+            if r.is_none() && (dtype.is_float() || dtype.is_complex()) {
+                return coerce(&f64::NAN.into_pyobject(py)?.into_any(), dtype);
+            }
+            coerce(&r, dtype)
+        };
+        Box::new(move |s| {
+            Python::attach(|py| call(py, s)).map_err(|e| {
+                if Python::attach(|py| same_type && e.is_instance_of::<PyValueError>(py)) {
+                    return Error::InvalidValue;
+                }
+                raised.lock().expect("no panic with it").get_or_insert(e);
+                Error::Type("a converter failed".into())
+            })
+        })
+    };
+    let not_callable = |k: &Obj<'_>| {
+        PyTypeError::new_err(format!(
+            "values of the converters dictionary must be callable, but the value associated with key \
+             {} is not",
+            crate::error::repr(k)
+        ))
+    };
+    if let Ok(d) = obj.cast::<PyDict>() {
+        return d
+            .iter()
+            .map(|(k, f)| {
+                let column = k.extract::<isize>().map_err(|_| {
+                    PyTypeError::new_err(format!(
+                        "keys of the converters dictionary must be integers; got {}",
+                        crate::error::repr(&k)
+                    ))
+                })?;
+                if !f.is_callable() {
+                    return Err(not_callable(&k));
+                }
+                Ok((Some(column), converter(f)))
+            })
+            .collect();
+    }
+    if !obj.is_callable() {
+        return Err(PyTypeError::new_err(
+            "converters must be a dictionary mapping columns to converter functions or a single \
+             callable.",
+        ));
+    }
+    Ok(vec![(None, converter(obj.clone()))])
+}
+
 #[pyfunction]
-#[pyo3(signature = (data, dtype, comments, delimiter, skiprows, usecols, unpack, ndmin, encoding_name, max_rows))]
+#[pyo3(signature = (data, dtype, comments, delimiter, skiprows, usecols, unpack, ndmin, encoding_name, max_rows, quotechar, convert))]
 #[allow(clippy::too_many_arguments)]
 pub fn _loadtxt(
     py: Python<'_>,
@@ -104,7 +185,19 @@ pub fn _loadtxt(
     ndmin: usize,
     encoding_name: Option<&str>,
     max_rows: Option<usize>,
+    quotechar: Option<&Obj<'_>>,
+    convert: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    let quotechar = match quotechar.filter(|q| !q.is_none()) {
+        None => None,
+        Some(q) => Some(q.extract::<char>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "Text reading control character must be a single unicode character or None; but \
+                 got: {}",
+                crate::error::repr(q)
+            ))
+        })?),
+    };
     let o = LoadTxt {
         dtype: dtype_or_f64(dtype)?,
         comments,
@@ -115,8 +208,23 @@ pub fn _loadtxt(
         ndmin,
         encoding: encoding(encoding_name)?,
         max_rows,
+        quotechar,
     };
-    let r = guard(py, "loadtxt", || io_text::loadtxt(data, &o)).map_err(as_value_error)?;
+    let raised = Raised::default();
+    let mut with = converters(
+        convert,
+        o.dtype,
+        encoding_name == Some("bytes"),
+        false,
+        &raised,
+    )?;
+    let r = guard(py, "loadtxt", || io_text::loadtxt_with(data, &o, &mut with));
+    drop(with);
+    let r = r.map_err(|e| {
+        let e = as_value_error(e);
+        e.set_cause(py, raised.into_inner().expect("no panic with it"));
+        e
+    })?;
     new(py, r)
 }
 
@@ -132,7 +240,7 @@ fn as_value_error(e: PyErr) -> PyErr {
 }
 
 #[pyfunction]
-#[pyo3(signature = (data, dtype, comments, delimiter, skip_header, skip_footer, usecols, missing_values, filling_values, ndmin, encoding_name))]
+#[pyo3(signature = (data, dtype, comments, delimiter, skip_header, skip_footer, usecols, missing_values, filling_values, ndmin, encoding_name, convert))]
 #[allow(clippy::too_many_arguments)]
 pub fn _genfromtxt(
     py: Python<'_>,
@@ -147,6 +255,7 @@ pub fn _genfromtxt(
     filling_values: Option<&Obj<'_>>,
     ndmin: usize,
     encoding_name: Option<&str>,
+    convert: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let fill = match filling_values.filter(|f| !f.is_none()) {
         Some(f) => Some(
@@ -166,8 +275,17 @@ pub fn _genfromtxt(
         ndmin,
         encoding: encoding(encoding_name)?,
     };
-    let r = guard(py, "genfromtxt", || io_text::genfromtxt(data, &o)).map_err(as_value_error)?;
-    new(py, r)
+    let raised = Raised::default();
+    let bytes = encoding_name == Some("bytes");
+    let mut with = converters(convert, o.dtype, bytes, true, &raised)?;
+    let r = guard(py, "genfromtxt", || {
+        io_text::genfromtxt_with(data, &o, &mut with)
+    });
+    drop(with);
+    match raised.into_inner().expect("no panic with it") {
+        Some(e) => Err(e),
+        None => new(py, r.map_err(as_value_error)?),
+    }
 }
 
 #[pyfunction]

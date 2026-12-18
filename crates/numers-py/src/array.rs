@@ -31,8 +31,8 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyTuple};
 
 use numers::index::{IndexItem, IndexOutput};
 use numers::reduce::Reduction;
-use numers::ufunc::{Input, Ufunc};
-use numers::{Array, Casting, CopyOrder, DType, FpFlags, Order};
+use numers::ufunc::{Gufunc, Input, Ufunc};
+use numers::{Array, Casting, CopyOrder, DType, Order};
 
 use crate::convert::{index_key, parse_order, tolist};
 use crate::dtype::{PyDType, to_dtype};
@@ -168,9 +168,29 @@ pub fn ufunc_with(
     }
     let name = ufunc_name(op);
     let probe: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
-    let Some((run, res)) = op.types_inputs(&probe) else {
-        return Err(no_loop(op, &ops));
+    let (run, res) = match (op.types_inputs(&probe), dtype) {
+        (Some(types), _) => types,
+        (None, Some(d)) => (d, d),
+        // int64 with uint64: the core compares them exactly.
+        (None, None) if op.compares() => (DType::I64, DType::Bool),
+        (None, None) => return Err(no_loop(op, &ops)),
     };
+    if let Some(d) = dtype {
+        for (i, o) in ops.iter().enumerate() {
+            let from = match o {
+                Operand::Array(a) => a.dtype(),
+                Operand::Scalar(s) => s.dtype(),
+                _ => continue,
+            };
+            if !numers::can_cast(from, d, casting) {
+                let which = match ops.len() {
+                    1 => "input".to_string(),
+                    _ => format!("input {i}"),
+                };
+                return Err(crate::ufunc::cast_error(name, &which, from, d, casting));
+            }
+        }
+    }
     let mut run = dtype.unwrap_or(run);
     let mut dtype = dtype;
     for o in &ops {
@@ -193,12 +213,14 @@ pub fn ufunc_with(
     if let Some(o) = &out_arr
         && !numers::can_cast(out_dtype(op, dtype, res), o.dtype(), casting)
     {
-        return Err(PyTypeError::new_err(format!(
-            "Cannot cast ufunc '{name}' output from dtype('{}') to dtype('{}') with casting rule '{}'",
-            out_dtype(op, dtype, res).name(),
-            o.dtype().name(),
-            casting_name(casting)
-        )));
+        let from = out_dtype(op, dtype, res);
+        return Err(crate::ufunc::cast_error(
+            name,
+            "output",
+            from,
+            o.dtype(),
+            casting,
+        ));
     }
     let inputs: Vec<Input<'_>> = ops.iter().map(|o| o.input(Some(run))).collect();
     let what = if ops.iter().all(Operand::is_scalar) {
@@ -213,9 +235,6 @@ pub fn ufunc_with(
             Some(d) => numers::ufunc::call_dtype(op, &inputs, d, o, where_, casting)?,
             None => numers::ufunc::call_inputs(op, &inputs, o, where_, casting)?,
         };
-        if done.failed && matches!(op, Ufunc::FloorDivide | Ufunc::Remainder | Ufunc::Fmod) {
-            numers::report_fp(FpFlags::DIVIDE, name)?;
-        }
         negative_power = done.failed && op == Ufunc::Power;
         if negative_power {
             return Err(numers::Error::InvalidValue);
@@ -257,6 +276,12 @@ pub fn no_loop(op: Ufunc, ops: &[Operand]) -> PyErr {
         return PyTypeError::new_err(
             "The numpy boolean negative, the `-` operator, is not supported, use the `~` operator \
              or the logical_not function instead.",
+        );
+    }
+    if op == Ufunc::Subtract && ops.iter().all(is_bool) {
+        return PyTypeError::new_err(
+            "numpy boolean subtract, the `-` operator, is not supported, use the bitwise_xor, the \
+             `^` operator, or the logical_xor function instead.",
         );
     }
     PyTypeError::new_err(format!(
@@ -317,7 +342,13 @@ pub fn _matmul(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>
             )));
         }
     }
-    let r = guard(py, "matmul", || numers::linalg::matmul(&x, &y))?;
+    let r = guard(py, "matmul", || {
+        numers::linalg::matmul(&x, &y).or_else(|e| match e {
+            // The ufunc's error names the dimensions that differ.
+            numers::Error::ShapeMismatch => Gufunc::Matmul.call(&x, &y, Default::default()),
+            e => Err(e),
+        })
+    })?;
     result(py, r, None)
 }
 
@@ -345,13 +376,8 @@ pub fn _divmod(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>
             _ => Arg::Array(a),
         })
         .collect();
-    let (q, r) = guard(py, what, || {
-        let (q, r, failed) = numers::ufunc::divmod(&args, None)?;
-        if failed {
-            numers::report_fp(FpFlags::DIVIDE, "divmod")?;
-        }
-        Ok((q, r))
-    })?;
+    let (q, r, _) = guard(py, what, || numers::ufunc::divmod(&args, None))
+        .map_err(|e| crate::ufunc::no_divmod(py, e))?;
     Ok(
         PyTuple::new(py, [result(py, q, None)?, result(py, r, None)?])?
             .into_any()
@@ -369,6 +395,24 @@ pub fn axes_of(axis: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<isize>>> 
             Err(_) => Ok(Some(a.extract()?)),
         },
     }
+}
+
+/// [`axes_of`] for a reduction of an array with `ndim` axes. A 0-d array takes the integer axes 0 and -1,
+/// but no tuple with an axis in it; with `strict` it takes no axis at all.
+pub fn reduction_axes(
+    py: Python<'_>,
+    axis: Option<&Bound<'_, PyAny>>,
+    ndim: usize,
+    strict: bool,
+) -> PyResult<Option<Vec<isize>>> {
+    let axes = axes_of(axis)?;
+    if ndim == 0
+        && let Some(&[first, ..]) = axes.as_deref()
+        && (strict || axis.is_some_and(|a| a.extract::<isize>().is_err()))
+    {
+        numers::resolve_axis(first, ndim).map_err(|e| crate::error::to_py(py, e, "axis"))?;
+    }
+    Ok(axes)
 }
 
 /// Shape arguments given as `f(2, 3)` or `f((2, 3))`.
@@ -837,12 +881,14 @@ impl PyArray {
         self.item0(py)
     }
 
-    fn __repr__(&self) -> String {
-        numers::array_repr(&self.inner, &numers::get_printoptions())
+    fn __repr__(&self) -> PyResult<String> {
+        let text = numers::array_repr(&self.inner, &numers::get_printoptions());
+        crate::options::printed(text)
     }
 
-    fn __str__(&self) -> String {
-        numers::array_str(&self.inner, &numers::get_printoptions())
+    fn __str__(&self) -> PyResult<String> {
+        let text = numers::array_str(&self.inner, &numers::get_printoptions());
+        crate::options::printed(text)
     }
 
     fn __format__(&self, py: Python<'_>, spec: &str) -> PyResult<String> {
@@ -853,7 +899,7 @@ impl PyArray {
                 .extract();
         }
         if spec.is_empty() {
-            return Ok(self.__str__());
+            return self.__str__();
         }
         Err(PyTypeError::new_err(
             "unsupported format string passed to numers.Array.__format__",
@@ -935,7 +981,7 @@ impl PyArray {
             Err(numers::Error::LengthMismatch { .. }) => Err(PyValueError::new_err(format!(
                 "cannot reshape array of size {} into shape {}",
                 a.len(),
-                crate::error::repr(&PyTuple::new(py, &dims)?.into_any())
+                crate::error::repr(&PyTuple::new(py, &dims)?.into_any()).replace(' ', "")
             ))),
             Err(e) => Err(crate::error::to_py(py, e, "reshape")),
         }

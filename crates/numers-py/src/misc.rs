@@ -341,6 +341,33 @@ pub fn can_cast(from_: &Obj<'_>, to: &Obj<'_>, casting: &str) -> PyResult<bool> 
     Ok(numers::can_cast(dtype_arg(from_)?, to_dtype(to)?, rule))
 }
 
+/// The weak operand of a Python number, `None` for anything else.
+fn weak(a: &Obj<'_>) -> PyResult<Option<numers::dtype::Operand>> {
+    use numers::dtype::Operand;
+    Ok(Some(if a.is_exact_instance_of::<PyBool>() {
+        Operand::Bool
+    } else if a.is_exact_instance_of::<PyInt>() {
+        Operand::Int(a.extract()?)
+    } else if a.is_exact_instance_of::<PyFloat>() {
+        Operand::Float(a.extract()?)
+    } else if a.is_exact_instance_of::<PyComplex>() {
+        Operand::Complex
+    } else {
+        return Ok(None);
+    }))
+}
+
+/// What `a`, converted to an array of `dtype`, counts as in dtype promotion. A number never widens
+/// the dtype for its value.
+pub fn weak_operand(a: &Obj<'_>, dtype: DType) -> PyResult<numers::dtype::Operand> {
+    use numers::dtype::Operand;
+    Ok(match weak(a)? {
+        Some(Operand::Int(_)) => Operand::Int(0),
+        Some(w) => w,
+        None => Operand::Array(dtype),
+    })
+}
+
 /// `result_type(*arrays_and_dtypes)`, with Python numbers weak (NEP 50). A lone dtype is returned
 /// as it is, with its metadata.
 #[pyfunction]
@@ -354,16 +381,9 @@ pub fn result_type<'py>(py: Python<'py>, args: Vec<Obj<'py>>) -> PyResult<Bound<
     }
     let mut ops = Vec::with_capacity(args.len());
     for a in &args {
-        ops.push(if a.is_exact_instance_of::<PyBool>() {
-            Operand::Bool
-        } else if a.is_exact_instance_of::<PyInt>() {
-            Operand::Int(a.extract()?)
-        } else if a.is_exact_instance_of::<PyFloat>() {
-            Operand::Float(a.extract()?)
-        } else if a.is_exact_instance_of::<PyComplex>() {
-            Operand::Complex
-        } else {
-            Operand::Array(dtype_arg(a)?)
+        ops.push(match weak(a)? {
+            Some(w) => w,
+            None => Operand::Array(dtype_arg(a)?),
         });
     }
     let out =

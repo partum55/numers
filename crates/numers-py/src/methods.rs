@@ -2,15 +2,15 @@
 //! core function (see the top of `array.rs`).
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyInt, PyTuple};
 
 use numers::reduce::{ReduceOptions, Reduction};
 use numers::sort::{SearchSide, SortKind};
 use numers::{Array, DType, IndexMode, Order};
 
-use crate::array::{PyArray, axes_of, result};
+use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::{parse_order, to_array};
 use crate::dtype::to_dtype;
 use crate::error::guard;
@@ -58,7 +58,8 @@ fn reduce(
 ) -> PyResult<Py<PyAny>> {
     let py = slf.py();
     let a = inner(slf);
-    let axes = axes_of(axis)?;
+    let strict = matches!(what, Reduction::Mean | Reduction::Var | Reduction::Std);
+    let axes = reduction_axes(py, axis, a.ndim(), strict)?;
     let initial = match initial.filter(|i| !i.is_none()) {
         Some(i) => Some(infer(i)?.ok_or_else(|| PyTypeError::new_err("initial must be a number"))?),
         None => None,
@@ -169,6 +170,88 @@ fn sort_kind(kind: Option<&str>, order: Option<&Obj<'_>>) -> PyResult<SortKind> 
     })
 }
 
+/// `obj` as indices, the way NumPy reads them in `take`, `put` and `choose`: arrays must be of
+/// integers (or booleans), while the numbers of a list are cut to integers.
+pub fn index_array(obj: &Obj<'_>) -> PyResult<Array> {
+    let py = obj.py();
+    let a = to_array(obj, None)?.0;
+    if a.dtype().is_signed() {
+        return Ok(a);
+    }
+    let exact = a.dtype().is_integer() || a.dtype().is_bool();
+    if a.dtype().is_complex() || !exact && obj.is_instance_of::<PyArray>() {
+        return Err(crate::error::cast_error(a.dtype(), numers::INTP, "safe"));
+    }
+    guard(py, "astype", || a.astype(numers::INTP))
+}
+
+/// The arrays `objs` in their common dtype, in which Python numbers are weak (NEP 50): those wrap
+/// around if they do not fit it.
+pub fn common_arrays(py: Python<'_>, objs: &[Obj<'_>]) -> PyResult<Vec<Array>> {
+    let mut arrays = Vec::with_capacity(objs.len());
+    let mut ops = Vec::with_capacity(objs.len());
+    for o in objs {
+        let a = to_array(o, None)?.0;
+        ops.push(crate::misc::weak_operand(o, a.dtype())?);
+        arrays.push(a);
+    }
+    if ops.is_empty() {
+        return Ok(arrays);
+    }
+    let dtype =
+        numers::dtype::result_type(&ops).map_err(|e| crate::error::to_py(py, e, "result_type"))?;
+    guard(py, "astype", || {
+        arrays.iter().map(|a| a.astype(dtype)).collect()
+    })
+}
+
+/// A bound of `clip`. A Python integer past the range of an integer array bounds nothing on one side
+/// (`None`) and is an `OverflowError` on the other.
+fn clip_bound(b: Option<&Obj<'_>>, a: &Array, upper: bool) -> PyResult<Option<Operand>> {
+    let Some(b) = b.filter(|b| !b.is_none()) else {
+        return Ok(None);
+    };
+    if b.is_exact_instance_of::<PyInt>() {
+        if a.dtype().is_integer()
+            && let Ok(info) = a.dtype().iinfo()
+        {
+            if if upper {
+                b.ge(info.max)?
+            } else {
+                b.le(info.min)?
+            } {
+                return Ok(None);
+            }
+            if b.lt(info.min)? || b.gt(info.max)? {
+                return Err(PyOverflowError::new_err(format!(
+                    "Python integer {b} out of bounds for {}",
+                    a.dtype().name()
+                )));
+            }
+        } else if b.extract::<i64>().is_err() {
+            return Ok(Some(Operand::Float(b.extract()?)));
+        }
+    }
+    Operand::of(b)?
+        .ok_or_else(|| PyTypeError::new_err("clip bounds must be numbers or arrays"))
+        .map(Some)
+}
+
+/// `r` into `out`, which must have its shape (`what` names the function in the message).
+fn exact_out(
+    py: Python<'_>,
+    r: Array,
+    out: Option<Bound<'_, PyArray>>,
+    what: &str,
+) -> PyResult<Py<PyAny>> {
+    if out_inner(&out).is_some_and(|o| o.shape() != r.shape()) {
+        return Err(PyValueError::new_err(format!(
+            "output array does not match result of {what}"
+        )));
+    }
+    into_out(py, r, out)
+}
+
 pub fn index_mode(mode: &str) -> PyResult<IndexMode> {
     Ok(match mode {
         "raise" => IndexMode::Raise,
@@ -182,10 +265,16 @@ pub fn index_mode(mode: &str) -> PyResult<IndexMode> {
     })
 }
 
-fn kth_of(kth: &Obj<'_>) -> PyResult<Vec<isize>> {
+fn kth_of(kth: &Obj<'_>, kind: &str) -> PyResult<Vec<isize>> {
+    if kind != "introselect" {
+        return Err(PyValueError::new_err(format!(
+            "select kind must be 'introselect' (got '{kind}')"
+        )));
+    }
     kth.extract::<isize>()
         .map(|k| vec![k])
         .or_else(|_| kth.extract())
+        .map_err(|_| PyTypeError::new_err("Partition index must be integer"))
 }
 
 fn layout_order(a: &Array, order: &str) -> PyResult<Order> {
@@ -303,6 +392,11 @@ macro_rules! arg_extreme {
             ) -> PyResult<Py<PyAny>> {
                 let a = inner(slf);
                 let o = out_inner(&out);
+                if let Some(o) = o.as_ref()
+                    && o.dtype() != numers::INTP
+                {
+                    return Err(crate::error::cast_error(o.dtype(), numers::INTP, "safe"));
+                }
                 let opts = ReduceOptions {
                     keepdims,
                     out: o.as_ref(),
@@ -330,7 +424,15 @@ macro_rules! arg_extreme {
                         }
                     }
                 })
-                .map_err(|e| no_identity(slf.py(), e, $op))?;
+                .map_err(|e| {
+                    match e.value(slf.py()).to_string() == "nothing is given" {
+                        true => PyValueError::new_err(format!(
+                            "attempt to get {} of an empty sequence",
+                            $op
+                        )),
+                        false => e,
+                    }
+                })?;
                 result(slf.py(), r, out)
             }
         }
@@ -430,8 +532,8 @@ impl PyArray {
         kind: &str,
         order: Option<&Obj<'_>>,
     ) -> PyResult<()> {
-        let _ = (kind, sort_kind(None, order)?);
-        let (a, kth) = (inner(slf), kth_of(kth)?);
+        sort_kind(None, order)?;
+        let (a, kth) = (inner(slf), kth_of(kth, kind)?);
         guard(slf.py(), "partition", || a.partition_in_place(&kth, axis))
     }
 
@@ -443,8 +545,8 @@ impl PyArray {
         kind: &str,
         order: Option<&Obj<'_>>,
     ) -> PyResult<Py<PyAny>> {
-        let _ = (kind, sort_kind(None, order)?);
-        let (a, kth) = (inner(slf), kth_of(kth)?);
+        sort_kind(None, order)?;
+        let (a, kth) = (inner(slf), kth_of(kth, kind)?);
         let r = guard(slf.py(), "argpartition", || a.argpartition(&kth, axis))?;
         result(slf.py(), r, None)
     }
@@ -461,7 +563,7 @@ impl PyArray {
             "right" | "r" => SearchSide::Right,
             s => {
                 return Err(PyValueError::new_err(format!(
-                    "side must be 'left' or 'right' (got '{s}')"
+                    "search side must be 'left' or 'right' (got '{s}')"
                 )));
             }
         };
@@ -476,32 +578,44 @@ impl PyArray {
         result(slf.py(), r, None)
     }
 
-    #[pyo3(signature = (min=None, max=None, out=None))]
+    #[pyo3(signature = (min=None, max=None, out=None, *, casting=None))]
     fn clip(
         slf: &Bound<'_, Self>,
         min: Option<&Obj<'_>>,
         max: Option<&Obj<'_>>,
         out: Option<Bound<'_, PyArray>>,
+        casting: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
-        let bound = |b: Option<&Obj<'_>>| match b.filter(|b| !b.is_none()) {
-            Some(b) => Operand::of(b)?
-                .ok_or_else(|| PyTypeError::new_err("clip bounds must be numbers or arrays"))
-                .map(Some),
-            None => Ok(None),
-        };
-        let (lo, hi) = (bound(min)?, bound(max)?);
-        if lo.is_none() && hi.is_none() {
-            return Err(PyValueError::new_err("One of max or min must be given"));
+        if let (Some(rule), Some(o)) = (casting, &out) {
+            let r = Self::clip(slf, min, max, None, None)?;
+            let r = to_array(r.bind(slf.py()), None)?.0;
+            let to = o.borrow().inner.dtype();
+            let parsed = numers::Casting::parse(rule)
+                .map_err(|e| crate::error::to_py(slf.py(), e, "clip"))?;
+            if !numers::can_cast(r.dtype(), to, parsed) {
+                return Err(crate::error::cast_error(r.dtype(), to, rule));
+            }
+            return into_out(slf.py(), r, out);
         }
         let (a, o) = (inner(slf), out_inner(&out));
-        let r = guard(slf.py(), "clip", || {
+        let (lo, hi) = (clip_bound(min, &a, false)?, clip_bound(max, &a, true)?);
+        let r = crate::error::run(slf.py(), "clip", || {
             a.clip(
                 lo.as_ref().map(|l| l.input(None)),
                 hi.as_ref().map(|h| h.input(None)),
                 o.as_ref(),
             )
         })?;
-        result(slf.py(), r, out)
+        match r {
+            // `out` cannot take the dtype of the result, or overlaps itself.
+            Err(numers::Error::InvalidValue) if out.is_some() && casting.is_none() => {
+                Self::clip(slf, min, max, out, Some("same_kind"))
+            }
+            r => {
+                let r = r.map_err(|e| crate::error::to_py(slf.py(), e, "clip"))?;
+                result(slf.py(), r, out)
+            }
+        }
     }
 
     #[pyo3(signature = (decimals=0, out=None))]
@@ -607,21 +721,16 @@ impl PyArray {
         out: Option<Bound<'_, PyArray>>,
         mode: &str,
     ) -> PyResult<Py<PyAny>> {
-        let a = inner(slf);
-        let idx = to_array(indices, None)?.0;
-        if index_mode(mode)? != IndexMode::Raise {
-            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "numers: take supports only mode='raise'",
-            ));
-        }
-        let r = guard(slf.py(), "take", || a.take(&idx, axis))?;
-        into_out(slf.py(), r, out)
+        let (a, idx, mode) = (inner(slf), index_array(indices)?, index_mode(mode)?);
+        let r = guard(slf.py(), "take", || {
+            numers::index::take_with(&a, &idx, axis, mode)
+        })?;
+        exact_out(slf.py(), r, out, "ndarray.take")
     }
 
     #[pyo3(signature = (indices, values, mode="raise"))]
     fn put(slf: &Bound<'_, Self>, indices: &Obj<'_>, values: &Obj<'_>, mode: &str) -> PyResult<()> {
-        let a = inner(slf);
-        let idx = to_array(indices, None)?.0;
+        let (a, idx) = (inner(slf), index_array(indices)?);
         let vals = to_array(values, Some(a.dtype()))?.0;
         let mode = index_mode(mode)?;
         guard(slf.py(), "put", || {
@@ -658,11 +767,9 @@ impl PyArray {
         out: Option<Bound<'_, PyArray>>,
         mode: &str,
     ) -> PyResult<Py<PyAny>> {
-        let a = inner(slf);
-        let choices = choices
-            .try_iter()?
-            .map(|c| to_array(&c?, None).map(|x| x.0))
-            .collect::<PyResult<Vec<_>>>()?;
+        let a = index_array(slf.as_any())?;
+        let choices: Vec<Obj<'_>> = choices.try_iter()?.collect::<PyResult<_>>()?;
+        let choices = common_arrays(slf.py(), &choices)?;
         let mode = index_mode(mode)?;
         let r = guard(slf.py(), "choose", || {
             numers::manip::choose(&a, &choices, mode)

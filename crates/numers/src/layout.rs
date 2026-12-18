@@ -205,10 +205,12 @@ impl Layout {
             return Err(Error::ShapeMismatch);
         }
         let mut off = 0isize;
-        for ((&i, &n), &s) in index.iter().zip(self.shape()).zip(self.strides()) {
+        let axes = index.iter().zip(self.shape()).zip(self.strides());
+        for (axis, ((&i, &n), &s)) in axes.enumerate() {
             if i >= n {
                 return Err(Error::IndexOutOfRange {
                     index: i as isize,
+                    axis,
                     len: n,
                 });
             }
@@ -335,6 +337,13 @@ pub fn resolve_axis(axis: isize, ndim: usize) -> Result<usize> {
             Err(Error::AxisOutOfRange { axis: mag, ndim })
         }
     }
+}
+
+/// A shape as NumPy's core writes it in messages: `(2,3)`, `(2,)`.
+pub(crate) fn shape_text(shape: &[usize]) -> String {
+    let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
+    let comma = if shape.len() == 1 { "," } else { "" };
+    format!("({}{comma})", dims.join(","))
 }
 
 /// Resolves each axis in `axes` against `ndim`, rejecting duplicates.

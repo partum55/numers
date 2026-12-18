@@ -57,14 +57,16 @@ fn arange_dtype_inference() {
         arange(Scalar::I64(0), Scalar::I64(5), Scalar::I64(0), None).err(),
         Some(Error::ZeroStep)
     );
-    assert!(
-        arange(
-            Scalar::I64(0),
-            Scalar::I64(5),
-            Scalar::I64(1),
-            Some(DType::C128)
-        )
-        .is_err()
+    let c = arange(
+        Scalar::I64(0),
+        Scalar::I64(3),
+        Scalar::I64(1),
+        Some(DType::C128),
+    )
+    .unwrap();
+    assert_eq!(
+        v::<Complex<f64>>(&c),
+        [0.0, 1.0, 2.0].map(|re| Complex::new(re, 0.0))
     );
 }
 
@@ -157,7 +159,11 @@ fn matrices_on_stacked_and_transposed_inputs() {
     .unwrap();
     assert_eq!(vd.dtype(), INTP);
     assert_eq!(v::<i64>(&vd), vec![1, 1, 1, 1, 8, 4, 2, 1, 27, 9, 3, 1]);
-    assert_eq!(vander(&m, None, false).err(), Some(Error::ShapeMismatch));
+    let msg = "x must be a one-dimensional array or sequence.";
+    assert_eq!(
+        vander(&m, None, false).err(),
+        Some(Error::Value(msg.into()))
+    );
 }
 
 #[test]
@@ -346,10 +352,11 @@ fn index_conversion_and_bits() {
         v::<u8>(&unpackbits(&five, None, Some(-3), BitOrder::Little).unwrap()),
         vec![1, 0, 1, 0, 0]
     );
-    assert!(matches!(
-        unpackbits(&i64s(&[1], &[1]), None, None, BitOrder::Big),
-        Err(Error::IncompatibleDType { .. })
-    ));
+    let msg = "Expected an input array of unsigned byte data type";
+    assert_eq!(
+        unpackbits(&i64s(&[1], &[1]), None, None, BitOrder::Big).err(),
+        Some(Error::Type(msg.into()))
+    );
 }
 
 #[test]

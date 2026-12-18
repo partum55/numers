@@ -480,6 +480,7 @@ impl Array {
         if len > 0 && (start >= n || last.is_none_or(|l| l < 0 || l >= n as isize)) {
             return Err(Error::IndexOutOfRange {
                 index: last.unwrap_or(start as isize),
+                axis,
                 len: n,
             });
         }
@@ -535,6 +536,7 @@ impl Array {
         if flat >= total {
             return Err(Error::IndexOutOfRange {
                 index: flat as isize,
+                axis: 0,
                 len: total,
             });
         }
@@ -1135,12 +1137,14 @@ fn check_bounds(storage: &Storage, offset: usize, dtype: DType, layout: &Layout)
     let bad = Err(Error::InvalidValue);
     let size = dtype.size();
     let align = dtype.align().max(1);
-    if offset > storage.len()
-        || !(storage.as_ptr() as usize)
-            .wrapping_add(offset)
-            .is_multiple_of(align)
-    {
+    if offset > storage.len() {
         return bad;
+    }
+    let start = (storage.as_ptr() as usize).wrapping_add(offset);
+    if !start.is_multiple_of(align) {
+        return Err(Error::value(
+            "the memory is not aligned for the dtype; copy the bytes first",
+        ));
     }
     // NumPy's "array is too big" rule, zero strides and empty arrays included. It also keeps every
     // axis and `len()` within `isize`, which the reach below and the kernels rely on.

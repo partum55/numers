@@ -9,6 +9,18 @@ pub enum PadMode {
     Reflect,
     Symmetric,
     Wrap,
+    /// The largest element of the axis, or of `stat_length` elements at that edge.
+    Maximum,
+    /// Like `Maximum`, with the mean.
+    Mean,
+    /// Like `Maximum`, with the median.
+    Median,
+    /// Like `Maximum`, with the smallest element.
+    Minimum,
+    /// Evenly spaced from an end value to the edge.
+    LinearRamp,
+    /// Unspecified values.
+    Empty,
 }
 
 /// Bounds-handling mode for index conversion (`ravel_multi_index`, `put`, `choose`).
@@ -42,7 +54,13 @@ pub fn pad_coord(i: usize, before: usize, len: usize, mode: PadMode) -> Option<u
     }
     let rel = i as isize - before as isize;
     match mode {
-        PadMode::Constant => None,
+        PadMode::Constant
+        | PadMode::Maximum
+        | PadMode::Mean
+        | PadMode::Median
+        | PadMode::Minimum
+        | PadMode::LinearRamp
+        | PadMode::Empty => None,
         PadMode::Edge => Some(if rel < 0 { 0 } else { len - 1 }),
         PadMode::Reflect => {
             if len == 1 {
@@ -125,15 +143,16 @@ pub fn resolve_index(
     }
 }
 
-/// Converts multi-dimensional coordinate arrays into flat linear indices.
+/// Converts multi-dimensional coordinate arrays into flat linear indices; `modes` repeats over the
+/// axes.
 pub fn ravel_multi_index_raw(
     multi_index: &[&[i64]],
     dims: &[usize],
-    mode: IndexMode,
+    modes: &[IndexMode],
     f_order: bool,
     out: &mut [i64],
 ) -> core::result::Result<(), IndexError> {
-    if multi_index.len() != dims.len() || dims.is_empty() {
+    if multi_index.len() != dims.len() || dims.is_empty() || modes.is_empty() {
         return Err(IndexError);
     }
     let n = out.len();
@@ -156,7 +175,7 @@ pub fn ravel_multi_index_raw(
     for (k, slot) in out.iter_mut().enumerate().take(n) {
         let mut flat = 0usize;
         for d in 0..ndim {
-            let coord = resolve_index(multi_index[d][k], dims[d], mode)?;
+            let coord = resolve_index(multi_index[d][k], dims[d], modes[d % modes.len()])?;
             flat += coord * strides[d];
         }
         *slot = flat as i64;

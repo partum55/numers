@@ -2,24 +2,28 @@
 //! `average`, `ptp`, `cumulative_sum`/`prod`.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyIndexError, PyRuntimeWarning, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyIndexError, PyRuntimeWarning, PyTypeError, PyValueError, PyZeroDivisionError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyTuple};
 
 use numers::Error;
-use numers::reduce::NanOp;
+use numers::reduce::{NanOp, ReduceOptions};
 use numers::sort::{QuantileMethod, QuantileOptions};
 
-use crate::array::{PyArray, axes_of, result};
+use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::to_array;
-use crate::error::guard;
+use crate::error::{guard, run};
 use crate::methods::{dtype_opt, into_out, write_out};
+use crate::scalar::infer;
 
 type Obj<'py> = Bound<'py, PyAny>;
 
 /// `nansum`, `nanprod`, `nanmin`, `nanmax`, `nanmean`, `nanvar`, `nanstd` and `ptp`.
 #[pyfunction]
-#[pyo3(signature = (kind, a, axis=None, keepdims=false, ddof=0))]
+#[pyo3(signature = (kind, a, axis=None, keepdims=false, ddof=0, dtype=None, out=None, initial=None, r#where=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn _nan(
     py: Python<'_>,
     kind: &str,
@@ -27,6 +31,10 @@ pub fn _nan(
     axis: Option<&Obj<'_>>,
     keepdims: bool,
     ddof: i64,
+    dtype: Option<&Obj<'_>>,
+    out: Option<Obj<'_>>,
+    initial: Option<&Obj<'_>>,
+    r#where: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let what = match kind {
         "nansum" => NanOp::Sum,
@@ -38,11 +46,33 @@ pub fn _nan(
         "nanstd" => NanOp::Std,
         _ => NanOp::Ptp,
     };
-    let (x, axes) = (to_array(a, None)?.0, axes_of(axis)?);
-    let r = guard(py, kind, || {
-        numers::reduce::nan_reduce(&x, what, axes.as_deref(), keepdims, ddof)
+    let x = to_array(a, None)?.0;
+    let axes = reduction_axes(py, axis, x.ndim(), false)?;
+    let initial = initial
+        .filter(|i| !i.is_none())
+        .map(|i| infer(i)?.ok_or_else(|| PyTypeError::new_err("initial must be a number")))
+        .transpose()?;
+    let mask = crate::ufunc::mask_of(r#where)?;
+    let out = crate::ufunc::out_of(out)?;
+    let o = out.as_ref().map(|o| o.borrow().inner.clone());
+    let opts = ReduceOptions {
+        keepdims,
+        ddof,
+        dtype: dtype_opt(dtype)?,
+        out: o.as_ref(),
+        initial,
+        where_: mask.as_ref(),
+    };
+    let r = run(py, kind, || {
+        numers::reduce::nan_reduce_with(&x, what, axes.as_deref(), opts)
+    })?
+    .map_err(|e| match e {
+        Error::UnsupportedDType { .. } if matches!(what, NanOp::Mean | NanOp::Var | NanOp::Std) => {
+            PyTypeError::new_err("If a is inexact, then dtype must be inexact")
+        }
+        e => crate::error::to_py(py, e, kind),
     })?;
-    result(py, r, None)
+    result(py, r, out)
 }
 
 /// `nanargmin`/`nanargmax`.
@@ -53,6 +83,7 @@ pub fn _nanarg(
     axis: Option<isize>,
     keepdims: bool,
     largest: bool,
+    out: Option<Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let x = to_array(a, None)?.0;
     let r = guard(py, "nanarg", || {
@@ -62,7 +93,7 @@ pub fn _nanarg(
         true => PyValueError::new_err("All-NaN slice encountered"),
         false => e,
     })?;
-    result(py, r, None)
+    into_out(py, r, crate::ufunc::out_of(out)?)
 }
 
 /// `nancumsum`/`nancumprod`.
@@ -72,12 +103,20 @@ pub fn _nancum(
     a: &Obj<'_>,
     axis: Option<isize>,
     multiply: bool,
+    dtype: Option<&Obj<'_>>,
+    out: Option<Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let x = to_array(a, None)?.0;
-    let r = guard(py, "nancum", || {
-        numers::reduce::nan_cumulate(&x, axis, multiply)
+    let out = crate::ufunc::out_of(out)?;
+    let (dtype, o) = (
+        dtype_opt(dtype)?,
+        out.as_ref().map(|o| o.borrow().inner.clone()),
+    );
+    let r = guard(py, "nancum", || match (dtype, &o) {
+        (None, None) => numers::reduce::nan_cumulate(&x, axis, multiply),
+        _ => numers::reduce::nan_cumulate_with(&x, axis, multiply, dtype, o.as_ref()),
     })?;
-    result(py, r, None)
+    result(py, r, out)
 }
 
 /// `cumulative_sum`/`cumulative_prod`.
@@ -117,19 +156,40 @@ pub fn _cumulative(
 pub fn _median(
     py: Python<'_>,
     a: &Obj<'_>,
-    axis: Option<isize>,
+    axis: Option<&Obj<'_>>,
     keepdims: bool,
     nan: bool,
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
-    let x = to_array(a, None)?.0;
-    let r = guard(py, "median", || {
-        if nan {
-            numers::reduce::nan_median(&x, axis, keepdims)
-        } else {
-            numers::sort::median(&x, axis, keepdims)
+    let (x, axes) = (to_array(a, None)?.0, axes_of(axis)?);
+    let (r, events) = py.detach(|| {
+        numers::capture_events(|| numers::sort::median_with(&x, axes.as_deref(), keepdims, nan))
+    });
+    let r = r.map_err(|e| crate::error::to_py(py, e, "divide"))?;
+    if !events.is_empty() {
+        let lanes_empty = x.is_empty();
+        let category = py.get_type::<PyRuntimeWarning>();
+        PyErr::warn(
+            py,
+            &category,
+            match lanes_empty {
+                true => c"Mean of empty slice",
+                false => c"All-NaN slice encountered",
+            },
+            1,
+        )?;
+        if !nan {
+            PyErr::warn(
+                py,
+                &category,
+                match r.ndim() {
+                    0 => c"invalid value encountered in scalar divide",
+                    _ => c"invalid value encountered in divide",
+                },
+                1,
+            )?;
         }
-    })?;
+    }
     into_out(py, r, out)
 }
 
@@ -227,7 +287,6 @@ pub fn _quantile(
         Error::InvalidValue if weights.is_some() => {
             PyValueError::new_err("Weights included NaN, inf or were all zero.")
         }
-        Error::InvalidValue => PyValueError::new_err("repeated axis"),
         e => crate::error::to_py(py, e, "quantile"),
     })?;
     if !events.is_empty() {
@@ -269,7 +328,34 @@ pub fn average(
         .transpose()?;
     let axes = axes_of(axis)?;
     let (avg, sum) = guard(py, "average", || {
-        numers::reduce::average(&x, w.as_ref(), axes.as_deref(), keepdims)
+        let aligned = match (&w, &axes) {
+            (Some(w), Some(axes)) if w.shape() != x.shape() => {
+                numers::math_fn::weights_along(w, &x, axes)?
+            }
+            _ => None,
+        };
+        let aligned = aligned.map(|w| w.broadcast_to(x.shape())).transpose()?;
+        numers::reduce::average(
+            &x,
+            aligned.as_ref().or(w.as_ref()),
+            axes.as_deref(),
+            keepdims,
+        )
+    })
+    .map_err(|e| {
+        let Some(w) = &w else { return e };
+        match e.value(py).to_string().as_str() {
+            _ if w.shape() != x.shape() && axes.is_none() => {
+                PyTypeError::new_err("Axis must be specified when shapes of a and weights differ.")
+            }
+            "operands could not be broadcast together" => PyValueError::new_err(
+                "Shape of weights must be consistent with shape of a along specified axis.",
+            ),
+            "invalid value" => {
+                PyZeroDivisionError::new_err("Weights sum to zero, can't be normalized")
+            }
+            _ => e,
+        }
     })?;
     let avg = result(py, avg, None)?;
     if returned {

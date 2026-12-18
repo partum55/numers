@@ -30,6 +30,12 @@ use pyo3::prelude::*;
 
 #[pymodule]
 fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // The crate's version, as Python spells pre-releases: `1.0.0-rc.2` is `1.0.0rc2`.
+    let version = env!("CARGO_PKG_VERSION")
+        .replace("-alpha.", "a")
+        .replace("-beta.", "b")
+        .replace("-rc.", "rc");
+    m.add("__version__", version)?;
     m.add_class::<array::PyArray>()?;
     m.add_class::<array::Flags>()?;
     m.add_class::<flat::FlatIter>()?;
@@ -49,9 +55,6 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scalar::_scalar_str, m)?)?;
     m.add_class::<ufunc::PyUfunc>()?;
     m.add_function(wrap_pyfunction!(ufunc::_ufuncs, m)?)?;
-    m.add_function(wrap_pyfunction!(ufunc::frexp, m)?)?;
-    m.add_function(wrap_pyfunction!(ufunc::modf, m)?)?;
-    m.add_function(wrap_pyfunction!(ufunc::ldexp, m)?)?;
     m.add_function(wrap_pyfunction!(options::_geterr, m)?)?;
     m.add_function(wrap_pyfunction!(options::_seterr, m)?)?;
     m.add_function(wrap_pyfunction!(options::_get_printoptions, m)?)?;
@@ -122,7 +125,6 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(math::histogram_bin_edges, m)?)?;
     m.add_function(wrap_pyfunction!(math::_histogramdd, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::_unique, m)?)?;
-    m.add_function(wrap_pyfunction!(indexing::_unique_all, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::lexsort, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::isin, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::intersect1d, m)?)?;
@@ -165,6 +167,19 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(poly::polyint, m)?)?;
     m.add_function(wrap_pyfunction!(poly::_fit, m)?)?;
     m.add_function(wrap_pyfunction!(poly::_series, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_as_series, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_trimcoef, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_series_div, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_series_pow, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_series_convert, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_series_val, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_series_val_nd, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_val_from_roots, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_series_der, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_series_int, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_series_vander, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_series_gauss, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::_chebpts, m)?)?;
     m.add_function(wrap_pyfunction!(linalg::_product, m)?)?;
     m.add_function(wrap_pyfunction!(linalg::_vecdot, m)?)?;
     m.add_function(wrap_pyfunction!(linalg::_cross, m)?)?;

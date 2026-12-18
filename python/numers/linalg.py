@@ -40,8 +40,10 @@ def cholesky(a, /, *, upper=False):
 
 
 def qr(a, mode="reduced"):
+    if mode == "raw":
+        return _n._decomp("qr_raw", a)
     if mode not in ("reduced", "complete", "r"):
-        raise NotImplementedError(f"numers: qr mode {mode!r} is not supported")
+        raise ValueError(f"Unrecognized mode '{mode}'")
     q, r = _n._decomp("qr", a, mode == "complete")
     return r if mode == "r" else QRResult(q, r)
 
@@ -64,15 +66,23 @@ def eigvals(a):
     return _n._decomp("eigvals", a)
 
 
+def _upper(UPLO):
+    if UPLO.upper() not in ("L", "U"):
+        raise ValueError("UPLO argument must be 'L' or 'U'")
+    return UPLO.upper() == "U"
+
+
 def eigh(a, UPLO="L"):
-    return EighResult(*_n._decomp("eigh", a, UPLO == "U"))
+    return EighResult(*_n._decomp("eigh", a, _upper(UPLO)))
 
 
 def eigvalsh(a, UPLO="L"):
-    return _n._decomp("eigvalsh", a, UPLO == "U")
+    return _n._decomp("eigvalsh", a, _upper(UPLO))
 
 
 def pinv(a, rcond=None, hermitian=False, *, rtol=None):
+    if rcond is not None and rtol is not None:
+        raise ValueError("`rtol` and `rcond` can't be both set.")
     return _n._decomp("pinv", a, hermitian, rcond if rtol is None else rtol)
 
 
@@ -93,7 +103,7 @@ def outer(x1, x2, /):
 
 
 def cross(x1, x2, /, *, axis=-1):
-    return _n._cross(x1, x2, axis)
+    return _n._cross(x1, x2, (axis,) * 3)
 
 
 def vecdot(x1, x2, /, *, axis=-1):
@@ -105,7 +115,10 @@ def tensordot(x1, x2, /, *, axes=2):
 
 
 def matrix_transpose(x, /):
-    return _n._asarray(x, None, None, None).mT
+    x = _n._asarray(x, None, None, None)
+    if x.ndim < 2:
+        raise ValueError(f"Input array must be at least 2-dimensional, but it is {x.ndim}")
+    return x.mT
 
 
 def trace(x, /, *, offset=0, dtype=None):

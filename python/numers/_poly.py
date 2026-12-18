@@ -1,8 +1,11 @@
 """The legacy polynomial functions (``numpy.polyval``, ..., highest power first)."""
 
+import warnings
+
 from . import _numers as _n
 from ._misc import isscalar
 from ._numers import polyder, polyint
+from .exceptions import RankWarning
 
 
 def poly(seq_of_zeros):
@@ -35,7 +38,9 @@ def polydiv(u, v):
 
 def polyfit(x, y, deg, rcond=None, full=False, w=None, cov=False):
     mode = "unscaled" if cov == "unscaled" else ("scaled" if cov else "none")
-    coef, res, rank, sv, rc, c = _n._fit(None, x, y, deg, rcond, w, mode)
+    coef, res, rank, sv, rc, c = _n._fit(None, x, y, [deg], rcond, w, mode)
+    if rank != deg + 1 and not full:
+        warnings.warn("Polyfit may be poorly conditioned", RankWarning, stacklevel=2)
     if full:
         return coef, res, rank, sv, rc
     return (coef, c) if cov else coef

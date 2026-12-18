@@ -2,17 +2,18 @@
 //! `interp`, `cov`, `digitize`, histograms, complex helpers.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyRuntimeWarning, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyString, PyTuple};
+use pyo3::types::{PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use numers::math_fn::{self, Bins, ConvolveMode, Spacing};
 use numers::{Array, DType};
 
-use crate::array::result;
+use crate::array::{PyArray, result};
 use crate::convert::to_array;
 use crate::error::guard;
-use crate::methods::dtype_opt;
+use crate::methods::{dtype_opt, write_out};
+use crate::scalar::infer;
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -40,17 +41,29 @@ fn new(py: Python<'_>, a: Array) -> PyResult<Py<PyAny>> {
 
 /// `isclose`, `allclose`, `array_equal`, `array_equiv`.
 #[pyfunction]
-#[pyo3(signature = (kind, a, b, rtol=1e-05, atol=1e-08, equal_nan=false))]
+#[pyo3(signature = (kind, a, b, rtol, atol, equal_nan=false))]
 pub fn _compare(
     py: Python<'_>,
     kind: &str,
     a: &Obj<'_>,
     b: &Obj<'_>,
-    rtol: f64,
-    atol: f64,
+    rtol: &Obj<'_>,
+    atol: &Obj<'_>,
     equal_nan: bool,
 ) -> PyResult<Py<PyAny>> {
-    let (x, y) = (arr(a)?, arr(b)?);
+    // A Python number takes the dtype of a float array on the other side (NEP 50).
+    let weak = |o: &Obj<'_>, other: &Obj<'_>| -> PyResult<Array> {
+        let typed = other
+            .cast::<PyArray>()
+            .map(|a| a.borrow().inner.dtype())
+            .ok()
+            .filter(|d| d.is_float());
+        match o.is_exact_instance_of::<PyFloat>() || o.is_exact_instance_of::<PyInt>() {
+            true => Ok(to_array(o, typed)?.0),
+            false => arr(o),
+        }
+    };
+    let (x, y) = (weak(a, b)?, weak(b, a)?);
     let flag = |r: numers::Result<bool>| -> PyResult<Py<PyAny>> {
         let v = guard(py, kind, || r)?;
         Ok(pyo3::types::PyBool::new(py, v)
@@ -58,22 +71,65 @@ pub fn _compare(
             .into_any()
             .unbind())
     };
-    match kind {
-        "isclose" => new(
-            py,
-            guard(py, kind, || math_fn::isclose(&x, &y, rtol, atol, equal_nan))?,
-        ),
-        "allclose" => flag(math_fn::allclose(&x, &y, rtol, atol, equal_nan)),
-        "array_equal" => flag(math_fn::array_equal(&x, &y, equal_nan)),
-        _ => flag(math_fn::array_equiv(&x, &y)),
+    if !kind.ends_with("close") {
+        return match kind {
+            "array_equal" => flag(math_fn::array_equal(&x, &y, equal_nan)),
+            _ => flag(math_fn::array_equiv(&x, &y)),
+        };
     }
+    let plain = |t: &Obj<'_>| -> Option<f64> {
+        let t = t.cast_exact::<PyFloat>().ok()?.value();
+        t.is_finite().then_some(t)
+    };
+    if let (Some(rt), Some(at)) = (plain(rtol), plain(atol)) {
+        return match kind {
+            "isclose" => new(
+                py,
+                guard(py, kind, || math_fn::isclose(&x, &y, rt, at, equal_nan))?,
+            ),
+            _ => flag(math_fn::allclose(&x, &y, rt, at, equal_nan)),
+        };
+    }
+    let (rt, at) = (arr(rtol)?, arr(atol)?);
+    if !(numers::manip::all_finite(&rt) && numers::manip::all_finite(&at)) {
+        let msg = format!("One of rtol or atol is not valid, atol: {atol}, rtol: {rtol}");
+        let msg = std::ffi::CString::new(msg)?;
+        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 1)?;
+    }
+    let close = guard(py, kind, || match (rt.ndim(), at.ndim()) {
+        (0, 0) => {
+            let number = |t: &Array| {
+                t.astype(DType::F64)?
+                    .get_scalar(&[])?
+                    .to_f64()
+                    .ok_or(numers::Error::InvalidValue)
+            };
+            math_fn::isclose(&x, &y, number(&rt)?, number(&at)?, equal_nan)
+        }
+        _ => math_fn::isclose_with(&x, &y, &rt, &at, equal_nan),
+    })?;
+    if kind == "isclose" {
+        return new(py, close);
+    }
+    let mut all = true;
+    flag(
+        close
+            .for_each_scalar(|_, s| all &= s.to_bool())
+            .map(|()| all),
+    )
 }
 
 /// One-array elementwise helpers: `isposinf`, `isneginf`, `sinc`, `i0`, `fix`, `iscomplex`,
 /// `isreal`, `sort_complex`, `angle` (`deg`).
 #[pyfunction]
-#[pyo3(signature = (kind, x, deg=false))]
-pub fn _unary(py: Python<'_>, kind: &str, x: &Obj<'_>, deg: bool) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (kind, x, deg=false, out=None))]
+pub fn _unary(
+    py: Python<'_>,
+    kind: &str,
+    x: &Obj<'_>,
+    deg: bool,
+    out: Option<Bound<'_, PyArray>>,
+) -> PyResult<Py<PyAny>> {
     let a = arr(x)?;
     let r = guard(py, kind, || match kind {
         "isposinf" => math_fn::isposinf(&a),
@@ -86,6 +142,10 @@ pub fn _unary(py: Python<'_>, kind: &str, x: &Obj<'_>, deg: bool) -> PyResult<Py
         "sort_complex" => numers::complex::sort_complex(&a),
         _ => numers::complex::angle(&a, deg),
     })?;
+    if let Some(out) = out {
+        write_out(py, &r, &out, kind, "")?;
+        return Ok(out.into_any().unbind());
+    }
     new(py, r)
 }
 
@@ -137,15 +197,25 @@ pub fn nan_to_num(
 }
 
 #[pyfunction]
-#[pyo3(signature = (p, discont=None, axis=-1, *, period=std::f64::consts::TAU))]
+#[pyo3(signature = (p, discont=None, axis=-1, *, period=None))]
 pub fn unwrap(
     py: Python<'_>,
     p: &Obj<'_>,
     discont: Option<f64>,
     axis: isize,
-    period: f64,
+    period: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let a = arr(p)?;
+    if let Some(period) = period
+        && a.dtype().is_integer()
+        && let Ok(period) = period.extract::<i64>()
+    {
+        let r = guard(py, "unwrap", || {
+            math_fn::unwrap_int(&a, discont, axis, period)
+        })?;
+        return new(py, r);
+    }
+    let period = period.map_or(Ok(std::f64::consts::TAU), |p| p.extract())?;
     new(
         py,
         guard(py, "unwrap", || math_fn::unwrap(&a, discont, axis, period))?,
@@ -208,7 +278,14 @@ pub fn gradient(
     for v in varargs.iter() {
         spacing.push(match v.extract::<f64>() {
             Ok(d) => Spacing::Uniform(d),
-            Err(_) => Spacing::Coords(floats(&v)?),
+            Err(_) => {
+                if arr(&v)?.ndim() != 1 {
+                    return Err(PyValueError::new_err(
+                        "distances must be either scalars or 1d",
+                    ));
+                }
+                Spacing::Coords(floats(&v)?)
+            }
         });
     }
     if spacing.len() == 1 && axes.len() > 1 {
@@ -249,8 +326,21 @@ pub fn trapezoid(
     )
 }
 
-fn conv_mode(m: &str) -> PyResult<ConvolveMode> {
-    Ok(match m {
+fn conv_mode(m: &Obj<'_>) -> PyResult<ConvolveMode> {
+    if let Ok(i) = m.extract::<i64>() {
+        return match i {
+            0 => Ok(ConvolveMode::Valid),
+            1 => Ok(ConvolveMode::Same),
+            2 => Ok(ConvolveMode::Full),
+            _ => Err(PyValueError::new_err(format!(
+                "integer convolve/correlate mode must be 0, 1, or 2 (got {i})"
+            ))),
+        };
+    }
+    let m: String = m
+        .extract()
+        .map_err(|_| PyTypeError::new_err("convolve/correlate mode not understood"))?;
+    Ok(match m.as_str() {
         "full" | "f" => ConvolveMode::Full,
         "same" | "s" => ConvolveMode::Same,
         "valid" | "v" => ConvolveMode::Valid,
@@ -263,16 +353,26 @@ fn conv_mode(m: &str) -> PyResult<ConvolveMode> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (a, v, mode="full"))]
-pub fn convolve(py: Python<'_>, a: &Obj<'_>, v: &Obj<'_>, mode: &str) -> PyResult<Py<PyAny>> {
-    let (x, y, m) = (arr(a)?, arr(v)?, conv_mode(mode)?);
+#[pyo3(signature = (a, v, mode=ConvolveMode::Full))]
+pub fn convolve(
+    py: Python<'_>,
+    a: &Obj<'_>,
+    v: &Obj<'_>,
+    #[pyo3(from_py_with = conv_mode)] mode: ConvolveMode,
+) -> PyResult<Py<PyAny>> {
+    let (x, y, m) = (arr(a)?, arr(v)?, mode);
     new(py, guard(py, "convolve", || math_fn::convolve(&x, &y, m))?)
 }
 
 #[pyfunction]
-#[pyo3(signature = (a, v, mode="valid"))]
-pub fn correlate(py: Python<'_>, a: &Obj<'_>, v: &Obj<'_>, mode: &str) -> PyResult<Py<PyAny>> {
-    let (x, y, m) = (arr(a)?, arr(v)?, conv_mode(mode)?);
+#[pyo3(signature = (a, v, mode=ConvolveMode::Valid))]
+pub fn correlate(
+    py: Python<'_>,
+    a: &Obj<'_>,
+    v: &Obj<'_>,
+    #[pyo3(from_py_with = conv_mode)] mode: ConvolveMode,
+) -> PyResult<Py<PyAny>> {
+    let (x, y, m) = (arr(a)?, arr(v)?, mode);
     new(
         py,
         guard(py, "correlate", || math_fn::correlate(&x, &y, m))?,
@@ -286,17 +386,57 @@ pub fn interp(
     x: &Obj<'_>,
     xp: &Obj<'_>,
     fp: &Obj<'_>,
-    left: Option<f64>,
-    right: Option<f64>,
+    left: Option<&Obj<'_>>,
+    right: Option<&Obj<'_>>,
     period: Option<f64>,
 ) -> PyResult<Py<PyAny>> {
-    let (xa, xp, fp) = (arr(x)?, floats(xp)?, floats(fp)?);
+    for points in [xp, fp] {
+        if arr(points)?.ndim() != 1 {
+            return Err(PyValueError::new_err("Data points must be 1-D sequences"));
+        }
+    }
+    let (xa, xp, values) = (arr(x)?, floats(xp)?, arr(fp)?);
+    if values.dtype().is_complex() {
+        let mut fp = Vec::with_capacity(values.len());
+        guard(py, "interp", || {
+            values.for_each_scalar(|_, s| fp.push(s.to_c128()))
+        })?;
+        let end = |o: Option<&Obj<'_>>| -> PyResult<Option<numers::Complex<f64>>> {
+            let number = |o: &Obj<'_>| {
+                infer(o)?.ok_or_else(|| PyTypeError::new_err("left and right must be numbers"))
+            };
+            Ok(o.map(number).transpose()?.map(numers::Scalar::to_c128))
+        };
+        let (left, right) = (end(left)?, end(right)?);
+        let r = guard(py, "interp", || {
+            math_fn::interp_complex(&xa, &xp, &fp, left, right, period)
+        })?;
+        return new(py, r);
+    }
+    let end = |o: Option<&Obj<'_>>| o.map(|o| o.extract::<f64>()).transpose();
+    let (fp, left, right) = (floats(fp)?, end(left)?, end(right)?);
     new(
         py,
         guard(py, "interp", || {
             math_fn::interp(&xa, &xp, &fp, left, right, period)
         })?,
     )
+}
+
+/// Runs `f`, with NumPy's warning if there were no degrees of freedom to divide by.
+fn covariance(py: Python<'_>, f: impl FnOnce() -> numers::Result<Array> + Send) -> PyResult<Array> {
+    let (r, events) = py.detach(|| numers::capture_events(f));
+    let category = py.get_type::<PyRuntimeWarning>();
+    let flags = events.iter().map(|e| e.flags);
+    if flags.clone().any(|f| f.contains(numers::FpFlags::DIVIDE)) {
+        for msg in [
+            c"Degrees of freedom <= 0 for slice",
+            c"divide by zero encountered in divide",
+        ] {
+            PyErr::warn(py, &category, msg, 1)?;
+        }
+    }
+    r.map_err(|e| crate::error::to_py(py, e, "divide"))
 }
 
 #[pyfunction]
@@ -308,17 +448,61 @@ pub fn cov(
     y: Option<&Obj<'_>>,
     rowvar: bool,
     bias: bool,
-    ddof: Option<isize>,
+    ddof: Option<&Obj<'_>>,
     fweights: Option<&Obj<'_>>,
     aweights: Option<&Obj<'_>>,
     dtype: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let (x, ya) = (arr(m)?, opt(y)?);
-    let ddof = ddof.unwrap_or(if bias { 0 } else { 1 });
-    let fw = fweights.filter(|w| !w.is_none()).map(floats).transpose()?;
-    let aw = aweights.filter(|w| !w.is_none()).map(floats).transpose()?;
+    let ddof = match ddof {
+        None => isize::from(!bias),
+        Some(d) => {
+            let d: f64 = d.extract()?;
+            if d.fract() != 0.0 {
+                return Err(PyValueError::new_err("ddof must be integer"));
+            }
+            d as isize
+        }
+    };
+    let samples = match *x.shape() {
+        [n] => n,
+        [r, c] => {
+            if rowvar {
+                c
+            } else {
+                r
+            }
+        }
+        _ => 1,
+    };
+    let weights = |w: Option<&Obj<'_>>, name: &str| -> PyResult<Option<Vec<f64>>> {
+        let Some(w) = w else { return Ok(None) };
+        let shape = arr(w)?.shape().to_vec();
+        let v = floats(w)?;
+        if name == "fweights" && v.iter().any(|x| x.fract() != 0.0) {
+            return Err(PyTypeError::new_err("fweights must be integer"));
+        }
+        if shape.len() > 1 {
+            return Err(PyRuntimeError::new_err(format!(
+                "cannot handle multidimensional {name}"
+            )));
+        }
+        if v.len() != samples {
+            return Err(PyRuntimeError::new_err(format!(
+                "incompatible numbers of samples and {name}"
+            )));
+        }
+        if v.iter().any(|&x| x < 0.0) {
+            return Err(PyValueError::new_err(format!("{name} cannot be negative")));
+        }
+        Ok(Some(v))
+    };
+    let (fw, aw) = (
+        weights(fweights, "fweights")?,
+        weights(aweights, "aweights")?,
+    );
     let dtype = dtype_opt(dtype)?;
-    let r = guard(py, "cov", || {
+    let r = covariance(py, || {
         math_fn::cov(
             &x,
             ya.as_ref(),
@@ -345,9 +529,7 @@ pub fn corrcoef(
     let (xa, ya, dtype) = (arr(x)?, opt(y)?, dtype_opt(dtype)?);
     new(
         py,
-        guard(py, "corrcoef", || {
-            math_fn::corrcoef(&xa, ya.as_ref(), rowvar, dtype)
-        })?,
+        covariance(py, || math_fn::corrcoef(&xa, ya.as_ref(), rowvar, dtype))?,
     )
 }
 
@@ -387,12 +569,25 @@ fn bins_of<'a>(b: &Obj<'_>, edges: &'a mut Option<Array>) -> PyResult<Bins<'a>> 
             .map(Bins::Count)
             .ok_or_else(|| PyValueError::new_err("`bins` must be positive, when an integer"));
     }
-    *edges = Some(arr(b)?);
+    let a = arr(b)?;
+    if a.ndim() == 0 {
+        return Err(PyTypeError::new_err(
+            "`bins` must be an integer, a string, or an array",
+        ));
+    }
+    *edges = Some(a);
     Ok(Bins::Array(edges.as_ref().expect("just set")))
 }
 
 fn range_of(r: Option<&Obj<'_>>) -> PyResult<Option<(f64, f64)>> {
-    r.filter(|r| !r.is_none()).map(|r| r.extract()).transpose()
+    let Some(r) = r.filter(|r| !r.is_none()) else {
+        return Ok(None);
+    };
+    let ends: Vec<f64> = r.extract()?;
+    match ends[..] {
+        [lo, hi] => Ok(Some((lo, hi))),
+        _ => Err(PyValueError::new_err("range must have two elements")),
+    }
 }
 
 #[pyfunction]
@@ -427,9 +622,10 @@ pub fn histogram_bin_edges(
     range: Option<&Obj<'_>>,
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    if weights.is_some_and(|w| !w.is_none()) {
+    // Weights do not move the edges; only the estimators cannot take them.
+    if weights.is_some() && bins.is_some_and(|b| b.is_instance_of::<PyString>()) {
         return Err(PyTypeError::new_err(
-            "numers: histogram_bin_edges takes no weights=",
+            "Automated estimation of the number of bins is not supported for weighted data",
         ));
     }
     let x = arr(a)?;
@@ -454,11 +650,34 @@ pub fn _histogramdd(
     py: Python<'_>,
     samples: Vec<Bound<'_, PyAny>>,
     bins: Vec<Bound<'_, PyAny>>,
-    range: Option<Vec<(f64, f64)>>,
+    range: Option<Vec<Option<Bound<'_, PyAny>>>>,
     density: bool,
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let xs = samples.iter().map(arr).collect::<PyResult<Vec<_>>>()?;
+    // `None` for one axis: the range of its samples.
+    let range = match range {
+        None => None,
+        Some(all) => {
+            if all.len() != xs.len() {
+                return Err(PyValueError::new_err(
+                    "range argument must have one entry per dimension",
+                ));
+            }
+            let mut ends = Vec::with_capacity(all.len());
+            for (r, x) in all.iter().zip(&xs) {
+                ends.push(match range_of(r.as_ref())? {
+                    Some(r) => r,
+                    None => guard(py, "histogramdd", || {
+                        let edges = math_fn::histogram_bin_edges(x, Bins::Count(1), None)?;
+                        let at = |i| edges.get_scalar(&[i]).map(|s| s.to_f64().unwrap_or(0.0));
+                        Ok((at(0)?, at(1)?))
+                    })?,
+                });
+            }
+            Some(ends)
+        }
+    };
     let mut held: Vec<Option<Array>> = vec![None; bins.len()];
     let mut specs = Vec::with_capacity(bins.len());
     for (b, slot) in bins.iter().zip(held.iter_mut()) {

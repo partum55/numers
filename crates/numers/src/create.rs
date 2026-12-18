@@ -3,7 +3,7 @@
 //! `eye`/`identity`/`tri`/`tril`/`triu`/`diag`/`diagflat`/`vander`, grids & index builders,
 //! window functions, and NEP 50 scalar helpers.
 
-use crate::dtype::{DType, INTP, Operand, promote_types};
+use crate::dtype::{DType, INTP, Operand, promote_types, result_type};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::create::{
@@ -14,7 +14,7 @@ use crate::kernels::element::RawBool;
 use crate::kernels::manip::diagonal_layout;
 use crate::layout::{CopyOrder, MAX_NDIM, Order};
 use crate::scalar::Scalar;
-use crate::ufunc::Arg;
+use crate::ufunc::{Arg, Ufunc, call};
 use crate::{Array, Item};
 
 /// Axis ordering convention for [`meshgrid`].
@@ -583,13 +583,31 @@ pub fn full_like(
 const MAX_ARANGE_LEN: usize = 1 << 30;
 
 /// Evenly spaced values within `[start, stop)` separated by `step` (`numpy.arange`).
+///
+/// As in NumPy, the first two elements are `start` and `start + step` cast to the dtype, and the
+/// others continue with their difference: `arange(0, 3, 0.5)` of an integer dtype is all 0.
 pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Array> {
     let target = match dtype {
         Some(dt) => dt,
         None => promote_types(promote_types(start.dtype(), stop.dtype())?, step.dtype())?,
     };
-    if target.is_opaque() || target.is_complex() || target == DType::Bool {
+    if target.is_opaque() {
         return Err(Error::InvalidValue);
+    }
+    if [start, stop, step].iter().any(|s| s.dtype().is_complex()) {
+        return Err(Error::NotImplemented("arange of complex numbers"));
+    }
+    if target.is_complex() {
+        return arange(start, stop, step, Some(DType::F64))?.astype(target);
+    }
+    if target.is_bool() {
+        let ints = arange(start, stop, step, None)?;
+        if ints.len() > 2 {
+            return Err(Error::dtype(
+                "arange() is only supported for booleans when the result has at most length 2.",
+            ));
+        }
+        return ints.astype(target);
     }
 
     let any_float = start.dtype().is_float() || stop.dtype().is_float() || step.dtype().is_float();
@@ -597,32 +615,52 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
         let s = start.to_f64().ok_or(Error::InvalidValue)?;
         let e = stop.to_f64().ok_or(Error::InvalidValue)?;
         let st = step.to_f64().ok_or(Error::InvalidValue)?;
-        if !s.is_finite() || !e.is_finite() || !st.is_finite() {
-            return Err(Error::InvalidValue);
-        }
         if st == 0.0 {
             return Err(Error::ZeroStep);
         }
         let raw = (e - s) / st;
-        let len = if raw <= 0.0 || !raw.is_finite() {
-            0
+        if raw.is_nan() {
+            return Err(Error::value("arange: cannot compute length"));
+        }
+        let len = if raw == 0.0 && e != s && raw.is_sign_positive() {
+            1.0 // an infinite step
         } else {
-            let c = raw.ceil();
-            if c > MAX_ARANGE_LEN as f64 {
-                return Err(Error::Overflow);
-            }
-            c as usize
+            raw.ceil().max(0.0)
         };
-        if target == DType::F32 {
-            let vals: Vec<f32> = (0..len).map(|i| (s + i as f64 * st) as f32).collect();
-            return Array::from_vec(vals, &[len]);
+        if len >= isize::MAX as f64 {
+            return Err(Error::value("Maximum allowed size exceeded"));
         }
-        if target == DType::F64 {
-            let vals: Vec<f64> = (0..len).map(|i| s + i as f64 * st).collect();
-            return Array::from_vec(vals, &[len]);
+        if len > MAX_ARANGE_LEN as f64 {
+            return Err(Error::Overflow);
         }
-        let vals: Vec<Scalar> = (0..len).map(|i| Scalar::F64(s + i as f64 * st)).collect();
-        return vec_from_scalars(vals, target, &[len]);
+        let len = len as usize;
+        // The first two elements as they are, then `$s + i * $delta`.
+        macro_rules! fill {
+            ($t:ty, $s:expr, $next:expr) => {{
+                let (s, next): ($t, $t) = ($s, $next);
+                let delta = next - s;
+                let mut v: Vec<$t> = (0..len).map(|i| s + i as $t * delta).collect();
+                v.iter_mut().zip([s, next]).for_each(|(v, x)| *v = x);
+                v
+            }};
+        }
+        return match target {
+            DType::F64 => Array::from_vec(fill!(f64, s, s + st), &[len]),
+            DType::F32 => Array::from_vec(fill!(f32, s as f32, (s + st) as f32), &[len]),
+            DType::F16 => {
+                let half = |x: f64| crate::half::f16::from_f64(x).to_f32();
+                let vals = fill!(f32, half(s), half(s + st));
+                Array::from_vec(
+                    vals.into_iter().map(crate::half::f16::from_f32).collect(),
+                    &[len],
+                )
+            }
+            _ => {
+                let vals = fill!(i128, s as i128, (s + st) as i128);
+                let vals = vals.into_iter().map(|v| UfuncArg::Int(v).to_scalar(target));
+                vec_from_scalars(vals.collect::<Result<_>>()?, target, &[len])
+            }
+        };
     }
 
     // Exact integer path (handles signed & unsigned including U64).
@@ -920,6 +958,163 @@ fn f64_vec_to_dtype(values: Vec<f64>, dtype: DType, floor_ints: bool) -> Result<
     }
 }
 
+/// How [`linspace_arrays`], [`logspace_arrays`] and [`geomspace_arrays`] space their samples.
+#[derive(Clone, Copy, Debug)]
+pub struct Space {
+    /// The number of samples.
+    pub num: usize,
+    /// Whether the last sample is `stop`.
+    pub endpoint: bool,
+    /// The dtype of the result; by default the float or complex dtype of the endpoints.
+    pub dtype: Option<DType>,
+    /// The axis of the result that the samples are on.
+    pub axis: isize,
+}
+
+fn binary(op: Ufunc, a: &Array, b: &Array) -> Result<Array> {
+    Ok(call(op, &[Arg::Array(a), Arg::Array(b)], None)?.array)
+}
+
+fn unary(op: Ufunc, a: &Array) -> Result<Array> {
+    Ok(call(op, &[Arg::Array(a)], None)?.array)
+}
+
+fn has_zero(a: &Array) -> Result<bool> {
+    let mut zero = false;
+    a.for_each_scalar(|_, s| zero |= !s.to_bool())?;
+    Ok(zero)
+}
+
+/// `y`, with its samples on axis 0, as the result that `space` asks for.
+fn finish_space(y: Array, space: Space, floor: bool) -> Result<Array> {
+    let target = space.dtype.unwrap_or(y.dtype());
+    let y = if target == y.dtype() {
+        y
+    } else if y.dtype().is_complex() && !target.is_complex() {
+        return Err(Error::CastError {
+            from: y.dtype(),
+            to: target,
+        });
+    } else {
+        let y = match floor && target.is_integer() {
+            true => unary(Ufunc::Floor, &y)?,
+            false => y,
+        };
+        let out = Array::zeros(target, y.shape(), Order::C)?;
+        cast_into_array(&y, &out, true)?;
+        out
+    };
+    y.moveaxis(&[0], &[space.axis])
+}
+
+/// `numpy.linspace` between the elements of two arrays that broadcast together, and the spacing of
+/// each pair (`None` for less than two samples). The arithmetic is in the dtype of the endpoints.
+///
+/// ```
+/// use numers::Array;
+/// use numers::create::{Space, linspace_arrays};
+///
+/// let (start, stop) = (Array::from_vec(vec![0.0, 1.0], &[2])?, Array::from_vec(vec![2.0, 5.0], &[2])?);
+/// let space = Space { num: 3, endpoint: true, dtype: None, axis: -1 };
+/// let (y, step) = linspace_arrays(&start, &stop, space)?;
+/// assert_eq!(y.copy(numers::Order::C).to_vec::<f64>(), Some(vec![0.0, 1.0, 2.0, 1.0, 3.0, 5.0]));
+/// assert_eq!(step.unwrap().to_vec::<f64>(), Some(vec![1.0, 2.0]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn linspace_arrays(
+    start: &Array,
+    stop: &Array,
+    space: Space,
+) -> Result<(Array, Option<Array>)> {
+    let num = space.num;
+    let dt = result_type(&[
+        Operand::Array(start.dtype()),
+        Operand::Array(stop.dtype()),
+        Operand::Float(num as f64),
+    ])?;
+    let (start, stop) = (start.astype(dt)?, stop.astype(dt)?);
+    let delta = binary(Ufunc::Subtract, &stop, &start)?;
+    let mut shape = vec![1; delta.ndim() + 1];
+    shape[0] = num;
+    let at = Array::from_vec((0..num as i64).collect(), &shape)?.astype(dt)?;
+    let div = if space.endpoint {
+        num.saturating_sub(1)
+    } else {
+        num
+    };
+    let (y, step) = if div > 0 {
+        let by = Arg::Float(div as f64);
+        let step = call(Ufunc::TrueDivide, &[Arg::Array(&delta), by], None)?.array;
+        let y = if has_zero(&step)? {
+            let part = call(Ufunc::TrueDivide, &[Arg::Array(&at), by], None)?.array;
+            binary(Ufunc::Multiply, &part, &delta)?
+        } else {
+            binary(Ufunc::Multiply, &at, &step)?
+        };
+        (y, Some(step))
+    } else {
+        (binary(Ufunc::Multiply, &at, &delta)?, None)
+    };
+    let y = binary(Ufunc::Add, &y, &start)?;
+    if space.endpoint && num > 1 {
+        let last = y.slice(0, num - 1, 1, 1)?;
+        copy_same_dtype(&last, &stop.broadcast_to(last.shape())?)?;
+    }
+    Ok((finish_space(y, space, true)?, step))
+}
+
+/// `numpy.logspace` between powers of `base`, all three arrays that broadcast together.
+pub fn logspace_arrays(start: &Array, stop: &Array, base: &Array, space: Space) -> Result<Array> {
+    let lead: Vec<isize> = (0..base.ndim().saturating_sub(start.ndim()) as isize).collect();
+    let powers = Space {
+        dtype: None,
+        axis: 0,
+        ..space
+    };
+    let y = linspace_arrays(&start.expand_dims(&lead)?, stop, powers)?.0;
+    // A single real base does not widen the result.
+    let base = match base.ndim() == 0 && !base.dtype().is_complex() {
+        true => base.astype(y.dtype())?,
+        false => base.clone(),
+    };
+    finish_space(binary(Ufunc::Power, &base, &y)?, space, false)
+}
+
+/// `numpy.geomspace` between the elements of two arrays that broadcast together.
+pub fn geomspace_arrays(start: &Array, stop: &Array, space: Space) -> Result<Array> {
+    if has_zero(start)? || has_zero(stop)? {
+        return Err(Error::value("Geometric sequence cannot include zero"));
+    }
+    let dt = result_type(&[
+        Operand::Array(start.dtype()),
+        Operand::Array(stop.dtype()),
+        Operand::Float(space.num as f64),
+    ])?;
+    let dt = promote_types(dt, space.dtype.unwrap_or(DType::F64))?;
+    let (start, stop) = (start.astype(dt)?, stop.astype(dt)?);
+    // Between positive numbers: real negative ones and the phase of complex ones come back last.
+    let sign = binary(Ufunc::TrueDivide, &start, &unary(Ufunc::Absolute, &start)?)?;
+    let start = binary(Ufunc::TrueDivide, &start, &sign)?;
+    let stop = binary(Ufunc::TrueDivide, &stop, &sign)?;
+    let logs = Space {
+        dtype: Some(dt),
+        axis: 0,
+        ..space
+    };
+    let ten = Array::from_scalar(Scalar::F64(10.0))?;
+    let (log_start, log_stop) = (unary(Ufunc::Log10, &start)?, unary(Ufunc::Log10, &stop)?);
+    let y = logspace_arrays(&log_start, &log_stop, &ten, logs)?.copy(Order::C);
+    if space.num > 0 {
+        let first = y.slice(0, 0, 1, 1)?;
+        copy_same_dtype(&first, &start.broadcast_to(first.shape())?)?;
+        if space.num > 1 && space.endpoint {
+            let last = y.slice(0, space.num - 1, 1, 1)?;
+            copy_same_dtype(&last, &stop.broadcast_to(last.shape())?)?;
+        }
+    }
+    finish_space(binary(Ufunc::Multiply, &y, &sign)?, space, false)
+}
+
 /// 2-D array with ones on the `k`-th diagonal and zeros elsewhere (`numpy.eye`).
 pub fn eye(n: usize, m: Option<usize>, k: isize, dtype: DType, order: Order) -> Result<Array> {
     let m = m.unwrap_or(n);
@@ -1057,7 +1252,7 @@ pub fn diag(v: &Array, k: isize) -> Result<Array> {
             view.set_read_only();
             Ok(view)
         }
-        _ => Err(Error::ShapeMismatch),
+        _ => Err(Error::value("Input must be 1- or 2-d.")),
     }
 }
 
@@ -1095,7 +1290,9 @@ pub fn diagflat(v: &Array, k: isize) -> Result<Array> {
 /// Vandermonde matrix of 1-D `x` (`numpy.vander`), supporting real, integer, and complex dtypes.
 pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
     let &[len] = x.shape() else {
-        return Err(Error::ShapeMismatch);
+        return Err(Error::value(
+            "x must be a one-dimensional array or sequence.",
+        ));
     };
     let cols = n.unwrap_or(len);
     let dtype = match x.dtype() {
@@ -1279,7 +1476,7 @@ pub fn tril_indices(n: usize, k: isize, m: Option<usize>) -> Result<(Array, Arra
 /// Row and column indices for the lower triangle of a 2-D array (`numpy.tril_indices_from`).
 pub fn tril_indices_from(arr: &Array, k: isize) -> Result<(Array, Array)> {
     let &[n, m] = arr.shape() else {
-        return Err(Error::ShapeMismatch);
+        return Err(Error::value("input array must be 2-d"));
     };
     tril_indices(n, k, Some(m))
 }
@@ -1292,7 +1489,7 @@ pub fn triu_indices(n: usize, k: isize, m: Option<usize>) -> Result<(Array, Arra
 /// Row and column indices for the upper triangle of a 2-D array (`numpy.triu_indices_from`).
 pub fn triu_indices_from(arr: &Array, k: isize) -> Result<(Array, Array)> {
     let &[n, m] = arr.shape() else {
-        return Err(Error::ShapeMismatch);
+        return Err(Error::value("input array must be 2-d"));
     };
     triu_indices(n, k, Some(m))
 }
@@ -1310,10 +1507,12 @@ pub fn diag_indices(n: usize, ndim: usize) -> Result<Vec<Array>> {
 pub fn diag_indices_from(arr: &Array) -> Result<Vec<Array>> {
     let shape = arr.shape();
     if shape.len() < 2 {
-        return Err(Error::ShapeMismatch);
+        return Err(Error::value("input array must be at least 2-d"));
     }
     if shape.windows(2).any(|w| w[0] != w[1]) {
-        return Err(Error::InvalidValue);
+        return Err(Error::value(
+            "All dimensions of input must be of equal length",
+        ));
     }
     diag_indices(shape[0], shape.len())
 }

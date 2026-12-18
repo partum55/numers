@@ -67,7 +67,7 @@ uv add --prerelease allow numers
 **Rust**
 
 ```bash
-cargo add numers@1.0.0-rc.2
+cargo add numers@1.0.0-rc.3
 ```
 
 Wheels are built for Linux (x86_64, aarch64), Windows (x64) and macOS (Intel, Apple silicon). Elsewhere

@@ -24,19 +24,5 @@ def kron(a, b):
     return _n._product("kron", a, b)
 
 
-def matvec(x1, x2, /):
-    return _n._product("matvec", x1, x2)
-
-
-def vecmat(x1, x2, /):
-    return _n._product("vecmat", x1, x2)
-
-
-def vecdot(x1, x2, /, *, axis=-1):
-    return _n._vecdot(x1, x2, axis)
-
-
 def cross(a, b, axisa=-1, axisb=-1, axisc=-1, axis=None):
-    if axis is None and not axisa == axisb == axisc == -1:
-        raise NotImplementedError("numers: cross takes axis= only (no axisa/axisb/axisc)")
-    return _n._cross(a, b, -1 if axis is None else axis)
+    return _n._cross(a, b, (axisa, axisb, axisc) if axis is None else (axis,) * 3)

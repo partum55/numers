@@ -6,6 +6,32 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- `numers.__version__`.
+- NumPy's methods and attributes on scalars: `a.mean().round(2)`, `.astype()`, `.reshape()` and the rest.
+- dtype attributes `num`, `names`, `fields`, `isnative`, `base`, `shape`, `newbyteorder` and others.
+- The classes `Polynomial`, `Chebyshev`, `Legendre`, `Laguerre`, `Hermite` and `HermiteE`, the remaining
+  `numpy.polynomial` functions, `polyutils`, complex fits and `exceptions.RankWarning`.
+- `reduce`, `accumulate` and `reduceat` for every binary ufunc except `ldexp`; `identity`, `types`, `ntypes`,
+  `signature` and `resolve_dtypes`.
+- `matmul`, `divmod`, `frexp`, `modf`, `ldexp`, `vecdot`, `matvec` and `vecmat` are ufuncs, with `out=`, `dtype=` and
+  `casting=`.
+- `dtype=`, `out=`, `where=` and `initial=` for the `nan*` functions, and `out=` for `ptp`.
+- `__array_ufunc__` and `__array_function__`: NumPy functions called on numers arrays run in numers.
+- Integer input for `floor`, `ceil`, `trunc`, `rint`, `isnan`, `isinf`, `isfinite` and `reciprocal`.
+
+### Changed
+
+- `np.ones(3) + numers_array` gives a numers array; it was a NumPy array.
+
+### Fixed
+
+- `var` and `std` with `axis=()`, and reductions and `argsort` of 0-d arrays along axis 0 or -1.
+- `choose` on 0-d arrays, and `clip` of float16 with both bounds.
+- Comparing int64 with uint64 arrays, `vecmat` of complex vectors (it conjugates them), and powers of complex zero.
+- `power.outer` with negative integer exponents raises; it gave 0.
+
 ## [1.0.0-rc.2] - 2026-12-18
 
 ### Added

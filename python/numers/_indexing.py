@@ -95,19 +95,22 @@ def pad(array, pad_width, mode="constant", **kwargs):
     """``array`` with ``pad_width`` elements added before and after each axis, made by ``mode``."""
     from . import asarray
     a = asarray(array)
-    if isinstance(pad_width, dict):
+    if type(pad_width) is int and pad_width >= 0:
+        widths = [(pad_width, pad_width)] * a.ndim
+    elif isinstance(pad_width, dict):
         widths = [(0, 0)] * a.ndim
         for axis, width in pad_width.items():
             widths[axis] = (width, width) if isinstance(width, int) else tuple(width)
         pad_width = widths
-    try:
-        pad_width = asarray(pad_width)
-        integral = pad_width.dtype.kind == "i"
-    except TypeError:
-        integral = False
-    if not integral:
-        raise TypeError("`pad_width` must be of integral type.")
-    widths = _pairs(pad_width, a.ndim, True)
+    if type(pad_width) is not int or pad_width < 0:
+        try:
+            pad_width = asarray(pad_width)
+            integral = pad_width.dtype.kind == "i"
+        except TypeError:
+            integral = False
+        if not integral:
+            raise TypeError("`pad_width` must be of integral type.")
+        widths = _pairs(pad_width, a.ndim, True)
     if callable(mode):
         return _pad_by(a, widths, mode, kwargs)
     if mode not in _PAD_OPTIONS:

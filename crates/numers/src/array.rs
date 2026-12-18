@@ -79,8 +79,17 @@ impl Array {
     /// Array of `dtype` and `shape` filled with `value`.
     pub fn full(dtype: DType, shape: &[usize], value: Scalar, order: Order) -> Result<Self> {
         let val = value.cast_checked(dtype)?;
+        if (order == Order::C || shape.len() <= 1)
+            && let Some(out) = crate::create::full_c(dtype, shape, val)
+        {
+            return Ok(out);
+        }
         let out = Self::zeros(dtype, shape, order)?;
         if out.is_empty() {
+            return Ok(out);
+        }
+        if !matches!(dtype, DType::Opaque { .. }) {
+            crate::create::fill_scalar_in_place(&out, val)?;
             return Ok(out);
         }
         let n = out.len();
@@ -578,6 +587,9 @@ impl Array {
         if self.dtype != T::DTYPE {
             return None;
         }
+        if let Some(s) = self.as_slice::<T>() {
+            return Some(s.to_vec());
+        }
         let copy = self.copy(Order::C);
         let n = copy.len();
         // SAFETY: `copy` holds `n` contiguous aligned `T` elements.
@@ -586,6 +598,11 @@ impl Array {
 
     /// Copies elements into a fresh storage laid out in `order`.
     pub fn copy(&self, order: Order) -> Self {
+        if (order == Order::C || self.ndim() <= 1)
+            && let Some(out) = crate::create::copy_c_contiguous(self)
+        {
+            return out;
+        }
         let out = Self::zeros(self.dtype, self.shape(), order).expect("same shape as self");
         let copy_fn = match order {
             Order::C => crate::kernels::shape::copy_strided_c,

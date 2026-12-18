@@ -225,6 +225,25 @@ pub(crate) fn arg_rows<T: Reduce>(m: &[T], best: &mut [T], at: &mut [usize], lar
     )
 }
 
+#[inline(always)]
+fn clip_part<T: crate::kernels::element::Element>(src: &[T], dst: &mut [T], low: T, high: T) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = s.clip(low, high);
+    }
+}
+
+/// `dst[i] = src[i].clip(low, high)` (`numpy.clip` with scalar limits), on threads for long
+/// arrays. Each element is computed alone, so threads change nothing in the result.
+pub(crate) fn clip<T: crate::kernels::element::Element>(src: &[T], dst: &mut [T], low: T, high: T) {
+    par::chunks(dst, 1, 1 << 16, true, |first, part| {
+        let src = &src[first..first + part.len()];
+        walk::simd(
+            #[inline(always)]
+            || clip_part(src, part, low, high),
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

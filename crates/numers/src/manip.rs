@@ -505,6 +505,15 @@ pub fn pad_with(
                     PadMode::Reflect | PadMode::Symmetric if len == 1 => PadMode::Edge,
                     m => m,
                 };
+                if mode == PadMode::Constant {
+                    // Both pads in one fill each.
+                    for (at, width, v) in [(0, before, fill.0), (before + len, after, fill.1)] {
+                        if width > 0 {
+                            fill_scalar_in_place(&roi.slice(ax, at, 1, width)?, v)?;
+                        }
+                    }
+                    continue;
+                }
                 for dst_i in (0..before).chain((before + len)..out_shape[ax]) {
                     let dst_slab = roi.slice(ax, dst_i, 1, 1)?;
                     match pad_coord(dst_i, before, len, mode) {

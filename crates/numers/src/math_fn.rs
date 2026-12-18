@@ -86,17 +86,13 @@ fn to_f64_vec(a: &Array) -> Result<Vec<f64>> {
         return Err(Error::InvalidValue);
     }
     let f = cast_checked_array(a, DType::F64)?;
-    let mut out = Vec::with_capacity(f.len());
-    f.for_each_scalar(|_, s| out.push(s.to_f64().expect("f64")))?;
-    Ok(out)
+    Ok(f.to_vec::<f64>().expect("cast to f64"))
 }
 
 fn to_c128_vec(a: &Array) -> Result<Vec<Complex<f64>>> {
     a.dtype().numeric("this function")?;
     let c = cast_checked_array(a, DType::C128)?;
-    let mut out = Vec::with_capacity(c.len());
-    c.for_each_scalar(|_, s| out.push(s.to_c128().expect("cast above")))?;
-    Ok(out)
+    Ok(c.to_vec::<Complex<f64>>().expect("cast to complex128"))
 }
 
 /// Rounds elements of `a` to `decimals` decimal places (`numpy.round`), supporting `C64`/`C128`.
@@ -1696,12 +1692,10 @@ fn outer_edges_f64(data: &[f64], range: Option<(f64, f64)>) -> Result<(f64, f64)
     } else if data.is_empty() {
         (0.0, 1.0)
     } else {
-        let (mut lo, mut hi) = (data[0], data[0]);
-        for &v in data {
-            // A NaN, once met, stays.
-            lo = if v < lo || v.is_nan() { v } else { lo };
-            hi = if v > hi || v.is_nan() { v } else { hi };
-        }
+        use crate::kernels::{element::Element, extreme::fold};
+        // Both keep a NaN once met.
+        let lo = fold(data, <f64 as Element>::minimum);
+        let hi = fold(data, <f64 as Element>::maximum);
         if !lo.is_finite() || !hi.is_finite() {
             let name = |x: f64| {
                 if x.is_nan() {
@@ -1867,6 +1861,16 @@ fn estimate_bin_count(
 
 /// Computes only the bin edges used by [`histogram`] (`numpy.histogram_bin_edges`).
 pub fn histogram_bin_edges(a: &Array, bins: Bins<'_>, range: Option<(f64, f64)>) -> Result<Array> {
+    bin_edges(a, None, bins, range)
+}
+
+/// [`histogram_bin_edges`], reading `a` from `flat` (its values as f64) when given.
+fn bin_edges(
+    a: &Array,
+    flat: Option<&[f64]>,
+    bins: Bins<'_>,
+    range: Option<(f64, f64)>,
+) -> Result<Array> {
     if a.dtype() == DType::Bool || a.dtype().is_complex() || !a.dtype().is_numeric() {
         return Err(Error::InvalidValue);
     }
@@ -1883,25 +1887,44 @@ pub fn histogram_bin_edges(a: &Array, bins: Bins<'_>, range: Option<(f64, f64)>)
             Array::from_vec(v.to_vec(), &[v.len()])
         }
         _ => {
-            let flat = to_f64_vec(a)?;
-            let (first, last) = outer_edges_f64(&flat, range)?;
+            let owned;
+            let flat = match (flat, a.as_slice::<f64>()) {
+                (Some(f), _) | (None, Some(f)) => f,
+                (None, None) => {
+                    owned = to_f64_vec(a)?;
+                    &owned
+                }
+            };
+            let (first, last) = outer_edges_f64(flat, range)?;
             let n_bins = match bins {
                 Bins::Count(0) => return Err(Error::InvalidValue),
                 Bins::Count(k) => k,
-                other => estimate_bin_count(&flat, other, first, last, range.is_some())?,
+                other => estimate_bin_count(flat, other, first, last, range.is_some())?,
             };
             let out_dt = if a.dtype() == DType::F32 {
                 DType::F32
             } else {
                 DType::F64
             };
-            let edges = crate::create::linspace(
-                Scalar::F64(first),
-                Scalar::F64(last),
-                n_bins + 1,
-                true,
-                Some(out_dt),
-            )?;
+            let edges = if out_dt == DType::F32 {
+                // NumPy's edges come from float32 ends for float32 data, so are computed in it.
+                let end = |x: f64| Array::from_vec(vec![x as f32], &[]);
+                let space = crate::create::Space {
+                    num: n_bins + 1,
+                    endpoint: true,
+                    dtype: None,
+                    axis: 0,
+                };
+                crate::create::linspace_arrays(&end(first)?, &end(last)?, space)?.0
+            } else {
+                crate::create::linspace(
+                    Scalar::F64(first),
+                    Scalar::F64(last),
+                    n_bins + 1,
+                    true,
+                    Some(out_dt),
+                )?
+            };
             let ef = to_f64_vec(&edges)?;
             if ef.windows(2).any(|w| w[0] >= w[1]) {
                 return Err(Error::Value(format!(
@@ -1942,13 +1965,24 @@ pub fn histogram(
     density: bool,
     weights: Option<&Array>,
 ) -> Result<(Array, Array)> {
-    let edges = histogram_bin_edges(a, bins, range)?;
+    if a.dtype() == DType::Bool || a.dtype().is_complex() || a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let owned;
+    let vals = match a.as_slice::<f64>() {
+        Some(v) => v,
+        None => {
+            owned = to_f64_vec(a)?;
+            &owned[..]
+        }
+    };
+    let uniform = !matches!(bins, Bins::Edges(_) | Bins::Array(_));
+    let edges = bin_edges(a, Some(vals), bins, range)?;
     let ef = to_f64_vec(&edges)?;
     let nb = ef.len().checked_sub(1).ok_or(Error::InvalidValue)?;
     if nb == 0 {
         return Err(Error::InvalidValue);
     }
-    let vals = to_f64_vec(a)?;
     let w_vals = match weights {
         Some(w) => {
             if w.shape() != a.shape() {
@@ -1958,12 +1992,42 @@ pub fn histogram(
         }
         None => None,
     };
+    // Equal bins: the bin is computed, then moved by the edges themselves (NumPy does the
+    // same), so rounding never puts a value in a bin its edges exclude.
+    let (first, last) = (ef[0], ef[nb]);
+    let scale = nb as f64 / (last - first);
+    let bin = |v: f64| -> Option<usize> {
+        if !uniform {
+            return find_bin(&ef, v);
+        }
+        if !(v >= first && v <= last) {
+            return None;
+        }
+        let mut b = (((v - first) * scale) as usize).min(nb - 1);
+        while b > 0 && v < ef[b] {
+            b -= 1;
+        }
+        while b + 1 < nb && v >= ef[b + 1] {
+            b += 1;
+        }
+        Some(b)
+    };
 
     if w_vals.is_none() && !density {
+        // Counts are whole numbers, so threads, each counting a piece, change nothing.
+        let parts = crate::kernels::par::map_pieces(vals.len(), 1 << 16, |from, to| {
+            let mut counts = vec![0isize; nb];
+            for &v in &vals[from..to] {
+                if let Some(b) = bin(v) {
+                    counts[b] += 1;
+                }
+            }
+            counts
+        });
         let mut counts = vec![0isize; nb];
-        for &v in &vals {
-            if let Some(b) = find_bin(&ef, v) {
-                counts[b] += 1;
+        for part in parts {
+            for (c, p) in counts.iter_mut().zip(part) {
+                *c += p;
             }
         }
         return Ok((intp_from_isize(counts, &[nb])?, edges));
@@ -1971,7 +2035,7 @@ pub fn histogram(
 
     let mut hist = vec![0.0f64; nb];
     for (i, &v) in vals.iter().enumerate() {
-        if let Some(b) = find_bin(&ef, v) {
+        if let Some(b) = bin(v) {
             hist[b] += w_vals.as_ref().map_or(1.0, |w| w[i]);
         }
     }
@@ -1982,7 +2046,8 @@ pub fn histogram(
         }
         for (b, slot) in hist.iter_mut().enumerate() {
             let db = ef[b + 1] - ef[b];
-            *slot /= total * db;
+            // As NumPy: `n / db / n.sum()`.
+            *slot = *slot / db / total;
             if !slot.is_finite() {
                 return Err(Error::InvalidValue);
             }

@@ -107,3 +107,49 @@ def test_mask_reads(code):
 ])
 def test_mask_writes(code):
     check(code, **data(x=U, m=M, X=A, MA=MA, i=I))
+
+
+SPECIAL = np.array([0.0, -0.0, np.inf, -np.inf, np.nan, 5e-324, -1e-310, 2.2e-308, 1e308, 0.75, 0.5, 3.0, -12.5])
+F32 = np.concatenate([SPECIAL, U]).astype(np.float32)
+F32[[0, 1]] = [1e-45, -3e-40]  # float32 subnormals
+
+
+@pytest.mark.parametrize("code", [
+    "xp.frexp(s)", "xp.frexp(f)", "xp.frexp(u)", "xp.frexp(U2)", "xp.frexp(U2.T)", "xp.frexp(i)", "xp.frexp(u[::3])",
+    "xp.frexp(xp.asarray(2.5))", "xp.frexp(s.astype(xp.float16))", "xp.modf(s)", "xp.modf(f)", "xp.modf(U2.T)",
+    "xp.ldexp(s, 3)", "xp.ldexp(u, i)", "xp.ldexp(f, i[:3014] % 40)", "xp.ldexp(s, 1100)", "xp.ldexp(s, -1100)",
+    "xp.ldexp(xp.full(5, 0.75), xp.asarray([-1075, -1074, 1023, 1024, 2000]))", "xp.ldexp(f, 200)",
+    "xp.ldexp(f, -160)",
+])
+def test_float_parts(code):
+    check(code, **data(s=SPECIAL, f=F32, u=U, i=I, U2=A))
+
+
+@pytest.mark.parametrize("code", [
+    "xp.histogram(u)", "xp.histogram(u, 50)", "xp.histogram(u, 7, range=(0.2, 0.6))", "xp.histogram(i, 9)",
+    "xp.histogram(f, 13)", "xp.histogram(u, [0, 0.1, 0.5, 1])", "xp.histogram(u, xp.asarray([0, 0.3, 0.9]))",
+    "xp.histogram(u, 20, weights=u)", "xp.histogram(u, 20, density=True)", "xp.histogram(U2, 11)",
+    "xp.histogram(u, 'auto')", "xp.histogram(u, 'fd')", "xp.histogram(u[:0], 5)", "xp.histogram(xp.ones(9), 4)",
+    "xp.histogram(xp.arange(10.0), 10)", "xp.histogram(xp.asarray([0.0, 1e-300, 1.0]), 3)",
+    "xp.histogram(xp.asarray([1.0, 2.0, xp.nan]), 3)", "xp.histogram(u, 5, range=(0.5, 0.1))",
+    "xp.histogram(u, 5, range=(0, xp.inf))", "xp.histogram_bin_edges(u, 50)", "xp.histogram_bin_edges(i, 'sturges')",
+    "xp.histogram_bin_edges(f, 6)", "xp.histogram_bin_edges(U2.T, 8)", "xp.histogram_bin_edges(n, 4)",
+])
+def test_histogram(code):
+    check(code, text=False, **data(u=U, i=I, f=F32[13:], n=NAN, U2=A))
+
+
+@pytest.mark.parametrize("code", [
+    "xp.pad(u, 3)", "xp.pad(U2, 2)", "xp.pad(U2, (1, 2))", "xp.pad(U2, ((1, 2), (0, 3)))", "xp.pad(U2, 2, constant_values=7)",
+    "xp.pad(U2, {1: 3})", "xp.pad(i, 0)", "xp.pad(u, -1)", "xp.pad(u, 2.5)", "xp.pad(u, True)", "xp.pad(U2.T, 1)",
+    "xp.pad(U2, 2, mode='edge')", "xp.pad(m, 2)",
+    "xp.clip(u, 0.2, 0.8)", "u.clip(0.2, 0.8)", "xp.clip(n, 0.2, 0.8)", "xp.clip(u, xp.nan, 0.8)", "xp.clip(u, 0.8, 0.2)",
+    "xp.clip(i, -3, 4)", "xp.clip(f, 0.1, 0.5)", "xp.clip(U2.T, 0.3, 0.6)", "xp.clip(u, u[::-1], 0.9)", "xp.clip(u, None, 0.4)",
+    "a = u.copy(); xp.clip(a, 0.3, 0.4, out=a)", "a = xp.zeros(3001); xp.clip(u, 0.1, 0.2, out=a)",
+    "xp.clip(xp.asarray([-0.0, 0.0]), 0.0, 0.0)", "xp.clip(xp.asarray([-0.0, 0.0]), -0.0, -0.0)",
+    "xp.full(7, 2.5)", "xp.full((3, 4), 7, dtype=xp.int8)", "xp.full((2, 3), -0.0, order='F')", "xp.full(5, xp.nan)",
+    "xp.full(4, True)", "xp.full((2, 2), 1 + 2j)", "xp.full(3, [1, 2, 3])", "xp.full((0, 3), 1.0)",
+    "u.copy()", "U2.copy()", "U2.T.copy()", "U2.copy(order='F')", "xp.copy(i)", "m.copy()",
+])
+def test_rc3_costs(code):
+    check(code, **data(u=U, i=I, f=F32[13:], n=NAN, m=M, U2=A))

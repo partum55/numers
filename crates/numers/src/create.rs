@@ -284,6 +284,37 @@ macro_rules! with_item {
     };
 }
 
+/// A row-major copy of row-major `a`, built in a `Vec`: the new memory is written once, where
+/// zeroed storage would be written twice. `None` for other layouts and opaque dtypes.
+pub(crate) fn copy_c_contiguous(a: &Array) -> Option<Array> {
+    if !a.is_c_contiguous() {
+        return None;
+    }
+    let copy = || -> Result<Array> {
+        with_item!(a.dtype(), T => {
+            let data = a.as_slice::<T>().ok_or(Error::InvalidValue)?.to_vec();
+            Array::from_vec(data, a.shape())
+        })
+    };
+    copy().ok()
+}
+
+/// A row-major array of `shape` holding `value` everywhere, built in a `Vec` for the same
+/// reason as [`copy_c_contiguous`]. `None` for opaque dtypes.
+pub(crate) fn full_c(dtype: DType, shape: &[usize], value: Scalar) -> Option<Array> {
+    let n = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
+    if n.checked_mul(dtype.size())? > isize::MAX as usize {
+        return None;
+    }
+    let full = || -> Result<Array> {
+        with_item!(dtype, T => {
+            let typed = scalar_to_item::<T>(value)?;
+            Array::from_vec(vec![typed; n], shape)
+        })
+    };
+    full().ok()
+}
+
 /// Safely fills every element of `dst` with `value` (cast checked to `dst.dtype()`).
 pub(crate) fn fill_scalar_in_place(dst: &Array, value: Scalar) -> Result<()> {
     if !dst.is_writeable() {
@@ -301,6 +332,12 @@ pub(crate) fn fill_scalar_in_place(dst: &Array, value: Scalar) -> Result<()> {
     }
     with_item!(dst.dtype(), T => {
         let typed = scalar_to_item::<T>(val)?;
+        if dst.is_c_contiguous() {
+            let flat = dst.reshape(&[dst.len()]).expect("contiguous");
+            return flat.for_each_row_mut::<T>(0, |_, d| {
+                crate::kernels::par::chunks(d, 1, 1 << 16, true, |_, part| part.fill(typed))
+            });
+        }
         dst.for_each_strided_mut::<T>(|slot| *slot = typed)
     })
 }

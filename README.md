@@ -23,7 +23,7 @@
 
 <p align="center">
   <b>Docs</b>: <a href="https://docs.rs/numers">Rust API</a> · <a href="https://github.com/partum55/numers/blob/main/docs/rust-guide.md">Rust guide</a> · <a href="https://numpy.org/doc/stable/reference/">Python (NumPy's API)</a> · <a href="https://github.com/partum55/numers/blob/main/COMPATIBILITY.md">Compatibility</a>
-  &nbsp;|&nbsp; <a href="https://github.com/partum55/numers/blob/main/bench/results.md">Benchmarks</a>
+  &nbsp;|&nbsp; <a href="https://github.com/partum55/numers#benchmarks">Benchmarks</a>
   &nbsp;|&nbsp; <a href="https://github.com/partum55/numers/blob/main/CHANGELOG.md">Changelog</a>
   &nbsp;|&nbsp; <a href="https://github.com/partum55/numers/releases/latest">Releases</a>
 </p>
@@ -75,21 +75,7 @@ pip builds from source, which needs Rust 1.89+.
 
 ## Benchmarks
 
-Each bar is NumPy's median time divided by numers' on the same array, and each result is checked against NumPy
-before it is timed. These charts were measured on numers 0.1.5.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-dark.svg">
-  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-light.svg" alt="Speedup of numers over NumPy for 20 operations on 1,000,000 float64 elements: up to 5.9 times faster for where, 0.41 times for sort">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-dark.svg">
-  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-light.svg" alt="Speedup of numers over NumPy from 100 to 10 million elements for std, cumsum, add and sort">
-</picture>
-
-All numbers are in [`bench/results.md`](https://github.com/partum55/numers/blob/main/bench/results.md). To measure on your machine,
-see [Development](#development).
+Benchmarks of 1.0 against NumPy are on the way and will be added here in a coming release.
 
 ## Usage
 

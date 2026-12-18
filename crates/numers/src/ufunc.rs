@@ -2100,6 +2100,7 @@ fn clip_impl(
 fn materialize_input(inp: Input<'_>, dtype: DType) -> Result<Array> {
     match inp {
         Input::Array(a) => a.astype(dtype),
+        number if dtype == DType::F16 => materialize_input(number, DType::F64)?.astype(dtype),
         other => {
             let mut slot = [0u64; 2];
             write_input_scalar(other, dtype, &mut slot)?;

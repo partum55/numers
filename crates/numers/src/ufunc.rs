@@ -1492,6 +1492,7 @@ impl Ufunc {
                 Ok(at) if at < len => Ok(at),
                 _ => Err(Error::IndexOutOfRange {
                     index: i as isize,
+                    axis: ax,
                     len,
                 }),
             })

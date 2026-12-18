@@ -616,7 +616,7 @@ fn reduction_error(py: Python<'_>, op: Ufunc, e: Error, method: &str, chosen: bo
     match e {
         Error::UnsupportedDType { .. } if chosen || op.compares() => no_matching_loop(name(op)),
         Error::UnsupportedDType { .. } => no_loop(op, &[]),
-        Error::IndexOutOfRange { index, len } => PyIndexError::new_err(format!(
+        Error::IndexOutOfRange { index, len, .. } => PyIndexError::new_err(format!(
             "index {index} out-of-bounds in {}.{method} [0, {len})",
             name(op)
         )),
@@ -1067,9 +1067,6 @@ impl PyUfunc {
         })?
         .map_err(|e| match e {
             Error::UnsupportedDType { .. } => no_loop(op, &[]),
-            Error::IndexOutOfRange { index, len } if target.ndim() == 1 => PyIndexError::new_err(
-                format!("index {index} is out of bounds for axis 0 with size {len}"),
-            ),
             e => to_py(py, e, name(op)),
         })
     }

@@ -1,6 +1,7 @@
 """Small utilities: callables over arrays (``vectorize``, ``apply_along_axis``), dtype queries."""
 
 import builtins as _b
+from types import GenericAlias as _GenericAlias
 
 from . import _numers as _n
 from . import _scalars as _s
@@ -47,6 +48,67 @@ def issubdtype(arg1, arg2):
         kinds = ["real floating", "complex floating"]  # inexact
         return _n._isdtype(arg1, kinds)
     return _n._isdtype(arg1, [_KINDS.get(arg2, arg2)])
+
+
+def _limits_dtype(x):
+    """``(dtype, repr, kind)`` of ``x``, or else of its type. What numers has no dtype for is str, bytes or object."""
+    for t in (x, type(x)):
+        try:
+            d = _n.dtype(t)
+            return d, repr(d), d.kind
+        except TypeError:
+            pass
+    name, kind = {str: ("<U", "U"), bytes: ("S", "S")}.get(x if isinstance(x, type) else type(x), ("O", "O"))
+    return None, f"dtype({name!r})", kind
+
+
+class finfo:
+    """Limits of a float type, or of the parts of a complex one: ``eps``, ``max``, ``tiny``, ..."""
+
+    _cache = {}
+    __class_getitem__ = classmethod(_GenericAlias)
+
+    def __new__(cls, dtype):
+        if dtype is None:
+            raise TypeError("dtype must not be None")
+        d, name, _ = _limits_dtype(dtype)
+        info = None if d is None else _n._finfo(d)
+        if info is None:
+            raise ValueError(f"data type {name} not compatible with finfo")
+        self = object.__new__(cls)
+        self.__dict__.update(info)
+        return cls._cache.setdefault(self.dtype, self)
+
+    def __str__(self):
+        return self._str
+
+    def __repr__(self):
+        digits = {16: 5, 32: 7, 64: 16}[self.bits]
+        lo, hi = (format(float(x), f".{digits}e") for x in (self.min, self.max))
+        return f"{type(self).__name__}(resolution={self.resolution!s}, min={lo}, max={hi}, dtype={self.dtype})"
+
+
+class iinfo:
+    """Limits of an integer type: ``min``, ``max`` and ``bits``."""
+
+    __class_getitem__ = classmethod(_GenericAlias)
+
+    def __init__(self, int_type):
+        self.dtype, _, self.kind = _limits_dtype(int_type)
+        info = None if self.dtype is None else _n._iinfo(self.dtype)
+        if info is None:
+            raise ValueError(f"Invalid integer data type {self.kind!r}.")
+        self.bits, self.min, self.max, self._str = info
+        self.key = f"{self.kind}{self.bits}"
+
+    def __str__(self):
+        return self._str
+
+    def __repr__(self):
+        return f"{type(self).__name__}(min={self.min}, max={self.max}, dtype={self.dtype})"
+
+
+finfo.__module__ = iinfo.__module__ = "numers"
 
 
 def ndindex(*shape):

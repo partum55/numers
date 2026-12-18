@@ -681,7 +681,7 @@ impl PyArray {
 
     #[getter]
     fn dtype(&self) -> PyDType {
-        PyDType(self.inner.dtype())
+        self.inner.dtype().into()
     }
 
     #[getter]

@@ -20,6 +20,7 @@ pub mod io_binary;
 pub mod io_npz;
 pub mod io_text;
 pub mod layout;
+pub mod limits;
 pub mod manip;
 pub mod math_fn;
 pub mod misc;
@@ -61,6 +62,7 @@ pub use layout::{
     broadcast_shapes, broadcast_strides, checked_count, contiguous_strides, is_contiguous,
     normalize_axes, resolve_axis,
 };
+pub use limits::{FloatInfo, IntInfo};
 pub use print::{
     FloatMode, PrintOptions, Sign, array_repr, array_str, array2string, get_printoptions,
     set_printoptions, with_printoptions,

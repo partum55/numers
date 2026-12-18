@@ -3,6 +3,7 @@
 from collections import namedtuple as _nt
 
 from . import _numers as _n
+from ._misc import _asarray
 from ._numers import cond, lstsq as _lstsq, matrix_norm, matrix_power, matrix_rank, multi_dot, norm, tensorinv, \
     tensorsolve, vector_norm
 
@@ -84,6 +85,10 @@ def matmul(x1, x2, /):
 
 
 def outer(x1, x2, /):
+    x1, x2 = _asarray(x1), _asarray(x2)
+    if x1.ndim != 1 or x2.ndim != 1:
+        raise ValueError("Input arrays must be one-dimensional, but they are "
+                         f"x1.ndim={x1.ndim} and x2.ndim={x2.ndim}.")
     return _n._product("outer", x1, x2)
 
 

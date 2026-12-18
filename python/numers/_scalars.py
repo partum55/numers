@@ -24,10 +24,18 @@ def _binary(name):
     return op, rop
 
 
+class _NumpyDType:
+    """Lets NumPy take a scalar type or a scalar as a dtype: ``numpy.zeros(3, dtype=numers.float32)``."""
+
+    def __get__(self, obj, cls):
+        return cls.dtype.__numpy_dtype__
+
+
 class generic:
     """Base of the numers scalar types."""
 
     __slots__ = ()
+    __numpy_dtype__ = _NumpyDType()
     ndim = 0
     shape = ()
     size = 1

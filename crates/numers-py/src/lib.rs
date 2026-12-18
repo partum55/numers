@@ -144,6 +144,8 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(misc::format_float_scientific, m)?)?;
     m.add_function(wrap_pyfunction!(misc::isfortran, m)?)?;
     m.add_function(wrap_pyfunction!(misc::_isdtype, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::_finfo, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::_iinfo, m)?)?;
     m.add_function(wrap_pyfunction!(misc::promote_types, m)?)?;
     m.add_function(wrap_pyfunction!(misc::can_cast, m)?)?;
     m.add_function(wrap_pyfunction!(misc::result_type, m)?)?;

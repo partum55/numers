@@ -4,7 +4,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyComplex, PyFloat, PyInt};
+use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt};
 
 use numers::misc::{self, FloatPos, FloatSci, Kind, Trim};
 use numers::{Array, Casting, DType, testing};
@@ -12,7 +12,7 @@ use numers::{Array, Casting, DType, testing};
 use crate::array::PyArray;
 use crate::convert::to_array;
 use crate::dtype::{PyDType, to_dtype};
-use crate::scalar::infer;
+use crate::scalar::{infer, to_py};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -179,16 +179,68 @@ pub fn _isdtype(dtype: &Obj<'_>, kinds: Vec<Bound<'_, PyAny>>) -> PyResult<bool>
     Ok(misc::isdtype(d, &ks))
 }
 
+/// One dtype object promoted with itself is returned as it is, with its metadata.
 #[pyfunction]
-pub fn promote_types(type1: &Obj<'_>, type2: &Obj<'_>) -> PyResult<PyDType> {
+pub fn promote_types<'py>(type1: &Obj<'py>, type2: &Obj<'py>) -> PyResult<Bound<'py, PyDType>> {
+    if type1.is(type2)
+        && let Ok(d) = type1.cast::<PyDType>()
+    {
+        return Ok(d.clone());
+    }
     let (a, b) = (to_dtype(type1)?, to_dtype(type2)?);
-    numers::promote_types(a, b).map(PyDType).map_err(|_| {
+    let out = numers::promote_types(a, b).map_err(|_| {
         pyo3::exceptions::PyTypeError::new_err(format!(
             "The DTypes <{}> and <{}> do not have a common DType.",
             a.name(),
             b.name()
         ))
-    })
+    })?;
+    Bound::new(type1.py(), PyDType::from(out))
+}
+
+/// The attributes of `numers.finfo` (and its `str`), `None` if `dtype` is no float or complex.
+#[pyfunction]
+pub fn _finfo<'py>(dtype: &Obj<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let py = dtype.py();
+    let Ok(i) = to_dtype(dtype)?.finfo() else {
+        return Ok(None);
+    };
+    let out = PyDict::new(py);
+    out.set_item("dtype", PyDType::from(i.dtype))?;
+    out.set_item("_str", i.to_string())?;
+    for (name, v) in [
+        ("eps", i.eps),
+        ("epsneg", i.epsneg),
+        ("max", i.max),
+        ("min", i.min),
+        ("tiny", i.smallest_normal),
+        ("smallest_normal", i.smallest_normal),
+        ("smallest_subnormal", i.smallest_subnormal),
+        ("resolution", i.resolution),
+    ] {
+        out.set_item(name, to_py(py, v)?)?;
+    }
+    for (name, v) in [
+        ("bits", i.bits),
+        ("precision", i.precision),
+        ("nmant", i.nmant),
+        ("machep", i.machep),
+        ("negep", i.negep),
+        ("minexp", i.minexp),
+        ("maxexp", i.maxexp),
+        ("nexp", i.nexp),
+        ("iexp", i.iexp),
+    ] {
+        out.set_item(name, v)?;
+    }
+    Ok(Some(out))
+}
+
+/// `(bits, min, max, str)` of `numers.iinfo`, `None` if `dtype` is no integer.
+#[pyfunction]
+pub fn _iinfo(dtype: &Obj<'_>) -> PyResult<Option<(i32, i128, i128, String)>> {
+    let info = to_dtype(dtype)?.iinfo().ok();
+    Ok(info.map(|i| (i.bits, i.min, i.max, i.to_string())))
 }
 
 #[pyfunction]
@@ -210,11 +262,17 @@ pub fn can_cast(from_: &Obj<'_>, to: &Obj<'_>, casting: &str) -> PyResult<bool> 
     Ok(numers::can_cast(dtype_arg(from_)?, to_dtype(to)?, rule))
 }
 
-/// `result_type(*arrays_and_dtypes)`, with Python numbers weak (NEP 50).
+/// `result_type(*arrays_and_dtypes)`, with Python numbers weak (NEP 50). A lone dtype is returned
+/// as it is, with its metadata.
 #[pyfunction]
 #[pyo3(signature = (*args))]
-pub fn result_type(args: Vec<Bound<'_, PyAny>>) -> PyResult<PyDType> {
+pub fn result_type<'py>(py: Python<'py>, args: Vec<Obj<'py>>) -> PyResult<Bound<'py, PyDType>> {
     use numers::dtype::Operand;
+    if let [only] = &args[..]
+        && let Ok(d) = only.cast::<PyDType>()
+    {
+        return Ok(d.clone());
+    }
     let mut ops = Vec::with_capacity(args.len());
     for a in &args {
         ops.push(if a.is_exact_instance_of::<PyBool>() {
@@ -229,7 +287,7 @@ pub fn result_type(args: Vec<Bound<'_, PyAny>>) -> PyResult<PyDType> {
             Operand::Array(dtype_arg(a)?)
         });
     }
-    numers::dtype::result_type(&ops)
-        .map(PyDType)
-        .map_err(|e| crate::error::to_py(args[0].py(), e, "result_type"))
+    let out =
+        numers::dtype::result_type(&ops).map_err(|e| crate::error::to_py(py, e, "result_type"))?;
+    Bound::new(py, PyDType::from(out))
 }

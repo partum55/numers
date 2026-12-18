@@ -31,8 +31,8 @@ from ._indexing import (argwhere, copyto, extract, fill_diagonal, flatnonzero, i
                        pad, place, put_along_axis, putmask, ravel_multi_index, select, setdiff1d, setxor1d,
                        take_along_axis, union1d, unique, unique_all, unique_counts, unique_inverse, unique_values,
                        unpackbits, unravel_index)
-from ._misc import (apply_along_axis, apply_over_axes, base_repr, binary_repr, can_cast, format_float_positional,
-                    format_float_scientific, frompyfunc, isdtype, isfortran, isscalar, issubdtype, iterable, ndenumerate,
+from ._misc import (apply_along_axis, apply_over_axes, base_repr, binary_repr, can_cast, finfo, format_float_positional,
+                    format_float_scientific, frompyfunc, iinfo, isdtype, isfortran, isscalar, issubdtype, iterable, ndenumerate,
                     ndindex, promote_types, result_type, vectorize)
 from ._poly import poly, polyadd, polyder, polydiv, polyfit, polyint, polymul, polysub, polyval, roots
 from ._products import cross, dot, einsum, einsum_path, inner, kron, matvec, outer, tensordot, vdot, vecdot, vecmat

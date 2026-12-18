@@ -4,21 +4,46 @@
 
 use std::hash::{Hash, Hasher};
 
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyAttributeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyComplex, PyFloat, PyInt, PyString, PyTuple, PyType};
+use pyo3::types::{
+    PyBool, PyComplex, PyDict, PyFloat, PyInt, PyMappingProxy, PyString, PyTuple, PyType,
+};
 
 use numers::{DType, INTP};
 
 use crate::error::repr;
 
 #[pyclass(name = "dtype", module = "numers", frozen)]
-#[derive(Clone, Copy)]
-pub struct PyDType(pub DType);
+pub struct PyDType(pub DType, Option<Py<PyDict>>);
+
+impl From<DType> for PyDType {
+    fn from(dtype: DType) -> Self {
+        PyDType(dtype, None)
+    }
+}
+
+/// The `metadata=` argument: a `dict` if given, so `metadata=None` is an error as in NumPy.
+struct Metadata<'py>(Option<Bound<'py, PyDict>>);
+
+impl<'py> FromPyObject<'_, 'py> for Metadata<'py> {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        match obj.cast::<PyDict>() {
+            Ok(d) => Ok(Metadata(Some((*d).clone()))),
+            Err(_) => Err(PyTypeError::new_err(format!(
+                "must be dict, not {}",
+                obj.get_type().name()?
+            ))),
+        }
+    }
+}
 
 /// What `numers.dtype(obj)` understands: dtypes, names and codes (`'f8'`, `'float64'`, `'<i4'`,
-/// `'?'`), `float`/`int`/`complex`/`bool`, numers scalar types, NumPy's scalar types and anything
-/// with a NumPy typestr in `.str` or `.descr` (a NumPy dtype, without importing NumPy).
+/// `'?'`), `float`/`int`/`complex`/`bool`, numers scalar types, NumPy's scalar types, objects whose
+/// `.dtype` is a numers dtype (numers scalars, but no arrays, as in NumPy) and anything with a NumPy
+/// typestr in `.str` or `.descr` (a NumPy dtype, without importing NumPy).
 pub fn to_dtype(obj: &Bound<'_, PyAny>) -> PyResult<DType> {
     let py = obj.py();
     if let Ok(d) = obj.cast::<PyDType>() {
@@ -26,6 +51,11 @@ pub fn to_dtype(obj: &Bound<'_, PyAny>) -> PyResult<DType> {
     }
     if obj.is_none() {
         return Ok(DType::F64);
+    }
+    if obj.is_instance_of::<crate::array::PyArray>() {
+        return Err(PyTypeError::new_err(
+            "Cannot construct a dtype from an array",
+        ));
     }
     let parsed = if let Ok(s) = obj.cast::<PyString>() {
         DType::parse(s.to_str()?).ok()
@@ -47,6 +77,10 @@ pub fn to_dtype(obj: &Bound<'_, PyAny>) -> PyResult<DType> {
         } else {
             None
         }
+    } else if let Ok(d) = obj.getattr("dtype")
+        && let Ok(d) = d.cast::<PyDType>()
+    {
+        Some(d.get().0)
     } else if let Ok(s) = obj.getattr("str")
         && let Ok(s) = s.cast::<PyString>()
     {
@@ -93,9 +127,53 @@ pub fn check_numeric(dtype: DType) -> PyResult<DType> {
 
 #[pymethods]
 impl PyDType {
+    /// `align` and `copy` change nothing: they matter for structured dtypes only.
     #[new]
-    fn py_new(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
-        to_dtype(obj).map(PyDType)
+    #[pyo3(signature = (dtype, align=false, copy=false, metadata=Metadata(None)))]
+    #[allow(unused_variables)]
+    fn py_new<'py>(
+        dtype: &Bound<'py, PyAny>,
+        align: bool,
+        copy: bool,
+        metadata: Metadata<'py>,
+    ) -> PyResult<Bound<'py, Self>> {
+        let py = dtype.py();
+        let old = dtype.cast::<PyDType>().ok();
+        let metadata = match (metadata.0, old) {
+            (None, Some(d)) => return Ok(d.clone()),
+            (None, None) => None,
+            (Some(new), old) => {
+                // A copy; what the dtype already has wins.
+                let all = match old.and_then(|d| d.get().1.as_ref()) {
+                    Some(m) => m.bind(py).copy()?,
+                    None => PyDict::new(py),
+                };
+                all.update_if_missing(new.as_mapping())?;
+                Some(all.unbind())
+            }
+        };
+        Bound::new(py, PyDType(to_dtype(dtype)?, metadata))
+    }
+
+    #[getter]
+    fn metadata<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyMappingProxy>> {
+        let m = self.1.as_ref()?.bind(py);
+        Some(PyMappingProxy::new(py, m.as_mapping()))
+    }
+
+    /// What `numpy.dtype(numers_dtype)` asks for: the same `numpy.dtype`. NumPy must already be
+    /// loaded, which it is whenever it asks; numers never imports it.
+    #[getter(__numpy_dtype__)]
+    fn numpy_dtype<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match py
+            .import("sys")?
+            .getattr("modules")?
+            .cast_into::<PyDict>()?
+            .get_item("numpy")?
+        {
+            Some(numpy) => numpy.getattr("dtype")?.call1((self.0.typestr(),)),
+            None => Err(PyAttributeError::new_err("NumPy is not loaded")),
+        }
     }
 
     #[getter]
@@ -170,7 +248,15 @@ impl PyDType {
         self.0.name()
     }
 
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyType>, (String,))> {
-        Ok((py.get_type::<PyDType>(), (self.0.typestr(),)))
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyType>, Bound<'py, PyTuple>)> {
+        let s = self.0.typestr();
+        let args = match &self.1 {
+            Some(m) => (s, false, false, m).into_pyobject(py)?,
+            None => (s,).into_pyobject(py)?,
+        };
+        Ok((py.get_type::<PyDType>(), args))
     }
 }

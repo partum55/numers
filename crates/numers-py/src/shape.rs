@@ -6,19 +6,20 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
-use numers::Array;
 use numers::shape::{Block, JoinMode};
+use numers::{Array, Casting, Error};
 
 use crate::array::{PyArray, axes_of, result};
 use crate::convert::to_array;
-use crate::error::{broadcast_error, guard};
+use crate::error::{broadcast_error, cast_error, guard};
+use crate::methods::dtype_opt;
 use crate::scalar::Operand;
 
 type Obj<'py> = Bound<'py, PyAny>;
 
 /// `obj` as a `numers.Array` object (itself if it is one), so views can keep it as `base`.
 pub fn arr<'py>(obj: &Obj<'py>) -> PyResult<Bound<'py, PyArray>> {
-    Ok(crate::convert::_asarray(obj, None, None, None, 0)?.cast_into()?)
+    Ok(crate::convert::_asarray(obj, None, None, None, 0, numers::MAX_NDIM as isize)?.cast_into()?)
 }
 
 fn view(parent: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
@@ -55,18 +56,58 @@ fn views<'py>(parent: &Bound<'py, PyArray>, parts: Vec<Array>) -> PyResult<Bound
     PyList::new(parent.py(), items)
 }
 
+/// NumPy's text for arrays that cannot be joined along `axis` (`None`: stacked along a new one).
+fn join_mismatch(shapes: &[Vec<usize>], axis: Option<usize>) -> PyErr {
+    let Some(axis) = axis else {
+        return PyValueError::new_err("all input arrays must have the same shape");
+    };
+    let first = &shapes[0];
+    for (i, s) in shapes.iter().enumerate() {
+        if s.len() != first.len() {
+            return PyValueError::new_err(format!(
+                "all the input arrays must have same number of dimensions, but the array at index \
+                 0 has {} dimension(s) and the array at index {i} has {} dimension(s)",
+                first.len(),
+                s.len()
+            ));
+        }
+        if let Some(d) = (0..s.len()).find(|&d| d != axis && s[d] != first[d]) {
+            return PyValueError::new_err(format!(
+                "all the input array dimensions except for the concatenation axis must match \
+                 exactly, but along dimension {d}, the array at index 0 has size {} and the array \
+                 at index {i} has size {}",
+                first[d], s[d]
+            ));
+        }
+    }
+    PyValueError::new_err("the arrays cannot be joined")
+}
+
 /// `concatenate`/`stack`/`vstack`/`hstack`/`dstack`/`column_stack` of a sequence of arrays.
 #[pyfunction]
-#[pyo3(signature = (seq, mode, axis=None, out=None))]
+#[pyo3(signature = (seq, mode, axis=None, out=None, dtype=None, casting="same_kind"))]
 pub fn _join(
     py: Python<'_>,
     seq: &Obj<'_>,
     mode: &str,
     axis: Option<isize>,
-    out: Option<Bound<'_, PyArray>>,
+    out: Option<&Obj<'_>>,
+    dtype: Option<&Obj<'_>>,
+    casting: &str,
 ) -> PyResult<Py<PyAny>> {
     let all = arrays(seq)?;
     let refs: Vec<&Array> = all.iter().collect();
+    let dtype = dtype_opt(dtype)?;
+    let out = out
+        .filter(|o| !o.is_none())
+        .map(|o| o.cast::<PyArray>().cloned())
+        .transpose()
+        .map_err(|_| PyTypeError::new_err("'out' must be an array"))?;
+    let rule = Casting::parse(casting).map_err(|_| {
+        PyValueError::new_err(format!(
+            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', 'unsafe' (got '{casting}')"
+        ))
+    })?;
     let mode = match mode {
         "concatenate" => JoinMode::Concatenate(axis),
         "stack" => JoinMode::Stack(axis.unwrap_or(0)),
@@ -76,16 +117,67 @@ pub fn _join(
         _ => JoinMode::ColumnStack,
     };
     if refs.is_empty() {
-        return Err(PyValueError::new_err(
-            "need at least one array to concatenate",
+        let what = if matches!(mode, JoinMode::Stack(_)) {
+            "stack"
+        } else {
+            "concatenate"
+        };
+        return Err(PyValueError::new_err(format!(
+            "need at least one array to {what}"
+        )));
+    }
+    if dtype.is_some() && out.is_some() {
+        return Err(PyTypeError::new_err(
+            "concatenate() only takes `out` or `dtype` as an argument, but both were provided.",
         ));
     }
-    let r = guard(py, "concatenate", || numers::shape::join(&refs, mode))?;
-    if let Some(o) = &out {
-        let dst = o.borrow().inner.clone();
-        guard(py, "concatenate", || numers::ufunc::assign(&dst, &r))?;
+    let o = out.as_ref().map(|o| o.borrow().inner.clone());
+    if let Some(to) = dtype.or(o.as_ref().map(Array::dtype))
+        && let Some(a) = all.iter().find(|a| !numers::can_cast(a.dtype(), to, rule))
+    {
+        return Err(cast_error(a.dtype(), to, casting));
     }
-    result(py, r, out)
+    let joined = py.detach(|| {
+        numers::capture_events(|| numers::shape::join_with(&refs, mode, dtype, o.as_ref(), rule)).0
+    });
+    let r = joined.map_err(|e| {
+        let shapes = |least: usize| -> Vec<Vec<usize>> {
+            let pad = |a: &Array| {
+                let lead = least.saturating_sub(a.ndim());
+                std::iter::repeat_n(1, lead)
+                    .chain(a.shape().iter().copied())
+                    .collect()
+            };
+            all.iter().map(pad).collect()
+        };
+        match (e, mode) {
+            (Error::LengthMismatch { .. }, _) if out.is_some() => {
+                PyValueError::new_err("Output array is the wrong shape")
+            }
+            (Error::ShapeMismatch, JoinMode::Stack(_)) => join_mismatch(&shapes(0), None),
+            (Error::ShapeMismatch, JoinMode::Vstack) => join_mismatch(&shapes(2), Some(0)),
+            (Error::ShapeMismatch, JoinMode::Hstack) => {
+                let s = shapes(1);
+                let axis = usize::from(s[0].len() > 1);
+                join_mismatch(&s, Some(axis))
+            }
+            (Error::ShapeMismatch, JoinMode::Concatenate(Some(ax))) => {
+                let nd = all[0].ndim();
+                join_mismatch(
+                    &shapes(0),
+                    Some(if ax < 0 { ax + nd as isize } else { ax } as usize),
+                )
+            }
+            (Error::InvalidValue, _) => {
+                PyValueError::new_err("zero-dimensional arrays cannot be concatenated")
+            }
+            (e, _) => crate::error::to_py(py, e, "concatenate"),
+        }
+    })?;
+    match out {
+        Some(_) => result(py, r, out),
+        None => Ok(Py::new(py, PyArray::new(r))?.into_any()),
+    }
 }
 
 /// `split`/`array_split`: `sections` an int (equal parts unless `uneven`) or split indices.
@@ -411,15 +503,32 @@ pub fn resize(a: &Obj<'_>, new_shape: &Obj<'_>) -> PyResult<Py<PyAny>> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (filt, trim="fb"))]
-pub fn trim_zeros(filt: &Obj<'_>, trim: &str) -> PyResult<Py<PyAny>> {
-    let x = to_array(filt, None)?.0;
-    let t = trim.to_ascii_lowercase();
-    let axes: Vec<usize> = (0..x.ndim()).collect();
+#[pyo3(signature = (filt, trim="fb", axis=None))]
+pub fn trim_zeros(filt: &Obj<'_>, trim: &str, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
+    let p = arr(filt)?;
+    let x = p.borrow().inner.clone();
+    let t = trim.to_lowercase();
+    if !matches!(t.as_str(), "fb" | "bf" | "f" | "b") {
+        return Err(PyValueError::new_err(format!(
+            "unexpected character(s) in `trim`: '{trim}'"
+        )));
+    }
+    let axes = match axes_of(axis)? {
+        Some(axes) => numers::normalize_axes(&axes, x.ndim())
+            .map_err(|e| match e {
+                Error::InvalidValue => PyValueError::new_err("repeated axis in `axis` argument"),
+                e => crate::error::to_py(filt.py(), e, "trim_zeros"),
+            })?
+            .to_vec(),
+        None => (0..x.ndim()).collect(),
+    };
+    if axes.is_empty() {
+        return Ok(p.into_any().unbind());
+    }
     let r = guard(filt.py(), "trim_zeros", || {
         numers::manip::trim_zeros(&x, &axes, t.contains('f'), t.contains('b'))
     })?;
-    result(filt.py(), r, None)
+    view(&p, r)
 }
 
 /// `where(condition, x, y)`; the one-argument form is `nonzero` (in Python).

@@ -76,23 +76,17 @@ def cumulative_prod(x, /, *, axis=None, dtype=None, out=None, include_initial=Fa
 
 
 def median(a, axis=None, out=None, overwrite_input=False, keepdims=False):
-    _plain("median", None, out)
-    return _n._median(a, axis, keepdims, False)
+    return _n._median(a, axis, keepdims, False, out)
 
 
 def nanmedian(a, axis=None, out=None, overwrite_input=False, keepdims=False):
-    _plain("nanmedian", None, out)
-    return _n._median(a, axis, keepdims, True)
+    return _n._median(a, axis, keepdims, True, out)
 
 
 def _q(name, percent, nan):
-    def f(a, q, axis=None, out=None, overwrite_input=False, method="linear", keepdims=False, *, weights=None,
-          interpolation=None):
-        _plain(name, None, out)
-        if weights is not None:
-            raise NotImplementedError(f"numers: {name} takes no weights=")
-        return _n._quantile(a, q, axis, interpolation or method, keepdims, percent, nan)
-    f.__name__ = name
+    def f(a, q, axis=None, out=None, overwrite_input=False, method="linear", keepdims=False, *, weights=None):
+        return _n._quantile(a, q, axis, out, method, keepdims, weights, percent, nan)
+    f.__name__ = f.__qualname__ = name
     return f
 
 

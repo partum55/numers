@@ -81,9 +81,11 @@ def asarray(a, dtype=None, order=None, *, copy=None):
 asanyarray = asarray
 
 
-def array(object, dtype=None, *, copy=True, order="K", ndmin=0):
-    """A new array of ``object`` (a copy, unless ``copy`` is ``None`` or ``False``)."""
-    return _numers._asarray(object, dtype, copy, order, ndmin)
+def array(object, dtype=None, *, copy=True, order="K", ndmin=0, ndmax=64):
+    """A new array of ``object`` (a copy, unless ``copy`` is ``None`` or ``False``).
+
+    Nested lists deeper than ``ndmax`` raise ``ValueError``."""
+    return _numers._asarray(object, dtype, copy, order, ndmin, ndmax)
 
 
 def ascontiguousarray(a, dtype=None):

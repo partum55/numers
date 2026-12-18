@@ -31,7 +31,7 @@ fn out_inner(out: &Option<Bound<'_, PyArray>>) -> Option<Array> {
 }
 
 /// `r` copied into `out` when one is given (for core functions without an `out`).
-fn into_out(py: Python<'_>, r: Array, out: Option<Bound<'_, PyArray>>) -> PyResult<Py<PyAny>> {
+pub fn into_out(py: Python<'_>, r: Array, out: Option<Bound<'_, PyArray>>) -> PyResult<Py<PyAny>> {
     if let Some(o) = &out {
         let dst = o.borrow().inner.clone();
         guard(py, "out", || numers::ufunc::assign(&dst, &r))?;
@@ -90,6 +90,62 @@ fn no_identity(py: Python<'_>, e: PyErr, op: &str) -> PyErr {
         ));
     }
     e
+}
+
+/// Writes `r`, the result of `op`, to `out` as a ufunc does: repeated along new or length-1 axes,
+/// and cast if that is a `same_kind` cast. `which` tells several outputs apart (`" 1"`).
+pub fn write_out(
+    py: Python<'_>,
+    r: &Array,
+    out: &Bound<'_, PyArray>,
+    op: &str,
+    which: &str,
+) -> PyResult<()> {
+    let dst = out.borrow().inner.clone();
+    if !numers::can_cast(r.dtype(), dst.dtype(), numers::Casting::SameKind) {
+        return Err(PyTypeError::new_err(format!(
+            "Cannot cast ufunc '{op}' output{which} from dtype('{}') to dtype('{}') with casting \
+             rule 'same_kind'",
+            r.dtype().name(),
+            dst.dtype().name()
+        )));
+    }
+    let Ok(r) = r.broadcast_to(dst.shape()) else {
+        return Err(PyValueError::new_err(format!(
+            "non-broadcastable output operand with shape {} doesn't match the broadcast shape {}",
+            crate::error::shape_text(dst.shape()),
+            crate::error::shape_text(r.shape())
+        )));
+    };
+    guard(py, op, || numers::ufunc::assign(&dst, &r))
+}
+
+fn truthy(o: Option<&Obj<'_>>) -> PyResult<Option<bool>> {
+    o.filter(|o| !o.is_none())
+        .map(|o| o.is_truthy())
+        .transpose()
+}
+
+/// The sort that `kind=`, `stable=` and `descending=` ask for, and whether it is descending.
+fn sort_args(
+    kind: Option<&str>,
+    order: Option<&Obj<'_>>,
+    stable: Option<&Obj<'_>>,
+    descending: Option<&Obj<'_>>,
+) -> PyResult<(SortKind, bool)> {
+    let parsed = sort_kind(kind, order)?;
+    let (stable, descending) = (truthy(stable)?, truthy(descending)?);
+    if kind.is_some() && (stable.is_some() || descending.is_some()) {
+        return Err(PyValueError::new_err(
+            "`kind` and keyword parameters can't be provided at the same time. Use only one of them.",
+        ));
+    }
+    let kind = if stable == Some(true) {
+        SortKind::Stable
+    } else {
+        parsed
+    };
+    Ok((kind, descending == Some(true)))
 }
 
 fn sort_kind(kind: Option<&str>, order: Option<&Obj<'_>>) -> PyResult<SortKind> {
@@ -329,26 +385,38 @@ impl PyArray {
         )
     }
 
-    #[pyo3(signature = (axis=-1, kind=None, order=None))]
+    #[pyo3(signature = (axis=-1, kind=None, order=None, *, stable=None, descending=None))]
     fn sort(
         slf: &Bound<'_, Self>,
         axis: isize,
         kind: Option<&str>,
         order: Option<&Obj<'_>>,
+        stable: Option<&Obj<'_>>,
+        descending: Option<&Obj<'_>>,
     ) -> PyResult<()> {
-        let (a, kind) = (inner(slf), sort_kind(kind, order)?);
-        guard(slf.py(), "sort", || a.sort_in_place(axis, kind))
+        let a = inner(slf);
+        let (kind, descending) = sort_args(kind, order, stable, descending)?;
+        guard(slf.py(), "sort", || match descending {
+            true => numers::sort::sort_descending_in_place(&a, axis, kind),
+            false => a.sort_in_place(axis, kind),
+        })
     }
 
-    #[pyo3(signature = (axis=Some(-1), kind=None, order=None))]
+    #[pyo3(signature = (axis=Some(-1), kind=None, order=None, *, stable=None, descending=None))]
     fn argsort(
         slf: &Bound<'_, Self>,
         axis: Option<isize>,
         kind: Option<&str>,
         order: Option<&Obj<'_>>,
+        stable: Option<&Obj<'_>>,
+        descending: Option<&Obj<'_>>,
     ) -> PyResult<Py<PyAny>> {
-        let (a, kind) = (inner(slf), sort_kind(kind, order)?);
-        let r = guard(slf.py(), "argsort", || a.argsort(axis, kind))?;
+        let a = inner(slf);
+        let (kind, descending) = sort_args(kind, order, stable, descending)?;
+        let r = guard(slf.py(), "argsort", || match descending {
+            true => numers::sort::argsort_descending(&a, axis, kind),
+            false => a.argsort(axis, kind),
+        })?;
         result(slf.py(), r, None)
     }
 

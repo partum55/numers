@@ -2,17 +2,18 @@
 //! `average`, `ptp`, `cumulative_sum`/`prod`.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyIndexError, PyRuntimeWarning, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyFloat, PyInt, PyTuple};
 
+use numers::Error;
 use numers::reduce::NanOp;
-use numers::sort::QuantileMethod;
+use numers::sort::{QuantileMethod, QuantileOptions};
 
 use crate::array::{PyArray, axes_of, result};
 use crate::convert::to_array;
 use crate::error::guard;
-use crate::methods::dtype_opt;
+use crate::methods::{dtype_opt, into_out, write_out};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -111,21 +112,6 @@ pub fn _cumulative(
     result(py, r, out)
 }
 
-fn method(m: &str) -> PyResult<QuantileMethod> {
-    Ok(match m {
-        "linear" => QuantileMethod::Linear,
-        "lower" => QuantileMethod::Lower,
-        "higher" => QuantileMethod::Higher,
-        "midpoint" => QuantileMethod::Midpoint,
-        "nearest" => QuantileMethod::Nearest,
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "numers: quantile method '{m}' is not supported (linear, lower, higher, midpoint, nearest)"
-            )));
-        }
-    })
-}
-
 /// `median`/`nanmedian`.
 #[pyfunction]
 pub fn _median(
@@ -134,6 +120,7 @@ pub fn _median(
     axis: Option<isize>,
     keepdims: bool,
     nan: bool,
+    out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
     let x = to_array(a, None)?.0;
     let r = guard(py, "median", || {
@@ -143,7 +130,7 @@ pub fn _median(
             numers::sort::median(&x, axis, keepdims)
         }
     })?;
-    result(py, r, None)
+    into_out(py, r, out)
 }
 
 /// `percentile`/`quantile` and their `nan` forms (`percent`: `q` in percent).
@@ -153,42 +140,118 @@ pub fn _quantile(
     py: Python<'_>,
     a: &Obj<'_>,
     q: &Obj<'_>,
-    axis: Option<isize>,
-    method_name: &str,
+    axis: Option<&Obj<'_>>,
+    out: Option<&Obj<'_>>,
+    method: &str,
     keepdims: bool,
+    weights: Option<&Obj<'_>>,
     percent: bool,
     nan: bool,
 ) -> PyResult<Py<PyAny>> {
     let x = to_array(a, None)?.0;
+    if x.dtype().is_complex() {
+        return Err(PyTypeError::new_err("a must be an array of real numbers"));
+    }
     let qa = to_array(q, None)?.0;
-    let r = if nan {
-        if method_name != "linear" {
-            return Err(PyValueError::new_err(
-                "numers: nan quantiles support method='linear' only",
+    let mut in_range = true;
+    let top = if percent { 100.0 } else { 1.0 };
+    guard(py, "quantile", || {
+        qa.for_each_scalar(|_, s| {
+            in_range &= s.to_f64().is_some_and(|q| (0.0..=top).contains(&q));
+        })
+    })?;
+    if !in_range {
+        return Err(PyValueError::new_err(if percent {
+            "Percentiles must be in the range [0, 100]"
+        } else {
+            "Quantiles must be in the range [0, 1]"
+        }));
+    }
+    let axes = axes_of(axis)?;
+    let weights = weights
+        .filter(|w| !w.is_none())
+        .map(|w| to_array(w, None).map(|w| w.0))
+        .transpose()?;
+    if let Some(w) = &weights {
+        if method != "inverted_cdf" {
+            return Err(PyValueError::new_err(format!(
+                "Only method 'inverted_cdf' supports weights. Got: {method}."
+            )));
+        }
+        if w.shape() != x.shape() && axes.is_none() {
+            return Err(PyTypeError::new_err(
+                "Axis must be specified when shapes of a and weights differ.",
             ));
         }
-        let many = qa.ndim() > 0;
-        let qs: Vec<f64> = guard(py, "quantile", || qa.astype(numers::DType::F64))?
-            .to_vec::<f64>()
-            .unwrap_or_default();
+        let mut negative = false;
         guard(py, "quantile", || {
-            if percent {
-                numers::reduce::nan_percentile(&x, &qs, many, axis, keepdims)
-            } else {
-                numers::reduce::nan_quantile(&x, &qs, many, axis, keepdims)
-            }
-        })?
-    } else {
-        let m = method(method_name)?;
-        guard(py, "quantile", || {
-            if percent {
-                numers::sort::percentile(&x, &qa, axis, m, keepdims)
-            } else {
-                numers::sort::quantile(&x, &qa, axis, m, keepdims)
-            }
-        })?
+            w.for_each_scalar(|_, s| negative |= s.to_f64().is_some_and(|w| w < 0.0))
+        })?;
+        if negative {
+            return Err(PyValueError::new_err("Weights must be non-negative."));
+        }
+    }
+    let Some(method) = QuantileMethod::parse(method) else {
+        let names: Vec<String> = QuantileMethod::ALL
+            .iter()
+            .map(|m| format!("'{}'", m.0))
+            .collect();
+        return Err(PyValueError::new_err(format!(
+            "'{method}' is not a valid method. Use one of: dict_keys([{}])",
+            names.join(", ")
+        )));
     };
-    result(py, r, None)
+    if qa.ndim() > 2 {
+        return Err(PyValueError::new_err("q must be a scalar or 1d"));
+    }
+    if x.dtype().is_bool() && !method.is_discrete() {
+        return Err(PyTypeError::new_err(
+            "numpy boolean subtract, the `-` operator, is not supported, use the bitwise_xor, the \
+             `^` operator, or the logical_xor function instead.",
+        ));
+    }
+    let opts = QuantileOptions {
+        method,
+        percent,
+        keepdims,
+        ignore_nan: nan,
+        weights: weights.as_ref(),
+        weak_q: q.is_exact_instance_of::<PyFloat>() || q.is_exact_instance_of::<PyInt>(),
+    };
+    let (r, events) = py.detach(|| {
+        numers::capture_events(|| numers::sort::quantile_with(&x, &qa, axes.as_deref(), opts))
+    });
+    let r = r.map_err(|e| match e {
+        Error::Empty => PyIndexError::new_err("index -1 is out of bounds for axis 0 with size 0"),
+        Error::ShapeMismatch => PyValueError::new_err(
+            "Shape of weights must be consistent with shape of a along specified axis.",
+        ),
+        Error::InvalidValue if weights.is_some() => {
+            PyValueError::new_err("Weights included NaN, inf or were all zero.")
+        }
+        Error::InvalidValue => PyValueError::new_err("repeated axis"),
+        e => crate::error::to_py(py, e, "quantile"),
+    })?;
+    if !events.is_empty() {
+        let msg = c"All-NaN slice encountered";
+        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), msg, 1)?;
+    }
+    let Some(out) = crate::ufunc::out_of(out.cloned())? else {
+        return result(py, r, None);
+    };
+    if !method.is_discrete() {
+        write_out(py, &r, &out, "add", "")?;
+        return Ok(out.into_any().unbind());
+    }
+    let shape = out.borrow().inner.shape().to_vec();
+    if shape != r.shape() {
+        return Err(PyValueError::new_err(format!(
+            "Wrong shape of argument 'out', shape={} is required; got shape={}.",
+            crate::error::shape_text(r.shape()),
+            crate::error::shape_text(&shape)
+        )));
+    }
+    into_out(py, r, Some(out))
 }
 
 #[pyfunction]

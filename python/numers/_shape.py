@@ -5,27 +5,23 @@ from ._numers import (append, block, broadcast_arrays, broadcast_shapes, broadca
                       roll, rollaxis, rot90, tile, trim_zeros, unstack)
 
 
-def _cast(r, dtype, casting):
-    return r if dtype is None else r.astype(dtype, casting=casting)
-
-
-def concatenate(arrays, axis=0, out=None, *, dtype=None, casting="same_kind"):
-    return _cast(_n._join(arrays, "concatenate", axis, out), dtype, casting)
+def concatenate(arrays, /, axis=0, out=None, *, dtype=None, casting="same_kind"):
+    return _n._join(arrays, "concatenate", axis, out, dtype, casting)
 
 
 concat = concatenate
 
 
 def stack(arrays, axis=0, out=None, *, dtype=None, casting="same_kind"):
-    return _cast(_n._join(arrays, "stack", axis, out), dtype, casting)
+    return _n._join(arrays, "stack", axis, out, dtype, casting)
 
 
 def vstack(tup, *, dtype=None, casting="same_kind"):
-    return _cast(_n._join(tup, "vstack"), dtype, casting)
+    return _n._join(tup, "vstack", dtype=dtype, casting=casting)
 
 
 def hstack(tup, *, dtype=None, casting="same_kind"):
-    return _cast(_n._join(tup, "hstack"), dtype, casting)
+    return _n._join(tup, "hstack", dtype=dtype, casting=casting)
 
 
 def dstack(tup):

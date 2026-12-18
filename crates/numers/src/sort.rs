@@ -56,7 +56,10 @@ impl QuantileMethod {
         ("inverted_cdf", QuantileMethod::InvertedCdf),
         ("averaged_inverted_cdf", QuantileMethod::AveragedInvertedCdf),
         ("closest_observation", QuantileMethod::ClosestObservation),
-        ("interpolated_inverted_cdf", QuantileMethod::InterpolatedInvertedCdf),
+        (
+            "interpolated_inverted_cdf",
+            QuantileMethod::InterpolatedInvertedCdf,
+        ),
         ("hazen", QuantileMethod::Hazen),
         ("weibull", QuantileMethod::Weibull),
         ("linear", QuantileMethod::Linear),
@@ -76,7 +79,10 @@ impl QuantileMethod {
     /// Whether the result is always an element of the input, and so keeps its dtype.
     pub fn is_discrete(self) -> bool {
         use QuantileMethod::*;
-        matches!(self, Lower | Higher | Nearest | InvertedCdf | ClosestObservation)
+        matches!(
+            self,
+            Lower | Higher | Nearest | InvertedCdf | ClosestObservation
+        )
     }
 }
 
@@ -349,11 +355,7 @@ fn resolve_kth(kth: &[isize], len: usize) -> Result<Vec<usize>> {
     Ok(at)
 }
 
-fn sort_slice<T: Sortable>(
-    row: &mut [T],
-    kind: SortKind,
-    cmp: impl Fn(T, T) -> Ordering + Copy,
-) {
+fn sort_slice<T: Sortable>(row: &mut [T], kind: SortKind, cmp: impl Fn(T, T) -> Ordering + Copy) {
     match kind {
         SortKind::Quicksort | SortKind::Heapsort => row.sort_unstable_by(|&a, &b| cmp(a, b)),
         SortKind::Mergesort | SortKind::Stable => row.sort_by(|&a, &b| cmp(a, b)),
@@ -426,12 +428,7 @@ pub fn argsort_descending(a: &Array, axis: Option<isize>, kind: SortKind) -> Res
     argsort_impl(a, axis, kind, true)
 }
 
-fn argsort_impl(
-    a: &Array,
-    axis: Option<isize>,
-    kind: SortKind,
-    descending: bool,
-) -> Result<Array> {
+fn argsort_impl(a: &Array, axis: Option<isize>, kind: SortKind, descending: bool) -> Result<Array> {
     if a.dtype().is_opaque() {
         return Err(Error::InvalidValue);
     }
@@ -801,7 +798,11 @@ fn lanes_last(a: &Array, reduced: &[usize]) -> Result<Array> {
     let moved = a.permute(&order)?;
     let outer = a.ndim() - reduced.len();
     let len = moved.shape()[outer..].iter().product();
-    let shape: Vec<usize> = moved.shape()[..outer].iter().copied().chain([len]).collect();
+    let shape: Vec<usize> = moved.shape()[..outer]
+        .iter()
+        .copied()
+        .chain([len])
+        .collect();
     crate::shape::reshape(&moved, &shape, Order::C, None)
 }
 
@@ -847,7 +848,11 @@ pub fn quantile_with(
     }
     let mut qs = Vec::with_capacity(q.len());
     cast_array(q, DType::F64)?.for_each_strided::<f64>(|raw| {
-        qs.push(if opts.percent { round_to(precision, raw / 100.0) } else { raw });
+        qs.push(if opts.percent {
+            round_to(precision, raw / 100.0)
+        } else {
+            raw
+        });
     })?;
     if qs.iter().any(|q| !(0.0..=1.0).contains(q)) {
         return Err(Error::InvalidValue);
@@ -993,7 +998,11 @@ fn weighted_cdf<T>(sorted: &[(T, f64)], precision: DType) -> Option<Vec<f64>> {
         return None;
     }
     for c in &mut cdf {
-        *c = if *c == 0.0 { -1.0 } else { round_to(precision, *c / sum) };
+        *c = if *c == 0.0 {
+            -1.0
+        } else {
+            round_to(precision, *c / sum)
+        };
     }
     Some(cdf)
 }

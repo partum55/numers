@@ -14,7 +14,7 @@ differs from NumPy, and what is still missing.
 | reductions, cumulative and `nan*` functions | `reduce` |
 | shape manipulation, indexing, sorting | `shape`, `index`, `sort` |
 | array creation, `manip`, math functions, histograms, set routines | `create`, `manip`, `math_fn` |
-| complex helpers, `numpy.fft`, `numpy.linalg`, `numpy.random` (`Generator`) | `complex`, `fft`, `linalg`, `random` |
+| complex helpers, `numpy.fft`, `numpy.linalg`, `numpy.random` (`Generator`, `RandomState`) | `complex`, `fft`, `linalg`, `random` |
 | `array_repr`, `array_str`, `array2string`, print options | `print` |
 | `.npy`: `save` / `load` | `io` |
 | `.npz`: `savez`, `savez_compressed`, `load` | `io_npz` |
@@ -81,10 +81,12 @@ How these are checked:
 - **`fix` follows the `trunc` ufunc**, so it has the same dtype rules.
 
 ### numpy.random
-- **Only `PCG64`.** `Generator`, `PCG64`, `SeedSequence`, `BitGenerator` and `default_rng` give NumPy's streams for the same seed. Core has no MT19937, so there is no `RandomState` and no module-level `seed`/`rand`/`randn`/`random_sample`/...; `PCG64DXSM`, `Philox` and `SFC64` are not ported either (`AttributeError`).
-- **`multivariate_normal` with `method='svd'` (the default) or `'eigh'` draws differently from NumPy.** The factor's singular/eigen-vector signs come from faer, not LAPACK. The distribution is the same; `method='cholesky'` matches NumPy exactly for 2-d covariances; from 3-d on, NumPy's BLAS `x @ L.T` can round the last bit differently. The `svd` positive-semidefinite check is not NumPy's `allclose` test.
-- **Not ported:** `standard_gamma` with `dtype=float32` or `out=`, `standard_exponential(method='inv')`, `multivariate_hypergeometric(method='count')`, `integers` with a `high` of `2**64` for `uint64`, `BitGenerator.lock`/`capsule`/`ctypes`/`cffi`, pickling of generators, and `SeedSequence` objects other than numers' own (`ISeedSequence`).
-- **`PCG64.seed_seq` is shared with `spawn`, as in NumPy, but `dirichlet` rejects an `alpha` of `0`** (NumPy allows it). Parameter errors are `ValueError`s with the core's generic message, not NumPy's text.
+- **The same seed gives NumPy's numbers**, for `Generator` on `PCG64` or `MT19937`, and for the legacy `RandomState` and the module-level functions (`seed`, `rand`, `randn`, `randint`, `normal`, ...), which share one global `RandomState` that threads can use at once. The exceptions are the `multivariate_normal` methods below.
+- **`PCG64DXSM`, `Philox` and `SFC64` are not ported** (`AttributeError`).
+- **`multivariate_normal` with `method='svd'` or `'eigh'` can draw differently from NumPy for the same seed.** `'svd'` is the default of `Generator` and the only method of `RandomState`. The factor's singular/eigen-vector signs come from faer, not LAPACK; NumPy's own depend on the LAPACK it was built with. The distribution is the same, and so is the number of draws taken. `method='cholesky'` matches NumPy exactly for 2-d covariances; from 3-d on, NumPy's BLAS `x @ L.T` can round the last bit differently. The `svd` positive-semidefinite check of `Generator` is not NumPy's `allclose` test (that of `RandomState` is).
+- **Not ported:** `BitGenerator.lock`/`capsule`/`ctypes`/`cffi`, reading pickles made by NumPy, and `SeedSequence` objects other than numers' own (`ISeedSequence`).
+- **Object and string arrays** cannot be drawn from or shuffled, as elsewhere in numers; lists of any objects can be shuffled.
+- **Parameter errors** have NumPy's types, and for `RandomState` its text. A range that overflows in `uniform` is an `OverflowError` with the core's generic message.
 
 ## Not yet implemented
 

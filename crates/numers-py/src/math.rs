@@ -77,6 +77,19 @@ pub fn _compare(
             _ => flag(math_fn::array_equiv(&x, &y)),
         };
     }
+    let plain = |t: &Obj<'_>| -> Option<f64> {
+        let t = t.cast_exact::<PyFloat>().ok()?.value();
+        t.is_finite().then_some(t)
+    };
+    if let (Some(rt), Some(at)) = (plain(rtol), plain(atol)) {
+        return match kind {
+            "isclose" => new(
+                py,
+                guard(py, kind, || math_fn::isclose(&x, &y, rt, at, equal_nan))?,
+            ),
+            _ => flag(math_fn::allclose(&x, &y, rt, at, equal_nan)),
+        };
+    }
     let (rt, at) = (arr(rtol)?, arr(atol)?);
     if !(numers::manip::all_finite(&rt) && numers::manip::all_finite(&at)) {
         let msg = format!("One of rtol or atol is not valid, atol: {atol}, rtol: {rtol}");

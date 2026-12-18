@@ -172,12 +172,12 @@ def shape(a):
 
 
 def size(a, axis=None):
-    from . import exceptions
     a, total = _a(a), 1
     if axis is None:
         return a.size
     for ax in axis if isinstance(axis, tuple) else (axis,):
         if not -a.ndim <= ax < a.ndim:
+            from . import exceptions
             raise exceptions.AxisError(f"axis {ax} is out of bounds for array of dimension {a.ndim}")
         total *= a.shape[ax]
     return total

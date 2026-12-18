@@ -1,4 +1,4 @@
-"""Axes of 0-d arrays in reductions, and the bool loops of integer ufuncs, as in NumPy."""
+"""Axes of 0-d arrays, the bool loops of integer ufuncs and reductions to float16, as in NumPy."""
 
 import warnings
 
@@ -33,5 +33,15 @@ def test_axis_of_0d(name, axis):
 def test_bool_operands(name):
     def call(xp):
         return getattr(xp, name)(xp.array(True), xp.array(True))
+
+    assert outcome(nr, call) == outcome(np, call)
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "u1", "?"])
+@pytest.mark.parametrize("name", ["sum", "prod", "mean", "var", "std"])
+def test_reductions_to_float16(name, dtype):
+    def call(xp):
+        a = xp.array([1.1, 2.2, 3.3, 10.05, 7.0]).astype(dtype)
+        return getattr(a, name)(dtype="f2")
 
     assert outcome(nr, call) == outcome(np, call)

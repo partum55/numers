@@ -43,34 +43,31 @@ How these are checked:
 - **`ldexp` has no `reduce`, `accumulate`, `reduceat` or `at`**, and `resolve_dtypes` covers only ufuncs with one result and one loop dtype. `power.reduce` and `arctan2.reduce` combine every element from left to right; NumPy 2.5 skips elements of contiguous float data.
 - **`signature=` selects only loops with one dtype throughout**; a mix of dtypes raises `NotImplementedError`.
 - **Error handling has no `'log'` mode**, and `seterrcall` takes only callables (called as `func(kind, flag)`). `errstate` is thread-local, not a context variable.
-- **`Array` methods not ported:** `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `take` supports only `mode='raise'`; `sort`/`argsort` take no `order=` (no structured dtypes); `setflags` changes only `write`.
-- **`linspace`/`logspace`/`geomspace` take scalar `start`/`stop` only** (no array endpoints, no `axis=`).
-- **`nan*` reductions and `ptp` take no `dtype=`/`out=`/`where=`** (`NotImplementedError`), and `median`/`nanmedian` only one `axis=`. `median([])` raises instead of returning NaN with a warning. A quantile between two equal infinities is that infinity, not NaN.
+- **`Array` methods not ported:** `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `sort`/`argsort` take no `order=` (no structured dtypes); `setflags` changes only `write`.
+- **`nanvar` and `nanstd` take no `mean=`.** A quantile between two equal infinities is that infinity, not NaN.
 - **`Array.resize` never invalidates another array's memory.** With `refcheck=False`, views and buffers of the array keep the old memory, where NumPy leaves them pointing at freed memory. Weak references are not checked (arrays do not support them). As in NumPy, `refcheck` can refuse a lone array from Python 3.14 on, and cannot always tell a second name for it.
 - **`Array.flat`** has no public type (`numpy.flatiter`), and works for more than 32 dimensions.
 - **`r_`/`c_` make no matrices:** the `'r'`/`'c'` directives and matrix strings raise `NotImplementedError`.
 - **`shares_memory` is always exact:** `max_work` never makes it give up with `TooHardError`.
 - **`typecodes`, `sctypeDict` and `ScalarType` list only the dtypes numers has.** `setbufsize` is accepted and changes nothing but `getbufsize()`.
 - **`trim_zeros` of nested lists returns an array**; a 1-d list or tuple gives a list or tuple.
-- **`unique` has no `axis=`; `pad` supports the `constant`, `edge`, `reflect`, `symmetric` and `wrap` modes with one constant value.**
-- **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `vectorize` has no `signature=`, and `frompyfunc` is `vectorize` (no object dtype).
-- **`linalg`:** `eigvals`/`eig` of a real matrix with real eigenvalues give real arrays (NumPy 2.5 gives complex); `qr` has no `mode='raw'`; `svd(hermitian=True)` is the plain SVD; `cross` takes `axis=` only; `matrix_rank` has no `rtol=`.
-- **I/O:** `load` reads whole files (no `mmap_mode=`) and `NpzFile` loads every entry at once; `loadtxt` has no `converters=`/`quotechar=`; text encodings are UTF-8 and Latin-1.
+- **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `frompyfunc` returns a plain function over broadcast arrays (no object dtype).
+- **`linalg`:** `eigvals`/`eig` of a real matrix with real eigenvalues give real arrays (NumPy 2.5 gives complex); `svd(hermitian=True)` is the plain SVD.
+- **I/O:** `load` reads whole files (no `mmap_mode=`) and `NpzFile` loads every entry at once; text encodings are UTF-8 and Latin-1.
 - **NumPy interop:** NumPy functions and ufuncs called on numers arrays run in numers, under NumPy's `errstate`, and return numers arrays. What numers lacks runs in NumPy on converted arguments. A NumPy ufunc called with `out=...` on 0-d numers arrays returns a scalar, because NumPy does not pass `out=...` on. `__array_namespace__` returns `numers`. DLPack export is versioned (1.0, with the read-only flag) when the consumer asks for it, else legacy.
 - **NumPy takes numers types as dtypes.** `numpy.dtype(numers.float64)` and `numpy.zeros(3, dtype=numers.dtype('f4'))` work through `__numpy_dtype__`, which looks NumPy up in `sys.modules` and never imports it. `metadata` is not passed on.
 - **`dtype.newbyteorder` raises `NotImplementedError` for a non-native order** of dtypes of several bytes, and `dtype * n` raises too (no subarray dtypes).
 - **Scalars** have no `getfield`, `setfield`, `dump`, `dumps`, `__array_struct__`, `__array_wrap__` or `__setstate__`. Their `__array_interface__["data"]` is a `memoryview`, not a `(pointer, readonly)` tuple. `round` of booleans keeps bool; NumPy gives float16.
 - **`dtype(..., metadata=)` lives on the Python dtype object only.** It survives `dtype(d)`, pickling, copying, `promote_types(d, d)`, `result_type(d)` and `iinfo(d).dtype`. Arrays do not keep it: `zeros(3, dtype=d).dtype.metadata` is `None` (NumPy keeps it on the array, its views, copies and some results), and so `asarray(a, dtype=d)` is `a` itself when only the metadata differs. `align=` and `copy=` are accepted and have no effect, as there are no structured dtypes.
-- **Known gaps:** `IndexError` messages lack the axis number (the core does not report it); Python-int scalar arithmetic does not warn on overflow beyond what the core reports.
-- **`set_printoptions` has no `formatter=`, `override_repr=` or `legacy=`.**
+- **Known gaps:** Python-int scalar arithmetic does not warn on overflow beyond what the core reports. `arange` takes no complex endpoints.
+- **`set_printoptions` has no `override_repr=` or `legacy=`.**
 
 ### I/O
 - **`frombuffer` copies a borrowed slice.** `frombuffer_owned` takes over an owned buffer without copying when its elements are aligned, and returns a read-only array in that case. The Python layer is responsible for zero-copy views of Python buffers.
 - **`fromstring` supports text mode only.** An element that cannot be parsed is an error. NumPy instead stops at that element with a `DeprecationWarning`. The binary mode (`sep=""`) is `frombuffer`.
 - **`savez` refuses duplicate names.** It writes ZIP64 records only where sizes need them, whereas NumPy forces them on every entry. NumPy reads both forms.
-- **`genfromtxt` has no `names`, `converters` or structured output.** Missing, empty and unparseable fields become `filling_values`. The defaults are NaN for floats, `-1` for integers and `False` for booleans.
+- **`genfromtxt` has no `names` or structured output**, and its `converters` must return the array's dtype. `dtype=None` gives float64 where NumPy infers the type of each column. Missing, empty and unparseable fields become `filling_values`. The defaults are NaN for floats, `-1` for integers and `False` for booleans.
 - **The printf formatter used by `savetxt` and `tofile` is a subset.** It supports conversions `d i u f F e E g G x X o s` with flags `-+ 0#`, width and precision. It does not support `%r`, `%c` or mapping keys.
-- **`loadtxt` drops some arguments.** `converters` and `quotechar` are left to the Python layer.
 
 ### Polynomials
 - **Legacy `poly*` results are always `float64`, or `complex128` when an input is complex.** NumPy keeps integer dtypes for `polyadd`, `polysub`, `polymul`, `polyder` and `polyval`. `poly1d` arithmetic follows from this: `poly1d([1, 2]) * poly1d([1, 2])` has float coefficients.

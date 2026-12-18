@@ -242,7 +242,10 @@ pub fn reduce_with(
     axes: Option<&[isize]>,
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
-    if a.dtype() == DType::F16 && matches!(opts.dtype, None | Some(DType::F16)) {
+    let to_f16 = opts.dtype == Some(DType::F16)
+        && !a.dtype().is_complex()
+        && matches!(what, Sum | Prod | Mean | Var | Std);
+    if to_f16 || a.dtype() == DType::F16 && opts.dtype.is_none_or(|d| d == DType::F16) {
         return reduce_f16(a, what, axes, opts);
     }
     let default_dtype = result_dtype(what, a.dtype()).ok_or(Error::InvalidValue)?;
@@ -255,7 +258,8 @@ pub fn reduce_with(
 }
 
 /// NumPy's float16 reductions: `sum`, `prod` and `mean` accumulate in float32 and round once;
-/// `var` and `std` follow `_methods._var` step by step in float16.
+/// `var` and `std` follow `_methods._var` step by step in float16. Other dtypes of `a` are cast, but for
+/// the deviations from the mean.
 fn reduce_f16(
     a: &Array,
     what: Reduction,
@@ -274,10 +278,18 @@ fn reduce_f16(
             let keep = ReduceOptions {
                 keepdims: true,
                 where_: opts.where_,
+                dtype: Some(DType::F16),
                 ..Default::default()
             };
             let shape = plan_reduction(a, axes, opts.keepdims)?.left_shape;
-            let count = count_included(a, axes, keep)?;
+            let count = count_included(
+                a,
+                axes,
+                ReduceOptions {
+                    dtype: None,
+                    ..keep
+                },
+            )?;
             let mean = divide_f16(&reduce_with(a, Sum, axes, keep)?, &count)?;
             let dev = ufunc(Ufunc::Subtract, &[Input::Array(a), Input::Array(&mean)])?;
             let sq = ufunc(Ufunc::Multiply, &[Input::Array(&dev), Input::Array(&dev)])?;
@@ -297,13 +309,33 @@ fn reduce_f16(
                 ufunc(Ufunc::Sqrt, &[Input::Array(&var)])?
             }
         }
+        // With `dtype=` the sum rounds to float16 before the division.
+        Mean if opts.dtype.is_some() => {
+            let keep = ReduceOptions {
+                keepdims: opts.keepdims,
+                where_: opts.where_,
+                ..Default::default()
+            };
+            let sum = ReduceOptions {
+                dtype: opts.dtype,
+                ..keep
+            };
+            divide_f16(
+                &reduce_with(a, Sum, axes, sum)?,
+                &count_included(a, axes, keep)?,
+            )?
+        }
         _ => {
             let initial = opts
                 .initial
                 .map(|s| s.cast_unsafe(DType::F32))
                 .transpose()?;
+            let a = match a.dtype() {
+                DType::F16 => a.clone(),
+                _ => a.astype(DType::F16)?,
+            };
             let wide = reduce_with(
-                &widen(a)?,
+                &widen(&a)?,
                 what,
                 axes,
                 ReduceOptions {

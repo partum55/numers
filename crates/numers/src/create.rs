@@ -639,24 +639,25 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
             ($t:ty, $s:expr, $next:expr) => {{
                 let (s, next): ($t, $t) = ($s, $next);
                 let delta = next - s;
-                (0..len).map(move |i| match i {
-                    0 => s,
-                    1 => next,
-                    _ => s + i as $t * delta,
-                })
+                let mut v: Vec<$t> = (0..len).map(|i| s + i as $t * delta).collect();
+                v.iter_mut().zip([s, next]).for_each(|(v, x)| *v = x);
+                v
             }};
         }
         return match target {
-            DType::F64 => Array::from_vec(fill!(f64, s, s + st).collect(), &[len]),
-            DType::F32 => Array::from_vec(fill!(f32, s as f32, (s + st) as f32).collect(), &[len]),
+            DType::F64 => Array::from_vec(fill!(f64, s, s + st), &[len]),
+            DType::F32 => Array::from_vec(fill!(f32, s as f32, (s + st) as f32), &[len]),
             DType::F16 => {
                 let half = |x: f64| crate::half::f16::from_f64(x).to_f32();
                 let vals = fill!(f32, half(s), half(s + st));
-                Array::from_vec(vals.map(crate::half::f16::from_f32).collect(), &[len])
+                Array::from_vec(
+                    vals.into_iter().map(crate::half::f16::from_f32).collect(),
+                    &[len],
+                )
             }
             _ => {
                 let vals = fill!(i128, s as i128, (s + st) as i128);
-                let vals = vals.map(|v| UfuncArg::Int(v).to_scalar(target));
+                let vals = vals.into_iter().map(|v| UfuncArg::Int(v).to_scalar(target));
                 vec_from_scalars(vals.collect::<Result<_>>()?, target, &[len])
             }
         };

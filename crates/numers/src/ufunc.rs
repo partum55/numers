@@ -1284,6 +1284,7 @@ impl Ufunc {
             _ if wide => DType::I64,
             _ => a,
         };
+        d.numeric(self.label())?;
         let x = Input::Scalar(Scalar::zero(d)?);
         let (run, res) = self
             .types_inputs(&[x, x])
@@ -1321,6 +1322,7 @@ impl Ufunc {
         opts: ReduceOptions<'_>,
     ) -> Result<Array> {
         self.check_binary("reduce")?;
+        crate::element::numbers_only("out=", [opts.out.map(Array::dtype)])?;
         if !a.dtype().is_numeric() {
             return match self.reduction() {
                 Some(what) => crate::element::reduce(a, what, axes, opts),
@@ -1484,7 +1486,8 @@ impl Ufunc {
         out: Option<&Array>,
     ) -> Result<Array> {
         self.check_binary("reduceat")?;
-        a.dtype().numeric("reduceat")?;
+        let out_dtype = out.map(Array::dtype);
+        crate::element::numbers_only("reduceat", [Some(a.dtype()), dtype, out_dtype])?;
         let ax = resolve_axis(axis, a.ndim())?;
         if indices.ndim() != 1 {
             let wrong = if indices.ndim() == 0 { "small" } else { "deep" };
@@ -1667,7 +1670,8 @@ impl Ufunc {
         out: Option<&Array>,
     ) -> Result<Array> {
         self.check_binary("accumulate")?;
-        a.dtype().numeric("accumulate")?;
+        let out_dtype = out.map(Array::dtype);
+        crate::element::numbers_only("accumulate", [Some(a.dtype()), dtype, out_dtype])?;
         let ax = resolve_axis(axis, a.ndim())?;
         let dtype = self.reduction_dtype(a.dtype(), dtype, out.map(Array::dtype))?;
         let dst = match out {
@@ -2436,7 +2440,7 @@ fn where_select_impl(cond: &Array, x: Input<'_>, y: Input<'_>) -> Result<Array> 
         DType::C128 => go!(Complex<f64>)?,
         d @ crate::dtype::not_numeric!() => {
             return Err(Error::NotYet {
-                op: "where_select",
+                op: "where",
                 dtype: d,
             });
         }
@@ -2450,7 +2454,9 @@ fn clip_impl(
     high: Option<Input<'_>>,
     out: Option<&Array>,
 ) -> Result<Array> {
-    a.dtype().numeric("clip")?;
+    let bounds = [low, high].map(crate::element::dtype_of);
+    crate::element::numbers_only("clip", [Some(a.dtype()), out.map(Array::dtype)])?;
+    crate::element::numbers_only("clip", bounds)?;
     match (low, high) {
         (None, None) => {
             let res = a.copy_with(crate::layout::CopyOrder::K);
@@ -2768,12 +2774,14 @@ pub fn call_inputs(
         if crate::element::is_foreign(args, None) {
             return crate::element::ufunc(op, args, None, out, where_mask, casting);
         }
+        crate::element::numbers_only("out=", [out.map(Array::dtype)])?;
         return compare_signed_unsigned(op, args, out, where_mask, casting);
     };
     if run == DType::F16 {
         return f16_via_f32(op, args, out, where_mask, casting, result);
     }
     let (f, _) = op.find(run).ok_or(Error::InvalidValue)?;
+    crate::element::numbers_only("out=", [out.map(Array::dtype)])?;
 
     if let Some(m) = where_mask
         && m.dtype() != DType::Bool
@@ -2989,7 +2997,7 @@ fn assign_masked(dst: &Array, src: &Array, mask: &Array) -> Result<()> {
         DType::C64 => go!(Complex<f32>),
         DType::C128 => go!(Complex<f64>),
         d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
-            op: "assign_masked",
+            op: "where=",
             dtype: d,
         }),
     }
@@ -3131,10 +3139,15 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
     if args.len() != 2 {
         return Err(Error::InvalidValue);
     }
+    for a in args {
+        if let Arg::Array(x) = a {
+            x.dtype().number("ldexp")?;
+        }
+    }
+    crate::element::numbers_only("out=", [out.map(Array::dtype)])?;
     let float_dtype = match args[0] {
         Arg::Array(a) => {
             let d = a.dtype();
-            d.number("ldexp")?;
             if d.is_complex() {
                 return Err(Error::InvalidValue);
             }
@@ -3286,6 +3299,9 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
         if let Arg::Array(x) = a {
             x.dtype().numeric("divmod")?;
         }
+    }
+    if let Some((q, r)) = out {
+        crate::element::numbers_only("out=", [Some(q.dtype()), Some(r.dtype())])?;
     }
     let (run, _) = Ufunc::FloorDivide.types(args).ok_or(Error::InvalidValue)?;
     if run == DType::Bool || run.is_complex() {
@@ -3555,6 +3571,7 @@ impl MixedUfunc {
         if args.len() != self.inputs() || out.len() != self.outputs() {
             return Err(Error::InvalidValue);
         }
+        crate::element::numbers_only("out=", out.iter().map(|o| o.map(Array::dtype)))?;
         let mut held: Vec<Option<Array>> = vec![None; args.len()];
         if let Some(d) = dtype {
             // `dtype=` names all results. The exponents of `ldexp` keep their dtype.
@@ -3782,6 +3799,11 @@ impl Gufunc {
     pub fn call(self, a: &Array, b: &Array, opts: GufuncOptions<'_>) -> Result<Array> {
         use crate::linalg;
         let (name, signature) = (self.name(), self.signature());
+        let others = [opts.dtype, opts.out.map(Array::dtype)];
+        for d in [a.dtype(), b.dtype()] {
+            d.number(name)?;
+        }
+        crate::element::numbers_only(name, others)?;
         let [ca, cb, mut co] = self.core_dims(a.ndim(), b.ndim());
         for (i, (x, need)) in [(a, ca), (b, cb)].into_iter().enumerate() {
             if x.ndim() < need {
@@ -3895,6 +3917,9 @@ fn two_out_unary(
 ) -> Result<(Array, Array)> {
     let d = a.dtype();
     d.number(if is_frexp { "frexp" } else { "modf" })?;
+    if let Some((x, y)) = out {
+        crate::element::numbers_only("out=", [Some(x.dtype()), Some(y.dtype())])?;
+    }
     if d.is_complex() {
         return Err(Error::InvalidValue);
     }

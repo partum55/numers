@@ -172,7 +172,7 @@ pub(crate) fn run_loop(
             }
             continue;
         };
-        a.dtype().numeric("run_loop")?;
+        a.dtype().numeric("this ufunc")?;
         if target.may_overlap(a) && !(a.dtype() == run && target.same_layout(a)) {
             detached[i] = Some(a.copy(Order::C));
         }

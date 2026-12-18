@@ -421,7 +421,8 @@ impl DType {
     }
 
     /// Whether the integer `v` is a value of `self`: NumPy's bounds check for a Python integer
-    /// given to an array of this dtype. Never for `Bool`, always for floats and complex.
+    /// given to an array of this dtype. Never for `Bool`, always for floats and complex. A
+    /// timedelta holds the `i64`s, the least of them as NaT.
     pub fn holds_int(self, v: i128) -> bool {
         fits(v, self)
     }
@@ -727,10 +728,10 @@ fn fits(v: i128, d: DType) -> bool {
         DType::U16 => u16::try_from(v).is_ok(),
         DType::I32 => i32::try_from(v).is_ok(),
         DType::U32 => u32::try_from(v).is_ok(),
-        DType::I64 => i64::try_from(v).is_ok(),
+        // A timedelta is an i64 too; i64::MIN becomes NaT, as in NumPy.
+        DType::I64 | DType::Timedelta(_) => i64::try_from(v).is_ok(),
         DType::U64 => u64::try_from(v).is_ok(),
         DType::F16 | DType::F32 | DType::F64 | DType::C64 | DType::C128 => true,
-        DType::Timedelta(_) => true,
         DType::Bool
         | DType::Opaque { .. }
         | DType::Str(_)
@@ -803,6 +804,9 @@ pub fn result_type(args: &[Operand]) -> Result<DType> {
         if let Operand::Int(v) = arg
             && !fits(v, out)
         {
+            if out.is_time() {
+                return Err(Error::Overflow);
+            }
             return Err(Error::InvalidValue);
         }
     }
@@ -844,9 +848,11 @@ pub fn min_scalar_type_of(value: crate::Scalar) -> DType {
         crate::Scalar::U64(v) => Operand::Int(v.into()),
         _ if dtype.is_bool() => Operand::Bool,
         _ if dtype.is_complex() => {
-            let z = value.to_c128();
-            let fits = z.re.abs() < 3.4e38 && z.im.abs() < 3.4e38;
-            return if fits { DType::C64 } else { DType::C128 };
+            let single = |z: Complex<f64>| z.re.abs() < 3.4e38 && z.im.abs() < 3.4e38;
+            return match value.to_c128() {
+                Some(z) if single(z) => DType::C64,
+                _ => DType::C128,
+            };
         }
         _ => match (dtype.is_integer(), value.to_i64(), value.to_f64()) {
             (true, Some(v), _) => Operand::Int(v.into()),
@@ -994,5 +1000,19 @@ mod tests {
         assert!(DType::I64.holds_int(i64::MIN.into()) && !DType::I64.holds_int(1 << 63));
         assert!(DType::U64.holds_int(u64::MAX.into()) && DType::F32.holds_int(1 << 100));
         assert!(!DType::Bool.holds_int(0));
+        let m8 = DType::parse("m8[s]").unwrap();
+        let min = i128::from(i64::MIN);
+        for (v, fits) in [
+            (i64::MAX.into(), true),
+            (1 << 63, false),
+            (min, true),
+            (min - 1, false),
+            (1 << 100, false),
+        ] {
+            assert_eq!(m8.holds_int(v), fits, "{v}");
+            let both = result_type(&[Operand::Array(m8), Operand::Int(v)]);
+            assert_eq!(both, if fits { Ok(m8) } else { Err(Error::Overflow) });
+        }
+        assert!(!DType::parse("M8[s]").unwrap().holds_int(0));
     }
 }

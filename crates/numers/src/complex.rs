@@ -293,7 +293,7 @@ pub fn angle(a: &Array, deg: bool) -> Result<Array> {
 
 fn is_complex_or_real(a: &Array, want_real: bool) -> Result<Array> {
     let d = a.dtype();
-    d.numeric("is_complex_or_real")?;
+    d.numeric("iscomplex and isreal")?;
     match d {
         DType::C64 => a.map_unary(|z: Complex<f32>| RawBool::from((z.im == 0.0) == want_real)),
         DType::C128 => a.map_unary(|z: Complex<f64>| RawBool::from((z.im == 0.0) == want_real)),

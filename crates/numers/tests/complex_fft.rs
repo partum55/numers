@@ -370,9 +370,9 @@ fn empty_and_error_inputs() {
     let z = Array::zeros(DType::F64, &[3, 0], numers::Order::C).unwrap();
     assert!(fft::fft(&z, None, -1, B).is_err());
     assert_eq!(fft::fftfreq(0, 1.0).unwrap_err(), Error::InvalidValue);
-    assert_eq!(
+    assert!(matches!(
         real(&Array::zeros(DType::Opaque { size: 4, align: 4 }, &[1], numers::Order::C).unwrap())
             .unwrap_err(),
-        Error::InvalidValue
-    );
+        Error::NotYet { .. }
+    ));
 }

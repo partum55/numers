@@ -288,7 +288,7 @@ fn multiply_broadcast(a: &Array, b: &Array, run: DType) -> Result<Array> {
         DType::C64 => mul_t!(Complex<f32>, |x, y| x * y),
         DType::C128 => mul_t!(Complex<f64>, |x, y| x * y),
         d @ crate::dtype::not_numeric!() => Err(Error::UnsupportedDType {
-            op: "multiply_broadcast",
+            op: "multiply",
             dtype: d,
         }),
     }
@@ -984,8 +984,10 @@ pub fn kron(a: &Array, b: &Array) -> Result<Array> {
             let va = ac.item_flat(ia)?;
             let vb = bc.item_flat(ib)?;
             let val = match run {
-                DType::C64 => Scalar::C64(va.to_c128().into_c64() * vb.to_c128().into_c64()),
-                DType::C128 => Scalar::C128(va.to_c128() * vb.to_c128()),
+                DType::C64 => {
+                    Scalar::C64(va.complex("kron")?.into_c64() * vb.complex("kron")?.into_c64())
+                }
+                DType::C128 => Scalar::C128(va.complex("kron")? * vb.complex("kron")?),
                 _ => {
                     let p = va.to_f64().unwrap_or(0.0) * vb.to_f64().unwrap_or(0.0);
                     Scalar::F64(p).cast_unsafe(run)?
@@ -1335,7 +1337,7 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
         DType::C128 => sum_t!(Complex<f64>, |a: Complex<f64>, b: Complex<f64>| a + b),
         DType::F16 => unreachable!("summed as f32"),
         d @ crate::dtype::not_numeric!() => Err(Error::UnsupportedDType {
-            op: "sum_axes",
+            op: "sum",
             dtype: d,
         }),
     }
@@ -2232,7 +2234,7 @@ pub fn trace(
         other => other,
     };
     let out_dt = dtype.unwrap_or(default_dt);
-    ensure_numeric(out_dt)?;
+    out_dt.numeric("trace")?;
 
     let acc_dt = if out_dt.is_complex() || out_dt.is_float() {
         out_dt

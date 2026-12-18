@@ -9,7 +9,7 @@ use numers::{Array, Casting, Complex, CopyOrder, DType, Error, Order, RawBool, S
 fn cz(a: &Array) -> Vec<(f64, f64)> {
     (0..a.len())
         .map(|i| {
-            let c = a.item_flat(i).unwrap().to_c128();
+            let c = a.item_flat(i).unwrap().to_c128().unwrap();
             (c.re, c.im)
         })
         .collect()

@@ -63,7 +63,7 @@ fn common_float_for(d: DType) -> Result<DType> {
         DType::C64 => Ok(DType::C64),
         DType::C128 => Ok(DType::C128),
         d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
-            op: "common_float_for",
+            op: "this function",
             dtype: d,
         }),
         _ => Ok(DType::F64),
@@ -74,7 +74,7 @@ fn real_float_for(d: DType) -> Result<DType> {
     match d {
         DType::F32 => Ok(DType::F32),
         d @ (DType::C64 | DType::C128 | crate::dtype::not_numeric!()) => Err(Error::NotYet {
-            op: "real_float_for",
+            op: "this function",
             dtype: d,
         }),
         _ => Ok(DType::F64),
@@ -92,10 +92,10 @@ fn to_f64_vec(a: &Array) -> Result<Vec<f64>> {
 }
 
 fn to_c128_vec(a: &Array) -> Result<Vec<Complex<f64>>> {
-    a.dtype().numeric("to_c128_vec")?;
+    a.dtype().numeric("this function")?;
     let c = cast_checked_array(a, DType::C128)?;
     let mut out = Vec::with_capacity(c.len());
-    c.for_each_scalar(|_, s| out.push(s.to_c128()))?;
+    c.for_each_scalar(|_, s| out.push(s.to_c128().expect("cast above")))?;
     Ok(out)
 }
 
@@ -220,7 +220,7 @@ pub fn nan_to_num_in_place(
     }
     match a.dtype() {
         d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
-            op: "nan_to_num_in_place",
+            op: "nan_to_num",
             dtype: d,
         }),
         DType::F32 => {
@@ -298,8 +298,8 @@ fn close_complex<T: crate::kernels::complex::ComplexFloat>(
 }
 
 fn close_compare_dtype(a: DType, b: DType) -> Result<DType> {
-    a.numeric("close_compare_dtype")?;
-    b.numeric("close_compare_dtype")?;
+    a.numeric("isclose")?;
+    b.numeric("isclose")?;
     let any_complex = a.is_complex() || b.is_complex();
     let is_small = |d: DType| {
         matches!(
@@ -652,7 +652,7 @@ fn diff_compute(a: &Array, n: usize, ax: usize) -> Result<Array> {
         DType::C128 => run_diff!(Complex<f64>, |x, y| x - y),
         d @ crate::dtype::not_numeric!() => {
             return Err(Error::NotYet {
-                op: "diff_compute",
+                op: "diff",
                 dtype: d,
             });
         }
@@ -1528,6 +1528,7 @@ pub fn cov(
     aweights: Option<&[f64]>,
     dtype: Option<DType>,
 ) -> Result<Array> {
+    crate::element::numbers_only("cov", [Some(m.dtype()), y.map(Array::dtype), dtype])?;
     let base_dt = match y {
         Some(yv) => promote_types(m.dtype(), yv.dtype())?,
         None => m.dtype(),
@@ -1546,6 +1547,7 @@ pub fn cov(
 
 /// Pearson product-moment correlation coefficients (`numpy.corrcoef`).
 pub fn corrcoef(x: &Array, y: Option<&Array>, rowvar: bool, dtype: Option<DType>) -> Result<Array> {
+    crate::element::numbers_only("corrcoef", [Some(x.dtype()), y.map(Array::dtype), dtype])?;
     if dtype == Some(DType::F16) {
         return narrow(corrcoef(x, y, rowvar, Some(DType::F32))?);
     }
@@ -1561,7 +1563,7 @@ pub fn corrcoef(x: &Array, y: Option<&Array>, rowvar: bool, dtype: Option<DType>
     if squeeze {
         let v = mat.get_scalar(&[0, 0])?;
         let out = if dt.is_complex() {
-            let z = v.to_c128();
+            let z = v.complex("corrcoef")?;
             #[allow(clippy::eq_op)]
             let d = z / z;
             if dt == DType::C64 {
@@ -2192,14 +2194,14 @@ impl RankKey {
 }
 
 fn array_rank_keys(a: &Array) -> Result<Vec<RankKey>> {
-    a.dtype().numeric("array_rank_keys")?;
+    a.dtype().numeric("set routines")?;
     let mut keys = Vec::with_capacity(a.len());
     a.for_each_scalar(|_, s| keys.push(RankKey::from_scalar(s).0))?;
     Ok(keys)
 }
 
 fn array_keys_and_scalars(a: &Array) -> Result<(Vec<RankKey>, Vec<Scalar>, bool)> {
-    a.dtype().numeric("array_keys_and_scalars")?;
+    a.dtype().numeric("set routines")?;
     let mut keys = Vec::with_capacity(a.len());
     let mut scalars = Vec::with_capacity(a.len());
     let mut has_nan = false;

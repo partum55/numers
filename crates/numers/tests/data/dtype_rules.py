@@ -136,7 +136,12 @@ for args in combos:
     row("result", *[n for n, _ in args], expect)
 for t, s in itertools.product(OTHERS, FEW):
     try:
-        ours = name(np.result_type(np.dtype(t), s[1]))
+        d = np.result_type(np.dtype(t), s[1])
+        ours = name(d)
+        if type(s[1]) is int:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)  # a timedelta without a unit
+                np.asarray(s[1], d)  # OverflowError, as the operation then raises
     except (TypeError, ValueError, OverflowError):
         ours = "error"
     row("result", t, s[0], ours)

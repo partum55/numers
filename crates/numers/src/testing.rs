@@ -164,7 +164,7 @@ fn value(x: Scalar, mode: Mode) -> V {
             other => i128::from(other.to_i64().expect("integer")),
         }),
         Mode::Float => V::F(x.to_f64().expect("real")),
-        Mode::Complex => V::C(x.to_c128()),
+        Mode::Complex => V::C(x.to_c128().expect("a number")),
     }
 }
 

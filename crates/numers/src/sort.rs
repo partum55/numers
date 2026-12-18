@@ -330,7 +330,7 @@ macro_rules! with_numeric {
             }
             d @ crate::dtype::not_numeric!() => {
                 return Err(Error::NotYet {
-                    op: "is_nan_val",
+                    op: "sort",
                     dtype: d,
                 })
             }

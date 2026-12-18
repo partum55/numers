@@ -221,6 +221,20 @@ fn input_dtype(a: &Input) -> Option<DType> {
     }
 }
 
+/// The error of `op` if one of `dtypes` (those of `dtype=`, `out=` and further operands) is not
+/// numeric: entry points with numeric loops check them once.
+pub(crate) fn numbers_only(
+    op: &'static str,
+    dtypes: impl IntoIterator<Item = Option<DType>>,
+) -> Result<()> {
+    dtypes.into_iter().flatten().try_for_each(|d| d.numeric(op))
+}
+
+/// The dtype of an operand that has one.
+pub(crate) fn dtype_of(a: Option<Input>) -> Option<DType> {
+    a.as_ref().and_then(input_dtype)
+}
+
 /// Whether a ufunc on `args` in `dtype` belongs to a family and not to the numeric loops.
 pub fn is_foreign(args: &[Input], dtype: Option<DType>) -> bool {
     args.iter()
@@ -277,10 +291,7 @@ pub(crate) fn reduce(
     axes: Option<&[isize]>,
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
-    family!(
-        [a.dtype()].into_iter().chain(opts.dtype),
-        reduce(a, what, axes, opts)
-    )
+    family!([a.dtype()], reduce(a, what, axes, opts))
 }
 
 /// The error of a reduction that a family does not have yet.
@@ -307,10 +318,7 @@ pub(crate) fn no_reduction(a: &Array, what: Reduction) -> Result<Array> {
 
 /// The running sum of an array that is not numeric. `opts` has its `dtype` and `out`.
 pub(crate) fn cumulate(a: &Array, axis: Option<isize>, opts: ReduceOptions<'_>) -> Result<Array> {
-    family!(
-        [a.dtype()].into_iter().chain(opts.dtype),
-        cumulate(a, axis, opts)
-    )
+    family!([a.dtype()], cumulate(a, axis, opts))
 }
 
 /// For each of `arrays`, cast to their common dtype, an array of numbers that compare as the

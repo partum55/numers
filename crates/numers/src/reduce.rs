@@ -243,9 +243,11 @@ pub fn reduce_with(
     axes: Option<&[isize]>,
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
-    if !(a.dtype().is_numeric() && opts.dtype.is_none_or(DType::is_numeric)) {
+    if !a.dtype().is_numeric() {
         return crate::element::reduce(a, what, axes, opts);
     }
+    crate::element::numbers_only("dtype=", [opts.dtype])?;
+    crate::element::numbers_only("out=", [opts.out.map(Array::dtype)])?;
     let to_f16 = opts.dtype == Some(DType::F16)
         && !a.dtype().is_complex()
         && matches!(what, Sum | Prod | Mean | Var | Std);
@@ -382,7 +384,7 @@ fn reduce_cast_dtype(
     opts: ReduceOptions<'_>,
     dtype: DType,
 ) -> Result<Array> {
-    dtype.numeric("reduce_cast_dtype")?;
+    dtype.numeric("reductions")?;
     match what {
         Sum | Prod => {
             if dtype == DType::Bool {
@@ -508,11 +510,12 @@ fn reduce_cast_dtype(
 }
 
 fn validate_scalar_for(s: Scalar, dtype: DType) -> Result<Scalar> {
+    s.dtype().numeric("initial=")?;
     if dtype == DType::Bool {
         return Ok(Scalar::Bool(s.to_bool()));
     }
     if dtype.is_complex() {
-        let c = s.to_c128();
+        let c = s.complex("initial=")?;
         return Ok(if dtype == DType::C64 {
             Scalar::C64(Complex::new(c.re as f32, c.im as f32))
         } else {
@@ -943,7 +946,7 @@ impl ArrayExt for Array {
                 _ => unreachable!(),
             }),
             d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
-                op: "from_scalars",
+                op: "reductions",
                 dtype: d,
             }),
         }
@@ -1263,7 +1266,7 @@ fn dispatch_reduce(
         ),
         // float16 is reduced in float32 by `reduce_with`.
         d @ (DType::F16 | crate::dtype::not_numeric!()) => Err(Error::NotYet {
-            op: "dispatch_reduce",
+            op: "reductions",
             dtype: d,
         }),
     }
@@ -1636,7 +1639,7 @@ where
     match what {
         Sum => {
             let start = match initial {
-                Some(s) => extract_complex::<T>(s),
+                Some(s) => extract_complex::<T>(s)?,
                 None => zero_c,
             };
             let out = fold_permuted_pairwise::<Complex<T>, Complex<T>>(
@@ -1654,7 +1657,7 @@ where
         }
         Prod => {
             let start = match initial {
-                Some(s) => extract_complex::<T>(s),
+                Some(s) => extract_complex::<T>(s)?,
                 None => one_c,
             };
             let out = fold_permuted::<Complex<T>, Complex<T>>(
@@ -1784,7 +1787,7 @@ where
             Ok((Array::from_vec(out, &[results])?, flags))
         }
         Max | Min | Fmax | Fmin => {
-            let start = initial.map(extract_complex::<T>);
+            let start = initial.map(extract_complex::<T>).transpose()?;
             let mut out = vec![start.unwrap_or(zero_c); results];
             let mut counts = vec![0usize; results];
             visit_permuted::<Complex<T>>(
@@ -2066,9 +2069,9 @@ fn extract_item<T: Item>(s: Scalar) -> Result<T> {
     Ok(arr.as_slice::<T>().expect("0-d slice")[0])
 }
 
-fn extract_complex<T: ComplexFloat>(s: Scalar) -> Complex<T> {
-    let c = s.to_c128();
-    Complex::new(T::from_f64_val(c.re), T::from_f64_val(c.im))
+fn extract_complex<T: ComplexFloat>(s: Scalar) -> Result<Complex<T>> {
+    let c = s.complex("initial=")?;
+    Ok(Complex::new(T::from_f64_val(c.re), T::from_f64_val(c.im)))
 }
 
 /// `max`, `min`, `fmax` or `fmin` (as `op`) of contiguous data in one pass that vectorizes: the
@@ -2394,7 +2397,7 @@ fn cumulate_impl(
     out: Option<&Array>,
     skip_nan: bool,
 ) -> Result<Array> {
-    if !(a.dtype().is_numeric() && dtype.is_none_or(DType::is_numeric)) {
+    if !a.dtype().is_numeric() {
         if multiply || include_initial || skip_nan {
             return Err(Error::NotYet {
                 op: "this cumulative function",
@@ -2408,6 +2411,8 @@ fn cumulate_impl(
         };
         return crate::element::cumulate(a, axis, opts);
     }
+    crate::element::numbers_only("dtype=", [dtype])?;
+    crate::element::numbers_only("out=", [out.map(Array::dtype)])?;
     let default_dt = if skip_nan {
         match a.dtype() {
             DType::F32 | DType::F64 | DType::C64 | DType::C128 => a.dtype(),
@@ -2638,7 +2643,7 @@ fn run_cumulate_typed(
             |a, b| a * b
         ),
         d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
-            op: "run_cumulate_typed",
+            op: "cumulative sums",
             dtype: d,
         }),
     }
@@ -2782,7 +2787,7 @@ pub fn nan_reduce(
     ddof: i64,
 ) -> Result<Array> {
     let dtype = a.dtype();
-    dtype.numeric("nan_reduce")?;
+    dtype.numeric("nan functions")?;
     if dtype == DType::F16 {
         return match what {
             NanOp::Mean | NanOp::Var | NanOp::Std => nan_moment_f16(a, what, axes, keepdims, ddof),
@@ -3343,7 +3348,7 @@ where
 /// or over the flattened array when `axis` is `None`. Returns [`Error::Empty`] on empty axes or
 /// all-NaN slices.
 pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) -> Result<Array> {
-    a.dtype().numeric("nan_arg")?;
+    a.dtype().numeric("nanargmax and nanargmin")?;
     let orig_ndim = a.ndim();
     let (src, ax) = match axis {
         None => {
@@ -3470,7 +3475,7 @@ pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) ->
         DType::C128 => scan_complex!(f64),
         d @ crate::dtype::not_numeric!() => {
             return Err(Error::NotYet {
-                op: "nan_arg",
+                op: "nanargmax and nanargmin",
                 dtype: d,
             });
         }
@@ -3651,7 +3656,7 @@ pub fn nan_quantile(
         DType::F64 => collect_rows!(f64, |v| v, f64::is_nan),
         d @ (DType::C64 | DType::C128 | crate::dtype::not_numeric!()) => {
             return Err(Error::NotYet {
-                op: "nan_quantile",
+                op: "nanquantile",
                 dtype: d,
             });
         }

@@ -110,7 +110,7 @@ impl UfuncArg<'_> {
 
     /// Resolves this argument as a [`Scalar`] of `dtype` using checked NEP 50 rules.
     pub fn to_scalar(&self, dtype: DType) -> Result<Scalar> {
-        dtype.numeric("to_scalar")?;
+        dtype.numeric("converting a number")?;
         match *self {
             Self::Array(a) => {
                 if a.ndim() != 0 {
@@ -176,7 +176,7 @@ impl UfuncArg<'_> {
                 DType::C128 => Ok(Scalar::C128(Complex::new(v as f64, 0.0))),
                 DType::Bool => Ok(Scalar::Bool(v != 0)),
                 d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
-                    op: "to_scalar",
+                    op: "converting a number",
                     dtype: d,
                 }),
             },
@@ -276,7 +276,7 @@ macro_rules! with_item {
             }
             d @ crate::dtype::not_numeric!() => {
                 return Err(Error::NotYet {
-                    op: "to_array",
+                    op: "converting a number",
                     dtype: d,
                 })
             }
@@ -603,6 +603,9 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
         None => promote_types(promote_types(start.dtype(), stop.dtype())?, step.dtype())?,
     };
     target.numeric("arange")?;
+    for s in [start, stop, step] {
+        s.dtype().numeric("arange")?;
+    }
     if [start, stop, step].iter().any(|s| s.dtype().is_complex()) {
         return Err(Error::NotImplemented("arange of complex numbers"));
     }
@@ -739,9 +742,12 @@ pub fn linspace_with(
         }
     };
     target.numeric("linspace")?;
+    for s in [start, stop] {
+        s.dtype().numeric("linspace")?;
+    }
     if target.is_complex() {
-        let s = start.to_c128();
-        let e = stop.to_c128();
+        let s = start.complex("linspace")?;
+        let e = stop.complex("linspace")?;
         let mut re = vec![0.0; num];
         let mut im = vec![0.0; num];
         let step_re = linspace_f64(s.re, e.re, num, endpoint, &mut re);
@@ -814,10 +820,13 @@ pub fn logspace(
         }
     };
     target.numeric("logspace")?;
+    for s in [start, stop, base] {
+        s.dtype().numeric("logspace")?;
+    }
     if target.is_complex() {
-        let s = start.to_c128();
-        let e = stop.to_c128();
-        let b = base.to_c128();
+        let s = start.complex("logspace")?;
+        let e = stop.complex("logspace")?;
+        let b = base.complex("logspace")?;
         let mut re = vec![0.0; num];
         let mut im = vec![0.0; num];
         linspace_f64(s.re, e.re, num, endpoint, &mut re);
@@ -882,9 +891,12 @@ pub fn geomspace(
         }
     };
     target.numeric("geomspace")?;
+    for s in [start, stop] {
+        s.dtype().numeric("geomspace")?;
+    }
     if target.is_complex() {
-        let s = start.to_c128();
-        let e = stop.to_c128();
+        let s = start.complex("geomspace")?;
+        let e = stop.complex("geomspace")?;
         if (s.re == 0.0 && s.im == 0.0) || (e.re == 0.0 && e.im == 0.0) {
             return Err(Error::InvalidValue);
         }
@@ -1120,6 +1132,7 @@ pub fn geomspace_arrays(start: &Array, stop: &Array, space: Space) -> Result<Arr
 
 /// 2-D array with ones on the `k`-th diagonal and zeros elsewhere (`numpy.eye`).
 pub fn eye(n: usize, m: Option<usize>, k: isize, dtype: DType, order: Order) -> Result<Array> {
+    dtype.numeric("eye")?;
     let m = m.unwrap_or(n);
     let out = Array::zeros(dtype, &[n, m], order)?;
     let one = Scalar::one(dtype)?;
@@ -1143,6 +1156,7 @@ pub fn identity(n: usize, dtype: DType) -> Result<Array> {
 
 /// 2-D array with ones at and below the `k`-th diagonal and zeros above (`numpy.tri`).
 pub fn tri(n: usize, m: Option<usize>, k: isize, dtype: DType) -> Result<Array> {
+    dtype.numeric("tri")?;
     let m = m.unwrap_or(n);
     let out = Array::zeros(dtype, &[n, m], Order::C)?;
     let one = Scalar::one(dtype)?;
@@ -1435,7 +1449,7 @@ pub fn indices_sparse(dims: &[usize], dtype: DType) -> Result<Vec<Array>> {
     if ndim > MAX_NDIM {
         return Err(Error::TooManyDims(ndim));
     }
-    dtype.numeric("indices_sparse")?;
+    dtype.numeric("indices")?;
     (0..ndim)
         .map(|axis| {
             let mut shape = vec![1usize; ndim];
@@ -1588,6 +1602,26 @@ pub fn kaiser(m: usize, beta: f64) -> Result<Array> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_are_not_taken_for_zero() {
+        let unit = crate::TimeUnit::parse("s").unwrap();
+        let t = Scalar::Timedelta(5, unit);
+        let one = Scalar::F64(1.0);
+        for d in [DType::F64, DType::C128, DType::I64] {
+            let refused = [
+                linspace(t, one, 3, true, Some(d)),
+                logspace(one, one, 3, true, t, Some(d)),
+                geomspace(one, t, 3, true, Some(d)),
+                arange(one, t, one, Some(d)),
+            ];
+            assert!(
+                refused
+                    .iter()
+                    .all(|r| matches!(r, Err(Error::NotYet { .. })))
+            );
+        }
+    }
     use crate::dtype::result_type;
 
     #[test]

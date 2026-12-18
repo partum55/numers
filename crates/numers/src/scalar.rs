@@ -196,12 +196,21 @@ impl Scalar {
         })
     }
 
-    pub fn to_c128(self) -> Complex<f64> {
+    /// The value as a complex number; `None` for times.
+    pub fn to_c128(self) -> Option<Complex<f64>> {
         match self {
-            Scalar::C64(v) => Complex::new(f64::from(v.re), f64::from(v.im)),
-            Scalar::C128(v) => v,
-            other => Complex::new(other.to_f64().unwrap_or(0.0), 0.0),
+            Scalar::C64(v) => Some(Complex::new(f64::from(v.re), f64::from(v.im))),
+            Scalar::C128(v) => Some(v),
+            other => other.to_f64().map(|x| Complex::new(x, 0.0)),
         }
+    }
+
+    /// [`Self::to_c128`], where `op` takes numbers only.
+    pub(crate) fn complex(self, op: &'static str) -> Result<Complex<f64>> {
+        self.to_c128().ok_or(Error::NotYet {
+            op,
+            dtype: self.dtype(),
+        })
     }
 
     /// The value as an integer, floats cut; `None` for complex numbers, times and what does not fit.
@@ -265,7 +274,7 @@ impl Scalar {
             return Err(Error::CastError { from, to });
         }
         if to.is_complex() {
-            let c = self.to_c128();
+            let c = self.complex("a cast to complex")?;
             return Ok(if to == DType::C64 {
                 Scalar::C64(Complex::new(c.re as f32, c.im as f32))
             } else {
@@ -273,7 +282,9 @@ impl Scalar {
             });
         }
         if to == DType::F16 {
-            return Ok(Scalar::F16(f16::from_f64(self.to_c128().re)));
+            return Ok(Scalar::F16(f16::from_f64(
+                self.complex("a cast to float16")?.re,
+            )));
         }
         if let Scalar::F16(v) = self {
             return Scalar::F32(v.to_f32()).cast_checked(to);
@@ -370,7 +381,7 @@ impl Scalar {
             return Ok(Scalar::Bool(self.to_bool()));
         }
         if to.is_complex() {
-            let c = self.to_c128();
+            let c = self.complex("a cast to complex")?;
             return Ok(if to == DType::C64 {
                 Scalar::C64(Complex::new(c.re as f32, c.im as f32))
             } else {
@@ -378,7 +389,9 @@ impl Scalar {
             });
         }
         if to == DType::F16 {
-            return Ok(Scalar::F16(f16::from_f64(self.to_c128().re)));
+            return Ok(Scalar::F16(f16::from_f64(
+                self.complex("a cast to float16")?.re,
+            )));
         }
         Ok(match self {
             Scalar::Datetime(..) | Scalar::Timedelta(..) => return self.cast_time(to),
@@ -510,7 +523,7 @@ impl Scalar {
 
 fn no_scalar(dtype: DType) -> Error {
     Error::UnsupportedDType {
-        op: "Scalar",
+        op: "this function",
         dtype,
     }
 }
@@ -600,7 +613,9 @@ mod tests {
         assert_ne!(nat, nat);
         assert!(nat.is_nan() && !nat.is_finite());
         for s in [t, d] {
-            assert_eq!((s.to_i64(), s.to_f64()), (None, None));
+            assert_eq!((s.to_i64(), s.to_f64(), s.to_c128()), (None, None, None));
+            assert_ne!(s, Scalar::C128(Complex::new(0.0, 0.0)));
+            assert_ne!(s, Scalar::C128(Complex::new(5.0, 0.0)));
             for to in [
                 DType::I64,
                 DType::F64,

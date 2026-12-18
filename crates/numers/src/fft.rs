@@ -51,7 +51,7 @@ fn fft_input(a: &Array) -> Result<Array> {
     match a.dtype() {
         DType::C64 | DType::C128 | DType::F32 | DType::F64 => Ok(a.clone()),
         d @ crate::dtype::not_numeric!() => Err(Error::UnsupportedDType {
-            op: "fft_input",
+            op: "fft",
             dtype: d,
         }),
         _ => cast_real_to_float::<f64>(a),
@@ -243,7 +243,7 @@ fn fft_1d_impl(
     inverse: bool,
     norm: Norm,
 ) -> Result<Array> {
-    a.dtype().number("fft_1d")?;
+    a.dtype().number("fft")?;
     let ax = resolve_axis(axis, a.ndim())?;
     let n = n.unwrap_or(a.shape()[ax]);
     if n == 0 {
@@ -308,7 +308,7 @@ fn irfft_1d_impl(
     norm: Norm,
     hermitian: bool,
 ) -> Result<Array> {
-    a.dtype().number("irfft_1d")?;
+    a.dtype().number("irfft")?;
     let ax = resolve_axis(axis, a.ndim())?;
     if a.shape()[ax] == 0 {
         return Err(Error::InvalidValue);
@@ -491,7 +491,7 @@ pub fn rfftfreq(n: usize, d: f64) -> Result<Array> {
 
 /// `numpy.fft.fftshift` is `roll` by half of each axis (`ifftshift`: back).
 fn shift_impl(a: &Array, axes: Option<&[isize]>, inverse: bool) -> Result<Array> {
-    a.dtype().number("shift")?;
+    a.dtype().number("fftshift")?;
     let ndim = a.ndim();
     let resolved_axes: Vec<usize> = match axes {
         Some(ax_list) => ax_list

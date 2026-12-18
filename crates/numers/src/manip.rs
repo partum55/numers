@@ -984,7 +984,7 @@ fn any_truthy(a: &Array) -> Result<bool> {
         }
         d @ crate::dtype::not_numeric!() => {
             return Err(Error::NotYet {
-                op: "any_truthy",
+                op: "trim_zeros",
                 dtype: d,
             });
         }

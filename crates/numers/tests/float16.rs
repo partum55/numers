@@ -147,13 +147,12 @@ fn products_accumulate_in_f32() {
     let d = numers::linalg::dot(&full(3000, 0.1), &full(3000, 1.0)).unwrap();
     assert_eq!(bits(&d), [23728]); // 300.0
     // TypeError: array type float16 is unsupported in linalg
-    assert!(matches!(
-        numers::linalg::inv(&Array::from_vec(vec![f16::from_f64(1.0)], &[1, 1]).unwrap()),
-        Err(Error::UnsupportedDType {
-            op: "linalg",
-            dtype: DType::F16
-        })
-    ));
+    assert_eq!(
+        numers::linalg::inv(&Array::from_vec(vec![f16::from_f64(1.0)], &[1, 1]).unwrap()).err(),
+        Some(Error::Type(
+            "array type float16 is unsupported in linalg".into()
+        ))
+    );
 }
 
 #[test]

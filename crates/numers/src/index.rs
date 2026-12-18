@@ -9,9 +9,9 @@ use crate::dtype::{DType, INTP};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
-use crate::kernels::manip::IndexMode;
+use crate::kernels::manip::{IndexMode, resolve_index};
 use crate::kernels::shape::copy_into;
-use crate::layout::{MAX_NDIM, Order, broadcast_many, checked_count, resolve_axis};
+use crate::layout::{MAX_NDIM, Order, broadcast_many, checked_count, resolve_axis, shape_text};
 use crate::scalar::Scalar;
 use crate::shape::cast_array;
 
@@ -88,12 +88,16 @@ fn is_int_index_dtype(d: DType) -> bool {
     )
 }
 
-fn resolve_int(raw: isize, len: usize) -> Result<usize> {
+fn resolve_int(raw: isize, axis: usize, len: usize) -> Result<usize> {
     let pos = if raw < 0 { raw + len as isize } else { raw };
     usize::try_from(pos)
         .ok()
         .filter(|&p| p < len)
-        .ok_or(Error::IndexOutOfRange { index: raw, len })
+        .ok_or(Error::IndexOutOfRange {
+            index: raw,
+            axis,
+            len,
+        })
 }
 
 fn resolve_slice(
@@ -142,7 +146,9 @@ fn expand_ellipsis<'a>(ndim: usize, key: &'a [IndexItem]) -> Result<(Vec<Expande
             IndexItem::NewAxis => {}
             IndexItem::Ellipsis => {
                 if ellipsis_pos.is_some() {
-                    return Err(Error::InvalidValue);
+                    return Err(Error::index(
+                        "an index can only have a single ellipsis ('...')",
+                    ));
                 }
                 ellipsis_pos = Some(pos);
             }
@@ -158,7 +164,9 @@ fn expand_ellipsis<'a>(ndim: usize, key: &'a [IndexItem]) -> Result<(Vec<Expande
             }
             IndexItem::IntArray(arr) => {
                 if !is_int_index_dtype(arr.dtype()) {
-                    return Err(Error::InvalidValue);
+                    return Err(Error::index(
+                        "arrays used as indices must be of integer (or boolean) type",
+                    ));
                 }
                 used_axes += 1;
                 is_advanced = true;
@@ -166,10 +174,9 @@ fn expand_ellipsis<'a>(ndim: usize, key: &'a [IndexItem]) -> Result<(Vec<Expande
         }
     }
     if used_axes > ndim {
-        return Err(Error::AxisOutOfRange {
-            axis: used_axes - 1,
-            ndim,
-        });
+        return Err(Error::Index(format!(
+            "too many indices for array: array is {ndim}-dimensional, but {used_axes} were indexed"
+        )));
     }
     let fill = ndim - used_axes;
     let mut out = Vec::with_capacity(key.len() + fill);
@@ -215,7 +222,7 @@ fn basic_view(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<(Array, bool)>
     for item in expanded {
         match *item {
             ExpandedItem::Int(raw) => {
-                let pos = resolve_int(raw, shape[src_ax])?;
+                let pos = resolve_int(raw, src_ax, shape[src_ax])?;
                 delta += pos as isize * strides[src_ax];
                 src_ax += 1;
                 used_int = true;
@@ -270,7 +277,7 @@ fn fill_scalar(dst: &Array, val: Scalar) -> Result<()> {
     }
 }
 
-fn read_checked_indices(idx_arr: &Array, dim_len: usize) -> Result<Vec<usize>> {
+fn read_checked_indices(idx_arr: &Array, axis: usize, dim_len: usize) -> Result<Vec<usize>> {
     let n = idx_arr.len();
     let mut out = Vec::with_capacity(n);
     let mut err: Option<Error> = None;
@@ -286,6 +293,7 @@ fn read_checked_indices(idx_arr: &Array, dim_len: usize) -> Result<Vec<usize>> {
         if pos < 0 || pos >= dim_len as i128 {
             *err = Some(Error::IndexOutOfRange {
                 index: i as isize,
+                axis,
                 len: dim_len,
             });
         } else {
@@ -299,6 +307,7 @@ fn read_checked_indices(idx_arr: &Array, dim_len: usize) -> Result<Vec<usize>> {
         if u >= dim_len as u64 {
             *err = Some(Error::IndexOutOfRange {
                 index: u as isize,
+                axis,
                 len: dim_len,
             });
         } else {
@@ -352,7 +361,7 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
     for item in expanded {
         match *item {
             ExpandedItem::Int(raw) => {
-                let pos = resolve_int(raw, shape[src_ax])?;
+                let pos = resolve_int(raw, src_ax, shape[src_ax])?;
                 norm.push(NormItem::Int(pos));
                 src_ax += 1;
             }
@@ -372,8 +381,13 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
                     norm.push(NormItem::Bool0D(hit));
                 } else {
                     let mnd = mask.ndim();
-                    if shape.get(src_ax..src_ax + mnd) != Some(mask.shape()) {
-                        return Err(Error::ShapeMismatch);
+                    let pairs = shape[src_ax..].iter().zip(mask.shape());
+                    if let Some((i, (n, m))) = pairs.enumerate().find(|(_, (n, m))| n != m) {
+                        return Err(Error::Index(format!(
+                            "boolean index did not match indexed array along axis {}; size of axis \
+                             is {n} but size of corresponding boolean axis is {m}",
+                            src_ax + i
+                        )));
                     }
                     let cols = nonzero(mask)?;
                     for col in cols {
@@ -409,6 +423,7 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
     let mut fancy_axes = Vec::new();
     let mut tail_axes = Vec::new();
     let mut fancy_arrays = Vec::new();
+    let mut array_axes = Vec::new();
     let mut adv_shapes: Vec<Vec<usize>> = Vec::new();
     let mut ax_cursor = 0usize;
 
@@ -437,6 +452,7 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
                 sub_shape.push(shape[ax_cursor]);
                 sub_strides.push(strides[ax_cursor]);
                 fancy_arrays.push(arr.clone());
+                array_axes.push(ax_cursor);
                 adv_shapes.push(arr.shape().to_vec());
                 ax_cursor += 1;
             }
@@ -454,7 +470,16 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
     let sub_perm = sub_view.permute(&perm)?;
 
     let shape_refs: Vec<&[usize]> = adv_shapes.iter().map(|s| s.as_slice()).collect();
-    let bcast_dims = broadcast_many(&shape_refs)?;
+    let bcast_dims = broadcast_many(&shape_refs).map_err(|e| match e {
+        Error::ShapeMismatch => {
+            let all: Vec<String> = shape_refs.iter().map(|s| shape_text(s)).collect();
+            Error::Index(format!(
+                "shape mismatch: indexing arrays could not be broadcast together with shapes {} ",
+                all.join(" ")
+            ))
+        }
+        e => e,
+    })?;
     let bcast_shape = bcast_dims.to_vec();
     let bcast_len = checked_count(&bcast_shape).ok_or(Error::InvalidValue)?;
     let tail_shape = &sub_perm.shape()[fancy_count..];
@@ -484,7 +509,11 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
     if bcast_len > 0 {
         for (j, arr) in fancy_arrays.iter().enumerate() {
             let b_idx = arr.broadcast_to(&bcast_shape)?;
-            coords.push(read_checked_indices(&b_idx, sub_perm.shape()[j])?);
+            coords.push(read_checked_indices(
+                &b_idx,
+                array_axes[j],
+                sub_perm.shape()[j],
+            )?);
         }
     }
 
@@ -507,6 +536,18 @@ fn advance_coord(coord: &mut [usize], shape: &[usize]) {
         }
         coord[i] = 0;
     }
+}
+
+/// `src` as a value assigned to a target of `shape`: leading axes of length 1 that the target does
+/// not have are dropped, the rest broadcasts.
+fn broadcast_value(src: &Array, shape: &[usize]) -> Result<Array> {
+    let extra = src.ndim().saturating_sub(shape.len());
+    if extra > 0 && src.shape()[..extra].iter().all(|&n| n == 1) {
+        return src
+            .view(0, &src.shape()[extra..], &src.strides()[extra..])?
+            .broadcast_to(shape);
+    }
+    src.broadcast_to(shape)
 }
 
 impl Array {
@@ -577,7 +618,8 @@ impl Array {
             return match value {
                 IndexValue::Scalar(s) => fill_scalar(&target, s),
                 IndexValue::Array(src) => {
-                    let b_src = src.broadcast_to(target.shape())?;
+                    let b_src = broadcast_value(src, target.shape())
+                        .map_err(|_| Error::no_broadcast(src.shape(), target.shape()))?;
                     if target.is_empty() {
                         return Ok(());
                     }
@@ -624,7 +666,24 @@ impl Array {
                 Ok(())
             }
             IndexValue::Array(src) => {
-                let b_src = src.broadcast_to(&plan.final_out_shape)?;
+                let b_src = broadcast_value(src, &plan.final_out_shape).map_err(|_| {
+                    let (from, to) = (src.shape(), &plan.final_out_shape[..]);
+                    Error::Value(match key {
+                        [IndexItem::BoolMask(m)] if m.ndim() == self.ndim() && from.len() == 1 => {
+                            format!(
+                                "NumPy boolean array indexing assignment cannot assign {} input \
+                                 values to the {} output values where the mask is true",
+                                from[0], to[0]
+                            )
+                        }
+                        _ => format!(
+                            "shape mismatch: value array of shape {} could not be broadcast to \
+                             indexing result of shape {}",
+                            shape_text(from),
+                            shape_text(to)
+                        ),
+                    })
+                })?;
                 if plan.final_out_shape.contains(&0) {
                     return Ok(());
                 }
@@ -686,7 +745,11 @@ fn flat_position(i: isize, len: usize) -> Result<usize> {
     usize::try_from(p)
         .ok()
         .filter(|&p| p < len)
-        .ok_or(Error::IndexOutOfRange { index: i, len })
+        .ok_or_else(|| no_position(i, len))
+}
+
+fn no_position(index: isize, len: usize) -> Error {
+    Error::Index(format!("index {index} is out of bounds for size {len}"))
 }
 
 /// `a.flat[key]`: indexes `a` as if it were 1-d in C order, whatever its layout. Everything but an
@@ -708,10 +771,20 @@ pub fn flat_get(a: &Array, key: &IndexItem) -> Result<IndexOutput> {
             .map(IndexOutput::Scalar),
         IndexItem::NewAxis => Err(Error::InvalidValue),
         IndexItem::BoolMask(m) if m.shape() != [a.len()] => Err(Error::ShapeMismatch),
-        _ => Ok(match a.ravel(Order::C)?.get(std::slice::from_ref(key))? {
-            IndexOutput::Array(v) if v.shares_storage(a) => IndexOutput::Array(v.copy(Order::C)),
-            new => new,
-        }),
+        _ => Ok(
+            match a
+                .ravel(Order::C)?
+                .get(std::slice::from_ref(key))
+                .map_err(|e| match e {
+                    Error::IndexOutOfRange { index, len, .. } => no_position(index, len),
+                    e => e,
+                })? {
+                IndexOutput::Array(v) if v.shares_storage(a) => {
+                    IndexOutput::Array(v.copy(Order::C))
+                }
+                new => new,
+            },
+        ),
     }
 }
 
@@ -756,12 +829,21 @@ pub fn flat_set(a: &Array, key: &IndexItem, values: &Array) -> Result<()> {
 /// Takes elements at `indices` along `axis` (or the flattened array when `axis` is `None`).
 pub fn take(a: &Array, indices: &Array, axis: Option<isize>) -> Result<Array> {
     if !is_int_index_dtype(indices.dtype()) {
-        return Err(Error::InvalidValue);
+        return Err(Error::Type(format!(
+            "Cannot cast array data from dtype('{}') to dtype('{}') according to the rule 'safe'",
+            indices.dtype().name(),
+            INTP.name()
+        )));
     }
     let (src, ax) = match axis {
         None => (a.ravel(Order::C)?, 0usize),
         Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
     };
+    if src.shape()[ax] == 0 && !indices.is_empty() {
+        return Err(Error::index(
+            "cannot do a non-empty take from an empty axes.",
+        ));
+    }
     let mut key = Vec::with_capacity(src.ndim());
     for i in 0..src.ndim() {
         if i == ax {
@@ -778,6 +860,38 @@ pub fn take(a: &Array, indices: &Array, axis: Option<isize>) -> Result<Array> {
         IndexOutput::Array(arr) => Ok(arr),
         IndexOutput::Scalar(s) => Array::from_scalar(s),
     }
+}
+
+/// [`take`] with `mode` for the indices that are out of range (`numpy.take(..., mode=)`). Negative
+/// indices count from the end for `Raise` and `Wrap`, and become 0 for `Clip`.
+///
+/// ```
+/// use numers::{Array, IndexMode, index::take_with};
+///
+/// let a = Array::from_vec(vec![1i64, 2, 3], &[3])?;
+/// let at = Array::from_vec(vec![5i64, -7], &[2])?;
+/// assert_eq!(take_with(&a, &at, None, IndexMode::Clip)?.to_vec::<i64>(), Some(vec![3, 1]));
+/// assert_eq!(take_with(&a, &at, None, IndexMode::Wrap)?.to_vec::<i64>(), Some(vec![3, 3]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn take_with(
+    a: &Array,
+    indices: &Array,
+    axis: Option<isize>,
+    mode: IndexMode,
+) -> Result<Array> {
+    let len = match axis {
+        None => a.len(),
+        Some(ax) => a.shape()[resolve_axis(ax, a.ndim())?],
+    };
+    if mode == IndexMode::Raise || len == 0 || !is_int_index_dtype(indices.dtype()) {
+        return take(a, indices, axis);
+    }
+    let mut at = Vec::with_capacity(indices.len());
+    indices.astype(DType::I64)?.for_each_strided::<i64>(|i| {
+        at.push(resolve_index(i, len, mode).expect("the axis is not empty"));
+    })?;
+    take(a, &intp_vec_to_array(at, indices.shape())?, axis)
 }
 
 /// Counts how many elements of `a` are non-zero (truthy).
@@ -827,7 +941,13 @@ fn intp_vec_to_array(vals: Vec<usize>, shape: &[usize]) -> Result<Array> {
 
 /// Returns the indices of non-zero elements of `a`, one 1-D `INTP` array per axis.
 pub fn nonzero(a: &Array) -> Result<Vec<Array>> {
-    if a.ndim() == 0 || a.dtype().is_opaque() {
+    if a.ndim() == 0 {
+        return Err(Error::value(
+            "Calling nonzero on 0d arrays is not allowed. Use np.atleast_1d(scalar).nonzero() \
+             instead.",
+        ));
+    }
+    if a.dtype().is_opaque() {
         return Err(Error::InvalidValue);
     }
     let ndim = a.ndim();
@@ -882,7 +1002,9 @@ pub fn bincount(x: &Array, weights: Option<&Array>, minlength: usize) -> Result<
             return;
         }
         if v < 0 {
-            err = Some(Error::InvalidValue);
+            err = Some(Error::value(
+                "'list' argument must have no negative elements",
+            ));
         } else {
             vals.push(v as usize);
         }
@@ -994,7 +1116,7 @@ mod tests {
         assert_eq!(
             a.get(&[IndexItem::Ellipsis, IndexItem::Ellipsis])
                 .unwrap_err(),
-            Error::InvalidValue
+            Error::index("an index can only have a single ellipsis ('...')")
         );
         // Out of range Int
         assert!(matches!(

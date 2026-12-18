@@ -20,6 +20,7 @@ pub use crate::kernels::linalg_extra::{
 };
 use crate::kernels::manip::diagonal_layout;
 use crate::kernels::par;
+use crate::layout::shape_text;
 use crate::ufunc::{Arg, Ufunc, call};
 use crate::{
     Array, Casting, CopyOrder, DType, Dims, Error, INTP, Item, MAX_NDIM, Order, Result, Scalar,
@@ -55,6 +56,13 @@ impl From<MatrixNormOrd> for NormOrd {
             MatrixNormOrd::Inf => NormOrd::P(f64::INFINITY),
             MatrixNormOrd::NegInf => NormOrd::P(f64::NEG_INFINITY),
         }
+    }
+}
+
+impl NormOrd {
+    fn not_for_vectors(self) -> Error {
+        let name = if self == NormOrd::Nuc { "nuc" } else { "fro" };
+        Error::Value(format!("Invalid norm order '{name}' for vectors"))
     }
 }
 
@@ -118,10 +126,7 @@ fn linalg_float_dtype(inputs: &[&Array]) -> Result<(DType, DType)> {
     for a in inputs {
         ensure_numeric(a.dtype())?;
         if a.dtype() == DType::F16 {
-            return Err(Error::UnsupportedDType {
-                op: "linalg",
-                dtype: DType::F16,
-            });
+            return Err(Error::dtype("array type float16 is unsupported in linalg"));
         }
     }
     let is_complex = inputs.iter().any(|a| a.dtype().is_complex());
@@ -134,6 +139,27 @@ fn linalg_float_dtype(inputs: &[&Array]) -> Result<(DType, DType)> {
         (false, true) => (DType::F32, DType::F32),
         (false, false) => (DType::F64, DType::F64),
     })
+}
+
+fn check_stacked(a: &Array) -> Result<()> {
+    if a.ndim() < 2 {
+        return Err(Error::LinAlg(format!(
+            "{}-dimensional array given. Array must be at least two-dimensional",
+            a.ndim()
+        )));
+    }
+    Ok(())
+}
+
+fn check_square(a: &Array) -> Result<()> {
+    check_stacked(a)?;
+    let nd = a.ndim();
+    if a.shape()[nd - 2] != a.shape()[nd - 1] {
+        return Err(Error::linalg(
+            "Last 2 dimensions of the array must be square",
+        ));
+    }
+    Ok(())
 }
 
 fn cast_array(a: &Array, target: DType) -> Result<Array> {
@@ -637,17 +663,29 @@ impl ScalarItemExt for Complex<f64> {
     }
 }
 
+/// Checks that the last axis of `a` has the length of `axis` of `b`.
+fn aligned(a: &Array, b: &Array, axis: usize) -> Result<()> {
+    let (last, n) = (a.ndim() - 1, b.shape()[axis]);
+    if a.shape()[last] != n {
+        return Err(Error::Value(format!(
+            "shapes {} and {} not aligned: {} (dim {last}) != {n} (dim {axis})",
+            shape_text(a.shape()),
+            shape_text(b.shape()),
+            a.shape()[last],
+        )));
+    }
+    Ok(())
+}
+
 /// `numpy.dot`: full N-D dot product matching NumPy semantics.
 pub fn dot(a: &Array, b: &Array) -> Result<Array> {
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
+    if a.ndim() > 0 && b.ndim() > 0 {
+        aligned(a, b, b.ndim().saturating_sub(2))?;
+    }
     match (a.ndim(), b.ndim()) {
         (0, _) | (_, 0) => multiply_broadcast(a, b, run),
-        (1, 1) => {
-            if a.shape()[0] != b.shape()[0] {
-                return Err(Error::ShapeMismatch);
-            }
-            flat_dot_sum(a, b, run, false)
-        }
+        (1, 1) => flat_dot_sum(a, b, run, false),
         (2, 2) => matmul(a, b),
         (na, 1) => tensordot(a, b, &[na - 1], &[0]),
         (na, nb) => tensordot(a, b, &[na - 1], &[nb - 2]),
@@ -669,6 +707,7 @@ pub fn inner(a: &Array, b: &Array) -> Result<Array> {
     if a.ndim() == 0 || b.ndim() == 0 {
         return multiply_broadcast(a, b, run);
     }
+    aligned(a, b, b.ndim() - 1)?;
     tensordot(a, b, &[a.ndim() - 1], &[b.ndim() - 1])
 }
 
@@ -684,13 +723,28 @@ pub fn outer(a: &Array, b: &Array) -> Result<Array> {
 
 /// `numpy.cross`: cross product of length-3 vectors along `axis`, broadcasting remaining axes.
 pub fn cross(a: &Array, b: &Array, axis: isize) -> Result<Array> {
+    cross_axes(a, b, axis, axis, axis)
+}
+
+/// [`cross`] of vectors on `axis_a` of `a` and `axis_b` of `b`, with the products on `axis_out`.
+pub fn cross_axes(
+    a: &Array,
+    b: &Array,
+    axis_a: isize,
+    axis_b: isize,
+    axis_out: isize,
+) -> Result<Array> {
     if a.ndim() == 0 || b.ndim() == 0 {
-        return Err(Error::ShapeMismatch);
+        return Err(Error::value("At least one array has zero dimension"));
     }
-    let ax_a = resolve_axis(axis, a.ndim())?;
-    let ax_b = resolve_axis(axis, b.ndim())?;
-    if a.shape()[ax_a] != 3 || b.shape()[ax_b] != 3 {
-        return Err(Error::ShapeMismatch);
+    let ax_a = resolve_axis(axis_a, a.ndim())?;
+    let ax_b = resolve_axis(axis_b, b.ndim())?;
+    let (n_a, n_b) = (a.shape()[ax_a], b.shape()[ax_b]);
+    if n_a != 3 || n_b != 3 {
+        return Err(Error::Value(format!(
+            "Both input arrays must be (arrays of) 3-dimensional vectors, but they are {n_a} and \
+             {n_b} dimensional instead."
+        )));
     }
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
     if run == DType::Bool {
@@ -711,7 +765,7 @@ pub fn cross(a: &Array, b: &Array, axis: isize) -> Result<Array> {
     let a_b = a_m.broadcast_to(&moved_shape)?;
     let b_b = b_m.broadcast_to(&moved_shape)?;
 
-    let out_ax = resolve_axis(axis, ndim)?;
+    let out_ax = resolve_axis(axis_out, ndim)?;
     let mut final_shape = moved_shape[..ndim - 1].to_vec();
     final_shape.insert(out_ax, 3);
     if final_shape.contains(&0) {
@@ -966,7 +1020,7 @@ impl C128Ext for Complex<f64> {
 /// `numpy.tensordot`: tensor contraction along `axes_a` and `axes_b`.
 pub fn tensordot(a: &Array, b: &Array, axes_a: &[usize], axes_b: &[usize]) -> Result<Array> {
     if axes_a.len() != axes_b.len() {
-        return Err(Error::ShapeMismatch);
+        return Err(Error::value("shape-mismatch for sum"));
     }
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
     let mut seen_a = vec![false; a.ndim()];
@@ -995,7 +1049,7 @@ pub fn tensordot(a: &Array, b: &Array, axes_a: &[usize], axes_b: &[usize]) -> Re
     }
     for (&aa, &ab) in axes_a.iter().zip(axes_b) {
         if a.shape()[aa] != b.shape()[ab] {
-            return Err(Error::ShapeMismatch);
+            return Err(Error::value("shape-mismatch for sum"));
         }
     }
 
@@ -1035,13 +1089,15 @@ pub fn tensordot(a: &Array, b: &Array, axes_a: &[usize], axes_b: &[usize]) -> Re
 /// `numpy.linalg.multi_dot`: optimal-parenthesization matrix chain product of 2+ 1D/2D arrays.
 pub fn multi_dot(arrays: &[&Array]) -> Result<Array> {
     if arrays.len() < 2 {
-        return Err(Error::ShapeMismatch);
+        return Err(Error::value("Expecting at least two arrays."));
     }
     let n = arrays.len();
     for (i, a) in arrays.iter().enumerate() {
         let nd = a.ndim();
         if nd == 0 || nd > 2 || (i > 0 && i + 1 < n && nd != 2) {
-            return Err(Error::ShapeMismatch);
+            return Err(Error::LinAlg(format!(
+                "{nd}-dimensional array given. Array must be two-dimensional"
+            )));
         }
     }
     let dtypes: Vec<DType> = arrays.iter().map(|a| a.dtype()).collect();
@@ -1412,7 +1468,12 @@ pub fn einsum_with_spec(
     let path = kernel_einsum_path(spec, optimize);
     let mut active: Vec<(Array, Vec<usize>)> = Vec::with_capacity(operands.len());
     for (&op, labels) in operands.iter().zip(&spec.inputs) {
-        let casted = cast_array(op, target_dtype)?;
+        // `casting='unsafe'` may drop imaginary parts.
+        let casted = if op.dtype().is_complex() && !target_dtype.is_complex() {
+            cast_array(&crate::complex::real(op)?, target_dtype)?
+        } else {
+            cast_array(op, target_dtype)?
+        };
         active.push(collapse_single_operand(&casted, labels, &spec.dim_sizes)?);
     }
 
@@ -1520,8 +1581,8 @@ fn real_scalar_to_array(val: f64, dt: DType, shape: &[usize], data: Vec<f64>) ->
 
 /// `numpy.linalg.vector_norm`: vector norm along `axes` (`None` => all axes).
 pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) -> Result<Array> {
-    if ord.is_nan() {
-        return Err(Error::InvalidValue);
+    if x.dtype() == DType::F16 {
+        return vector_norm(&x.astype(DType::F32)?, axes, keepdims, ord)?.astype(DType::F16);
     }
     let (work_dt, real_dt) = linalg_float_dtype(&[x])?;
     let nd = x.ndim();
@@ -1536,8 +1597,10 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
     let kept: Vec<usize> = (0..nd).filter(|&i| !reduced[i]).collect();
     let mut out_shape: Vec<usize> = kept.iter().map(|&i| x.shape()[i]).collect();
     let red_count: usize = axes_resolved.iter().map(|&i| x.shape()[i]).product();
-    if red_count == 0 && (ord == f64::NEG_INFINITY || (ord < 0.0 && ord.is_finite())) {
-        return Err(Error::Empty);
+    if red_count == 0 && ord == f64::NEG_INFINITY {
+        return Err(Error::value(
+            "zero-size array to reduction operation minimum which has no identity",
+        ));
     }
     let final_shape = if keepdims {
         (0..nd)
@@ -1581,9 +1644,6 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
         } else if ord == f64::NEG_INFINITY {
             Ok(mags.iter().copied().fold(f64::INFINITY, f64::min))
         } else {
-            if ord < 0.0 && mags.contains(&0.0) {
-                return Err(Error::InvalidValue);
-            }
             Ok(mags
                 .iter()
                 .map(|&m| m.powf(ord))
@@ -1657,6 +1717,14 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
     let nd = x.ndim();
     if nd < 2 {
         return Err(Error::ShapeMismatch);
+    }
+    // The orders that need singular values reject float16 below, as NumPy does.
+    let by_svd = matches!(
+        ord,
+        MatrixNormOrd::P2 | MatrixNormOrd::Neg2 | MatrixNormOrd::Nuc
+    );
+    if x.dtype() == DType::F16 && !by_svd {
+        return matrix_norm(&x.astype(DType::F32)?, ord, keepdims)?.astype(DType::F16);
     }
     let (work_dt, real_dt) = linalg_float_dtype(&[x])?;
     let (m, n) = (x.shape()[nd - 2], x.shape()[nd - 1]);
@@ -1795,7 +1863,7 @@ fn to_matrix_norm_ord(ord: NormOrd) -> Result<MatrixNormOrd> {
         NormOrd::P(-2.0) => Ok(MatrixNormOrd::Neg2),
         NormOrd::P(p) if p == f64::INFINITY => Ok(MatrixNormOrd::Inf),
         NormOrd::P(p) if p == f64::NEG_INFINITY => Ok(MatrixNormOrd::NegInf),
-        NormOrd::P(_) => Err(Error::InvalidValue),
+        NormOrd::P(_) => Err(Error::value("Invalid norm order for matrices.")),
     }
 }
 
@@ -1813,22 +1881,25 @@ pub fn norm(
             Some(o) => match x.ndim() {
                 1 => match o {
                     NormOrd::P(p) => vector_norm(x, None, keepdims, p),
-                    NormOrd::Fro | NormOrd::Nuc => Err(Error::InvalidValue),
+                    named => Err(named.not_for_vectors()),
                 },
                 2 => matrix_norm(x, to_matrix_norm_ord(o)?, keepdims),
-                _ => Err(Error::InvalidValue),
+                _ => Err(Error::value("Improper number of dimensions to norm.")),
             },
         },
         Some([ax]) => {
             let p = match ord {
                 None => 2.0,
                 Some(NormOrd::P(p)) => p,
-                Some(NormOrd::Fro | NormOrd::Nuc) => return Err(Error::InvalidValue),
+                Some(named) => return Err(named.not_for_vectors()),
             };
             vector_norm(x, Some(&[*ax]), keepdims, p)
         }
         Some([ax1, ax2]) => {
-            let axes = normalize_axes(&[*ax1, *ax2], x.ndim())?;
+            let axes = normalize_axes(&[*ax1, *ax2], x.ndim()).map_err(|e| match e {
+                Error::InvalidValue => Error::value("Duplicate axes given."),
+                e => e,
+            })?;
             let (r1, r2) = (axes[0], axes[1]);
             let m_ord = match ord {
                 None => MatrixNormOrd::Fro,
@@ -1853,32 +1924,44 @@ pub fn norm(
             }
             reshape_c(&res, &kshape)
         }
-        Some(_) => Err(Error::InvalidValue),
+        Some(_) => Err(Error::value("Improper number of dimensions to norm.")),
     }
 }
 
 /// `numpy.linalg.cond`: condition number of a matrix (or stack of matrices).
 pub fn cond(x: &Array, p: Option<MatrixNormOrd>) -> Result<Array> {
     let nd = x.ndim();
-    if nd < 2 {
-        return Err(Error::ShapeMismatch);
+    if nd >= 2 && x.shape()[nd - 2..].contains(&0) {
+        return Err(Error::linalg("cond is not defined on empty arrays"));
     }
+    check_stacked(x)?;
     let (work_dt, real_dt) = linalg_float_dtype(&[x])?;
     let (m, n) = (x.shape()[nd - 2], x.shape()[nd - 1]);
     let ord = p.unwrap_or(MatrixNormOrd::P2);
-    if !matches!(ord, MatrixNormOrd::P2 | MatrixNormOrd::Neg2) && m != n {
-        return Err(Error::ShapeMismatch);
+    if !matches!(ord, MatrixNormOrd::P2 | MatrixNormOrd::Neg2) {
+        check_square(x)?;
     }
     let batch = &x.shape()[..nd - 2];
     if batch.contains(&0) {
         return Array::zeros(real_dt, batch, Order::C);
     }
-    if m == 0 || n == 0 {
-        return Err(Error::Empty);
-    }
     let batch_count: usize = batch.iter().product();
-    let work_x = cast_array(x, work_dt)?;
-    let _ = work_x;
+    if !crate::manip::all_finite(x) {
+        // NumPy: NaN for a matrix with a NaN, and infinity where the result is NaN otherwise.
+        let all = reshape_c(x, &[batch_count, m, n])?;
+        let mut vals = Vec::with_capacity(batch_count);
+        for b in 0..batch_count {
+            let one = all.slice(0, b, 1, 1)?.squeeze(Some(&[0]))?;
+            if crate::manip::all_finite(&one) {
+                vals.push(cond(&one, p)?.get_scalar(&[])?.to_f64().unwrap_or(f64::NAN));
+                continue;
+            }
+            let mut nan = false;
+            one.for_each_scalar(|_, s| nan |= s.is_nan())?;
+            vals.push(if nan { f64::NAN } else { f64::INFINITY });
+        }
+        return real_scalar_to_array(0.0, real_dt, batch, vals);
+    }
 
     match ord {
         MatrixNormOrd::P2 | MatrixNormOrd::Neg2 => {
@@ -1976,9 +2059,7 @@ fn identity_stack(dtype: DType, batch: &[usize], m: usize) -> Result<Array> {
 pub fn matrix_power(a: &Array, n: i64) -> Result<Array> {
     ensure_numeric(a.dtype())?;
     let nd = a.ndim();
-    if nd < 2 || a.shape()[nd - 2] != a.shape()[nd - 1] {
-        return Err(Error::ShapeMismatch);
-    }
+    check_square(a)?;
     let m = a.shape()[nd - 1];
     let batch = &a.shape()[..nd - 2];
 
@@ -2011,11 +2092,23 @@ pub fn matrix_power(a: &Array, n: i64) -> Result<Array> {
 
 /// `numpy.linalg.matrix_rank`: numerical rank using SVD (or EVD when `hermitian = true`).
 pub fn matrix_rank(a: &Array, tol: Option<f64>, hermitian: bool) -> Result<Array> {
-    if let Some(t) = tol
-        && (t.is_nan() || t < 0.0)
-    {
-        return Err(Error::InvalidValue);
-    }
+    let tol = tol
+        .map(|t| Array::from_scalar(Scalar::F64(t)))
+        .transpose()?;
+    matrix_rank_with(a, tol.as_ref().map(Tolerance::Absolute), hermitian)
+}
+
+/// What [`matrix_rank_with`] takes for zero; the arrays broadcast with the stack of matrices.
+#[derive(Clone, Copy, Debug)]
+pub enum Tolerance<'a> {
+    /// Singular values up to this (`tol=`).
+    Absolute(&'a Array),
+    /// Singular values up to this share of the largest one (`rtol=`).
+    Relative(&'a Array),
+}
+
+/// [`matrix_rank`] with a tolerance for every matrix of a stack.
+pub fn matrix_rank_with(a: &Array, tol: Option<Tolerance<'_>>, hermitian: bool) -> Result<Array> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let _ = work_dt;
     let nd = a.ndim();
@@ -2046,8 +2139,8 @@ pub fn matrix_rank(a: &Array, tol: Option<f64>, hermitian: bool) -> Result<Array
     }
 
     let (m, n) = (a.shape()[nd - 2], a.shape()[nd - 1]);
-    if hermitian && m != n {
-        return Err(Error::ShapeMismatch);
+    if hermitian {
+        check_square(a)?;
     }
     let batch = &a.shape()[..nd - 2];
     if batch.contains(&0) {
@@ -2073,15 +2166,26 @@ pub fn matrix_rank(a: &Array, tol: Option<f64>, hermitian: bool) -> Result<Array
         f64::EPSILON
     };
 
-    let mut ranks = Vec::with_capacity(batch_count);
-    for b in 0..batch_count {
-        let s = &slice[b * k..(b + 1) * k];
+    let (shape, limits) = match tol {
+        None => (batch.to_vec(), vec![side * eps; batch_count]),
+        Some(Tolerance::Absolute(t) | Tolerance::Relative(t)) => {
+            let shape = broadcast_shapes(batch, t.shape())?.to_vec();
+            let t = cast_array(t, DType::F64)?.broadcast_to(&shape)?;
+            (shape, array_to_c_vec::<f64>(&t)?)
+        }
+    };
+    let at = Array::from_vec((0..batch_count as i64).collect(), batch)?.broadcast_to(&shape)?;
+    let mut ranks = Vec::with_capacity(limits.len());
+    for (b, limit) in array_to_c_vec::<i64>(&at)?.into_iter().zip(limits) {
+        let s = &slice[b as usize * k..(b as usize + 1) * k];
         let max_s = s.iter().map(|x| x.abs()).fold(0.0, f64::max);
-        let cutoff = tol.unwrap_or(max_s * side * eps);
-        let r = s.iter().filter(|&&x| x.abs() > cutoff).count();
-        ranks.push(r);
+        let cutoff = match tol {
+            Some(Tolerance::Absolute(_)) => limit,
+            _ => max_s * limit,
+        };
+        ranks.push(s.iter().filter(|&&x| x.abs() > cutoff).count());
     }
-    make_intp_array(ranks, batch)
+    make_intp_array(ranks, &shape)
 }
 
 /// `numpy.diagonal`: read-only zero-copy view of the diagonal along `(ax1, ax2)` with `offset`.
@@ -2143,7 +2247,15 @@ fn times_pow2_f64(mut x: f64, mut e: i32) -> f64 {
     x * 2f64.powi(e)
 }
 
-trait SolverScalar: faer::traits::ComplexField + Copy + std::ops::MulAssign + 'static {
+trait SolverScalar:
+    faer::traits::ComplexField
+    + Copy
+    + std::ops::MulAssign
+    + std::ops::Sub<Output = Self>
+    + std::ops::Mul<Output = Self>
+    + std::ops::Div<Output = Self>
+    + 'static
+{
     fn from_real(x: f64) -> Self;
     fn abs_val(self) -> f64;
     fn scale_pow2(self, e: i32) -> Self;
@@ -2292,115 +2404,139 @@ fn balanced_mat<T: SolverScalar>(a: Mat<T>) -> (Mat<T>, i32) {
     )
 }
 
-fn fits_real_dtype(dt: DType, vals: &[f64], allow_inf: bool) -> bool {
-    vals.iter().all(|&x| {
-        if x.is_nan() {
-            return false;
-        }
-        if !allow_inf && !x.is_finite() {
-            return false;
-        }
-        dt == DType::F64 || !x.is_finite() || (x as f32).is_finite()
+/// The elements of `a` for a solver that takes finite numbers only: `refusal` if there are others.
+fn load_solver_vec<T: SolverScalar>(
+    a: &Array,
+    target_work_dt: DType,
+    refusal: impl FnOnce() -> Error,
+) -> Result<Vec<T>> {
+    let out = load_any_vec::<T>(a, target_work_dt)?;
+    if !all_finite(&out) {
+        return Err(refusal());
+    }
+    Ok(out)
+}
+
+fn load_any_vec<T: SolverScalar>(a: &Array, target_work_dt: DType) -> Result<Vec<T>> {
+    let c = c_copy_if_needed(&cast_array(a, target_work_dt)?);
+    Ok(if target_work_dt == DType::C128 {
+        let s = array_to_c_vec::<Complex<f64>>(&c)?;
+        s.into_iter().map(|z| T::from_re_im(z.re, z.im)).collect()
+    } else {
+        let s = array_to_c_vec::<f64>(&c)?;
+        s.into_iter().map(T::from_real).collect()
     })
 }
 
-fn load_solver_vec<T: SolverScalar>(a: &Array, target_work_dt: DType) -> Result<Vec<T>> {
-    let c = c_copy_if_needed(&cast_array(a, target_work_dt)?);
-    if target_work_dt == DType::C128 {
-        let s = array_to_c_vec::<Complex<f64>>(&c)?;
-        let out: Vec<T> = s.into_iter().map(|z| T::from_re_im(z.re, z.im)).collect();
-        if out.iter().any(|x| !x.is_finite_val()) {
-            return Err(Error::InvalidValue);
-        }
-        Ok(out)
-    } else {
-        let s = array_to_c_vec::<f64>(&c)?;
-        let out: Vec<T> = s.into_iter().map(T::from_real).collect();
-        if out.iter().any(|x| !x.is_finite_val()) {
-            return Err(Error::InvalidValue);
-        }
-        Ok(out)
-    }
+fn all_finite<T: SolverScalar>(x: &[T]) -> bool {
+    x.iter().all(|x| x.is_finite_val())
+}
+
+fn no_svd() -> Error {
+    Error::linalg("SVD did not converge")
+}
+
+fn no_eigenvalues() -> Error {
+    Error::linalg("Eigenvalues did not converge")
+}
+
+fn not_finite() -> Error {
+    Error::linalg("Array must not contain infs or NaNs")
 }
 
 fn store_solver_vec<T: SolverScalar>(
     data: Vec<T>,
     shape: &[usize],
     out_dt: DType,
-    allow_inf: bool,
 ) -> Result<Array> {
     match out_dt {
-        DType::F32 => {
-            let mut v = Vec::with_capacity(data.len());
-            for x in data {
-                let r = x.real_part();
-                if r.is_nan()
-                    || (!allow_inf && !r.is_finite())
-                    || (r.is_finite() && !(r as f32).is_finite())
-                {
-                    return Err(Error::InvalidValue);
-                }
-                v.push(r as f32);
-            }
-            Array::from_vec(v, shape)
+        DType::F32 | DType::F64 => {
+            store_real_vec(data.iter().map(|x| x.real_part()).collect(), shape, out_dt)
         }
-        DType::F64 => {
-            let mut v = Vec::with_capacity(data.len());
-            for x in data {
-                let r = x.real_part();
-                if r.is_nan() || (!allow_inf && !r.is_finite()) {
-                    return Err(Error::InvalidValue);
-                }
-                v.push(r);
-            }
-            Array::from_vec(v, shape)
-        }
-        DType::C64 => {
-            let mut v = Vec::with_capacity(data.len());
-            for x in data {
-                let (r, i) = (x.real_part(), x.imag_part());
-                if r.is_nan()
-                    || i.is_nan()
-                    || (!allow_inf && (!r.is_finite() || !i.is_finite()))
-                    || (r.is_finite() && !(r as f32).is_finite())
-                    || (i.is_finite() && !(i as f32).is_finite())
-                {
-                    return Err(Error::InvalidValue);
-                }
-                v.push(Complex::new(r as f32, i as f32));
-            }
-            Array::from_vec(v, shape)
-        }
-        DType::C128 => {
-            let mut v = Vec::with_capacity(data.len());
-            for x in data {
-                let (r, i) = (x.real_part(), x.imag_part());
-                if r.is_nan() || i.is_nan() || (!allow_inf && (!r.is_finite() || !i.is_finite())) {
-                    return Err(Error::InvalidValue);
-                }
-                v.push(Complex::new(r, i));
-            }
-            Array::from_vec(v, shape)
-        }
+        DType::C64 => Array::from_vec(
+            data.iter()
+                .map(|x| Complex::new(x.real_part() as f32, x.imag_part() as f32))
+                .collect(),
+            shape,
+        ),
+        DType::C128 => Array::from_vec(
+            data.iter()
+                .map(|x| Complex::new(x.real_part(), x.imag_part()))
+                .collect(),
+            shape,
+        ),
         _ => Err(Error::InvalidValue),
     }
 }
 
-fn store_real_vec(
-    data: Vec<f64>,
-    shape: &[usize],
-    real_dt: DType,
-    allow_inf: bool,
-) -> Result<Array> {
-    if !fits_real_dtype(real_dt, &data, allow_inf) {
-        return Err(Error::InvalidValue);
-    }
+fn store_real_vec(data: Vec<f64>, shape: &[usize], real_dt: DType) -> Result<Array> {
     if real_dt == DType::F32 {
-        let v: Vec<f32> = data.into_iter().map(|x| x as f32).collect();
-        Array::from_vec(v, shape)
+        Array::from_vec(data.into_iter().map(|x| x as f32).collect(), shape)
     } else {
         Array::from_vec(data, shape)
     }
+}
+
+/// LU with partial pivoting by plain arithmetic, for matrices with infinities and NaNs, which then
+/// spread as in LAPACK: `L` and `U` in one row-major matrix, the rows in pivot order, and the sign
+/// of that order.
+fn lu_ieee<T: SolverScalar>(a: &[T], m: usize) -> (Vec<T>, Vec<usize>, f64) {
+    let mut lu = a.to_vec();
+    let mut rows: Vec<usize> = (0..m).collect();
+    let mut sign = 1.0;
+    for k in 0..m {
+        let mut p = k;
+        for i in k + 1..m {
+            if lu[i * m + k].abs_val() > lu[p * m + k].abs_val() {
+                p = i;
+            }
+        }
+        if p != k {
+            for j in 0..m {
+                lu.swap(k * m + j, p * m + j);
+            }
+            rows.swap(k, p);
+            sign = -sign;
+        }
+        let pivot = lu[k * m + k];
+        if pivot.abs_val() == 0.0 {
+            continue;
+        }
+        for i in k + 1..m {
+            let l = lu[i * m + k] / pivot;
+            lu[i * m + k] = l;
+            for j in k + 1..m {
+                lu[i * m + j] = lu[i * m + j] - l * lu[k * m + j];
+            }
+        }
+    }
+    (lu, rows, sign)
+}
+
+/// `a @ x = b` by [`lu_ieee`]; `b` has `nrhs` columns.
+fn solve_ieee<T: SolverScalar>(a: &[T], b: &[T], m: usize, nrhs: usize) -> Result<Vec<T>> {
+    let (lu, rows, _) = lu_ieee(a, m);
+    if (0..m).any(|i| lu[i * m + i].abs_val() == 0.0) {
+        return Err(Error::Singular);
+    }
+    let mut x = vec![T::from_real(0.0); m * nrhs];
+    for c in 0..nrhs {
+        for i in 0..m {
+            let mut v = b[rows[i] * nrhs + c];
+            for j in 0..i {
+                v -= lu[i * m + j] * x[j * nrhs + c];
+            }
+            x[i * nrhs + c] = v;
+        }
+        for i in (0..m).rev() {
+            let mut v = x[i * nrhs + c];
+            for j in i + 1..m {
+                v -= lu[i * m + j] * x[j * nrhs + c];
+            }
+            x[i * nrhs + c] = v / lu[i * m + i];
+        }
+    }
+    Ok(x)
 }
 
 fn mat_from_row_major<T: SolverScalar>(slice: &[T], m: usize, n: usize) -> Mat<T> {
@@ -2442,13 +2578,11 @@ fn solver_work_dtype(work_dt: DType) -> DType {
 /// `numpy.linalg.solve`: solves `a @ x == b` with stacked N-D broadcasting.
 pub fn solve(a: &Array, b: &Array) -> Result<Array> {
     let (work_dt, _) = linalg_float_dtype(&[a, b])?;
-    if a.ndim() < 2 || b.ndim() < 1 {
+    check_square(a)?;
+    if b.ndim() < 1 {
         return Err(Error::ShapeMismatch);
     }
     let m = a.shape()[a.ndim() - 2];
-    if a.shape()[a.ndim() - 1] != m {
-        return Err(Error::ShapeMismatch);
-    }
 
     // Distinguish 1D RHS `(m,)` vs >=2D batched RHS `(..., m, nrhs)`.
     let b_is_1d = b.ndim() == 1;
@@ -2459,7 +2593,15 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
         (b.shape()[nb - 2], b.shape()[nb - 1], &b.shape()[..nb - 2])
     };
     if b_m != m {
-        return Err(Error::ShapeMismatch);
+        let (name, b_dims) = if b_is_1d {
+            ("solve1", "(m)")
+        } else {
+            ("solve", "(m,n)")
+        };
+        return Err(Error::Value(format!(
+            "{name}: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature \
+             (m,m),{b_dims}->{b_dims} (size {b_m} is different from {m})"
+        )));
     }
     let a_batch_slice = &a.shape()[..a.ndim() - 2];
     let batch = broadcast_shapes(a_batch_slice, b_batch_slice)?;
@@ -2502,25 +2644,33 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
         out_shape: &[usize],
         work_dt: DType,
     ) -> Result<Array> {
-        let va = load_solver_vec::<T>(a_b, solver_dt)?;
-        let vb = load_solver_vec::<T>(b_b, solver_dt)?;
+        let va = load_any_vec::<T>(a_b, solver_dt)?;
+        let vb = load_any_vec::<T>(b_b, solver_dt)?;
         let a_len = m * m;
         let b_len = m * nrhs;
         let out = par::faer(big, || -> Result<Vec<T>> {
             let mut res = Vec::with_capacity(batch_count * b_len);
             for idx in 0..batch_count {
-                let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
+                let (ai, bi) = (
+                    &va[idx * a_len..(idx + 1) * a_len],
+                    &vb[idx * b_len..(idx + 1) * b_len],
+                );
+                if !all_finite(ai) || !all_finite(bi) {
+                    res.extend(solve_ieee(ai, bi, m, nrhs)?);
+                    continue;
+                }
+                let am = mat_from_row_major(ai, m, m);
                 let lu = am.as_ref().partial_piv_lu();
                 if near_singular_lu(&lu) {
                     return Err(Error::Singular);
                 }
-                let bm = mat_from_row_major(&vb[idx * b_len..(idx + 1) * b_len], m, nrhs);
+                let bm = mat_from_row_major(bi, m, nrhs);
                 let xm = Solve::solve(&lu, &bm);
                 push_mat_row_major(&mut res, xm.as_ref());
             }
             Ok(res)
         })?;
-        store_solver_vec(out, out_shape, work_dt, false)
+        store_solver_vec(out, out_shape, work_dt)
     }
 
     if solver_dt == DType::C128 {
@@ -2554,9 +2704,7 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
 pub fn inv(a: &Array) -> Result<Array> {
     let (work_dt, _) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
-    if nd < 2 || a.shape()[nd - 2] != a.shape()[nd - 1] {
-        return Err(Error::ShapeMismatch);
-    }
+    check_square(a)?;
     let m = a.shape()[nd - 1];
     if a.is_empty() {
         return Array::zeros(work_dt, a.shape(), Order::C);
@@ -2573,12 +2721,19 @@ pub fn inv(a: &Array) -> Result<Array> {
         big: bool,
         work_dt: DType,
     ) -> Result<Array> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
+        let va = load_any_vec::<T>(a, solver_dt)?;
         let a_len = m * m;
         let out = par::faer(big, || -> Result<Vec<T>> {
             let mut res = Vec::with_capacity(batch_count * a_len);
             for idx in 0..batch_count {
-                let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
+                let ai = &va[idx * a_len..(idx + 1) * a_len];
+                if !all_finite(ai) {
+                    let one = |i| T::from_real(f64::from(u8::from(i % (m + 1) == 0)));
+                    let eye: Vec<T> = (0..a_len).map(one).collect();
+                    res.extend(solve_ieee(ai, &eye, m, m)?);
+                    continue;
+                }
+                let am = mat_from_row_major(ai, m, m);
                 let lu = am.as_ref().partial_piv_lu();
                 if near_singular_lu(&lu) {
                     return Err(Error::Singular);
@@ -2588,7 +2743,7 @@ pub fn inv(a: &Array) -> Result<Array> {
             }
             Ok(res)
         })?;
-        store_solver_vec(out, a.shape(), work_dt, false)
+        store_solver_vec(out, a.shape(), work_dt)
     }
 
     if solver_dt == DType::C128 {
@@ -2604,9 +2759,7 @@ pub fn inv(a: &Array) -> Result<Array> {
 pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
-    if nd < 2 || a.shape()[nd - 2] != a.shape()[nd - 1] {
-        return Err(Error::ShapeMismatch);
-    }
+    check_square(a)?;
     let m = a.shape()[nd - 1];
     let batch = &a.shape()[..nd - 2];
     if batch.contains(&0) {
@@ -2621,11 +2774,11 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
         let zeros = vec![0.0f64; batch_count];
         let sign = if work_dt.is_complex() {
             let v: Vec<c64> = ones.into_iter().map(c64::from_real).collect();
-            store_solver_vec(v, batch, work_dt, false)?
+            store_solver_vec(v, batch, work_dt)?
         } else {
-            store_real_vec(ones, batch, real_dt, false)?
+            store_real_vec(ones, batch, real_dt)?
         };
-        let logd = store_real_vec(zeros, batch, real_dt, true)?;
+        let logd = store_real_vec(zeros, batch, real_dt)?;
         return Ok((sign, logd));
     }
 
@@ -2643,53 +2796,56 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
         work_dt: DType,
         real_dt: DType,
     ) -> Result<(Array, Array)> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
+        let va = load_any_vec::<T>(a, solver_dt)?;
         let a_len = m * m;
         let (signs, logs) = par::faer(big, || -> (Vec<T>, Vec<f64>) {
             let mut signs = Vec::with_capacity(batch_count);
             let mut logs = Vec::with_capacity(batch_count);
             for idx in 0..batch_count {
-                let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
-                let lu = am.as_ref().partial_piv_lu();
-                let (forward, _) = lu.P().arrays();
-                let mut seen = vec![false; forward.len()];
-                let mut p_sign = 1.0f64;
-                for start in 0..forward.len() {
-                    let mut i = start;
-                    while !seen[i] {
-                        seen[i] = true;
-                        i = forward[i];
-                        if i != start && !seen[i] {
-                            p_sign = -p_sign;
+                let ai = &va[idx * a_len..(idx + 1) * a_len];
+                let (diagonal, p_sign) = if all_finite(ai) {
+                    let lu = mat_from_row_major(ai, m, m).as_ref().partial_piv_lu();
+                    let (forward, _) = lu.P().arrays();
+                    let mut seen = vec![false; forward.len()];
+                    let mut p_sign = 1.0f64;
+                    for start in 0..forward.len() {
+                        let mut i = start;
+                        while !seen[i] {
+                            seen[i] = true;
+                            i = forward[i];
+                            if i != start && !seen[i] {
+                                p_sign = -p_sign;
+                            }
                         }
                     }
-                }
+                    ((0..m).map(|i| lu.U()[(i, i)]).collect::<Vec<T>>(), p_sign)
+                } else {
+                    let (lu, _, p_sign) = lu_ieee(ai, m);
+                    ((0..m).map(|i| lu[i * m + i]).collect(), p_sign)
+                };
                 let mut sign = T::from_real(p_sign);
                 let mut log = 0.0f64;
-                let mut zero_pivot = false;
-                for i in 0..m {
-                    let x = lu.U()[(i, i)];
+                for x in diagonal {
                     let mag = x.abs_val();
+                    if !mag.is_nan() {
+                        sign *= x.unit_phase();
+                    }
+                    log += mag.ln();
                     if mag == 0.0 {
-                        zero_pivot = true;
                         break;
                     }
-                    sign *= x.unit_phase();
-                    log += mag.ln();
                 }
-                if zero_pivot || near_singular_lu(&lu) && log == f64::NEG_INFINITY {
-                    signs.push(T::from_real(0.0));
-                    logs.push(f64::NEG_INFINITY);
-                } else {
-                    signs.push(sign);
-                    logs.push(log);
+                if log == f64::NEG_INFINITY {
+                    sign = T::from_real(0.0);
                 }
+                signs.push(sign);
+                logs.push(log);
             }
             (signs, logs)
         });
         Ok((
-            store_solver_vec(signs, batch, work_dt, false)?,
-            store_real_vec(logs, batch, real_dt, true)?,
+            store_solver_vec(signs, batch, work_dt)?,
+            store_real_vec(logs, batch, real_dt)?,
         ))
     }
 
@@ -2725,7 +2881,7 @@ pub fn det(a: &Array) -> Result<Array> {
                 }
             })
             .collect();
-        store_solver_vec(vals, &shape, work_dt, true)
+        store_solver_vec(vals, &shape, work_dt)
     } else {
         let sf = cast_array(&sign, DType::F64)?;
         let ss = c_slice::<f64>(&sf)?;
@@ -2740,7 +2896,7 @@ pub fn det(a: &Array) -> Result<Array> {
                 }
             })
             .collect();
-        store_real_vec(vals, &shape, work_dt, true)
+        store_real_vec(vals, &shape, work_dt)
     }
 }
 
@@ -2748,9 +2904,7 @@ pub fn det(a: &Array) -> Result<Array> {
 pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
     let (work_dt, _) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
-    if nd < 2 || a.shape()[nd - 2] != a.shape()[nd - 1] {
-        return Err(Error::ShapeMismatch);
-    }
+    check_square(a)?;
     let m = a.shape()[nd - 1];
     if a.is_empty() {
         return Array::zeros(work_dt, a.shape(), Order::C);
@@ -2768,7 +2922,7 @@ pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
         big: bool,
         work_dt: DType,
     ) -> Result<Array> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
+        let va = load_solver_vec::<T>(a, solver_dt, || Error::NotPositiveDefinite)?;
         let a_len = m * m;
         let side = if upper { Side::Upper } else { Side::Lower };
         let out = par::faer(big, || -> Result<Vec<T>> {
@@ -2796,7 +2950,7 @@ pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
             }
             Ok(res)
         })?;
-        store_solver_vec(out, a.shape(), work_dt, false)
+        store_solver_vec(out, a.shape(), work_dt)
     }
 
     if solver_dt == DType::C128 {
@@ -2810,9 +2964,7 @@ pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
 pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
     let (work_dt, _) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
-    if nd < 2 {
-        return Err(Error::ShapeMismatch);
-    }
+    check_stacked(a)?;
     let (m, n) = (a.shape()[nd - 2], a.shape()[nd - 1]);
     let batch = &a.shape()[..nd - 2];
     let k = if complete { m } else { m.min(n) };
@@ -2821,10 +2973,12 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
     let mut r_shape = batch.to_vec();
     r_shape.extend([k, n]);
     if a.is_empty() {
-        return Ok((
-            Array::zeros(work_dt, &q_shape, Order::C)?,
-            Array::zeros(work_dt, &r_shape, Order::C)?,
-        ));
+        let q = if complete {
+            identity_stack(work_dt, batch, m)?
+        } else {
+            Array::zeros(work_dt, &q_shape, Order::C)?
+        };
+        return Ok((q, Array::zeros(work_dt, &r_shape, Order::C)?));
     }
     let batch_count: usize = batch.iter().product();
     let solver_dt = solver_work_dtype(work_dt);
@@ -2844,7 +2998,7 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
         r_shape: &[usize],
         work_dt: DType,
     ) -> Result<(Array, Array)> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
+        let va = load_solver_vec::<T>(a, solver_dt, not_finite)?;
         let a_len = m * n;
         let (qs, rs) = par::faer(big, || -> (Vec<T>, Vec<T>) {
             let mut qs = Vec::with_capacity(batch_count * m * k);
@@ -2877,8 +3031,8 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
             (qs, rs)
         });
         Ok((
-            store_solver_vec(qs, q_shape, work_dt, false)?,
-            store_solver_vec(rs, r_shape, work_dt, false)?,
+            store_solver_vec(qs, q_shape, work_dt)?,
+            store_solver_vec(rs, r_shape, work_dt)?,
         ))
     }
 
@@ -2913,13 +3067,83 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
     }
 }
 
+/// `numpy.linalg.qr(mode='raw')`: the Householder vectors and factors `(h, tau)` as LAPACK's
+/// `geqrf` leaves them, with `h` transposed: row `j` of `h` holds column `j` of `R` up to its
+/// diagonal, and after that the tail of the vector `v` of `H(j) = I - tau[j] v v^H`.
+///
+/// ```
+/// use numers::{Array, linalg::qr_raw};
+///
+/// let a = Array::from_vec(vec![3.0, 4.0], &[2, 1])?;
+/// let (h, tau) = qr_raw(&a)?;
+/// assert_eq!(h.to_vec::<f64>(), Some(vec![-5.0, 0.5]));
+/// assert_eq!(tau.to_vec::<f64>(), Some(vec![1.6]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn qr_raw(a: &Array) -> Result<(Array, Array)> {
+    let (work_dt, _) = linalg_float_dtype(&[a])?;
+    check_stacked(a)?;
+    if work_dt.is_complex() {
+        qr_raw_impl::<c64>(a, work_dt)
+    } else {
+        qr_raw_impl::<f64>(a, work_dt)
+    }
+}
+
+fn qr_raw_impl<T: SolverScalar>(a: &Array, work_dt: DType) -> Result<(Array, Array)> {
+    let nd = a.ndim();
+    let (m, n) = (a.shape()[nd - 2], a.shape()[nd - 1]);
+    let batch = &a.shape()[..nd - 2];
+    // Columns are contiguous in the transposed matrix, which is also what comes out.
+    let mut h = load_any_vec::<T>(&a.m_t()?, solver_work_dtype(work_dt))?;
+    let k = m.min(n);
+    let mut tau = Vec::with_capacity(batch.iter().product::<usize>() * k);
+    for mat in h.chunks_mut((m * n).max(1)) {
+        for i in 0..k {
+            let (done, rest) = mat.split_at_mut((i + 1) * m);
+            let v = &mut done[i * m + i..];
+            let alpha = v[0];
+            let tail = v[1..].iter().fold(0.0f64, |s, x| s.hypot(x.abs_val()));
+            if tail == 0.0 && alpha.imag_part() == 0.0 {
+                tau.push(T::from_real(0.0));
+                continue;
+            }
+            let beta = -alpha.abs_val().hypot(tail).copysign(alpha.real_part());
+            let t = T::from_re_im((beta - alpha.real_part()) / beta, -alpha.imag_part() / beta);
+            let scale = alpha - T::from_real(beta);
+            for x in &mut v[1..] {
+                *x /= scale;
+            }
+            v[0] = T::from_real(beta);
+            for col in rest.chunks_mut(m) {
+                let w = &mut col[i..];
+                // w -= conj(tau) v (v^H w), where v[0] counts as 1.
+                let zero = T::from_real(0.0);
+                let dot = v[1..]
+                    .iter()
+                    .zip(&w[1..])
+                    .fold(zero - w[0], |s, (x, y)| s - x.conj_val() * *y);
+                let f = t.conj_val() * dot;
+                w[0] -= zero - f;
+                for (x, y) in v[1..].iter().zip(&mut w[1..]) {
+                    *y -= zero - f * *x;
+                }
+            }
+            tau.push(t);
+        }
+    }
+    let shape = |tail: &[usize]| [batch, tail].concat();
+    Ok((
+        store_solver_vec(h, &shape(&[n, m]), work_dt)?,
+        store_solver_vec(tau, &shape(&[k]), work_dt)?,
+    ))
+}
+
 /// `numpy.linalg.svd`: singular value decomposition `(u, s, vh)` of a matrix (or stack).
 pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
-    if nd < 2 {
-        return Err(Error::ShapeMismatch);
-    }
+    check_stacked(a)?;
     let (m, n) = (a.shape()[nd - 2], a.shape()[nd - 1]);
     let batch = &a.shape()[..nd - 2];
     let k = m.min(n);
@@ -2933,11 +3157,19 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
     vh_shape.extend([vh_rows, n]);
 
     if a.is_empty() {
-        return Ok((
-            Array::zeros(work_dt, &u_shape, Order::C)?,
-            Array::zeros(real_dt, &s_shape, Order::C)?,
-            Array::zeros(work_dt, &vh_shape, Order::C)?,
-        ));
+        // Without singular vectors the square factors are identities.
+        let (u, vh) = if full_matrices {
+            (
+                identity_stack(work_dt, batch, m)?,
+                identity_stack(work_dt, batch, n)?,
+            )
+        } else {
+            (
+                Array::zeros(work_dt, &u_shape, Order::C)?,
+                Array::zeros(work_dt, &vh_shape, Order::C)?,
+            )
+        };
+        return Ok((u, Array::zeros(real_dt, &s_shape, Order::C)?, vh));
     }
 
     let batch_count: usize = batch.iter().product();
@@ -2962,7 +3194,7 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
         work_dt: DType,
         real_dt: DType,
     ) -> Result<(Array, Array, Array)> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
+        let va = load_solver_vec::<T>(a, solver_dt, no_svd)?;
         let a_len = m * n;
         let (us, ss, vhs) = par::faer(big, || -> Result<(Vec<T>, Vec<f64>, Vec<T>)> {
             let mut us = Vec::with_capacity(batch_count * m * u_cols);
@@ -2989,9 +3221,9 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
             Ok((us, ss, vhs))
         })?;
         Ok((
-            store_solver_vec(us, u_shape, work_dt, false)?,
-            store_real_vec(ss, s_shape, real_dt, false)?,
-            store_solver_vec(vhs, vh_shape, work_dt, false)?,
+            store_solver_vec(us, u_shape, work_dt)?,
+            store_real_vec(ss, s_shape, real_dt)?,
+            store_solver_vec(vhs, vh_shape, work_dt)?,
         ))
     }
 
@@ -3038,9 +3270,7 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
 pub fn svdvals(a: &Array) -> Result<Array> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
-    if nd < 2 {
-        return Err(Error::ShapeMismatch);
-    }
+    check_stacked(a)?;
     let (m, n) = (a.shape()[nd - 2], a.shape()[nd - 1]);
     let batch = &a.shape()[..nd - 2];
     let k = m.min(n);
@@ -3066,7 +3296,7 @@ pub fn svdvals(a: &Array) -> Result<Array> {
         s_shape: &[usize],
         real_dt: DType,
     ) -> Result<Array> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
+        let va = load_solver_vec::<T>(a, solver_dt, no_svd)?;
         let a_len = m * n;
         let ss = par::faer(big, || -> Result<Vec<f64>> {
             let mut ss = Vec::with_capacity(batch_count * k);
@@ -3083,7 +3313,7 @@ pub fn svdvals(a: &Array) -> Result<Array> {
             }
             Ok(ss)
         })?;
-        store_real_vec(ss, s_shape, real_dt, false)
+        store_real_vec(ss, s_shape, real_dt)
     }
 
     if solver_dt == DType::C128 {
@@ -3097,9 +3327,7 @@ pub fn svdvals(a: &Array) -> Result<Array> {
 pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
-    if nd < 2 || a.shape()[nd - 2] != a.shape()[nd - 1] {
-        return Err(Error::ShapeMismatch);
-    }
+    check_square(a)?;
     let m = a.shape()[nd - 1];
     let batch = &a.shape()[..nd - 2];
     let mut w_shape = batch.to_vec();
@@ -3127,7 +3355,7 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
         work_dt: DType,
         real_dt: DType,
     ) -> Result<(Array, Array)> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
+        let va = load_solver_vec::<T>(a, solver_dt, no_eigenvalues)?;
         let a_len = m * m;
         let side = if upper { Side::Upper } else { Side::Lower };
         let (ws, vs) = par::faer(big, || -> Result<(Vec<f64>, Vec<T>)> {
@@ -3151,8 +3379,8 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
             Ok((ws, vs))
         })?;
         Ok((
-            store_real_vec(ws, w_shape, real_dt, false)?,
-            store_solver_vec(vs, a.shape(), work_dt, false)?,
+            store_real_vec(ws, w_shape, real_dt)?,
+            store_solver_vec(vs, a.shape(), work_dt)?,
         ))
     }
 
@@ -3187,9 +3415,7 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
 pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
-    if nd < 2 || a.shape()[nd - 2] != a.shape()[nd - 1] {
-        return Err(Error::ShapeMismatch);
-    }
+    check_square(a)?;
     let m = a.shape()[nd - 1];
     let batch = &a.shape()[..nd - 2];
     let mut w_shape = batch.to_vec();
@@ -3213,7 +3439,7 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
         w_shape: &[usize],
         real_dt: DType,
     ) -> Result<Array> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
+        let va = load_solver_vec::<T>(a, solver_dt, no_eigenvalues)?;
         let a_len = m * m;
         let ws = par::faer(big, || -> Result<Vec<f64>> {
             let mut ws = Vec::with_capacity(batch_count * m);
@@ -3229,7 +3455,7 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
             }
             Ok(ws)
         })?;
-        store_real_vec(ws, w_shape, real_dt, false)
+        store_real_vec(ws, w_shape, real_dt)
     }
 
     if solver_dt == DType::C128 {
@@ -3246,9 +3472,7 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
 pub fn eig(a: &Array) -> Result<Eig> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
-    if nd < 2 || a.shape()[nd - 2] != a.shape()[nd - 1] {
-        return Err(Error::ShapeMismatch);
-    }
+    check_square(a)?;
     let m = a.shape()[nd - 1];
     let batch = &a.shape()[..nd - 2];
     let mut val_shape = batch.to_vec();
@@ -3275,7 +3499,7 @@ pub fn eig(a: &Array) -> Result<Eig> {
         work_dt: DType,
         real_dt: DType,
     ) -> Result<Eig> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
+        let va = load_solver_vec::<T>(a, solver_dt, not_finite)?;
         let a_len = m * m;
         let (vals, vecs, any_complex_eig) =
             par::faer(big, || -> Result<(Vec<c64>, Vec<c64>, bool)> {
@@ -3321,8 +3545,8 @@ pub fn eig(a: &Array) -> Result<Eig> {
             let rvals: Vec<f64> = vals.into_iter().map(|z| z.re).collect();
             let rvecs: Vec<f64> = vecs.into_iter().map(|z| z.re).collect();
             Ok(Eig {
-                eigenvalues: store_real_vec(rvals, val_shape, real_dt, false)?,
-                eigenvectors: store_real_vec(rvecs, a.shape(), real_dt, false)?,
+                eigenvalues: store_real_vec(rvals, val_shape, real_dt)?,
+                eigenvectors: store_real_vec(rvecs, a.shape(), real_dt)?,
             })
         } else {
             let c_dt = if real_dt == DType::F32 {
@@ -3331,8 +3555,8 @@ pub fn eig(a: &Array) -> Result<Eig> {
                 DType::C128
             };
             Ok(Eig {
-                eigenvalues: store_solver_vec(vals, val_shape, c_dt, false)?,
-                eigenvectors: store_solver_vec(vecs, a.shape(), c_dt, false)?,
+                eigenvalues: store_solver_vec(vals, val_shape, c_dt)?,
+                eigenvectors: store_solver_vec(vecs, a.shape(), c_dt)?,
             })
         }
     }
@@ -3366,9 +3590,7 @@ pub fn eig(a: &Array) -> Result<Eig> {
 pub fn eigvals(a: &Array) -> Result<EigVals> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
-    if nd < 2 || a.shape()[nd - 2] != a.shape()[nd - 1] {
-        return Err(Error::ShapeMismatch);
-    }
+    check_square(a)?;
     let m = a.shape()[nd - 1];
     let batch = &a.shape()[..nd - 2];
     let mut val_shape = batch.to_vec();
@@ -3392,7 +3614,7 @@ pub fn eigvals(a: &Array) -> Result<EigVals> {
         work_dt: DType,
         real_dt: DType,
     ) -> Result<EigVals> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
+        let va = load_solver_vec::<T>(a, solver_dt, not_finite)?;
         let a_len = m * m;
         let (vals, any_complex_eig) = par::faer(big, || -> Result<(Vec<c64>, bool)> {
             let mut vals = Vec::with_capacity(batch_count * m);
@@ -3416,14 +3638,14 @@ pub fn eigvals(a: &Array) -> Result<EigVals> {
         })?;
         if !work_dt.is_complex() && !any_complex_eig {
             let rvals: Vec<f64> = vals.into_iter().map(|z| z.re).collect();
-            store_real_vec(rvals, val_shape, real_dt, false)
+            store_real_vec(rvals, val_shape, real_dt)
         } else {
             let c_dt = if real_dt == DType::F32 {
                 DType::C64
             } else {
                 DType::C128
             };
-            store_solver_vec(vals, val_shape, c_dt, false)
+            store_solver_vec(vals, val_shape, c_dt)
         }
     }
 
@@ -3455,26 +3677,53 @@ pub fn eigvals(a: &Array) -> Result<EigVals> {
 /// `numpy.linalg.lstsq`: least-squares solution `(x, residuals, rank, s)` to `a @ x = b`.
 pub fn lstsq(a: &Array, b: &Array, rcond: Option<f64>) -> Result<Lstsq> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a, b])?;
-    if a.ndim() != 2 || !(1..=2).contains(&b.ndim()) {
-        return Err(Error::ShapeMismatch);
+    for (x, ok) in [(b, (1..=2).contains(&b.ndim())), (a, a.ndim() == 2)] {
+        if !ok {
+            return Err(Error::LinAlg(format!(
+                "{}-dimensional array given. Array must be two-dimensional",
+                x.ndim()
+            )));
+        }
     }
     let (m, n) = (a.shape()[0], a.shape()[1]);
     let b_is_1d = b.ndim() == 1;
     let nrhs = if b_is_1d { 1 } else { b.shape()[1] };
     if b.shape()[0] != m {
-        return Err(Error::ShapeMismatch);
+        return Err(Error::linalg("Incompatible dimensions"));
     }
-    let rcond_val = rcond.unwrap_or(f64::EPSILON * m.max(n) as f64);
-    if !rcond_val.is_finite() || rcond_val < 0.0 {
-        return Err(Error::InvalidValue);
-    }
+    let eps = match real_dt {
+        DType::F32 => f64::from(f32::EPSILON),
+        _ => f64::EPSILON,
+    };
+    let rcond_val = match rcond {
+        None => eps * m.max(n) as f64,
+        Some(r) if r < 0.0 => eps, // LAPACK: the machine precision
+        Some(r) => r,
+    };
 
     let x_shape: &[usize] = if b_is_1d { &[n] } else { &[n, nrhs] };
     let k = m.min(n);
-    if a.is_empty() || b.is_empty() {
+    if nrhs == 0 && !a.is_empty() {
+        // The rank and the singular values do not depend on `b`.
+        let one = lstsq(a, &Array::zeros(work_dt, &[m], Order::C)?, rcond)?;
         return Ok(Lstsq {
             x: Array::zeros(work_dt, x_shape, Order::C)?,
             residuals: Array::zeros(real_dt, &[0], Order::C)?,
+            ..one
+        });
+    }
+    if a.is_empty() {
+        // Nothing is fitted: all of `b` is left over.
+        let residuals = if n == 0 && m > 0 {
+            let rows = reshape_c(b, &[m, nrhs])?;
+            let left = vector_norm(&cast_array(&rows, work_dt)?, Some(&[0]), false, 2.0)?;
+            multiply_broadcast(&left, &left, real_dt)?
+        } else {
+            Array::zeros(real_dt, &[0], Order::C)?
+        };
+        return Ok(Lstsq {
+            x: Array::zeros(work_dt, x_shape, Order::C)?,
+            residuals,
             rank: 0,
             s: Array::zeros(real_dt, &[k], Order::C)?,
         });
@@ -3499,8 +3748,12 @@ pub fn lstsq(a: &Array, b: &Array, rcond: Option<f64>) -> Result<Lstsq> {
         work_dt: DType,
         real_dt: DType,
     ) -> Result<Lstsq> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
-        let vb = load_solver_vec::<T>(b, solver_dt)?;
+        let va = load_solver_vec::<T>(a, solver_dt, || {
+            Error::linalg("SVD did not converge in Linear Least Squares")
+        })?;
+        let vb = load_solver_vec::<T>(b, solver_dt, || {
+            Error::linalg("SVD did not converge in Linear Least Squares")
+        })?;
         let (x_vec, res_vec, rank, s_vec) = par::faer(big, || -> Result<LstsqRaw<T>> {
             let am = mat_from_row_major(&va, m, n);
             let bm = mat_from_row_major(&vb, m, nrhs);
@@ -3544,10 +3797,10 @@ pub fn lstsq(a: &Array, b: &Array, rcond: Option<f64>) -> Result<Lstsq> {
         let res_len = res_vec.len();
         let s_len = s_vec.len();
         Ok(Lstsq {
-            x: store_solver_vec(x_vec, x_shape, work_dt, false)?,
-            residuals: store_real_vec(res_vec, &[res_len], real_dt, false)?,
+            x: store_solver_vec(x_vec, x_shape, work_dt)?,
+            residuals: store_real_vec(res_vec, &[res_len], real_dt)?,
             rank,
-            s: store_real_vec(s_vec, &[s_len], real_dt, false)?,
+            s: store_real_vec(s_vec, &[s_len], real_dt)?,
         })
     }
 
@@ -3564,24 +3817,26 @@ pub fn lstsq(a: &Array, b: &Array, rcond: Option<f64>) -> Result<Lstsq> {
 
 /// `numpy.linalg.pinv`: Moore-Penrose pseudo-inverse of a matrix (or stack).
 pub fn pinv(a: &Array, rcond: Option<f64>, hermitian: bool) -> Result<Array> {
+    let rcond = rcond
+        .map(|r| Array::from_scalar(Scalar::F64(r)))
+        .transpose()?;
+    pinv_with(a, rcond.as_ref(), hermitian)
+}
+
+/// [`pinv`] with a cutoff for every matrix of a stack: `rcond` broadcasts to the stack.
+pub fn pinv_with(a: &Array, rcond: Option<&Array>, hermitian: bool) -> Result<Array> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
-    if nd < 2 {
-        return Err(Error::ShapeMismatch);
-    }
+    check_stacked(a)?;
     let (m, n) = (a.shape()[nd - 2], a.shape()[nd - 1]);
-    if hermitian && m != n {
-        return Err(Error::ShapeMismatch);
+    if hermitian {
+        check_square(a)?;
     }
     let eps = if real_dt == DType::F32 {
         f32::EPSILON as f64
     } else {
         f64::EPSILON
     };
-    let rcond_val = rcond.unwrap_or_else(|| (m.max(n) as f64) * eps);
-    if !rcond_val.is_finite() || rcond_val < 0.0 {
-        return Err(Error::InvalidValue);
-    }
 
     let batch = &a.shape()[..nd - 2];
     let mut out_shape = batch.to_vec();
@@ -3590,6 +3845,10 @@ pub fn pinv(a: &Array, rcond: Option<f64>, hermitian: bool) -> Result<Array> {
         return Array::zeros(work_dt, &out_shape, Order::C);
     }
     let batch_count: usize = batch.iter().product();
+    let rconds = match rcond {
+        None => vec![m.max(n) as f64 * eps; batch_count],
+        Some(r) => array_to_c_vec::<f64>(&cast_array(r, DType::F64)?.broadcast_to(batch)?)?,
+    };
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3600,13 +3859,13 @@ pub fn pinv(a: &Array, rcond: Option<f64>, hermitian: bool) -> Result<Array> {
         batch_count: usize,
         m: usize,
         n: usize,
-        rcond_val: f64,
+        rconds: &[f64],
         hermitian: bool,
         big: bool,
         out_shape: &[usize],
         work_dt: DType,
     ) -> Result<Array> {
-        let va = load_solver_vec::<T>(a, solver_dt)?;
+        let va = load_solver_vec::<T>(a, solver_dt, no_svd)?;
         let a_len = m * n;
         let out = par::faer(big, || -> Result<Vec<T>> {
             let mut res = Vec::with_capacity(batch_count * n * m);
@@ -3628,7 +3887,7 @@ pub fn pinv(a: &Array, rcond: Option<f64>, hermitian: bool) -> Result<Array> {
                         .map(|x| times_pow2_f64(x.real_part(), e))
                         .collect();
                     let max_w = w.iter().map(|x| x.abs()).fold(0.0, f64::max);
-                    let cutoff = rcond_val * max_w;
+                    let cutoff = rconds[idx] * max_w;
                     let mut v_scaled = eig.U().to_owned();
                     for (j, &wj) in w.iter().enumerate() {
                         let scale = if wj.abs() > cutoff { 1.0 / wj } else { 0.0 };
@@ -3646,7 +3905,7 @@ pub fn pinv(a: &Array, rcond: Option<f64>, hermitian: bool) -> Result<Array> {
                         .iter()
                         .map(|x| times_pow2_f64(x.real_part(), e))
                         .collect();
-                    let cutoff = rcond_val * s.iter().copied().fold(0.0, f64::max);
+                    let cutoff = rconds[idx] * s.iter().copied().fold(0.0, f64::max);
                     let mut v = svd.V().to_owned();
                     for (j, &sj) in s.iter().enumerate() {
                         let scale = if sj > cutoff { 1.0 / sj } else { 0.0 };
@@ -3660,7 +3919,7 @@ pub fn pinv(a: &Array, rcond: Option<f64>, hermitian: bool) -> Result<Array> {
             }
             Ok(res)
         })?;
-        store_solver_vec(out, out_shape, work_dt, false)
+        store_solver_vec(out, out_shape, work_dt)
     }
 
     if solver_dt == DType::C128 {
@@ -3670,7 +3929,7 @@ pub fn pinv(a: &Array, rcond: Option<f64>, hermitian: bool) -> Result<Array> {
             batch_count,
             m,
             n,
-            rcond_val,
+            &rconds,
             hermitian,
             big,
             &out_shape,
@@ -3683,7 +3942,7 @@ pub fn pinv(a: &Array, rcond: Option<f64>, hermitian: bool) -> Result<Array> {
             batch_count,
             m,
             n,
-            rcond_val,
+            &rconds,
             hermitian,
             big,
             &out_shape,
@@ -3708,17 +3967,16 @@ pub fn tensorsolve(a: &Array, b: &Array, axes: Option<&[isize]>) -> Result<Array
         None => a.clone(),
     };
     let nb = b.ndim();
-    if a_moved.ndim() < nb || &a_moved.shape()[..nb] != b.shape() {
-        return Err(Error::ShapeMismatch);
+    let out_shape = a_moved.shape().get(nb..).unwrap_or(&[]);
+    let prod: usize = out_shape.iter().product();
+    if a_moved.len() != prod * prod {
+        return Err(Error::linalg(
+            "Input arrays must satisfy the requirement             prod(a.shape[b.ndim:]) == \
+             prod(a.shape[:b.ndim])",
+        ));
     }
-    let out_shape = &a_moved.shape()[nb..];
-    let prod: usize = b.shape().iter().product();
-    let rhs_prod: usize = out_shape.iter().product();
-    if prod != rhs_prod {
+    if b.len() != prod {
         return Err(Error::ShapeMismatch);
-    }
-    if prod == 0 {
-        return Err(Error::Empty);
     }
     let a2 = reshape_c(&a_moved, &[prod, prod])?;
     let b1 = reshape_c(b, &[prod])?;
@@ -3729,17 +3987,17 @@ pub fn tensorsolve(a: &Array, b: &Array, axes: Option<&[isize]>) -> Result<Array
 /// `numpy.linalg.tensorinv`: computes the tensor inverse across the first `ind` axes (`ind > 0`).
 pub fn tensorinv(a: &Array, ind: usize) -> Result<Array> {
     let _ = linalg_float_dtype(&[a])?;
-    if ind == 0 || ind > a.ndim() {
-        return Err(Error::ShapeMismatch);
+    if ind == 0 {
+        return Err(Error::value("Invalid ind argument."));
     }
-    if a.is_empty() {
-        return Err(Error::Empty);
-    }
+    let ind = ind.min(a.ndim());
     let old = a.shape();
     let prod: usize = old[..ind].iter().product();
     let rest: usize = old[ind..].iter().product();
     if prod != rest {
-        return Err(Error::ShapeMismatch);
+        return Err(Error::linalg(
+            "Last 2 dimensions of the array must be square",
+        ));
     }
     let mut out_shape = Vec::with_capacity(old.len());
     out_shape.extend_from_slice(&old[ind..]);

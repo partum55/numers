@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::dtype::DType;
 use crate::err_state::FpFlags;
+use crate::layout::shape_text;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -17,7 +18,11 @@ pub enum Error {
     /// The array has no such axis.
     AxisOutOfRange { axis: usize, ndim: usize },
     /// The axis has no such position.
-    IndexOutOfRange { index: isize, len: usize },
+    IndexOutOfRange {
+        index: isize,
+        axis: usize,
+        len: usize,
+    },
     /// Not every axis is named exactly once.
     NotAPermutation,
     /// The step of a range is 0.
@@ -54,6 +59,39 @@ pub enum Error {
     InvalidValue,
     /// The same, with NumPy's message saying which and why.
     Value(String),
+    /// An index that does not fit the array, with NumPy's message (its `IndexError`).
+    Index(String),
+    /// An argument of a wrong type or dtype, with NumPy's message (its `TypeError`).
+    Type(String),
+    /// A matrix that the linear algebra cannot work with, with NumPy's message (its `LinAlgError`).
+    LinAlg(String),
+}
+
+impl Error {
+    pub(crate) fn value(msg: impl Into<String>) -> Self {
+        Error::Value(msg.into())
+    }
+
+    pub(crate) fn index(msg: impl Into<String>) -> Self {
+        Error::Index(msg.into())
+    }
+
+    pub(crate) fn dtype(msg: impl Into<String>) -> Self {
+        Error::Type(msg.into())
+    }
+
+    pub(crate) fn linalg(msg: impl Into<String>) -> Self {
+        Error::LinAlg(msg.into())
+    }
+
+    /// `could not broadcast input array from shape (2,) into shape (3,)`.
+    pub(crate) fn no_broadcast(from: &[usize], to: &[usize]) -> Self {
+        Error::Value(format!(
+            "could not broadcast input array from shape {} into shape {}",
+            shape_text(from),
+            shape_text(to)
+        ))
+    }
 }
 
 impl fmt::Display for Error {
@@ -70,9 +108,10 @@ impl fmt::Display for Error {
             Error::AxisOutOfRange { axis, ndim } => {
                 write!(f, "axis {axis} of an array with {ndim} dimensions")
             }
-            Error::IndexOutOfRange { index, len } => {
-                write!(f, "index {index} of an axis of length {len}")
-            }
+            Error::IndexOutOfRange { index, axis, len } => write!(
+                f,
+                "index {index} is out of bounds for axis {axis} with size {len}"
+            ),
             Error::NotAPermutation => write!(f, "every axis must be named exactly once"),
             Error::ZeroStep => write!(f, "the step must not be 0"),
             Error::Empty => write!(f, "nothing is given"),
@@ -100,7 +139,9 @@ impl fmt::Display for Error {
             }
             Error::Io(msg) => write!(f, "I/O error: {msg}"),
             Error::InvalidValue => write!(f, "invalid value"),
-            Error::Value(msg) => f.write_str(msg),
+            Error::Value(msg) | Error::Index(msg) | Error::Type(msg) | Error::LinAlg(msg) => {
+                f.write_str(msg)
+            }
         }
     }
 }

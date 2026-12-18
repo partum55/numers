@@ -93,17 +93,18 @@ def _cols(usecols):
 
 def loadtxt(fname, dtype=float, comments="#", delimiter=None, converters=None, skiprows=0, usecols=None,
             unpack=False, ndmin=0, encoding=None, max_rows=None, *, quotechar=None, like=None):
-    if converters is not None or quotechar is not None:
-        raise NotImplementedError("numers: loadtxt takes no converters= or quotechar=")
     comments = [] if comments is None else [comments] if isinstance(comments, str) else list(comments)
     return _n._loadtxt(_read(fname, encoding or "utf-8"), dtype, comments, delimiter, skiprows, _cols(usecols),
-                       unpack, ndmin, encoding, max_rows)
+                       unpack, ndmin, encoding, max_rows, quotechar, converters)
 
 
 def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, skip_footer=0, converters=None,
                missing_values=None, filling_values=None, usecols=None, names=None, ndmin=0, encoding=None, **kw):
-    if converters is not None or names is not None or any(v not in (None, False) for v in kw.values()):
-        raise NotImplementedError("numers: genfromtxt takes no converters=, names= or structured options")
+    if names is not None or any(v not in (None, False) for v in kw.values()):
+        raise NotImplementedError("numers: genfromtxt takes no names= or structured options")
+    if not (converters is None or isinstance(converters, dict)):
+        raise TypeError("The input argument 'converter' should be a valid dictionary "
+                        f"(got '{type(converters)}' instead)")
     if missing_values is None:
         missing = []
     elif isinstance(missing_values, str):
@@ -111,7 +112,7 @@ def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, 
     else:
         missing = [str(m) for m in missing_values]
     return _n._genfromtxt(_read(fname, encoding or "utf-8"), dtype, comments or "", delimiter, skip_header,
-                          skip_footer, _cols(usecols), missing, filling_values, ndmin, encoding)
+                          skip_footer, _cols(usecols), missing, filling_values, ndmin, encoding, converters)
 
 
 def savetxt(fname, X, fmt="%.18e", delimiter=" ", newline="\n", header="", footer="", comments="# ",

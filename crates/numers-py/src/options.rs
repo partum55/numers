@@ -2,11 +2,13 @@
 //! (`set_printoptions`/`get_printoptions`, `array2string`), on the core's thread-local state.
 #![forbid(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyString};
 
-use numers::{ErrAction, ErrState, FloatMode, PrintOptions, Sign};
+use numers::{DType, ErrAction, ErrState, FloatMode, Formatter, PrintOptions, Scalar, Sign};
 
 use crate::convert::to_array;
 
@@ -72,6 +74,52 @@ fn mode_str(m: FloatMode) -> &'static str {
     }
 }
 
+thread_local! {
+    /// The dict behind the thread's `PrintOptions::formatter`, for `get_printoptions`.
+    static FORMATTER: RefCell<Option<Py<PyDict>>> = const { RefCell::new(None) };
+    /// What a Python formatter raised while the core was printing.
+    static RAISED: Cell<Option<PyErr>> = const { Cell::new(None) };
+}
+
+/// The text the core printed, or the exception that a Python formatter raised meanwhile.
+pub fn printed(text: String) -> PyResult<String> {
+    RAISED.take().map_or(Ok(text), Err)
+}
+
+/// NumPy's `formatter` dict for the dtypes that numers has: `all`, then `int_kind`, `float_kind` and
+/// `complex_kind`, then `bool`, `int`, `float` and `complexfloat`, the later ones first.
+fn formatter(d: &Bound<'_, PyDict>) -> PyResult<Formatter> {
+    let find = |keys: &[&str]| -> PyResult<Option<Py<PyAny>>> {
+        for k in keys {
+            if let Some(f) = d.get_item(k)?.filter(|f| !f.is_none()) {
+                return Ok(Some(f.unbind()));
+            }
+        }
+        Ok(None)
+    };
+    let of_bool = find(&["bool", "all"])?;
+    let of_int = find(&["int", "int_kind", "all"])?;
+    let of_float = find(&["float", "float_kind", "all"])?;
+    let of_complex = find(&["complexfloat", "complex_kind", "all"])?;
+    Ok(Formatter::new(move |x: Scalar| {
+        let f = match x.dtype() {
+            DType::Bool => &of_bool,
+            d if d.is_float() => &of_float,
+            d if d.is_complex() => &of_complex,
+            _ => &of_int,
+        };
+        let f = f.as_ref()?;
+        let word = Python::attach(|py| {
+            let word = f.bind(py).call1((crate::scalar::to_py(py, x)?,))?;
+            Ok(word.cast_into::<PyString>()?.to_string())
+        });
+        Some(word.unwrap_or_else(|e| {
+            RAISED.set(Some(e));
+            String::new()
+        }))
+    }))
+}
+
 /// The thread's print options as NumPy's `get_printoptions()` dict.
 #[pyfunction]
 pub fn _get_printoptions(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
@@ -86,15 +134,16 @@ pub fn _get_printoptions(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     d.set_item("nanstr", o.nanstr)?;
     d.set_item("infstr", o.infstr)?;
     d.set_item("sign", sign_str(o.sign))?;
-    d.set_item("formatter", py.None())?;
+    let formatter = FORMATTER.with_borrow(|f| f.as_ref().map(|f| f.clone_ref(py)));
+    d.set_item("formatter", formatter)?;
     d.set_item("legacy", false)?;
     d.set_item("override_repr", py.None())?;
     Ok(d)
 }
 
-/// Sets the given print options on this thread.
+/// Sets the given print options on this thread; `formatter` is reset if it is not given, as in NumPy.
 #[pyfunction]
-#[pyo3(signature = (precision=None, threshold=None, edgeitems=None, linewidth=None, suppress=None, nanstr=None, infstr=None, sign=None, floatmode=None))]
+#[pyo3(signature = (precision=None, threshold=None, edgeitems=None, linewidth=None, suppress=None, nanstr=None, infstr=None, sign=None, floatmode=None, formatter=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn _set_printoptions(
     precision: Option<usize>,
@@ -106,6 +155,7 @@ pub fn _set_printoptions(
     infstr: Option<String>,
     sign: Option<&str>,
     floatmode: Option<&str>,
+    formatter: Option<Bound<'_, PyDict>>,
 ) -> PyResult<()> {
     let mut o: PrintOptions = numers::get_printoptions();
     o.precision = precision.unwrap_or(o.precision);
@@ -141,7 +191,9 @@ pub fn _set_printoptions(
             }
         };
     }
+    o.formatter = formatter.as_ref().map(self::formatter).transpose()?;
     numers::set_printoptions(o);
+    FORMATTER.set(formatter.map(Bound::unbind));
     Ok(())
 }
 
@@ -149,7 +201,7 @@ pub fn _set_printoptions(
 #[pyfunction]
 pub fn _array2string(a: &Bound<'_, PyAny>, separator: &str, prefix: &str) -> PyResult<String> {
     let a = to_array(a, None)?.0;
-    Ok(numers::array2string(
+    printed(numers::array2string(
         &a,
         &numers::get_printoptions(),
         separator,

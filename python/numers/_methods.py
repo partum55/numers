@@ -90,8 +90,8 @@ def searchsorted(a, v, side="left", sorter=None):
     return _a(a).searchsorted(v, side, sorter)
 
 
-def clip(a, a_min=None, a_max=None, out=None, *, min=None, max=None):
-    return _a(a).clip(a_min if min is None else min, a_max if max is None else max, out)
+def clip(a, a_min=None, a_max=None, out=None, *, min=None, max=None, casting=None):
+    return _a(a).clip(a_min if min is None else min, a_max if max is None else max, out, casting=casting)
 
 
 def round(a, decimals=0, out=None):
@@ -172,8 +172,15 @@ def shape(a):
 
 
 def size(a, axis=None):
-    a = _a(a)
-    return a.size if axis is None else a.shape[axis]
+    from . import exceptions
+    a, total = _a(a), 1
+    if axis is None:
+        return a.size
+    for ax in axis if isinstance(axis, tuple) else (axis,):
+        if not -a.ndim <= ax < a.ndim:
+            raise exceptions.AxisError(f"axis {ax} is out of bounds for array of dimension {a.ndim}")
+        total *= a.shape[ax]
+    return total
 
 
 def copy(a, order="K"):

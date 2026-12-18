@@ -22,17 +22,15 @@ def full_like(a, fill_value, dtype=None, order="K", subok=True, shape=None, *, d
 
 
 def linspace(start, stop, num=50, endpoint=True, retstep=False, dtype=None, axis=0, *, device=None):
-    if axis != 0:
-        raise NotImplementedError("numers: linspace takes scalar start/stop only (axis=0)")
-    return _n._space("linspace", start, stop, num, endpoint, retstep, dtype)
+    return _n._space("linspace", start, stop, num, endpoint, retstep, dtype, axis)
 
 
 def logspace(start, stop, num=50, endpoint=True, base=10.0, dtype=None, axis=0):
-    return _n._space("logspace", start, stop, num, endpoint, False, dtype, base)
+    return _n._space("logspace", start, stop, num, endpoint, False, dtype, axis, base)
 
 
 def geomspace(start, stop, num=50, endpoint=True, dtype=None, axis=0):
-    return _n._space("geomspace", start, stop, num, endpoint, False, dtype)
+    return _n._space("geomspace", start, stop, num, endpoint, False, dtype, axis)
 
 
 def tril(m, k=0):

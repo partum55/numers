@@ -881,12 +881,14 @@ impl PyArray {
         self.item0(py)
     }
 
-    fn __repr__(&self) -> String {
-        numers::array_repr(&self.inner, &numers::get_printoptions())
+    fn __repr__(&self) -> PyResult<String> {
+        let text = numers::array_repr(&self.inner, &numers::get_printoptions());
+        crate::options::printed(text)
     }
 
-    fn __str__(&self) -> String {
-        numers::array_str(&self.inner, &numers::get_printoptions())
+    fn __str__(&self) -> PyResult<String> {
+        let text = numers::array_str(&self.inner, &numers::get_printoptions());
+        crate::options::printed(text)
     }
 
     fn __format__(&self, py: Python<'_>, spec: &str) -> PyResult<String> {
@@ -897,7 +899,7 @@ impl PyArray {
                 .extract();
         }
         if spec.is_empty() {
-            return Ok(self.__str__());
+            return self.__str__();
         }
         Err(PyTypeError::new_err(
             "unsupported format string passed to numers.Array.__format__",
@@ -979,7 +981,7 @@ impl PyArray {
             Err(numers::Error::LengthMismatch { .. }) => Err(PyValueError::new_err(format!(
                 "cannot reshape array of size {} into shape {}",
                 a.len(),
-                crate::error::repr(&PyTuple::new(py, &dims)?.into_any())
+                crate::error::repr(&PyTuple::new(py, &dims)?.into_any()).replace(' ', "")
             ))),
             Err(e) => Err(crate::error::to_py(py, e, "reshape")),
         }

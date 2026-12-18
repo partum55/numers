@@ -25,6 +25,4 @@ def kron(a, b):
 
 
 def cross(a, b, axisa=-1, axisb=-1, axisc=-1, axis=None):
-    if axis is None and not axisa == axisb == axisc == -1:
-        raise NotImplementedError("numers: cross takes axis= only (no axisa/axisb/axisc)")
-    return _n._cross(a, b, -1 if axis is None else axis)
+    return _n._cross(a, b, (axisa, axisb, axisc) if axis is None else (axis,) * 3)

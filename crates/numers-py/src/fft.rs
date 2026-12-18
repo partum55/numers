@@ -27,6 +27,15 @@ fn norm_of(n: Option<&str>) -> PyResult<Norm> {
     })
 }
 
+/// The length of a transform.
+fn points(n: i64) -> PyResult<usize> {
+    usize::try_from(n).ok().filter(|&n| n > 0).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "Invalid number of FFT data points ({n}) specified."
+        ))
+    })
+}
+
 /// The spectrum `r`, in `out` if one is given.
 fn finish(
     py: Python<'_>,
@@ -57,15 +66,7 @@ pub fn _fft1(
 ) -> PyResult<Py<PyAny>> {
     let out = crate::ufunc::out_of(out)?;
     let x = to_array(a, None)?.0;
-    let n = n
-        .map(|n| {
-            usize::try_from(n).ok().filter(|&n| n > 0).ok_or_else(|| {
-                PyValueError::new_err(format!(
-                    "Invalid number of FFT data points ({n}) specified."
-                ))
-            })
-        })
-        .transpose()?;
+    let n = n.map(points).transpose()?;
     let norm = norm_of(norm)?;
     let r = guard(py, kind, || match kind {
         "fft" => fft::fft(&x, n, axis, norm),
@@ -85,7 +86,7 @@ pub fn _fftn(
     py: Python<'_>,
     kind: &str,
     a: &Obj<'_>,
-    s: Option<Vec<usize>>,
+    s: Option<Vec<i64>>,
     axes: Option<&Obj<'_>>,
     norm: Option<&str>,
     out: Option<Obj<'_>>,
@@ -93,6 +94,25 @@ pub fn _fftn(
     let out = crate::ufunc::out_of(out)?;
     let x = to_array(a, None)?.0;
     let (axes, norm) = (axes_of(axes)?, norm_of(norm)?);
+    // -1 keeps the length of the axis.
+    let length = |(i, &n, count): (usize, &i64, usize)| match n {
+        -1 => {
+            let axis = axes.as_ref().map_or(i as isize - count as isize, |a| {
+                a.get(i).copied().unwrap_or(isize::MAX)
+            });
+            Ok(x.shape()[crate::convert::axis_index(py, axis, x.ndim())?])
+        }
+        _ => points(n),
+    };
+    let s = s
+        .map(|s| {
+            let count = s.len();
+            s.iter()
+                .enumerate()
+                .map(|(i, n)| length((i, n, count)))
+                .collect::<PyResult<Vec<_>>>()
+        })
+        .transpose()?;
     let (s, ax) = (s.as_deref(), axes.as_deref());
     let r = guard(py, kind, || match kind {
         "fft2" => fft::fft2(&x, s, ax, norm),

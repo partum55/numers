@@ -2029,6 +2029,7 @@ fn extract_axis0_indices(indices: &Array, len: usize) -> Result<Vec<usize>> {
                 Err(_) => {
                     err = Some(Error::IndexOutOfRange {
                         index: isize::MAX,
+                        axis: 0,
                         len,
                     });
                     return;
@@ -2042,6 +2043,7 @@ fn extract_axis0_indices(indices: &Array, len: usize) -> Result<Vec<usize>> {
                 _ => {
                     err = Some(Error::IndexOutOfRange {
                         index: isize::MAX,
+                        axis: 0,
                         len,
                     });
                     return;
@@ -2054,7 +2056,11 @@ fn extract_axis0_indices(indices: &Array, len: usize) -> Result<Vec<usize>> {
         };
         let norm = if raw < 0 { raw + len as isize } else { raw };
         if norm < 0 || norm >= len as isize {
-            err = Some(Error::IndexOutOfRange { index: raw, len });
+            err = Some(Error::IndexOutOfRange {
+                index: raw,
+                axis: 0,
+                len,
+            });
         } else {
             out.push(norm as usize);
         }

@@ -118,14 +118,15 @@ def get_printoptions():
 
 def set_printoptions(precision=None, threshold=None, edgeitems=None, linewidth=None, suppress=None, nanstr=None,
                      infstr=None, formatter=None, sign=None, floatmode=None, *, legacy=None, override_repr=None):
-    """Sets how arrays print on this thread (NumPy 2 printing; ``legacy`` and ``formatter`` are not ported)."""
+    """Sets how arrays print on this thread (NumPy 2 printing; ``legacy`` and ``override_repr`` are not ported)."""
     if legacy not in (None, False):
         raise ValueError("numers: legacy printing modes are not supported")
-    if formatter is not None or override_repr is not None:
-        raise NotImplementedError("numers: formatter= and override_repr= are not supported")
+    if override_repr is not None:
+        raise NotImplementedError("numers: override_repr= is not supported")
     if threshold is not None and threshold != threshold:  # NaN, as NumPy's 'never summarize'
         raise ValueError("threshold must be non-NAN, try sys.maxsize for untruncated representation")
-    _n._set_printoptions(precision, threshold, edgeitems, linewidth, suppress, nanstr, infstr, sign, floatmode)
+    _n._set_printoptions(precision, threshold, edgeitems, linewidth, suppress, nanstr, infstr, sign, floatmode,
+                         formatter)
 
 
 @_contextlib.contextmanager
@@ -137,26 +138,35 @@ def printoptions(*args, **kwargs):
         yield get_printoptions()
     finally:
         _n._set_printoptions(*(old[k] for k in ("precision", "threshold", "edgeitems", "linewidth", "suppress",
-                                                "nanstr", "infstr", "sign", "floatmode")))
+                                                "nanstr", "infstr", "sign", "floatmode", "formatter")))
+
+
+def _options(**options):
+    """``printoptions`` that keeps the formatter in use unless another is given."""
+    if options.get("formatter") is None:
+        options["formatter"] = get_printoptions()["formatter"]
+    return printoptions(**options)
 
 
 def array2string(a, max_line_width=None, precision=None, suppress_small=None, separator=" ", prefix="", *,
-                 threshold=None, edgeitems=None, sign=None, floatmode=None, legacy=None):
+                 formatter=None, threshold=None, edgeitems=None, sign=None, floatmode=None, suffix="", legacy=None):
     """The elements of ``a`` in brackets, as ``str(a)`` with these options."""
-    with printoptions(precision=precision, threshold=threshold, edgeitems=edgeitems, linewidth=max_line_width,
-                      suppress=suppress_small, sign=sign, floatmode=floatmode, legacy=legacy):
+    if suffix:
+        max_line_width = (max_line_width or get_printoptions()["linewidth"]) - len(suffix)
+    with _options(precision=precision, threshold=threshold, edgeitems=edgeitems, linewidth=max_line_width,
+                  suppress=suppress_small, sign=sign, floatmode=floatmode, legacy=legacy, formatter=formatter):
         return _n._array2string(a, separator, prefix)
 
 
 def array_repr(arr, max_line_width=None, precision=None, suppress_small=None):
     """``repr(arr)`` with these print options."""
     from . import asarray
-    with printoptions(precision=precision, linewidth=max_line_width, suppress=suppress_small):
+    with _options(precision=precision, linewidth=max_line_width, suppress=suppress_small):
         return repr(asarray(arr))
 
 
 def array_str(a, max_line_width=None, precision=None, suppress_small=None):
     """``str(a)`` with these print options."""
     from . import asarray
-    with printoptions(precision=precision, linewidth=max_line_width, suppress=suppress_small):
+    with _options(precision=precision, linewidth=max_line_width, suppress=suppress_small):
         return str(asarray(a))

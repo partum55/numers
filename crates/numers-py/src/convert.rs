@@ -3,7 +3,9 @@
 //! the creation functions.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyIndexError, PyOverflowError, PyTypeError, PyValueError, PyZeroDivisionError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBytes, PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySequence, PySlice, PyString,
@@ -471,36 +473,59 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
         return guard(py, "setitem", || a.set(key, IndexValue::Scalar(s)));
     }
     let v = to_array(value, Some(a.dtype()))?.0;
+    if v.ndim() > 0 && key.len() == a.ndim() && key.iter().all(|k| matches!(k, IndexItem::Int(_))) {
+        return Err(PyValueError::new_err(
+            "setting an array element with a sequence.",
+        ));
+    }
     guard(py, "setitem", || a.set(key, IndexValue::Array(&v)))
 }
 
+/// `axis` of an array with `ndim` axes, counted from the first.
+pub fn axis_index(py: Python<'_>, axis: isize, ndim: usize) -> PyResult<usize> {
+    numers::layout::resolve_axis(axis, ndim).map_err(|e| crate::error::to_py(py, e, ""))
+}
+
 #[pyfunction]
-#[pyo3(signature = (start, stop=None, step=None, dtype=None))]
+#[pyo3(signature = (start=None, stop=None, step=None, dtype=None))]
 pub fn arange(
     py: Python<'_>,
-    start: &Bound<'_, PyAny>,
+    start: Option<&Bound<'_, PyAny>>,
     stop: Option<&Bound<'_, PyAny>>,
     step: Option<&Bound<'_, PyAny>>,
     dtype: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyArray>> {
     let number = |o: &Bound<'_, PyAny>| {
-        infer(o)?.ok_or_else(|| {
+        let s = infer(o).map_err(|e| match e.is_instance_of::<PyOverflowError>(py) {
+            true => PyValueError::new_err("Maximum allowed size exceeded"),
+            false => e,
+        })?;
+        s.ok_or_else(|| {
             PyTypeError::new_err(format!(
                 "unsupported arange value {}",
                 crate::error::repr(o)
             ))
         })
     };
-    let (start, stop) = match stop {
-        Some(stop) => (number(start)?, number(stop)?),
-        None => (Scalar::I64(0), number(start)?),
+    let (start, stop) = match (start, stop) {
+        (Some(start), Some(stop)) => (number(start)?, number(stop)?),
+        (None, Some(stop)) | (Some(stop), None) => (Scalar::I64(0), number(stop)?),
+        (None, None) => {
+            return Err(PyTypeError::new_err(
+                "arange() requires stop to be specified.",
+            ));
+        }
     };
     let step = step.map_or(Ok(Scalar::I64(1)), number)?;
     let dtype = dtype.map(to_dtype).transpose()?;
     new_array(
         py,
-        guard(py, "arange", || {
+        crate::error::run(py, "arange", || {
             numers::create::arange(start, stop, step, dtype)
+        })?
+        .map_err(|e| match e {
+            numers::Error::ZeroStep => PyZeroDivisionError::new_err("division by zero"),
+            e => crate::error::to_py(py, e, "arange"),
         })?,
     )
 }

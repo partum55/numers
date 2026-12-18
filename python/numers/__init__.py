@@ -3,7 +3,7 @@
 import math as _math
 import sys as _sys
 
-from . import _numers, exceptions, fft, linalg, polynomial, random, testing
+from . import _interop, _numers, exceptions, fft, linalg, polynomial, random, testing
 from ._config import (array2string, array_repr, array_str, errstate, getbufsize, geterr, geterrcall, get_printoptions,
                       printoptions, setbufsize, seterr, seterrcall, set_printoptions, show_config, show_runtime)
 from ._methods import (all, amax, amin, any, argmax, argmin, argpartition, argsort, around, choose, clip, compress,

@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <b>NumPy 2.x in pure Rust.</b><br>
+  <b>NumPy for Rust, in pure Rust.</b><br>
   N-dimensional arrays, ufuncs, linear algebra, FFT and random numbers, with NumPy's rules and results.
 </p>
 
@@ -14,7 +14,7 @@
   <a href="https://github.com/partum55/numers/actions/workflows/ci.yml"><img src="https://github.com/partum55/numers/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://crates.io/crates/numers"><img src="https://img.shields.io/crates/v/numers" alt="crates.io"></a>
   <img src="https://img.shields.io/badge/rust-1.89%2B-b7410e" alt="Rust 1.89+">
-  <img src="https://img.shields.io/badge/status-alpha-orange" alt="Early alpha">
+  <img src="https://img.shields.io/badge/status-release%20candidate-blue" alt="Release candidate">
   <a href="https://github.com/partum55/numers/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
@@ -43,8 +43,7 @@ assert_eq!(x.to_vec::<f64>().unwrap()[0], 0.7739560485559633);
   rounding and error messages follow NumPy 2.x. `Generator` draws the same numbers as NumPy for
   the same seed. The differences are listed in
   [COMPATIBILITY.md](https://github.com/partum55/numers/blob/main/COMPATIBILITY.md).
-- **No Python needed.** The crate has no Python or NumPy dependency. It is also the core of the
-  `numers` Python package.
+- **Pure Rust.** The same crate is the core of the [numers](https://pypi.org/project/numers/) Python package.
 - Rust 1.89 or newer. Large loops run on threads; `NUMERS_NUM_THREADS=1` turns that off.
 
 ## Install
@@ -52,7 +51,7 @@ assert_eq!(x.to_vec::<f64>().unwrap()[0], 0.7739560485559633);
 **Rust**
 
 ```bash
-cargo add numers
+cargo add numers@1.0.0-rc.1
 ```
 
 ## Usage

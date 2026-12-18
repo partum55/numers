@@ -1,4 +1,4 @@
-//! Pure-Rust n-dimensional array core (`numers` v2).
+//! NumPy for Rust: n-dimensional arrays, ufuncs, linear algebra, FFT and random numbers.
 //!
 //! ```
 //! use numers::{Array, Scalar};

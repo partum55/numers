@@ -641,14 +641,12 @@ fn python_digits(t: &str) -> Option<std::borrow::Cow<'_, str>> {
 /// stores the Python value: floats are truncated into integers, but NaN, infinity and complex
 /// numbers are errors there.
 fn store(v: Scalar, dtype: DType) -> Result<Scalar> {
-    if dtype.is_integer() || dtype.is_float() {
-        if let Scalar::C64(_) | Scalar::C128(_) = v {
-            let kind = if dtype.is_integer() { "int" } else { "float" };
-            return Err(Error::Type(format!(
-                "{kind}() argument must be a string, a bytes-like object or a real number, not \
-                 'complex'"
-            )));
-        }
+    if (dtype.is_integer() || dtype.is_float()) && matches!(v, Scalar::C64(_) | Scalar::C128(_)) {
+        let kind = if dtype.is_integer() { "int" } else { "float" };
+        return Err(Error::Type(format!(
+            "{kind}() argument must be a string, a bytes-like object or a real number, not \
+             'complex'"
+        )));
     }
     if dtype.is_integer() {
         match v.to_f64() {
@@ -1324,7 +1322,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    infer(text, Some(",").filter(|_| text.contains(','))),
+                    infer(text, text.contains(',').then_some(",")),
                     Err(Error::NotImplemented(_))
                 ),
                 "{text:?}"

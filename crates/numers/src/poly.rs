@@ -1138,26 +1138,33 @@ pub fn gauss(basis: Basis, deg: usize) -> Result<(Array, Array)> {
     let m = Array::from_vec(companion_matrix(basis, &unit), &[deg, deg])?;
     let mut x: Vec<f64> = eigvalsh(&m, false)?.to_vec().expect("F64");
     // The orthonormal polynomials p₀ = 1, …: the last two, and the sum of the squares before pₙ.
+    // Large values are scaled down together, all by BIG and the sum by its square, `downs` times.
+    const BIG: f64 = 1e100;
     let off = |j: usize| {
         let (up, down) = couplings(basis, j);
         (up * down).sqrt()
     };
     let orthonormal = |x: f64| {
-        let (mut before, mut p, mut sum) = (0.0, 1.0, 0.0);
+        let (mut before, mut p, mut sum, mut downs) = (0.0, 1.0_f64, 0.0, 0);
         for j in 0..deg {
+            if p.abs() > BIG {
+                (before, p, sum) = (before / BIG, p / BIG, sum / BIG / BIG);
+                downs += 1;
+            }
             let [b, s, _, _] = recurrence(basis, j + 1);
             let down = if j == 0 { 0.0 } else { off(j - 1) * before };
             sum += p * p;
             (before, p) = (p, ((x + b / s) * p - down) / off(j));
         }
-        (before, p, sum)
+        (before, p, sum, downs)
     };
     let mut w = Vec::with_capacity(deg);
     for x in &mut x {
         // One step of Newton's method; the derivative is that of the Christoffel–Darboux formula.
-        let (before, p, sum) = orthonormal(*x);
+        let (before, p, sum, _) = orthonormal(*x);
         *x -= p * before * off(deg - 1) / sum;
-        w.push(1.0 / orthonormal(*x).2);
+        let (.., sum, downs) = orthonormal(*x);
+        w.push(BIG.powi(-2 * downs) / sum);
     }
     if basis != Basis::Laguerre {
         for i in 0..deg.div_ceil(2) {
@@ -1626,6 +1633,21 @@ mod tests {
                     assert!(dot(i, j).abs() < 1e-12 * scale, "{b:?} {i} {j}");
                 }
             }
+        }
+        // The polynomials overflow at the outer points of large rules; their weights underflow to 0.
+        for (b, total) in [
+            (Basis::Laguerre, 1.0),
+            (Basis::Hermite, std::f64::consts::PI.sqrt()),
+        ] {
+            let (x, w) = gauss(b, 500).unwrap();
+            let moment: f64 = vals(&x).iter().zip(vals(&w)).map(|(x, w)| x * x * w).sum();
+            let want = if b == Basis::Laguerre {
+                2.0
+            } else {
+                total / 2.0
+            };
+            assert!((moment - want).abs() < 1e-10 * want, "{b:?} {moment}");
+            assert!(vals(&x).is_sorted() && vals(&w).iter().all(|w| w.is_finite()));
         }
         assert!(gauss(Basis::Power, 3).is_err() && gauss(Basis::Legendre, 0).is_err());
     }

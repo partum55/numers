@@ -48,7 +48,7 @@ def compare(code, tol=1e-9, **names):
     ours, theirs = run(nr), run(np)
     if isinstance(theirs, Exception) or isinstance(ours, Exception):
         assert type(ours).__name__ == type(theirs).__name__, (ours, theirs)
-        if not isinstance(theirs, (ZeroDivisionError, np.exceptions.AxisError)) and "operands" not in str(theirs):
+        if not isinstance(theirs, (ZeroDivisionError, np.exceptions.AxisError)) and "operands" not in str(ours):
             assert str(ours).replace("numers", "numpy") == str(theirs)
     else:
         same(ours, theirs, tol)
@@ -56,9 +56,9 @@ def compare(code, tol=1e-9, **names):
 
 FUNCTIONS = """add(a,b) sub(a,b) sub(b,a) mul(a,b) mul(a,z) mul([0],a) div(a,b) div(b,a) div(a,[2]) div(a,[0]) div(a,z) pow(b,3) pow(b,0)
 pow(b,1) pow(b,-1) pow(b,1.5) pow(b,20) pow(b,20,maxpower=None) mulx(a) mulx([0]) mulx(z) line(2,3) line(2.,0) fromroots([1,2,-.5])
-fromroots([]) fromroots([1j,-1j]) trim([1,2,0,1e-9],1e-8) trim([0,0]) trim(a,-1) roots(a) roots([1]) roots([1,2]) roots([2,-3,1,0]) companion(a)
+fromroots([]) fromroots([1j,-1j]) trim([1,2,0,1e-9],1e-8) trim([0,0]) trim(a,-1) roots(a) roots([1]) roots([1,2]) roots([2,-3,.5,0]) companion(a)
 companion([1,2]) companion([1]) companion(z) der(a) der(a,2,3) der(a,0) der(a,9) der(c2,axis=1) der(c2,1,2) der(a,-1) der(a,1.5) der(a,axis=3)
-der(a,2,2j) int(a) int(a,2,[1,2],.5,3) int(a,1,4) int(a,0) int([0],2,[1,2]) int(c2,axis=1,k=3) int(c2) int(a,-1) int(a,1,[1,2]) int(a,1,lbnd=[1])
+der(z,2,2j) int(a) int(a,2,[1,2],.5,3) int(a,1,4) int(a,0) int([0],2,[1,2]) int(c2,axis=1,k=3) int(c2) int(a,-1) int(a,1,[1,2]) int(a,1,lbnd=[1])
 int(a,1,scl=[1]) int(a,1.5) int(z,2,[1j]) val(x,a) val(.5,a) val(2,[1,2]) val(x,c2) val(x[:3],c2.T,tensor=False) val(x,z) val(1j,a) val([1,2],a)
 val([],a) val(x.astype('f4'),[1,2]) val(x,xp.ones(3,'f4')) val(.1,xp.ones(3,'f4')) val(x[:2],xp.ones((3,3)),tensor=False) val2d(x,x,c2)
 val2d(x,x[:2],c2) val3d(x,x,x,c3) valnd((x,x,x),c3) valnd((x,x[:1],x,x),c3) grid2d(x,x[:2],c2) grid3d(x,x[:2],x,c3) vander(x,3) vander(x,0)

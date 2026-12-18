@@ -41,12 +41,18 @@ How these are checked:
 
 ### Python layer
 - **Ufunc methods are the core's.** `ufunc.reduce` works for the ufuncs that are core reductions (`add`, `multiply`, `maximum`, `minimum`, `fmax`, `fmin`, the bitwise ufuncs, `logical_and/or/xor`); other binary ufuncs raise `NotImplementedError`. `ufunc.reduceat`, `ufunc.signature`, `ufunc.types` and `ufunc.identity` are not ported.
-- **`divmod`, `frexp`, `modf`, `ldexp` and `matmul` are functions**, not ufunc objects: no `out=`, `where=` or methods.
+- **`divmod`, `frexp`, `modf`, `ldexp` and `matmul` are functions**, not ufunc objects: no `where=`, `dtype=`, `casting=` or methods. `frexp`, `modf` and `ldexp` take `out=`; `divmod` and `matmul` do not.
 - **`dtype=` on a ufunc casts the inputs to that dtype** (under `casting=`) and runs that loop; NumPy's `signature=` is not ported.
 - **Error handling has no `'log'` mode**, and `seterrcall` takes only callables (called as `func(kind, flag)`). `errstate` is thread-local, not a context variable.
-- **`Array` methods not ported:** in-place `resize`, `byteswap`, `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `take` supports only `mode='raise'`; `sort`/`argsort` take no `order=` (no structured dtypes); `setflags` changes only `write`.
+- **`Array` methods not ported:** `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `take` supports only `mode='raise'`; `sort`/`argsort` take no `order=` (no structured dtypes); `setflags` changes only `write`.
 - **`linspace`/`logspace`/`geomspace` take scalar `start`/`stop` only** (no array endpoints, no `axis=`).
-- **`nan*` functions, `median`, `percentile`, `quantile` and `ptp` take no `dtype=`/`out=`/`where=`/`weights=`** (`NotImplementedError`); the `nan` quantiles support `method='linear'` only, the others `linear`, `lower`, `higher`, `midpoint`, `nearest`. `median([])` raises instead of returning NaN with a warning.
+- **`nan*` reductions and `ptp` take no `dtype=`/`out=`/`where=`** (`NotImplementedError`), and `median`/`nanmedian` only one `axis=`. `median([])` raises instead of returning NaN with a warning. A quantile between two equal infinities is that infinity, not NaN.
+- **`Array.resize` never invalidates another array's memory.** With `refcheck=False`, views and buffers of the array keep the old memory, where NumPy leaves them pointing at freed memory. Weak references are not checked (arrays do not support them). As in NumPy, `refcheck` can refuse a lone array from Python 3.14 on, and cannot always tell a second name for it.
+- **`Array.flat`** has no public type (`numpy.flatiter`), and works for more than 32 dimensions.
+- **`r_`/`c_` make no matrices:** the `'r'`/`'c'` directives and matrix strings raise `NotImplementedError`.
+- **`shares_memory` is always exact:** `max_work` never makes it give up with `TooHardError`.
+- **`typecodes`, `sctypeDict` and `ScalarType` list only the dtypes numers has.** `setbufsize` is accepted and changes nothing but `getbufsize()`.
+- **`trim_zeros` of nested lists returns an array**; a 1-d list or tuple gives a list or tuple.
 - **`unique` has no `axis=`; `pad` supports the `constant`, `edge`, `reflect`, `symmetric` and `wrap` modes with one constant value.**
 - **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `vectorize` has no `signature=`, and `frompyfunc` is `vectorize` (no object dtype).
 - **`linalg`:** `eigvals`/`eig` of a real matrix with real eigenvalues give real arrays (NumPy 2.5 gives complex); `qr` has no `mode='raw'`; `svd(hermitian=True)` is the plain SVD; `cross` takes `axis=` only; `matrix_rank` has no `rtol=`.
@@ -66,7 +72,7 @@ How these are checked:
 - **`loadtxt` drops some arguments.** `converters` and `quotechar` are left to the Python layer.
 
 ### Polynomials
-- **Legacy `poly*` results are always `float64`, or `complex128` when an input is complex.** NumPy keeps integer dtypes for `polyadd`, `polysub`, `polymul`, `polyder` and `polyval`.
+- **Legacy `poly*` results are always `float64`, or `complex128` when an input is complex.** NumPy keeps integer dtypes for `polyadd`, `polysub`, `polymul`, `polyder` and `polyval`. `poly1d` arithmetic follows from this: `poly1d([1, 2]) * poly1d([1, 2])` has float coefficients.
 - **Fits (`polyfit`, `Basis` fits) take real data only.**
 - **The `numpy.polynomial` classes (`Polynomial`, `Chebyshev`, ... with domain and window) are not ported**; `numers.polynomial.<basis>` has the `*val`, `*add`, `*sub`, `*der`, `*vander` and `*fit` functions.
 

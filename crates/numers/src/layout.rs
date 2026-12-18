@@ -290,6 +290,28 @@ pub fn broadcast_many(shapes: &[&[usize]]) -> Result<Dims> {
     Ok(acc)
 }
 
+/// The first two shapes of `shapes` (by position) that cannot be broadcast together, as NumPy's
+/// error message names them: `None` when [`broadcast_many`] succeeds.
+///
+/// ```
+/// use numers::layout::broadcast_conflict;
+///
+/// assert_eq!(broadcast_conflict(&[&[4, 3], &[1, 3], &[2, 3]]), Some((0, 2)));
+/// assert_eq!(broadcast_conflict(&[&[4, 1], &[3]]), None);
+/// ```
+pub fn broadcast_conflict(shapes: &[&[usize]]) -> Option<(usize, usize)> {
+    let ndim = shapes.iter().map(|s| s.len()).max()?;
+    (0..ndim).find_map(|axis| {
+        // The axis as each shape has it; 1 is what missing leading axes count as.
+        let mut dims = shapes.iter().enumerate().filter_map(|(i, s)| {
+            let n = *s.get((axis + s.len()).checked_sub(ndim)?)?;
+            (n != 1).then_some((i, n))
+        });
+        let (first, n) = dims.next()?;
+        dims.find(|&(_, m)| m != n).map(|(i, _)| (first, i))
+    })
+}
+
 /// Resolves a possibly negative axis index into `0..ndim`.
 pub fn resolve_axis(axis: isize, ndim: usize) -> Result<usize> {
     if ndim == 0 {

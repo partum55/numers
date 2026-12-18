@@ -39,6 +39,9 @@ pub fn to_array(
     if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
         return Err(unsupported("str and bytes (Wave C6)"));
     }
+    if let Ok(it) = obj.cast::<crate::flat::FlatIter>() {
+        return it.borrow().ravel(py);
+    }
     if let Some(a) = foreign(obj)? {
         return Ok((a, Some(obj.clone().unbind())));
     }
@@ -47,7 +50,7 @@ pub fn to_array(
         return Ok((a, Some(made.unbind())));
     }
     if obj.cast::<PySequence>().is_ok() && !obj.is_instance_of::<PyDict>() {
-        return Ok((from_sequence(obj, dtype)?, None));
+        return Ok((from_sequence(obj, dtype, MAX_NDIM)?, None));
     }
     Err(PyTypeError::new_err(format!(
         "unsupported dtype: object (cannot make an array of {})",
@@ -82,15 +85,25 @@ fn ragged(shape: &[usize], depth: usize) -> PyErr {
 fn discover<'py>(
     obj: &Bound<'py, PyAny>,
     depth: usize,
+    ndmax: usize,
     shape: &mut Vec<usize>,
     leaf_depth: &mut Option<usize>,
     leaves: &mut Vec<Leaf<'py>>,
 ) -> PyResult<()> {
+    let too_deep = || {
+        PyValueError::new_err(format!(
+            "setting an array element with a sequence. The requested array would exceed the \
+             maximum number of dimension of {ndmax}."
+        ))
+    };
     if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
         let seq = obj.cast::<PySequence>()?;
         let n = seq.len()?;
         if depth == MAX_NDIM {
             return Err(numers_err(obj.py(), numers::Error::TooManyDims(depth + 1)));
+        }
+        if depth == ndmax {
+            return Err(too_deep());
         }
         if leaf_depth.is_some_and(|d| d <= depth) {
             return Err(ragged(shape, depth));
@@ -104,7 +117,7 @@ fn discover<'py>(
             check_leaf(depth + 1, &[], shape, leaf_depth)?;
         }
         for item in seq.try_iter()? {
-            discover(&item?, depth + 1, shape, leaf_depth, leaves)?;
+            discover(&item?, depth + 1, ndmax, shape, leaf_depth, leaves)?;
         }
         return Ok(());
     }
@@ -114,6 +127,9 @@ fn discover<'py>(
         return Ok(());
     }
     let a = to_array(obj, None)?.0;
+    if depth + a.ndim() > ndmax && ndmax < MAX_NDIM {
+        return Err(too_deep());
+    }
     check_leaf(depth, a.shape(), shape, leaf_depth)?;
     a.for_each_scalar(|_, s| leaves.push(Leaf::Elem(s)))
         .map_err(|e| numers_err(obj.py(), e))
@@ -139,15 +155,22 @@ fn check_leaf(
 
 /// A new array from nested sequences, in `dtype` or the one NumPy would find
 /// (`bool < int64 < uint64 < float64 < complex128` by promotion).
-fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<Array> {
+fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>, ndmax: usize) -> PyResult<Array> {
     let py = obj.py();
     let (mut shape, mut leaf_depth, mut leaves) = (Vec::new(), None, Vec::new());
     if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
-        discover(obj, 0, &mut shape, &mut leaf_depth, &mut leaves)?;
+        discover(obj, 0, ndmax, &mut shape, &mut leaf_depth, &mut leaves)?;
     } else {
         // Another sequence (a `range`): its items, one level.
         let list = PyList::new(py, obj.try_iter()?.collect::<PyResult<Vec<_>>>()?)?;
-        discover(list.as_any(), 0, &mut shape, &mut leaf_depth, &mut leaves)?;
+        discover(
+            list.as_any(),
+            0,
+            ndmax,
+            &mut shape,
+            &mut leaf_depth,
+            &mut leaves,
+        )?;
     }
     let dtype = match dtype {
         Some(d) => d,
@@ -201,18 +224,37 @@ pub fn parse_order(order: Option<&str>) -> PyResult<CopyOrder> {
 
 /// `numers.array` and `numers.asarray`: `copy=None` copies only when needed, `False` never.
 #[pyfunction]
-#[pyo3(signature = (obj, dtype=None, copy=None, order=None, ndmin=0))]
+#[pyo3(signature = (obj, dtype=None, copy=None, order=None, ndmin=0, ndmax=MAX_NDIM as isize))]
 pub fn _asarray<'py>(
     obj: &Bound<'py, PyAny>,
     dtype: Option<&Bound<'py, PyAny>>,
     copy: Option<bool>,
     order: Option<&str>,
     ndmin: usize,
+    ndmax: isize,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = obj.py();
     let want = dtype.map(to_dtype).transpose()?;
     let order = parse_order(order)?;
-    let (a, base) = to_array(obj, want)?;
+    let ndmax = usize::try_from(ndmax)
+        .ok()
+        .filter(|&n| n <= MAX_NDIM)
+        .ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "ndmax must be in the range [0, NPY_MAXDIMS ({MAX_NDIM})] "
+            ))
+        })?;
+    if ndmin > ndmax {
+        return Err(PyValueError::new_err(format!(
+            "ndmin must be <= ndmax ({ndmax})"
+        )));
+    }
+    let nested = obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>();
+    let (a, base) = if nested && ndmax < MAX_NDIM {
+        (from_sequence(obj, want, ndmax)?, None)
+    } else {
+        to_array(obj, want)?
+    };
     let cast = want.is_some_and(|d| d != a.dtype());
     let reorder = match order {
         CopyOrder::C => !a.is_c_contiguous(),
@@ -291,7 +333,7 @@ pub fn index_key(key: &Bound<'_, PyAny>) -> PyResult<Vec<IndexItem>> {
     }
 }
 
-fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
+pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
     let py = k.py();
     if k.is_none() {
         return Ok(IndexItem::NewAxis);

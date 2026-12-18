@@ -34,6 +34,8 @@ pub enum Error {
     NoConvergence,
     /// Attempted to write to a read-only array.
     ReadOnly,
+    /// The memory is used by another array or exported, so it cannot be replaced.
+    Shared,
     /// Expected another dtype.
     IncompatibleDType { expected: DType, got: DType },
     /// Disallowed dtype cast under the requested casting rule or bounds check.
@@ -81,6 +83,7 @@ impl fmt::Display for Error {
             Error::NotPositiveDefinite => write!(f, "the matrix is not positive definite"),
             Error::NoConvergence => write!(f, "the decomposition did not converge"),
             Error::ReadOnly => write!(f, "assignment destination is read-only"),
+            Error::Shared => write!(f, "the memory is shared with another array or exported"),
             Error::IncompatibleDType { expected, got } => {
                 write!(f, "expected dtype {}, got {}", expected.name(), got.name())
             }

@@ -36,7 +36,7 @@ fn name(op: Ufunc) -> &'static str {
 }
 
 /// `out=`: an array or a 1-tuple of one.
-fn out_of(out: Option<Obj<'_>>) -> PyResult<Option<Bound<'_, PyArray>>> {
+pub fn out_of(out: Option<Obj<'_>>) -> PyResult<Option<Bound<'_, PyArray>>> {
     let Some(mut o) = out.filter(|o| !o.is_none()) else {
         return Ok(None);
     };
@@ -284,47 +284,122 @@ impl PyUfunc {
     }
 }
 
-fn pair(py: Python<'_>, (x, y): (Array, Array)) -> PyResult<Py<PyAny>> {
-    Ok(
-        PyTuple::new(py, [result(py, x, None)?, result(py, y, None)?])?
-            .into_any()
-            .unbind(),
-    )
-}
-
 fn array_arg(obj: &Obj<'_>) -> PyResult<Array> {
     Operand::of(obj)?
         .ok_or_else(|| PyTypeError::new_err("unsupported operand"))?
         .to_array()
 }
 
+/// The `TypeError` of a function that has no loop for its arguments.
+fn no_types(py: Python<'_>, e: PyErr, name: &str) -> PyErr {
+    match e.value(py).to_string() == "invalid value" {
+        true => PyTypeError::new_err(format!(
+            "ufunc '{name}' not supported for the input types, and the inputs could not be safely \
+             coerced to any supported types according to the casting rule ''safe''"
+        )),
+        false => e,
+    }
+}
+
+type TwoOutputs = fn(&Array, Option<(&Array, &Array)>) -> numers::Result<(Array, Array)>;
+
+/// A function of one array with two results, each into its `out` if one is given: by position, or
+/// together as the tuple `out`.
+fn two_outputs(
+    name: &str,
+    x: &Obj<'_>,
+    by_position: [Option<Obj<'_>>; 2],
+    out: Option<Obj<'_>>,
+    f: TwoOutputs,
+) -> PyResult<Py<PyAny>> {
+    let py = x.py();
+    let outs = match out.filter(|o| !o.is_none()) {
+        None => by_position,
+        Some(_) if by_position.iter().any(Option::is_some) => {
+            return Err(PyTypeError::new_err(
+                "cannot specify 'out' as both a positional and keyword argument",
+            ));
+        }
+        Some(o) => {
+            let t = o
+                .cast_into::<PyTuple>()
+                .map_err(|_| PyTypeError::new_err("'out' must be a tuple of arrays"))?;
+            if t.len() != 2 {
+                return Err(PyValueError::new_err(
+                    "The 'out' tuple must have exactly one entry per ufunc output",
+                ));
+            }
+            [Some(t.get_item(0)?), Some(t.get_item(1)?)]
+        }
+    };
+    let [o1, o2] = outs;
+    let outs = [out_of(o1)?, out_of(o2)?];
+    let a = array_arg(x)?;
+    let (r1, r2) = guard(py, name, || f(&a, None)).map_err(|e| no_types(py, e, name))?;
+    // Both outputs have the shape of the larger `out`, as all operands of a ufunc.
+    let shapes: Vec<Vec<usize>> = outs
+        .iter()
+        .flatten()
+        .map(|o| o.borrow().inner.shape().to_vec())
+        .chain([a.shape().to_vec()])
+        .collect();
+    let refs: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
+    let full = numers::broadcast_many(&refs).unwrap_or_default();
+    let mut done = Vec::with_capacity(2);
+    for ((r, out), which) in [r1, r2].into_iter().zip(outs).zip([" 1", " 2"]) {
+        if let Some(o) = &out {
+            crate::methods::write_out(py, &r, o, name, which)?;
+        }
+        let r = if out.is_none() && r.shape() != full.as_slice() {
+            guard(py, name, || {
+                Ok(r.broadcast_to(&full)?.copy(numers::Order::C))
+            })?
+        } else {
+            r
+        };
+        done.push(result(py, r, out)?);
+    }
+    Ok(PyTuple::new(py, done)?.into_any().unbind())
+}
+
 /// `numers.frexp(x)`: `(mantissa, exponent)`.
 #[pyfunction]
-pub fn frexp(x: &Obj<'_>) -> PyResult<Py<PyAny>> {
-    let a = array_arg(x)?;
-    pair(
-        x.py(),
-        guard(x.py(), "frexp", || numers::ufunc::frexp(&a, None))?,
-    )
+#[pyo3(signature = (x, out1=None, out2=None, /, *, out=None))]
+pub fn frexp(
+    x: &Obj<'_>,
+    out1: Option<Obj<'_>>,
+    out2: Option<Obj<'_>>,
+    out: Option<Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    two_outputs("frexp", x, [out1, out2], out, numers::ufunc::frexp)
 }
 
 /// `numers.modf(x)`: `(fractional, integral)` parts.
 #[pyfunction]
-pub fn modf(x: &Obj<'_>) -> PyResult<Py<PyAny>> {
-    let a = array_arg(x)?;
-    pair(
-        x.py(),
-        guard(x.py(), "modf", || numers::ufunc::modf(&a, None))?,
-    )
+#[pyo3(signature = (x, out1=None, out2=None, /, *, out=None))]
+pub fn modf(
+    x: &Obj<'_>,
+    out1: Option<Obj<'_>>,
+    out2: Option<Obj<'_>>,
+    out: Option<Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    two_outputs("modf", x, [out1, out2], out, numers::ufunc::modf)
 }
 
 /// `numers.ldexp(x1, x2)`: `x1 * 2**x2`.
 #[pyfunction]
-pub fn ldexp(x1: &Obj<'_>, x2: &Obj<'_>) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (x1, x2, /, out=None))]
+pub fn ldexp(x1: &Obj<'_>, x2: &Obj<'_>, out: Option<Obj<'_>>) -> PyResult<Py<PyAny>> {
     use numers::ufunc::Arg;
+    let py = x1.py();
+    let out = out_of(out)?;
     let (a, b) = (array_arg(x1)?, array_arg(x2)?);
-    let r = guard(x1.py(), "ldexp", || {
+    let r = guard(py, "ldexp", || {
         numers::ufunc::ldexp(&[Arg::Array(&a), Arg::Array(&b)], None)
-    })?;
-    result(x1.py(), r, None)
+    })
+    .map_err(|e| no_types(py, e, "ldexp"))?;
+    if let Some(o) = &out {
+        crate::methods::write_out(py, &r, o, "ldexp", "")?;
+    }
+    result(py, r, out)
 }

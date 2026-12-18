@@ -67,7 +67,7 @@ uv add --prerelease allow numers
 **Rust**
 
 ```bash
-cargo add numers@1.0.0-rc.1
+cargo add numers@1.0.0-rc.2
 ```
 
 Wheels are built for Linux (x86_64, aarch64), Windows (x64) and macOS (Intel, Apple silicon). Elsewhere
@@ -205,7 +205,7 @@ python bench/charts.py
 
 ## Roadmap
 
-- **1.0:** more of NumPy's smaller functions and options.
+- **1.0:** benchmarks, and the differences NumPy's own test suite still finds.
 - **1.1:** strings, dates, `object` and structured arrays, masked arrays.
 - **Speed:** a faster `sort`, faster `exp`, `log` and `sin` on small arrays, threads for more reductions.
 

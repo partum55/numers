@@ -60,6 +60,10 @@ def setxor1d(ar1, ar2, assume_unique=False):
     return _n._setop("setxor1d", ar1, ar2, assume_unique)
 
 
+def bincount(x, /, weights=None, minlength=0):
+    return _n._bincount(x, weights, minlength)
+
+
 def flatnonzero(a):
     from . import asarray
     return asarray(a).ravel().nonzero()[0]

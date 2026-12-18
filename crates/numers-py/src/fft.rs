@@ -4,11 +4,13 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use numers::Array;
 use numers::fft::{self, Norm};
 
-use crate::array::{axes_of, result};
+use crate::array::{PyArray, axes_of, result};
 use crate::convert::to_array;
 use crate::error::guard;
+use crate::methods::write_out;
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -25,9 +27,25 @@ fn norm_of(n: Option<&str>) -> PyResult<Norm> {
     })
 }
 
+/// The spectrum `r`, in `out` if one is given.
+fn finish(
+    py: Python<'_>,
+    r: Array,
+    out: Option<Bound<'_, PyArray>>,
+    kind: &str,
+) -> PyResult<Py<PyAny>> {
+    if let Some(o) = &out {
+        if o.borrow().inner.shape() != r.shape() {
+            return Err(PyValueError::new_err("output array has wrong shape."));
+        }
+        write_out(py, &r, o, kind, "")?;
+    }
+    result(py, r, out)
+}
+
 /// The 1-d transforms: `fft`, `ifft`, `rfft`, `irfft`, `hfft`, `ihfft`.
 #[pyfunction]
-#[pyo3(signature = (kind, a, n=None, axis=-1, norm=None))]
+#[pyo3(signature = (kind, a, n=None, axis=-1, norm=None, out=None))]
 pub fn _fft1(
     py: Python<'_>,
     kind: &str,
@@ -35,7 +53,9 @@ pub fn _fft1(
     n: Option<i64>,
     axis: isize,
     norm: Option<&str>,
+    out: Option<Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    let out = crate::ufunc::out_of(out)?;
     let x = to_array(a, None)?.0;
     let n = n
         .map(|n| {
@@ -55,12 +75,12 @@ pub fn _fft1(
         "hfft" => fft::hfft(&x, n, axis, norm),
         _ => fft::ihfft(&x, n, axis, norm),
     })?;
-    result(py, r, None)
+    finish(py, r, out, kind)
 }
 
 /// The n-d transforms: `fft2`, `fftn` and their inverse and real forms.
 #[pyfunction]
-#[pyo3(signature = (kind, a, s=None, axes=None, norm=None))]
+#[pyo3(signature = (kind, a, s=None, axes=None, norm=None, out=None))]
 pub fn _fftn(
     py: Python<'_>,
     kind: &str,
@@ -68,7 +88,9 @@ pub fn _fftn(
     s: Option<Vec<usize>>,
     axes: Option<&Obj<'_>>,
     norm: Option<&str>,
+    out: Option<Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    let out = crate::ufunc::out_of(out)?;
     let x = to_array(a, None)?.0;
     let (axes, norm) = (axes_of(axes)?, norm_of(norm)?);
     let (s, ax) = (s.as_deref(), axes.as_deref());
@@ -82,7 +104,7 @@ pub fn _fftn(
         "rfftn" => fft::rfftn(&x, s, ax, norm),
         _ => fft::irfftn(&x, s, ax, norm),
     })?;
-    result(py, r, None)
+    finish(py, r, out, kind)
 }
 
 #[pyfunction]

@@ -9,6 +9,7 @@ use crate::dtype::{DType, INTP};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
+use crate::kernels::manip::IndexMode;
 use crate::kernels::shape::copy_into;
 use crate::layout::{MAX_NDIM, Order, broadcast_many, checked_count, resolve_axis};
 use crate::scalar::Scalar;
@@ -680,6 +681,78 @@ impl Array {
     }
 }
 
+fn flat_position(i: isize, len: usize) -> Result<usize> {
+    let p = if i < 0 { i + len as isize } else { i };
+    usize::try_from(p)
+        .ok()
+        .filter(|&p| p < len)
+        .ok_or(Error::IndexOutOfRange { index: i, len })
+}
+
+/// `a.flat[key]`: indexes `a` as if it were 1-d in C order, whatever its layout. Everything but an
+/// integer gives a new array, never a view; a mask must have one element for each of `a`'s.
+///
+/// ```
+/// use numers::index::{IndexItem, IndexOutput, flat_get};
+/// use numers::{Array, Scalar};
+///
+/// let a = Array::from_vec(vec![1i64, 2, 3, 4], &[2, 2])?.t();
+/// let IndexOutput::Scalar(s) = flat_get(&a, &IndexItem::Int(1))? else { unreachable!() };
+/// assert_eq!(s, Scalar::I64(3));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn flat_get(a: &Array, key: &IndexItem) -> Result<IndexOutput> {
+    match key {
+        IndexItem::Int(i) => a
+            .item_flat(flat_position(*i, a.len())?)
+            .map(IndexOutput::Scalar),
+        IndexItem::NewAxis => Err(Error::InvalidValue),
+        IndexItem::BoolMask(m) if m.shape() != [a.len()] => Err(Error::ShapeMismatch),
+        _ => Ok(match a.ravel(Order::C)?.get(std::slice::from_ref(key))? {
+            IndexOutput::Array(v) if v.shares_storage(a) => IndexOutput::Array(v.copy(Order::C)),
+            new => new,
+        }),
+    }
+}
+
+/// `a.flat[key] = values`: writes through `a`, repeating `values` (in C order, cast to `a`'s
+/// dtype) as often as needed. An integer key takes exactly one value; no values change nothing.
+///
+/// ```
+/// use numers::index::{IndexItem, flat_set};
+/// use numers::{Array, DType, Order};
+///
+/// let a = Array::zeros(DType::I64, &[2, 2], Order::C)?;
+/// flat_set(&a.t(), &IndexItem::Ellipsis, &Array::from_vec(vec![1i64, 2, 3], &[3])?)?;
+/// assert_eq!(a.to_vec::<i64>(), Some(vec![1, 3, 2, 1]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn flat_set(a: &Array, key: &IndexItem, values: &Array) -> Result<()> {
+    if !a.is_writeable() {
+        return Err(Error::ReadOnly);
+    }
+    let len = a.len();
+    let positions = match key {
+        IndexItem::Int(i) => {
+            let at = flat_position(*i, len)?;
+            if values.len() != 1 {
+                return Err(Error::InvalidValue);
+            }
+            intp_vec_to_array(vec![at], &[1])?
+        }
+        // ponytail: one position per element of `a`; walk the slice directly if this gets hot.
+        _ => match flat_get(&intp_vec_to_array((0..len).collect(), &[len])?, key)? {
+            IndexOutput::Array(p) => p,
+            IndexOutput::Scalar(_) => return Err(Error::InvalidValue),
+        },
+    };
+    if values.is_empty() {
+        return Ok(());
+    }
+    let values = values.astype(a.dtype())?;
+    crate::manip::put(a, &positions, &values, IndexMode::Raise)
+}
+
 /// Takes elements at `indices` along `axis` (or the flattened array when `axis` is `None`).
 pub fn take(a: &Array, indices: &Array, axis: Option<isize>) -> Result<Array> {
     if !is_int_index_dtype(indices.dtype()) {
@@ -784,8 +857,14 @@ pub fn flatnonzero(a: &Array) -> Result<Array> {
 
 /// Counts occurrences of non-negative integer values in 1-D `x`.
 pub fn bincount(x: &Array, weights: Option<&Array>, minlength: usize) -> Result<Array> {
-    if x.ndim() != 1 || (!is_int_index_dtype(x.dtype()) && x.dtype() != DType::Bool) {
+    if x.ndim() != 1 {
         return Err(Error::InvalidValue);
+    }
+    if !is_int_index_dtype(x.dtype()) && x.dtype() != DType::Bool {
+        return Err(Error::CastError {
+            from: x.dtype(),
+            to: INTP,
+        });
     }
     if let Some(w) = weights
         && (w.shape() != x.shape() || w.dtype().is_complex() || w.dtype().is_opaque())
@@ -793,10 +872,7 @@ pub fn bincount(x: &Array, weights: Option<&Array>, minlength: usize) -> Result<
         return Err(Error::ShapeMismatch);
     }
     if x.is_empty() {
-        return match weights {
-            None => Array::zeros(INTP, &[minlength], Order::C),
-            Some(_) => Array::zeros(DType::F64, &[minlength], Order::C),
-        };
+        return Array::zeros(INTP, &[minlength], Order::C);
     }
 
     let mut vals = Vec::with_capacity(x.len());

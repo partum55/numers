@@ -10,6 +10,7 @@ mod error;
 #[allow(unsafe_code)]
 mod ffi;
 mod fft;
+mod flat;
 mod indexing;
 mod io;
 mod linalg;
@@ -31,6 +32,7 @@ use pyo3::prelude::*;
 fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<array::PyArray>()?;
     m.add_class::<array::Flags>()?;
+    m.add_class::<flat::FlatIter>()?;
     m.add_class::<dtype::PyDType>()?;
     m.add_function(wrap_pyfunction!(array::_ufunc, m)?)?;
     m.add_function(wrap_pyfunction!(array::_matmul, m)?)?;
@@ -65,6 +67,8 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shape::rot90, m)?)?;
     m.add_function(wrap_pyfunction!(shape::broadcast_to, m)?)?;
     m.add_function(wrap_pyfunction!(shape::broadcast_arrays, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::broadcast_shapes, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::block, m)?)?;
     m.add_function(wrap_pyfunction!(shape::roll, m)?)?;
     m.add_function(wrap_pyfunction!(shape::tile, m)?)?;
     m.add_function(wrap_pyfunction!(shape::_atleast, m)?)?;
@@ -124,6 +128,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(indexing::intersect1d, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::_setop, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::argwhere, m)?)?;
+    m.add_function(wrap_pyfunction!(indexing::_bincount, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::extract, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::place, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::putmask, m)?)?;
@@ -148,6 +153,11 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(misc::_finfo, m)?)?;
     m.add_function(wrap_pyfunction!(misc::_iinfo, m)?)?;
     m.add_function(wrap_pyfunction!(misc::promote_types, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::min_scalar_type, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::_common_type, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::shares_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::may_share_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::from_dlpack, m)?)?;
     m.add_function(wrap_pyfunction!(misc::can_cast, m)?)?;
     m.add_function(wrap_pyfunction!(misc::result_type, m)?)?;
     m.add_function(wrap_pyfunction!(poly::_legacy, m)?)?;

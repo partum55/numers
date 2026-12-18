@@ -1,31 +1,27 @@
 """Joining, splitting and rearranging arrays."""
 
 from . import _numers as _n
-from ._numers import (append, broadcast_arrays, broadcast_to, delete, expand_dims, flip, insert, moveaxis, resize,
-                      roll, rollaxis, rot90, tile, trim_zeros, unstack)
+from ._numers import (append, block, broadcast_arrays, broadcast_shapes, broadcast_to, delete, expand_dims, flip, insert, moveaxis, resize,
+                      roll, rollaxis, rot90, tile, unstack)
 
 
-def _cast(r, dtype, casting):
-    return r if dtype is None else r.astype(dtype, casting=casting)
-
-
-def concatenate(arrays, axis=0, out=None, *, dtype=None, casting="same_kind"):
-    return _cast(_n._join(arrays, "concatenate", axis, out), dtype, casting)
+def concatenate(arrays, /, axis=0, out=None, *, dtype=None, casting="same_kind"):
+    return _n._join(arrays, "concatenate", axis, out, dtype, casting)
 
 
 concat = concatenate
 
 
 def stack(arrays, axis=0, out=None, *, dtype=None, casting="same_kind"):
-    return _cast(_n._join(arrays, "stack", axis, out), dtype, casting)
+    return _n._join(arrays, "stack", axis, out, dtype, casting)
 
 
 def vstack(tup, *, dtype=None, casting="same_kind"):
-    return _cast(_n._join(tup, "vstack"), dtype, casting)
+    return _n._join(tup, "vstack", dtype=dtype, casting=casting)
 
 
 def hstack(tup, *, dtype=None, casting="same_kind"):
-    return _cast(_n._join(tup, "hstack"), dtype, casting)
+    return _n._join(tup, "hstack", dtype=dtype, casting=casting)
 
 
 def dstack(tup):
@@ -95,6 +91,18 @@ def flipud(m):
     if _n._asarray(m, None, None, None).ndim < 1:
         raise ValueError("Input must be >= 1-d.")
     return flip(m, 0)
+
+
+def trim_zeros(filt, trim="fb", axis=None):
+    """``filt`` without its leading and trailing zeros, along ``axis`` or every axis; a 1-d list gives a list."""
+    out = _n.trim_zeros(filt, trim, axis)
+    if not isinstance(filt, (list, tuple)) or out.ndim != 1:
+        return out
+    size = len(out)
+    if size in (0, len(filt)) or "f" not in trim.lower():
+        return filt[:size]
+    start = int((_n._asarray(filt, None, None, None) != 0).argmax())
+    return filt[start:start + size]
 
 
 def where(condition, x=None, y=None):

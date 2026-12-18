@@ -51,7 +51,7 @@ assert_eq!(x.to_vec::<f64>().unwrap()[0], 0.7739560485559633);
 **Rust**
 
 ```bash
-cargo add numers@1.0.0-rc.1
+cargo add numers@1.0.0-rc.2
 ```
 
 ## Usage

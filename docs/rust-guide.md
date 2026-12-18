@@ -156,6 +156,7 @@ implements `std::error::Error`, so `?` works in functions that return
 | `CastError`, `IncompatibleDType`, `UnsupportedDType` | `TypeError` (`UFuncTypeError`, casting errors) |
 | `FloatingPointError` | `FloatingPointError` (under `errstate(...='raise')`) |
 | `ReadOnly` | `ValueError: assignment destination is read-only` |
+| `Shared` | `ValueError: cannot resize an array that references or is referenced by another object` |
 | `InvalidValue` | `ValueError` for an argument out of its domain |
 | `Io` | `OSError` or a format error |
 
@@ -273,7 +274,12 @@ under `numers::`.
 | `a.ravel()`, `a.flatten()` | `a.ravel(Order::C)`, `a.flatten(Order::C)` |
 | `a.squeeze()`, `np.expand_dims` | `a.squeeze(None)`, `a.expand_dims(&[0])` |
 | `np.broadcast_to` | `a.broadcast_to(&shape)` |
-| `np.concatenate`, `stack`, `vstack`, `hstack` | `shape::concatenate`, `stack`, `vstack`, `hstack` |
+| `np.concatenate`, `stack`, `vstack`, `hstack` | `shape::concatenate`, `stack`, `vstack`, `hstack`; `shape::join_with` for `out=`, `dtype=` and `casting=` |
+| `np.block` | `shape::block` |
+| `np.resize(a, shape)`, `a.resize(shape)` | `manip::resize` (repeats), `manip::resize_in_place` (adds zeros) |
+| `a.flat[key]`, `a.flat[key] = v` | `index::flat_get`, `index::flat_set` |
+| `np.shares_memory`, `may_share_memory` | `a.shares_memory(&b)`, `a.may_share_memory(&b)` |
+| `a.byteswap()` | `manip::byteswap` |
 | `np.split`, `array_split` | `shape::split`, `array_split` |
 | `np.flip`, `np.roll`, `np.tile`, `np.repeat` | `a.flip(..)`, `a.roll(..)`, `a.tile(..)`, `a.repeat(..)` |
 
@@ -301,7 +307,8 @@ under `numers::`.
 | --- | --- |
 | `np.sort`, `argsort` | `a.sort(Some(-1), SortKind::Quicksort)`, `a.argsort(..)` |
 | `np.searchsorted` | `a.searchsorted(&v, SearchSide::Left)` |
-| `np.median`, `percentile`, `quantile` | `a.median(..)`, `a.percentile(..)`, `a.quantile(..)` |
+| `np.sort(descending=True)`, `argsort(descending=True)` | `sort::sort_descending_in_place`, `sort::argsort_descending` |
+| `np.median`, `percentile`, `quantile` | `a.median(..)`, `a.percentile(..)`, `a.quantile(..)`; `sort::quantile_with` for weights, several axes and `nanquantile` |
 | `np.unique` | `sort::unique(..)` |
 | `np.nonzero`, `count_nonzero` | `a.nonzero()`, `a.count_nonzero()` |
 | `np.isin`, `intersect1d`, `union1d` | `math_fn::isin`, `intersect1d`, `union1d` |

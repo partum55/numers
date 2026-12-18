@@ -3,8 +3,9 @@
 //! variants. Expected values come from NumPy 2.3.5.
 
 use numers::sort::{
-    QuantileMethod, SearchSide, SortKind, argpartition, argsort, median, partition, percentile,
-    searchsorted, searchsorted_with_sorter, sort, unique,
+    QuantileMethod, QuantileOptions, SearchSide, SortKind, argpartition, argsort,
+    argsort_descending, median, partition, percentile, quantile_with, searchsorted,
+    searchsorted_with_sorter, sort, sort_descending_in_place, unique,
 };
 use numers::{Array, Complex, DType, Error, INTP, Item, Order, Scalar};
 
@@ -263,4 +264,85 @@ fn error_variants() {
         searchsorted_with_sorter(&i64s(&[1, 2], &[2]), &q, SearchSide::Left, Some(&sorter)).err(),
         Some(Error::ShapeMismatch)
     );
+}
+
+#[test]
+fn descending_keeps_ties_and_nans_in_order() {
+    let nan = f64::NAN;
+    let a = Array::from_vec(vec![3.0, nan, 1.0, 3.0, nan, 1.0], &[6]).unwrap();
+    for kind in [SortKind::Stable, SortKind::Quicksort] {
+        let i = argsort_descending(&a, None, kind).unwrap();
+        assert_eq!(v::<i64>(&i), [0, 3, 2, 5, 1, 4]);
+    }
+    let z = |re, im| Complex::new(re, im);
+    let c = vec![
+        z(1.0, nan),
+        z(2.0, nan),
+        z(nan, 1.0),
+        z(nan, 2.0),
+        z(1.0, 1.0),
+        z(nan, nan),
+    ];
+    let c = Array::from_vec(c, &[6]).unwrap();
+    let i = argsort_descending(&c, None, SortKind::Stable).unwrap();
+    assert_eq!(v::<i64>(&i), [4, 1, 0, 3, 2, 5]);
+    let m = i64s(&[1, 5, 3, 2, 4, 6], &[2, 3]);
+    sort_descending_in_place(&m.t(), -1, SortKind::Heapsort).unwrap();
+    assert_eq!(v::<i64>(&m), [2, 5, 6, 1, 4, 3]);
+}
+
+#[test]
+fn quantile_methods_match_numpy() {
+    // numpy.quantile([15, 20, 35, 40, 50], 0.4, method=...), the example of NumPy's own tests.
+    let a = i64s(&[50, 15, 40, 20, 35], &[5]);
+    let q = Array::from_vec(vec![0.4f64], &[]).unwrap();
+    let want = [
+        20.0, 27.5, 20.0, 20.0, 27.5, 26.0, 29.0, 27.0, 27.125, 20.0, 35.0, 27.5, 35.0,
+    ];
+    for ((name, method), want) in QuantileMethod::ALL.into_iter().zip(want) {
+        assert_eq!(QuantileMethod::parse(name), Some(method));
+        let opts = QuantileOptions {
+            method,
+            ..Default::default()
+        };
+        let r = quantile_with(&a, &q, None, opts).unwrap();
+        let dtype = if method.is_discrete() {
+            DType::I64
+        } else {
+            DType::F64
+        };
+        assert_eq!(r.dtype(), dtype, "{name}");
+        close(&v::<f64>(&r.astype(DType::F64).unwrap()), &[want]);
+    }
+}
+
+#[test]
+fn weighted_quantiles_over_axes() {
+    let a = i64s(&(0..12).collect::<Vec<_>>(), &[2, 3, 2]);
+    let q = Array::from_vec(vec![0.0f64, 0.5], &[2]).unwrap();
+    let w = Array::from_vec(vec![0.0f64, 1.0, 1.0, 2.0], &[2, 2]).unwrap();
+    let opts = QuantileOptions {
+        method: QuantileMethod::InvertedCdf,
+        weights: Some(&w),
+        keepdims: true,
+        ..Default::default()
+    };
+    let r = quantile_with(&a, &q, Some(&[0, 2]), opts).unwrap();
+    assert_eq!(r.shape(), &[2, 1, 3, 1]);
+    assert_eq!(v::<i64>(&r), [1, 3, 5, 6, 8, 10]);
+    assert_eq!(
+        quantile_with(&a, &q, None, opts).unwrap_err(),
+        Error::ShapeMismatch
+    );
+    let zero = Array::zeros(DType::F64, &[2, 2], Order::C).unwrap();
+    let opts = QuantileOptions {
+        weights: Some(&zero),
+        ..opts
+    };
+    assert!(quantile_with(&a, &q, Some(&[0, 2]), opts).is_err());
+    let flags = Array::ones(DType::Bool, &[3], Order::C).unwrap();
+    assert!(matches!(
+        quantile_with(&flags, &q, None, QuantileOptions::default()),
+        Err(Error::UnsupportedDType { .. })
+    ));
 }

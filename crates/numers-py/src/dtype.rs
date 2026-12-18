@@ -551,7 +551,8 @@ impl PyDType {
 
     #[getter]
     fn isbuiltin(&self) -> i32 {
-        i32::from(self.0.is_numeric() && self.2.is_empty())
+        let open = self.0.size() == 0 && (self.0.is_text() || self.0.is_opaque());
+        i32::from((self.0.is_numeric() || open) && self.2.is_empty())
     }
 
     #[getter]
@@ -564,13 +565,20 @@ impl PyDType {
         false
     }
 
+    /// NumPy's documented bits: `NEEDS_INIT` (8), `USE_GETITEM` (16) and, for `align=True`, 128.
     #[getter]
     fn flags(&self) -> i32 {
-        match self.0 {
-            DType::Str(_) => 8,
-            DType::Struct(_) => 16,
-            _ => 0,
+        fn of(d: DType) -> i32 {
+            match (d, d.fields()) {
+                (DType::Str(_), _) => 8,
+                (_, Some(l)) => {
+                    let inner = l.fields().iter().fold(0, |all, f| all | of(f.dtype) & 8);
+                    16 | inner | if l.is_aligned() { 128 } else { 0 }
+                }
+                _ => 0,
+            }
         }
+        of(self.0)
     }
 
     #[getter]
@@ -693,7 +701,7 @@ impl PyDType {
             .iter()
             .map(|n| by_name(n).cloned())
             .collect::<PyResult<_>>()?;
-        let d = StructLayout::placed(some, Some(layout.size()), false)
+        let d = StructLayout::placed(some, Some(layout.size()), layout.is_aligned())
             .map_err(|e| crate::error::to_py(py, e, "dtype"))?;
         Py::new(py, Self::from(d))
     }

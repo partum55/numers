@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use crate::array::Array;
-use crate::dtype::{DType, INTP};
+use crate::dtype::{Casting, DType, INTP, can_cast};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
@@ -758,6 +758,13 @@ impl Array {
             })
         })?;
         if shape.contains(&0) {
+            // Records never become numbers, not even none of them.
+            if !can_cast(src.dtype(), self.dtype(), Casting::Unsafe) {
+                return Err(Error::CastError {
+                    from: src.dtype(),
+                    to: self.dtype(),
+                });
+            }
             return Ok(None);
         }
         let safe_src = if self.may_overlap(&b_src) {

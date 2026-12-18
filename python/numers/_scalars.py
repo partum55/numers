@@ -102,7 +102,11 @@ class generic:
     def __array_interface__(self):
         a = _frozen(self)
         # A buffer, which keeps the memory alive, where arrays give a bare pointer.
-        return a.__array_interface__ | {"data": memoryview(a), "strides": ()}
+        try:
+            data = memoryview(a)
+        except BufferError:  # times and raw bytes have no buffer format
+            data = a.tobytes()
+        return a.__array_interface__ | {"data": data, "strides": ()}
 
     def __repr__(self):
         if type(self).__name__ == "bool":

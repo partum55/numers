@@ -230,7 +230,7 @@ impl DType {
     pub fn field_text(self) -> String {
         match self {
             DType::Bool => "'?'".into(),
-            DType::Struct(s) => s.layout().text(true),
+            DType::Struct(s) => s.layout().text(false),
             DType::Str(0) | DType::Bytes(0) | DType::Opaque { size: 0, .. } => {
                 format!(
                     "'{}'",

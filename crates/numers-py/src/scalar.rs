@@ -201,10 +201,7 @@ pub fn element_of(obj: &Bound<'_, PyAny>) -> PyResult<Option<Element>> {
         return Ok(Some(Element::Str(s.to_str()?.into())));
     }
     if let Ok(b) = obj.cast::<PyBytes>() {
-        // NumPy cannot tell trailing NULs from padding.
-        let b = b.as_bytes();
-        let len = b.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        return Ok(Some(Element::Bytes(b[..len].to_vec())));
+        return Ok(Some(Element::Bytes(b.as_bytes().to_vec())));
     }
     if is_scalar(obj)? {
         let a = obj.getattr("_a")?.cast_into::<PyArray>()?;

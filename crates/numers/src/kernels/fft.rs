@@ -546,7 +546,7 @@ impl<T: ComplexFloat + 'static> IrfftPlan<T> {
             buf[m - k] = z(xmk, xk, self.twiddles[m - k]);
         }
         self.inner.execute(&mut buf[..m], scratch, scale + scale);
-        for (pair, v) in out.chunks_exact_mut(2).zip(&buf[..m]) {
+        for (pair, v) in out.as_chunks_mut::<2>().0.iter_mut().zip(&buf[..m]) {
             pair[0] = v.re;
             pair[1] = v.im;
         }

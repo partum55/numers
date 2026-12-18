@@ -482,7 +482,8 @@ def test_exchange_both_ways(name):
         ours = numers.asarray(view)
         assert (ours.shape, ours.dtype) == (view.shape, view.dtype)
         back = numpy.asarray(ours)
-        assert back.dtype == view.dtype and back.tobytes() == view.tobytes()
+        # By values: NumPy leaves the padding of records it copies uninitialized.
+        assert back.dtype == view.dtype and str(back.tolist()) == str(view.tolist())
     ours = numers.asarray(theirs)
     assert numpy.shares_memory(numpy.asarray(ours), theirs)
     other = numers.array(theirs)
@@ -511,7 +512,8 @@ def test_iteration_and_elements(name):
     for x, want in zip(ours.flat, theirs.flat, strict=True):
         assert type(x).__name__ == type(want).__name__
         assert same(numers.array(x), numpy.array(want)) and x.dtype == want.dtype
-        assert numpy.array(x) is not None
+        if name != "S":  # NumPy takes no subclass of `bytes`, not even its own users' (it calls `int`)
+            assert same(numers.asarray(numpy.array(x)), numpy.array(want))
 
 
 def test_a_record_is_a_view():
@@ -532,10 +534,21 @@ def test_a_record_is_a_view():
 ], ids=str)
 @pytest.mark.parametrize("align", [False, True])
 def test_dtypes(spec, align):
-    want, got = numpy.dtype(spec, align=align), numers.dtype(spec, align=align)
+    try:
+        want = numpy.dtype(spec, align=align)
+    except ValueError:  # the size is no multiple of the alignment
+        with pytest.raises(ValueError):
+            numers.dtype(spec, align=align)
+        return
+    got = numers.dtype(spec, align=align)
     for attr in ("name", "str", "kind", "char", "num", "itemsize", "alignment", "byteorder", "names", "isalignedstruct",
-                 "isnative", "hasobject", "flags", "isbuiltin", "ndim", "shape"):
+                 "isnative", "hasobject", "isbuiltin", "ndim", "shape"):
+        if attr == "name" and want.type is numpy.record:  # numers has no record type
+            continue
+        if attr == "isbuiltin" and want.kind in "Mm":  # 1 for the class datetime64 and 0 for "M8", which are equal
+            continue
         assert getattr(got, attr) == getattr(want, attr), attr
+    assert got.flags == want.flags & 0xFF  # above are internal bits that depend on how the dtype was written
     if want.type is not numpy.record:
         assert repr(got) == repr(want) and str(got) == str(want)
     assert got == want and numpy.dtype(got) == want and numers.dtype(want) == got and len(got) == len(want)
@@ -580,7 +593,7 @@ DATES = [dt.datetime(2020, 1, 2, 3, 4, 5, 6), dt.date(1969, 12, 31)]
     ([(1, 2.5), (3, 4)], "i4,f8"), ((1, 2.5), "i4,f8"), ([1, 2], "i4,f8"), ([[1, 2]], "i4,f8"), ([(1, "abc")], "i4,U2"),
     ([(1, (2, "x"))], [("a", "i4"), ("b", [("c", "i1"), ("d", "U2")])]), ([(1, [2, 3])], [("a", "i4"), ("b", "f8", 2)]),
     ([(1, 2)], [("a", "i4"), ("b", "f8", 2)]), ([("1", 2)], "i4,U2"), ([(1.5, b"x")], "i4,S2"), ([[(1, 2), (3, 4)]], "i4,i4"),
-    ([b"abcd", b"a"], "V4"), ([b"abcdef", b"a"], "V"), (b"ab", "V"), ([("2020", 3)], "M8[D],m8[s]"),
+    ([b"abcd", b"a"], "V4"), ([b"abcd", b"a\0\0\0"], "V"), (b"ab", "V"), ([b"ab\0", b"c"], "S"), (["ab\0"], None), ([("2020", 3)], "M8[D],m8[s]"),
 ], ids=repr)
 def test_creation(value, dtype):
     want, got = numpy.array(value, dtype), numers.array(value, dtype)
@@ -606,7 +619,7 @@ def test_creation_from_scalars_and_arrays():
     ([dt.datetime(2020, 1, 1)], None, TypeError), ([numpy.datetime64("2020"), 1], None, TypeError),
     ([5], "M8", ValueError), ([5.5], "M8[s]", ValueError), ([5.5], "m8[s]", ValueError), (["x"], "M8[s]", ValueError),
     (["2020-13"], "M8", ValueError), (["\xe9"], "S", ValueError), ([b"\xff"], "U", ValueError), (["x"], int, ValueError),
-    ([(1, 2, 3)], "i4,f8", ValueError), ([1], "V4", TypeError), (["ab"], "V4", TypeError), ([None], "U3", TypeError),
+    ([(1, 2, 3)], "i4,f8", ValueError), ([1], "V4", TypeError), (["ab"], "V4", TypeError), ([b"abcdef", b"a"], "V", TypeError), ([None], "U3", TypeError),
     ([dt.datetime(2020, 1, 1, tzinfo=dt.timezone.utc)], "M8[s]", NotImplementedError), (["now"], "M8[s]", NotImplementedError),
 ], ids=repr)
 def test_creation_errors(value, dtype, error):

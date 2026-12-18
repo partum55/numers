@@ -96,11 +96,7 @@ pub type EigVals = Array;
 // ============================================================================
 
 fn ensure_numeric(d: DType) -> Result<()> {
-    if !d.is_numeric() {
-        Err(Error::InvalidValue)
-    } else {
-        Ok(())
-    }
+    d.number("linear algebra")
 }
 
 /// Common promoted dtype across numeric `dtypes` using `promote_types`.

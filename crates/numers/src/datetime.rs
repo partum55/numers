@@ -557,7 +557,7 @@ pub fn parse_iso(text: &str, unit: Option<TimeUnit>) -> Result<(i64, TimeUnit)> 
     let negative = b[0] == b'-';
     at += usize::from(negative || b[0] == b'+');
     let len = b[at..].iter().take_while(|c| c.is_ascii_digit()).count();
-    if len < 4 || len > 18 || (len > 4 && at == 0 && b.len() == len) {
+    if !(4..=18).contains(&len) || (len > 4 && at == 0 && b.len() == len) {
         return Err(bad(at + len.min(4)));
     }
     let year: i128 = s[at..at + len].parse().map_err(|_| bad(at))?;

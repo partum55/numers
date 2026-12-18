@@ -17,7 +17,7 @@ def test_tables():
     chars = set(nr.typecodes["All"])
     assert chars == {c for c in np.typecodes["All"] if c not in "gGO"}
     for key, codes in nr.typecodes.items():
-        assert codes == "".join(c for c in np.typecodes[key] if c in chars), key
+        assert codes == "".join(c for c in np.typecodes[key] if c in chars or c == "c"), key
         assert all(nr.dtype(c).name == np.dtype(c).name for c in codes)
     for name, cls in nr.sctypeDict.items():
         assert nr.dtype(cls).name == np.dtype(np.sctypeDict[name]).name, name

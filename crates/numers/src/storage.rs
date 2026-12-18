@@ -168,10 +168,10 @@ impl Drop for Storage {
         #[cfg(all(unix, not(miri)))]
         if let Owner::Calloc(base) = self.owner {
             unsafe extern "C" {
-                fn free(ptr: *mut u8);
+                fn free(ptr: *mut std::ffi::c_void);
             }
             // SAFETY: `base` came from `calloc` in `Storage::calloc` and is freed only here.
-            unsafe { free(base.as_ptr()) };
+            unsafe { free(base.as_ptr().cast()) };
         }
     }
 }

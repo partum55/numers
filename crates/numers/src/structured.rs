@@ -407,6 +407,12 @@ impl StructLayout {
 /// The dtype of PEP-3118 buffer items with fields, strings or raw bytes: `5w`, `5s`, `5x`,
 /// `T{i:a:=d:b:}`. `None` for other formats (plain numbers too) and for other sizes than `size`.
 pub fn from_pep3118(format: &str, size: usize) -> Option<DType> {
+    let native = if cfg!(target_endian = "little") {
+        '<'
+    } else {
+        '>'
+    };
+    let format = format.strip_prefix(['@', '=', native]).unwrap_or(format);
     let digits = format.bytes().take_while(u8::is_ascii_digit).count();
     let d = match &format[digits..] {
         "w" => DType::Str(u32::try_from(size / 4).ok()?),

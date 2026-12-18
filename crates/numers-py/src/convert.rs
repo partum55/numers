@@ -9,8 +9,7 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBytes, PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySequence, PySlice, PyString,
-    PyTuple,
+    PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySequence, PySlice, PyString, PyTuple,
 };
 
 use numers::index::IndexItem;
@@ -243,15 +242,23 @@ pub fn resolve(dtype: DType, leaves: &[Bound<'_, PyAny>]) -> PyResult<DType> {
             })
         }
         DType::Opaque { size: 0, .. } => {
+            let mut found = None;
             for leaf in leaves {
-                if let Some(e @ (Element::Bytes(_) | Element::Record(_))) = element_of(leaf)? {
-                    width = width.max(match leaf.cast::<PyBytes>() {
-                        Ok(b) => b.as_bytes().len(),
-                        Err(_) => e.dtype().size(),
-                    });
+                let n = match element_of(leaf)? {
+                    Some(Element::Bytes(b)) => b.len(),
+                    Some(Element::Record(r)) => r.itemsize(),
+                    _ => continue, // refused when it is written
+                };
+                if found.replace(n).is_some_and(|m| m != n) {
+                    return Err(err(numers::Error::Promotion(
+                        "Invalid type promotion with void datatypes of different lengths. Use the \
+                         `bytes_` datatype instead to pad the shorter value with trailing zero \
+                         bytes."
+                            .into(),
+                    )));
                 }
             }
-            DType::opaque(width, 1).map_err(err)
+            DType::opaque(found.unwrap_or(0), 1).map_err(err)
         }
         DType::Datetime(unit) | DType::Timedelta(unit) if unit.is_generic() => {
             let mut found = dtype;
@@ -805,7 +812,7 @@ pub fn full(
         Some(d) => to_dtype(d)?,
         None => to_array(fill_value, None)?.0.dtype(),
     };
-    if infer(fill_value)?.is_some() {
+    if dtype.is_numeric() && infer(fill_value)?.is_some() {
         let value = coerce(fill_value, dtype)?;
         let out = guard(py, "full", || Array::full(dtype, &shape, value, order))?;
         return new_array(py, out);

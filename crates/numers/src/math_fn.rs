@@ -1965,7 +1965,7 @@ pub fn histogram(
     density: bool,
     weights: Option<&Array>,
 ) -> Result<(Array, Array)> {
-    if a.dtype() == DType::Bool || a.dtype().is_complex() || a.dtype().is_opaque() {
+    if a.dtype() == DType::Bool || a.dtype().is_complex() || !a.dtype().is_numeric() {
         return Err(Error::InvalidValue);
     }
     let owned;

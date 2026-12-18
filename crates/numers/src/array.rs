@@ -430,6 +430,11 @@ impl Array {
     /// The same bytes seen as `dtype` (`ndarray.view(dtype)`). With another item size the last
     /// axis must be contiguous; its length is rescaled, as in NumPy.
     pub fn view_as(&self, dtype: DType) -> Result<Self> {
+        // `V` is as wide as the elements.
+        let dtype = match dtype {
+            DType::Opaque { size: 0, .. } => DType::opaque(self.dtype.size(), 1)?,
+            d => d,
+        };
         let (old, new) = (self.dtype.size(), dtype.size());
         if old == new {
             return self.view_with_dtype(dtype, 0, self.shape(), self.strides());
@@ -437,12 +442,20 @@ impl Array {
         let n = self.ndim();
         let last = n.checked_sub(1).ok_or(Error::InvalidValue)?;
         let bytes = self.shape()[last] * old;
-        if (self.shape()[last] > 1 && self.strides()[last] != old as isize)
-            || new == 0
-            || old == 0
-            || !bytes.is_multiple_of(new)
-        {
+        if (self.shape()[last] > 1 && self.strides()[last] != old as isize) || old == 0 {
             return Err(Error::InvalidValue);
+        }
+        if new < old && (new == 0 || !old.is_multiple_of(new)) {
+            return Err(Error::value(
+                "When changing to a smaller dtype, its size must be a divisor of the size of \
+                 original dtype",
+            ));
+        }
+        if !bytes.is_multiple_of(new) {
+            return Err(Error::value(
+                "When changing to a larger dtype, its size must be a divisor of the total size in \
+                 bytes of the last axis of the array.",
+            ));
         }
         let mut shape = self.shape().to_vec();
         let mut strides = self.strides().to_vec();

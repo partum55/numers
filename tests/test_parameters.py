@@ -55,6 +55,7 @@ JOINS = [
     "xp.concatenate([xp.ones((1, 2, 3)), xp.ones((2, 2, 3))], axis=-1)", "xp.concatenate([[1], [2]], 3)",
     "xp.concatenate([xp.array([2**63 + 1], 'u8'), xp.array([1], 'i1')], dtype='u8', casting='unsafe')",
     "xp.vstack(([1, 2], [3, 4]), dtype='f4', casting='safe')", "xp.hstack(([1, 2], [3, 4]), dtype='f4')",
+    "xp.vstack(a for a in [[1], [2]])", "xp.hstack(a for a in [[1], [2]])", "xp.stack(a for a in [[1], [2]])",
     "xp.concatenate([[[1]], [[2]]], axis=None, out=xp.zeros(2))", "xp.concatenate([xp.ones((0, 2)), xp.ones((1, 2))], dtype='i1', casting='unsafe')"]
 
 

@@ -156,6 +156,7 @@ implements `std::error::Error`, so `?` works in functions that return
 | `CastError`, `IncompatibleDType`, `UnsupportedDType` | `TypeError` (`UFuncTypeError`, casting errors) |
 | `FloatingPointError` | `FloatingPointError` (under `errstate(...='raise')`) |
 | `ReadOnly` | `ValueError: assignment destination is read-only` |
+| `Shared` | `ValueError: cannot resize an array that references or is referenced by another object` |
 | `InvalidValue` | `ValueError` for an argument out of its domain |
 | `Io` | `OSError` or a format error |
 

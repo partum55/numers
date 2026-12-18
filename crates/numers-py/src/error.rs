@@ -12,12 +12,21 @@ use numers::{ErrAction, Error, capture_events};
 
 /// Runs a core call for the operation `op` (`"divide"`, `"scalar divide"`, `"sum"`) without the
 /// GIL, then reports its floating-point events per the thread's `ErrState` and maps its error.
-/// Every call into the core goes through here, exactly once.
+/// Every call into the core goes through here or [`run`], exactly once.
 pub fn guard<T: Send>(
     py: Python<'_>,
     op: &str,
     f: impl FnOnce() -> numers::Result<T> + Send,
 ) -> PyResult<T> {
+    run(py, op, f)?.map_err(|e| to_py(py, e, op))
+}
+
+/// [`guard`] for callers that turn core errors into exceptions themselves.
+pub fn run<T: Send>(
+    py: Python<'_>,
+    op: &str,
+    f: impl FnOnce() -> numers::Result<T> + Send,
+) -> PyResult<numers::Result<T>> {
     let (out, events) = py.detach(|| capture_events(f));
     // A failed call raises its error alone, as NumPy stops at the first problem.
     for e in events.into_iter().filter(|_| out.is_ok()) {
@@ -38,7 +47,7 @@ pub fn guard<T: Send>(
             _ => warn(py, &msg)?,
         }
     }
-    out.map_err(|e| to_py(py, e, op))
+    Ok(out)
 }
 
 fn warn(py: Python<'_>, msg: &str) -> PyResult<()> {

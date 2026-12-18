@@ -11,7 +11,7 @@ use numers::{Array, Casting, Error};
 
 use crate::array::{PyArray, axes_of, result};
 use crate::convert::to_array;
-use crate::error::{broadcast_error, cast_error, guard};
+use crate::error::{broadcast_error, cast_error, guard, run};
 use crate::methods::dtype_opt;
 use crate::scalar::Operand;
 
@@ -98,6 +98,12 @@ pub fn _join(
     dtype: Option<&Obj<'_>>,
     casting: &str,
 ) -> PyResult<Py<PyAny>> {
+    if !seq.hasattr("__getitem__")? {
+        return Err(PyTypeError::new_err(match mode {
+            "concatenate" => "The first input argument needs to be a sequence",
+            _ => "arrays to stack must be passed as a \"sequence\" type such as list or tuple.",
+        }));
+    }
     let all = arrays(seq)?;
     let refs: Vec<&Array> = all.iter().collect();
     let dtype = dtype_opt(dtype)?;
@@ -140,9 +146,9 @@ pub fn _join(
     {
         return Err(cast_error(a.dtype(), to, casting));
     }
-    let joined = py.detach(|| {
-        numers::capture_events(|| numers::shape::join_with(&refs, mode, dtype, o.as_ref(), rule)).0
-    });
+    let joined = run(py, "concatenate", || {
+        numers::shape::join_with(&refs, mode, dtype, o.as_ref(), rule)
+    })?;
     let r = joined.map_err(|e| {
         let shapes = |least: usize| -> Vec<Vec<usize>> {
             let pad = |a: &Array| {

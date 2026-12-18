@@ -629,8 +629,9 @@ fn python_digits(t: &str) -> Option<std::borrow::Cow<'_, str>> {
         return Some(t.into());
     }
     let b = t.as_bytes();
-    let between_digits =
-        |i: usize| i > 0 && i + 1 < b.len() && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit();
+    let between_digits = |i: usize| {
+        i > 0 && i + 1 < b.len() && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit()
+    };
     (0..b.len())
         .all(|i| b[i] != b'_' || between_digits(i))
         .then(|| t.replace('_', "").into())
@@ -1297,7 +1298,10 @@ mod tests {
         let v: Vec<_> = (0..4).map(|i| a.item_flat(i).unwrap()).collect();
         assert_eq!(v, [true, false, true, false].map(Scalar::Bool));
         let a = infer("1_000 +2\n-3 nan", None);
-        assert!(matches!(a, Err(Error::NotImplemented(_))), "int and float columns");
+        assert!(
+            matches!(a, Err(Error::NotImplemented(_))),
+            "int and float columns"
+        );
         let a = infer("1_000 2.5\n-3 nan", None);
         assert!(matches!(a, Err(Error::NotImplemented(_))));
         let a = infer("1.5 inf\n-Infinity 2", None).unwrap();
@@ -1309,8 +1313,22 @@ mod tests {
         assert_eq!(a.to_vec::<i64>().unwrap(), vec![1, -1, 3, 4, 5, 6]);
         let a = infer("1.5,\n2.5,", Some(",")).unwrap();
         assert_eq!(a.to_vec::<f64>().unwrap(), vec![1.5, 0.0, 2.5, 0.0]);
-        for text in ["", ",\n,", "true,\n,false", "a 1", "0x10 1", "1__0 2", "99999999999999999999 1"] {
-            assert!(matches!(infer(text, Some(",").filter(|_| text.contains(','))), Err(Error::NotImplemented(_))), "{text:?}");
+        for text in [
+            "",
+            ",\n,",
+            "true,\n,false",
+            "a 1",
+            "0x10 1",
+            "1__0 2",
+            "99999999999999999999 1",
+        ] {
+            assert!(
+                matches!(
+                    infer(text, Some(",").filter(|_| text.contains(','))),
+                    Err(Error::NotImplemented(_))
+                ),
+                "{text:?}"
+            );
         }
         let a = infer("5", None).unwrap();
         assert_eq!((a.dtype(), a.shape()), (DType::I64, &[][..]));
@@ -1322,7 +1340,13 @@ mod tests {
         };
         let a = genfromtxt("1 2\n3.5 4".as_bytes(), &o);
         assert!(matches!(a, Err(Error::NotImplemented(_))));
-        let a = genfromtxt("1 2\n3 4.5".as_bytes(), &GenFromTxt { skip_footer: 0, ..o.clone() });
+        let a = genfromtxt(
+            "1 2\n3 4.5".as_bytes(),
+            &GenFromTxt {
+                skip_footer: 0,
+                ..o.clone()
+            },
+        );
         assert!(a.is_err());
         let a = genfromtxt("1 2\n3 4".as_bytes(), &o).unwrap();
         assert_eq!(a.to_vec::<i64>().unwrap(), vec![1, 2]);
@@ -1332,7 +1356,10 @@ mod tests {
             filling_values: Some(Scalar::F64(f64::NAN)),
             ..Default::default()
         };
-        assert!(matches!(genfromtxt("1,\n2,3".as_bytes(), &fill), Err(Error::Value(_))));
+        assert!(matches!(
+            genfromtxt("1,\n2,3".as_bytes(), &fill),
+            Err(Error::Value(_))
+        ));
     }
 
     #[test]

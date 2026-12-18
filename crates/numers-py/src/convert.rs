@@ -473,7 +473,8 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
         return guard(py, "setitem", || a.set(key, IndexValue::Scalar(s)));
     }
     let element = key.len() == a.ndim() && key.iter().all(|k| matches!(k, IndexItem::Int(_)));
-    let nested = !element && (value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>());
+    let nested =
+        !element && (value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>());
     let check = |depth| guard(py, "setitem", || a.check_sequence_assignment(key, depth));
     let v = match to_array(value, Some(a.dtype())) {
         Ok(v) => v.0,

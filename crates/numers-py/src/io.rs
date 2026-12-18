@@ -272,10 +272,7 @@ pub fn _genfromtxt(
         None => None,
     };
     let o = GenFromTxt {
-        dtype: dtype
-            .filter(|d| !d.is_none())
-            .map(to_dtype)
-            .transpose()?,
+        dtype: dtype.filter(|d| !d.is_none()).map(to_dtype).transpose()?,
         comments,
         delimiter,
         skip_header,

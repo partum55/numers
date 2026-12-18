@@ -9,7 +9,7 @@
 use crate::complex::{Complex, alloc_k_order_like, cast_real_to_float, complex_dtype, real_dtype};
 use crate::kernels::complex::ComplexFloat;
 pub use crate::kernels::fft::Norm;
-use crate::kernels::fft::{Plan1d, RfftPlan, fill_hermitian_buf};
+use crate::kernels::fft::{IrfftPlan, Plan1d, RfftPlan, fill_hermitian_buf};
 use crate::{Array, CopyOrder, DType, Error, Item, Result, resolve_axis};
 
 /// Options for 1-D FFT functions (`n`, `axis`, `norm`).
@@ -129,7 +129,7 @@ where
     Complex<T>: Item,
     R: Item,
 {
-    let plan = Plan1d::<T>::new(n, inverse);
+    let plan = Plan1d::<T>::get(n, inverse);
     let scale = norm.scale::<T>(n, inverse);
     x.zip_lanes_into::<R, Complex<T>, _>(
         out,
@@ -160,7 +160,7 @@ where
     T: ComplexFloat + Item,
     Complex<T>: Item,
 {
-    let plan = RfftPlan::<T>::new(n);
+    let plan = RfftPlan::<T>::get(n);
     let scale = norm.scale::<T>(n, false);
     let buf_len = if n > 1 && n.is_multiple_of(2) {
         n / 2
@@ -202,7 +202,7 @@ where
     Complex<T>: Item,
     R: Item,
 {
-    let plan = Plan1d::<T>::new(n, true);
+    let plan = IrfftPlan::<T>::get(n);
     let scale = norm.scale::<T>(n, true);
     x.zip_lanes_into::<R, T, _>(
         out,
@@ -210,16 +210,25 @@ where
         lane_work(n),
         || {
             (
-                vec![Complex::<T>::zero(); n],
-                vec![Complex::<T>::zero(); plan.scratch_len()],
+                vec![Complex::<T>::zero(); plan.buf_len()],
+                vec![Complex::<T>::zero(); plan.inner.scratch_len()],
             )
         },
         |(buf, scratch), src, dst| {
-            fill_hermitian_buf(buf, n, src.len(), conj_in, |k| to_complex(src[k]));
-            plan.execute(buf, scratch, scale);
-            for (d, z) in dst.iter_mut().zip(buf.iter()) {
-                *d = z.re;
+            if plan.takes_half() {
+                // The half `X_0 ..= X_{n/2}`, cut or padded, both ends real.
+                let half = n / 2;
+                buf.fill(Complex::zero());
+                for (k, slot) in buf.iter_mut().enumerate().take(src.len()) {
+                    let v = to_complex(src[k]);
+                    *slot = if conj_in { v.conj() } else { v };
+                }
+                buf[0].im = T::ZERO;
+                buf[half].im = T::ZERO;
+            } else {
+                fill_hermitian_buf(buf, n, src.len(), conj_in, |k| to_complex(src[k]));
             }
+            plan.execute(buf, dst, scratch, scale);
         },
     )
 }

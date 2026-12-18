@@ -151,6 +151,40 @@ pub(crate) fn map_pieces<R: Send>(
         .collect()
 }
 
+/// `f(first, part)` for consecutive parts of `data`, each a whole number of `unit`s and starting
+/// at unit `first`, on threads when `threads` and there are at least `2 * grain` units.
+pub(crate) fn chunks<T: Send>(
+    data: &mut [T],
+    unit: usize,
+    grain: usize,
+    threads: bool,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let n = data.len() / unit;
+    let pool = match pool() {
+        Some(pool) if threads && n >= 2 * grain => pool,
+        _ => return f(0, data),
+    };
+    let count = (n / grain).min(pool.current_num_threads());
+    let mine = take_errors();
+    let errors = AtomicU32::new(0);
+    pool.scope(|s| {
+        let mut rest = data;
+        for i in 0..count {
+            let (from, to) = (n * i / count, n * (i + 1) / count);
+            let (part, tail) = std::mem::take(&mut rest).split_at_mut((to - from) * unit);
+            rest = tail;
+            let (f, errors) = (&f, &errors);
+            s.spawn(move |_| {
+                take_errors();
+                f(from, part);
+                errors.fetch_or(take_errors(), Ordering::Relaxed);
+            });
+        }
+    });
+    raise(mine | errors.into_inner());
+}
+
 /// Multiplications in a matrix product from which threads pay off: 1024 x 1024 x 1024. Below,
 /// waking every thread of the pool (see `faer`) can cost a time slice of the system's scheduler
 /// on a busy machine, more than the work saves, the more so with NumPy's BLAS threads beside.

@@ -35,11 +35,11 @@ from ._misc import (apply_along_axis, apply_over_axes, base_repr, binary_repr, c
 from ._types import ScalarType, common_type, mintypecode, sctypeDict, typecodes, typename
 from ._tricks import broadcast, c_, index_exp, mgrid, ogrid, piecewise, r_, s_
 from ._poly import poly, poly1d, polyadd, polyder, polydiv, polyfit, polyint, polymul, polysub, polyval, roots
-from ._products import cross, dot, einsum, einsum_path, inner, kron, matvec, outer, tensordot, vdot, vecdot, vecmat
+from ._products import cross, dot, einsum, einsum_path, inner, kron, outer, tensordot, vdot
 from ._io import (frombuffer, fromfile, fromstring, genfromtxt, load, loadtxt, save, savetxt, savez,
                   savez_compressed)
-from ._numers import (Array, arange, dtype, empty, frexp, from_dlpack, full, ldexp, may_share_memory, min_scalar_type,
-                      modf, ones, shares_memory, ufunc, zeros)
+from ._numers import (Array, arange, dtype, empty, from_dlpack, full, may_share_memory, min_scalar_type, ones,
+                      shares_memory, ufunc, zeros)
 from ._scalars import (bool, complex64, complex128, complexfloating, float16, float32, float64, floating, generic, inexact,
                        int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,
                        unsignedinteger)
@@ -60,8 +60,7 @@ globals().update(_numers._ufuncs())
 abs, conj, bitwise_not, mod = absolute, conjugate, invert, remainder
 acos, acosh, asin, asinh, atan, atanh, atan2, pow = arccos, arccosh, arcsin, arcsinh, arctan, arctanh, arctan2, power
 bitwise_invert, bitwise_left_shift, bitwise_right_shift = invert, left_shift, right_shift
-divmod = _numers._divmod
-matmul = _numers._matmul
+true_divide = divide
 _errcall = None
 
 newaxis = None

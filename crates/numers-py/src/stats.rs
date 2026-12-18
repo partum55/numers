@@ -7,19 +7,21 @@ use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyTuple};
 
 use numers::Error;
-use numers::reduce::NanOp;
+use numers::reduce::{NanOp, ReduceOptions};
 use numers::sort::{QuantileMethod, QuantileOptions};
 
 use crate::array::{PyArray, axes_of, result};
 use crate::convert::to_array;
-use crate::error::guard;
+use crate::error::{guard, run};
 use crate::methods::{dtype_opt, into_out, write_out};
+use crate::scalar::infer;
 
 type Obj<'py> = Bound<'py, PyAny>;
 
 /// `nansum`, `nanprod`, `nanmin`, `nanmax`, `nanmean`, `nanvar`, `nanstd` and `ptp`.
 #[pyfunction]
-#[pyo3(signature = (kind, a, axis=None, keepdims=false, ddof=0))]
+#[pyo3(signature = (kind, a, axis=None, keepdims=false, ddof=0, dtype=None, out=None, initial=None, r#where=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn _nan(
     py: Python<'_>,
     kind: &str,
@@ -27,6 +29,10 @@ pub fn _nan(
     axis: Option<&Obj<'_>>,
     keepdims: bool,
     ddof: i64,
+    dtype: Option<&Obj<'_>>,
+    out: Option<Obj<'_>>,
+    initial: Option<&Obj<'_>>,
+    r#where: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let what = match kind {
         "nansum" => NanOp::Sum,
@@ -39,10 +45,31 @@ pub fn _nan(
         _ => NanOp::Ptp,
     };
     let (x, axes) = (to_array(a, None)?.0, axes_of(axis)?);
-    let r = guard(py, kind, || {
-        numers::reduce::nan_reduce(&x, what, axes.as_deref(), keepdims, ddof)
+    let initial = initial
+        .filter(|i| !i.is_none())
+        .map(|i| infer(i)?.ok_or_else(|| PyTypeError::new_err("initial must be a number")))
+        .transpose()?;
+    let mask = crate::ufunc::mask_of(r#where)?;
+    let out = crate::ufunc::out_of(out)?;
+    let o = out.as_ref().map(|o| o.borrow().inner.clone());
+    let opts = ReduceOptions {
+        keepdims,
+        ddof,
+        dtype: dtype_opt(dtype)?,
+        out: o.as_ref(),
+        initial,
+        where_: mask.as_ref(),
+    };
+    let r = run(py, kind, || {
+        numers::reduce::nan_reduce_with(&x, what, axes.as_deref(), opts)
+    })?
+    .map_err(|e| match e {
+        Error::UnsupportedDType { .. } if matches!(what, NanOp::Mean | NanOp::Var | NanOp::Std) => {
+            PyTypeError::new_err("If a is inexact, then dtype must be inexact")
+        }
+        e => crate::error::to_py(py, e, kind),
     })?;
-    result(py, r, None)
+    result(py, r, out)
 }
 
 /// `nanargmin`/`nanargmax`.
@@ -53,6 +80,7 @@ pub fn _nanarg(
     axis: Option<isize>,
     keepdims: bool,
     largest: bool,
+    out: Option<Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let x = to_array(a, None)?.0;
     let r = guard(py, "nanarg", || {
@@ -62,7 +90,7 @@ pub fn _nanarg(
         true => PyValueError::new_err("All-NaN slice encountered"),
         false => e,
     })?;
-    result(py, r, None)
+    into_out(py, r, crate::ufunc::out_of(out)?)
 }
 
 /// `nancumsum`/`nancumprod`.
@@ -72,12 +100,20 @@ pub fn _nancum(
     a: &Obj<'_>,
     axis: Option<isize>,
     multiply: bool,
+    dtype: Option<&Obj<'_>>,
+    out: Option<Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let x = to_array(a, None)?.0;
-    let r = guard(py, "nancum", || {
-        numers::reduce::nan_cumulate(&x, axis, multiply)
+    let out = crate::ufunc::out_of(out)?;
+    let (dtype, o) = (
+        dtype_opt(dtype)?,
+        out.as_ref().map(|o| o.borrow().inner.clone()),
+    );
+    let r = guard(py, "nancum", || match (dtype, &o) {
+        (None, None) => numers::reduce::nan_cumulate(&x, axis, multiply),
+        _ => numers::reduce::nan_cumulate_with(&x, axis, multiply, dtype, o.as_ref()),
     })?;
-    result(py, r, None)
+    result(py, r, out)
 }
 
 /// `cumulative_sum`/`cumulative_prod`.

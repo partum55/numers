@@ -32,7 +32,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyTuple};
 use numers::index::{IndexItem, IndexOutput};
 use numers::reduce::Reduction;
 use numers::ufunc::{Input, Ufunc};
-use numers::{Array, Casting, CopyOrder, DType, FpFlags, Order};
+use numers::{Array, Casting, CopyOrder, DType, Order};
 
 use crate::convert::{index_key, parse_order, tolist};
 use crate::dtype::{PyDType, to_dtype};
@@ -213,9 +213,6 @@ pub fn ufunc_with(
             Some(d) => numers::ufunc::call_dtype(op, &inputs, d, o, where_, casting)?,
             None => numers::ufunc::call_inputs(op, &inputs, o, where_, casting)?,
         };
-        if done.failed && matches!(op, Ufunc::FloorDivide | Ufunc::Remainder | Ufunc::Fmod) {
-            numers::report_fp(FpFlags::DIVIDE, name)?;
-        }
         negative_power = done.failed && op == Ufunc::Power;
         if negative_power {
             return Err(numers::Error::InvalidValue);
@@ -345,13 +342,8 @@ pub fn _divmod(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>
             _ => Arg::Array(a),
         })
         .collect();
-    let (q, r) = guard(py, what, || {
-        let (q, r, failed) = numers::ufunc::divmod(&args, None)?;
-        if failed {
-            numers::report_fp(FpFlags::DIVIDE, "divmod")?;
-        }
-        Ok((q, r))
-    })?;
+    let (q, r, _) = guard(py, what, || numers::ufunc::divmod(&args, None))
+        .map_err(|e| crate::ufunc::no_divmod(py, e))?;
     Ok(
         PyTuple::new(py, [result(py, q, None)?, result(py, r, None)?])?
             .into_any()

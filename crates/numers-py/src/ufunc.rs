@@ -401,7 +401,6 @@ impl PyUfunc {
 
     /// `divmod`, `frexp`, `modf` and `ldexp`.
     fn call_mixed<'py>(
-        &self,
         py: Python<'py>,
         op: MixedUfunc,
         ops: &[Operand],
@@ -480,7 +479,6 @@ impl PyUfunc {
     }
 
     fn call_product<'py>(
-        &self,
         py: Python<'py>,
         op: Gufunc,
         args: &[Obj<'py>],
@@ -782,7 +780,7 @@ impl PyUfunc {
             && let (Kind::Product(Gufunc::Matmul), OutArg::Missing) = (self.0, &out)
         {
             let r = _matmul(&args[0], &args[1])?;
-            return match r.is(&py.NotImplemented()) {
+            return match r.is(py.NotImplemented()) {
                 true => Err(no_types(name)),
                 false => Ok(r),
             };
@@ -826,7 +824,7 @@ impl PyUfunc {
                     .iter()
                     .map(|a| operand(name, a))
                     .collect::<PyResult<Vec<_>>>()?;
-                let mut r = self.call_mixed(py, op, &ops, outs, mask.as_ref(), casting, dtype)?;
+                let mut r = Self::call_mixed(py, op, &ops, outs, mask.as_ref(), casting, dtype)?;
                 if let Some(x) = &extra {
                     r = r
                         .into_iter()
@@ -845,7 +843,7 @@ impl PyUfunc {
                 let x = extra.as_ref();
                 let none = Extra::default();
                 let x = x.unwrap_or(&none);
-                self.call_product(py, op, &args, out.one()?, casting, dtype, x)?
+                Self::call_product(py, op, &args, out.one()?, casting, dtype, x)?
             }
         };
         match &extra {
@@ -1121,11 +1119,11 @@ impl PyUfunc {
         } else {
             let mut inputs = Vec::with_capacity(nin);
             for d in dtypes.iter().take(nin) {
-                inputs.push(if d.is(&py.get_type::<PyInt>()) {
+                inputs.push(if d.is(py.get_type::<PyInt>()) {
                     Input::Int(0)
-                } else if d.is(&py.get_type::<PyFloat>()) {
+                } else if d.is(py.get_type::<PyFloat>()) {
                     Input::Float(0.0)
-                } else if d.is(&py.get_type::<PyComplex>()) {
+                } else if d.is(py.get_type::<PyComplex>()) {
                     Input::Complex(Default::default())
                 } else {
                     let d = typed(dtype_of(Some(&d))?)?;

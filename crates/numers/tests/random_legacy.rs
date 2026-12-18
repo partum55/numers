@@ -13,6 +13,14 @@ fn i64s(a: &Array) -> Vec<i64> {
     a.to_vec().expect("an int64 array")
 }
 
+/// Equal but for the last digits, which depend on the platform's libm.
+fn close(got: &[f64], want: &[f64]) {
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(want) {
+        assert!((g - w).abs() <= 1e-12 * w.abs(), "{got:?} vs {want:?}");
+    }
+}
+
 #[test]
 fn float_distributions_match_numpy() {
     // The seed is 1234; the last digit may depend on the platform's libm.
@@ -321,16 +329,16 @@ fn the_cached_normal_draw_survives_other_draws() {
         f64s(&r.random_sample(Some(&[1])).unwrap()),
         [0.07630828937395717]
     );
-    assert_eq!(
-        f64s(&r.standard_normal(Some(&[3])).unwrap()),
-        [-0.3206032549443759, 1.4570832287334776, 0.09316606097975175]
+    close(
+        &f64s(&r.standard_normal(Some(&[3])).unwrap()),
+        &[-0.3206032549443759, 1.4570832287334776, 0.09316606097975175],
     );
     assert!(r.gauss.is_some());
     let k = r.randint(0_i64.into(), Some(100_i64.into()), Some(&[3]), DType::I64);
     assert_eq!(i64s(&k.unwrap()), [42, 90, 8]);
-    assert_eq!(
-        f64s(&r.normal(0.0.into(), 1.0.into(), Some(&[2])).unwrap()),
-        [3.200914709117712, 2.025771524137035]
+    close(
+        &f64s(&r.normal(0.0.into(), 1.0.into(), Some(&[2])).unwrap()),
+        &[3.200914709117712, 2.025771524137035],
     );
 }
 
@@ -399,15 +407,13 @@ fn permutations_and_choice_match_numpy() {
         i64s(&rs().multinomial(20, &p, Some(&[2])).unwrap()),
         [4, 7, 9, 3, 6, 11]
     );
-    let d = f64s(&rs().dirichlet(&p, None).unwrap());
-    assert!(
-        d.iter()
-            .zip([
-                0.030147753557011662,
-                0.009700546929021277,
-                0.9601516995139671
-            ])
-            .all(|(a, b)| (a - b).abs() < 1e-15)
+    close(
+        &f64s(&rs().dirichlet(&p, None).unwrap()),
+        &[
+            0.030147753557011662,
+            0.009700546929021277,
+            0.9601516995139671,
+        ],
     );
 }
 

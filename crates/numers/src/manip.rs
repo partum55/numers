@@ -1,422 +1,619 @@
-//! Array manipulation kernels: padding, resizing, trimming, diagonals, indexing along an axis,
-//! index raveling/unraveling, and bit packing.
+#![forbid(unsafe_code)]
+//! Array manipulation routines on [`Array`]: `copyto`, `astype_with`, `pad`, `append`,
+//! `insert`, `delete`, `resize`, `trim_zeros`, `fill_diagonal`, `argwhere`, `extract`,
+//! `compress`, `choose`, `select`, `put`, `place`, `putmask`, `take_along_axis`,
+//! `put_along_axis`, `ravel_multi_index`, `unravel_index`, `ix`, `packbits`, `unpackbits`,
+//! and `all_finite`.
 
-use crate::MAX_NDIM;
-use crate::element::Element;
-use crate::shape::copy_strided_c;
-use crate::walk::lines;
+use crate::Array;
+use crate::create::{
+    cast_checked_array, cast_into_array, copy_same_dtype, empty_like, fill_scalar_in_place,
+    intp_from_isize, vec_from_scalars,
+};
+use crate::dtype::{Casting, DType, INTP, Operand, can_cast, promote_types, result_type};
+use crate::error::{Error, Result};
+use crate::kernels::complex::Complex;
+use crate::kernels::element::RawBool;
+use crate::kernels::manip::{
+    BitOrder, IndexMode, PadMode, pad_coord, ravel_multi_index_raw, resolve_index,
+    unravel_index_raw,
+};
+use crate::layout::{CopyOrder, MAX_NDIM, Order, broadcast_many, resolve_axis};
+use crate::scalar::Scalar;
 
-/// Boundary mode for [`pad_raw`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PadMode {
-    Constant,
-    Edge,
-    Reflect,
-    Symmetric,
-    Wrap,
-}
-
-/// Bounds-handling mode for index conversion (`ravel_multi_index`, `put`, `choose`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IndexMode {
-    Raise,
-    Wrap,
-    Clip,
-}
-
-/// Bit ordering inside packed bytes for [`packbits_raw`] and [`unpackbits_raw`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BitOrder {
-    Big,
-    Little,
-}
-
-/// Error returned when an index coordinate is out of bounds under [`IndexMode::Raise`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndexError;
-
-/// Maps an output coordinate `i` along an axis padded with `before` elements from `0..len`.
-///
-/// Returns `None` for padded positions in [`PadMode::Constant`] or when mirroring an empty axis.
-pub fn pad_coord(i: usize, before: usize, len: usize, mode: PadMode) -> Option<usize> {
-    if i >= before && i - before < len {
-        return Some(i - before);
-    }
-    if len == 0 {
-        return None;
-    }
-    let rel = i as isize - before as isize;
-    match mode {
-        PadMode::Constant => None,
-        PadMode::Edge => Some(if rel < 0 { 0 } else { len - 1 }),
-        PadMode::Reflect => {
-            if len == 1 {
-                Some(0)
-            } else {
-                let period = (2 * (len - 1)) as isize;
-                let d = rel.rem_euclid(period) as usize;
-                Some(if d < len { d } else { 2 * (len - 1) - d })
+/// Dispatches over all 13 non-opaque numeric/boolean `Item` types.
+macro_rules! with_item {
+    ($dtype:expr, $t:ident => $body:expr) => {
+        match $dtype {
+            DType::Bool => {
+                type $t = RawBool;
+                $body
             }
+            DType::I8 => {
+                type $t = i8;
+                $body
+            }
+            DType::U8 => {
+                type $t = u8;
+                $body
+            }
+            DType::I16 => {
+                type $t = i16;
+                $body
+            }
+            DType::U16 => {
+                type $t = u16;
+                $body
+            }
+            DType::I32 => {
+                type $t = i32;
+                $body
+            }
+            DType::U32 => {
+                type $t = u32;
+                $body
+            }
+            DType::I64 => {
+                type $t = i64;
+                $body
+            }
+            DType::U64 => {
+                type $t = u64;
+                $body
+            }
+            DType::F16 => {
+                type $t = crate::half::f16;
+                $body
+            }
+            DType::F32 => {
+                type $t = f32;
+                $body
+            }
+            DType::F64 => {
+                type $t = f64;
+                $body
+            }
+            DType::C64 => {
+                type $t = Complex<f32>;
+                $body
+            }
+            DType::C128 => {
+                type $t = Complex<f64>;
+                $body
+            }
+            DType::Opaque { .. } => return Err(Error::InvalidValue),
         }
-        PadMode::Symmetric => {
-            let period = (2 * len) as isize;
-            let d = rel.rem_euclid(period) as usize;
-            Some(if d < len { d } else { 2 * len - 1 - d })
+    };
+}
+
+fn check_writable(a: &Array) -> Result<()> {
+    if !a.is_writeable() {
+        return Err(Error::ReadOnly);
+    }
+    if a.has_internal_overlap() {
+        return Err(Error::InvalidValue);
+    }
+    Ok(())
+}
+
+fn is_index_dtype(d: DType) -> bool {
+    d.is_integer() && d != DType::U64
+}
+
+pub(crate) fn ravel_c(a: &Array) -> Array {
+    let n = a.len();
+    if a.ndim() == 1 && a.is_c_contiguous() {
+        return a.clone();
+    }
+    if a.is_c_contiguous() {
+        return a.reshape(&[n]).expect("c-contiguous reshape to 1-D");
+    }
+    a.copy(Order::C)
+        .reshape(&[n])
+        .expect("fresh c-contiguous reshape to 1-D")
+}
+
+fn read_indices_i64(a: &Array) -> Result<Vec<i64>> {
+    if !is_index_dtype(a.dtype()) {
+        return Err(Error::InvalidValue);
+    }
+    let mut out = Vec::with_capacity(a.len());
+    a.for_each_scalar(|_, s| {
+        out.push(s.to_i64().expect("integer index fits i64"));
+    })?;
+    Ok(out)
+}
+
+fn true_positions_1d(cond: &Array) -> Result<Vec<usize>> {
+    let mut pos = Vec::new();
+    let mut i = 0usize;
+    cond.for_each_scalar(|_, s| {
+        if s.to_bool() {
+            pos.push(i);
         }
-        PadMode::Wrap => Some(rel.rem_euclid(len as isize) as usize),
+        i += 1;
+    })?;
+    Ok(pos)
+}
+
+fn flat_to_coord(mut flat: usize, shape: &[usize], coord: &mut [usize]) {
+    for d in (0..shape.len()).rev() {
+        let len = shape[d];
+        coord[d] = flat % len;
+        flat /= len;
     }
 }
 
-/// Pads an N-D array into a preallocated C-contiguous `out` buffer of `out_shape`.
-///
-/// For [`PadMode::Constant`], `constants[ax]` gives `(before_val, after_val)` byte slices of length
-/// `elem_size`.
-///
-/// # Safety
-/// - `src` and `out` must be non-overlapping and valid for reads/writes of all strided / output
-///   elements of size `elem_size`.
-/// - `src_shape.len() == out_shape.len() <= MAX_NDIM`, `pad_widths.len() == src_shape.len()`, and
-///   `out_shape[ax] == pad_widths[ax].0 + src_shape[ax] + pad_widths[ax].1`.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn pad_raw(
-    src_shape: &[usize],
-    src: *const u8,
-    src_elem_strides: &[isize],
-    pad_widths: &[(usize, usize)],
-    out_shape: &[usize],
-    out: *mut u8,
+fn detach_if_shares(dst: &Array, src: &Array) -> Array {
+    if dst.may_overlap(src) {
+        src.copy(Order::C)
+    } else {
+        src.clone()
+    }
+}
+
+/// Copies and casts `src` into `dst`, broadcasting `src` and optionally masking via `where_`
+/// (`numpy.copyto`). Guards against memory overlap and checks `casting`.
+pub fn copyto(dst: &Array, src: &Array, casting: Casting, where_: Option<&Array>) -> Result<()> {
+    check_writable(dst)?;
+    if src.dtype() != dst.dtype() && !can_cast(src.dtype(), dst.dtype(), casting) {
+        return Err(Error::CastError {
+            from: src.dtype(),
+            to: dst.dtype(),
+        });
+    }
+    if dst.dtype().is_opaque() {
+        return Err(Error::NotImplemented("copyto for opaque dtype"));
+    }
+
+    let b_src = src.broadcast_to(dst.shape())?;
+    let Some(mask) = where_ else {
+        return cast_into_array(&b_src, dst, casting == Casting::Unsafe);
+    };
+
+    if mask.dtype() != DType::Bool {
+        return Err(Error::IncompatibleDType {
+            expected: DType::Bool,
+            got: mask.dtype(),
+        });
+    }
+    let b_mask = mask.broadcast_to(dst.shape())?;
+    if dst.is_empty() {
+        return Ok(());
+    }
+
+    let safe_mask = detach_if_shares(dst, &b_mask);
+    let safe_src = if b_src.dtype() == dst.dtype() {
+        detach_if_shares(dst, &b_src)
+    } else {
+        let tmp = Array::alloc_k_order(dst.dtype(), dst.shape(), &[&b_src, dst])?;
+        cast_into_array(&b_src, &tmp, casting == Casting::Unsafe)?;
+        tmp
+    };
+
+    with_item!(dst.dtype(), T => {
+        safe_mask.map_ternary_into::<RawBool, T, T, T>(
+            &safe_src,
+            dst,
+            dst,
+            |m, s, d| if bool::from(m) { s } else { d },
+        )
+    })
+}
+
+/// Convenience wrapper for [`copyto`] with a [`Scalar`] source.
+pub fn copyto_scalar(
+    dst: &Array,
+    src: Scalar,
+    casting: Casting,
+    where_: Option<&Array>,
+) -> Result<()> {
+    let arr = Array::from_scalar(src)?;
+    copyto(dst, &arr, casting, where_)
+}
+
+fn satisfies_copy_order(a: &Array, order: CopyOrder) -> bool {
+    match order {
+        CopyOrder::C => a.is_c_contiguous(),
+        CopyOrder::F => a.is_f_contiguous(),
+        CopyOrder::A | CopyOrder::K => true,
+    }
+}
+
+/// Casts `a` to `dtype` with explicit `order`, `casting`, and `copy` controls (`ndarray.astype`).
+pub fn astype_with(
+    a: &Array,
+    dtype: DType,
+    order: CopyOrder,
+    casting: Casting,
+    copy: bool,
+) -> Result<Array> {
+    if a.dtype() != dtype && !can_cast(a.dtype(), dtype, casting) {
+        return Err(Error::CastError {
+            from: a.dtype(),
+            to: dtype,
+        });
+    }
+    if !copy && a.dtype() == dtype && satisfies_copy_order(a, order) {
+        return Ok(a.clone());
+    }
+    if a.dtype() == dtype {
+        return Ok(a.copy_with(order));
+    }
+    let out = empty_like(a, Some(dtype), order, None)?;
+    cast_into_array(a, &out, casting == Casting::Unsafe)?;
+    Ok(out)
+}
+
+/// Pads `a` with `pad_width` `(before, after)` per axis using `mode` (`numpy.pad`).
+pub fn pad(
+    a: &Array,
+    pad_width: &[(usize, usize)],
     mode: PadMode,
-    constants: &[(*const u8, *const u8)],
-    elem_size: usize,
-) {
-    let ndim = src_shape.len();
-    if elem_size == 0 || out_shape.contains(&0) {
-        return;
+    constant: Scalar,
+) -> Result<Array> {
+    let c = constant.cast_checked(a.dtype())?;
+    let constants = vec![(c, c); a.ndim()];
+    pad_with_constants(a, pad_width, mode, &constants)
+}
+
+/// Pads `a` with per-axis `(before, after)` constant values (`numpy.pad`).
+pub fn pad_with_constants(
+    a: &Array,
+    pad_width: &[(usize, usize)],
+    mode: PadMode,
+    constants: &[(Scalar, Scalar)],
+) -> Result<Array> {
+    let ndim = a.ndim();
+    if ndim == 0 || pad_width.len() != ndim || constants.len() != ndim {
+        return Err(Error::InvalidValue);
     }
-    if ndim == 0 {
-        unsafe { out.copy_from_nonoverlapping(src, elem_size) };
-        return;
+    let dt = a.dtype();
+    if dt.is_opaque() {
+        return Err(Error::InvalidValue);
     }
-    let mut out_strides = [1usize; MAX_NDIM];
-    for ax in (0..ndim - 1).rev() {
-        out_strides[ax] = out_strides[ax + 1] * out_shape[ax + 1];
+    let mut cast_consts = Vec::with_capacity(ndim);
+    for &(c0, c1) in constants {
+        cast_consts.push((c0.cast_checked(dt)?, c1.cast_checked(dt)?));
+    }
+    let mut out_shape = Vec::with_capacity(ndim);
+    for (&dim, &(before, after)) in a.shape().iter().zip(pad_width) {
+        out_shape.push(
+            dim.checked_add(before)
+                .and_then(|v| v.checked_add(after))
+                .ok_or(Error::Overflow)?,
+        );
+    }
+    let out = Array::zeros(dt, &out_shape, Order::C)?;
+    if out.is_empty() {
+        return Ok(out);
     }
 
-    // 1. Copy the inner block directly to `[before_0.., ..., before_{k-1}..]` in `out`.
-    if !src_shape.contains(&0) {
-        let mut center_offset = 0usize;
-        for (ax, &(before, _)) in pad_widths.iter().enumerate() {
-            center_offset += before * out_strides[ax];
+    // 1. Copy inner block into `out`.
+    if !a.is_empty() {
+        let mut inner = out.clone();
+        for (ax, (&(before, _), &dim)) in pad_width.iter().zip(a.shape()).enumerate() {
+            inner = inner.slice(ax, before, 1, dim)?;
         }
-        let dst_center = unsafe { out.add(center_offset * elem_size) };
-        let dst_elem_strides: Vec<isize> =
-            out_strides[..ndim].iter().map(|&s| s as isize).collect();
-        let src_is_c =
-            (0..ndim).all(|i| src_shape[i] == 1 || src_elem_strides[i] == out_strides[i] as isize);
-        if src_is_c && src_shape == out_shape {
-            unsafe {
-                copy_strided_c(src_shape, src, src_elem_strides, dst_center, elem_size);
-            }
-        } else {
-            unsafe {
-                crate::shape::copy_strided_to(
-                    src_shape,
-                    (src, src_elem_strides),
-                    (dst_center, &dst_elem_strides),
-                    elem_size,
-                );
-            }
-        }
+        copy_same_dtype(&inner, a)?;
     }
 
-    // 2. Pad axes from outermost to innermost (`0..ndim`) to match NumPy's corner overwrite order.
-    let mut prefix_shape = [1usize; MAX_NDIM];
-    let mut prefix_strides = [0isize; MAX_NDIM];
+    // 2. Pad outermost to innermost to match NumPy corner overwrite semantics.
     for ax in 0..ndim {
-        let (before, after) = pad_widths[ax];
+        let (before, after) = pad_width[ax];
         if before == 0 && after == 0 {
             continue;
         }
-        let len = src_shape[ax];
-        let o_len = out_shape[ax];
-        let slab_bytes = out_strides[ax] * elem_size;
-        let axis_byte_step = out_strides[ax] * elem_size;
-
-        // Outer axes `< ax` have already been padded across `0..out_shape[j]`.
-        for j in 0..ax {
-            prefix_shape[j] = out_shape[j];
-            prefix_strides[j] = out_strides[j] as isize;
+        let len = a.shape()[ax];
+        if len == 0 && mode != PadMode::Constant {
+            return Err(Error::InvalidValue);
         }
-
-        let fill_outer = |dst_start: usize, dst_end: usize, is_before: bool| {
-            let fill_val = if is_before {
-                constants[ax].0
-            } else {
-                constants[ax].1
-            };
-            let run_slab = |base_ptr: *mut u8| unsafe {
-                for dst_i in dst_start..dst_end {
-                    let dst_ptr = base_ptr.add(dst_i * axis_byte_step);
-                    match pad_coord(dst_i, before, len, mode) {
-                        Some(src_rel) => {
-                            let src_ptr = base_ptr.add((before + src_rel) * axis_byte_step);
-                            dst_ptr.copy_from_nonoverlapping(src_ptr, slab_bytes);
-                        }
-                        None => fill_repeat(dst_ptr, fill_val, out_strides[ax], elem_size),
-                    }
+        for dst_i in (0..before).chain((before + len)..out_shape[ax]) {
+            let dst_slab = out.slice(ax, dst_i, 1, 1)?;
+            match pad_coord(dst_i, before, len, mode) {
+                Some(src_rel) => {
+                    let src_slab = out.slice(ax, before + src_rel, 1, 1)?;
+                    copy_same_dtype(&dst_slab, &src_slab)?;
                 }
-            };
-            if ax == 0 {
-                run_slab(out);
-            } else {
-                let last_outer = prefix_shape[ax - 1];
-                let last_step = prefix_strides[ax - 1] * elem_size as isize;
-                lines(
-                    &prefix_shape[..ax],
-                    [&prefix_strides[..ax]],
-                    |_, [at]| unsafe {
-                        let base = out.offset(at * elem_size as isize);
-                        for k in 0..last_outer {
-                            run_slab(base.offset(k as isize * last_step));
-                        }
-                    },
-                );
+                None => {
+                    let val = if dst_i < before {
+                        cast_consts[ax].0
+                    } else {
+                        cast_consts[ax].1
+                    };
+                    fill_scalar_in_place(&dst_slab, val)?;
+                }
             }
-        };
-
-        if before > 0 {
-            fill_outer(0, before, true);
         }
-        if after > 0 {
-            fill_outer(before + len, o_len, false);
+    }
+    Ok(out)
+}
+
+fn concat_axis(arrays: &[&Array], axis: usize) -> Result<Array> {
+    let first = arrays.first().ok_or(Error::Empty)?;
+    let ndim = first.ndim();
+    if axis >= ndim {
+        return Err(Error::AxisOutOfRange { axis, ndim });
+    }
+    let mut dtype = first.dtype();
+    let mut out_shape = first.shape().to_vec();
+    out_shape[axis] = 0;
+
+    for &arr in arrays {
+        if arr.ndim() != ndim {
+            return Err(Error::ShapeMismatch);
+        }
+        for (d, (&a_dim, &b_dim)) in first.shape().iter().zip(arr.shape()).enumerate() {
+            if d != axis && a_dim != b_dim {
+                return Err(Error::ShapeMismatch);
+            }
+        }
+        dtype = promote_types(dtype, arr.dtype())?;
+        out_shape[axis] = out_shape[axis]
+            .checked_add(arr.shape()[axis])
+            .ok_or(Error::Overflow)?;
+    }
+
+    let out = Array::zeros(dtype, &out_shape, Order::C)?;
+    let mut offset = 0usize;
+    for &arr in arrays {
+        let len = arr.shape()[axis];
+        if len > 0 && !out.is_empty() {
+            let dst = out.slice(axis, offset, 1, len)?;
+            cast_into_array(arr, &dst, false)?;
+        }
+        offset += len;
+    }
+    Ok(out)
+}
+
+fn take_axis_indices(src: &Array, indices: &[usize], axis: usize, order: Order) -> Result<Array> {
+    let mut out_shape = src.shape().to_vec();
+    out_shape[axis] = indices.len();
+    let out = Array::zeros(src.dtype(), &out_shape, order)?;
+    if out.is_empty() {
+        return Ok(out);
+    }
+    for (dst_i, &src_i) in indices.iter().enumerate() {
+        let dst_slab = out.slice(axis, dst_i, 1, 1)?;
+        let src_slab = src.slice(axis, src_i, 1, 1)?;
+        copy_same_dtype(&dst_slab, &src_slab)?;
+    }
+    Ok(out)
+}
+
+/// Appends `values` to the end of `a` along `axis` (or flattened if `None`, `numpy.append`).
+pub fn append(a: &Array, values: &Array, axis: Option<isize>) -> Result<Array> {
+    match axis {
+        None => concat_axis(&[&ravel_c(a), &ravel_c(values)], 0),
+        Some(ax) => {
+            let axis = resolve_axis(ax, a.ndim())?;
+            concat_axis(&[a, values], axis)
         }
     }
 }
 
-/// Fills `count` elements at `dst` by repeating `elem` of `elem_size` bytes.
-///
-/// # Safety
-/// `dst` must be writable for `count * elem_size` bytes and `elem` readable for `elem_size` bytes.
-pub unsafe fn fill_repeat(dst: *mut u8, elem: *const u8, count: usize, elem_size: usize) {
-    if count == 0 || elem_size == 0 {
-        return;
+/// Returns a new array with sub-arrays along `axis` deleted (`numpy.delete`).
+pub fn delete(a: &Array, drop: &[usize], axis: Option<isize>) -> Result<Array> {
+    let (src, ax) = match axis {
+        None => (ravel_c(a), 0),
+        Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
+    };
+    let dim = src.shape()[ax];
+    let mut keep = vec![true; dim];
+    for &i in drop {
+        *keep.get_mut(i).ok_or(Error::IndexOutOfRange {
+            index: i as isize,
+            len: dim,
+        })? = false;
     }
-    unsafe {
-        dst.copy_from_nonoverlapping(elem, elem_size);
-        let total = count * elem_size;
-        let mut filled = elem_size;
-        while filled < total {
-            let chunk = filled.min(total - filled);
-            dst.add(filled).copy_from_nonoverlapping(dst, chunk);
-            filled += chunk;
-        }
-    }
+    let at: Vec<usize> = (0..dim).filter(|&i| keep[i]).collect();
+    let order = if src.is_f_contiguous() && !src.is_c_contiguous() {
+        Order::F
+    } else {
+        Order::C
+    };
+    take_axis_indices(&src, &at, ax, order)
 }
 
-/// Fills C-contiguous `dst` of `dst_len` elements by repeating `src` cyclically in C order.
+/// Inserts `values` before indices `at` along `axis` (`numpy.insert`).
 ///
-/// If `src` has 0 elements, zeros `dst`.
-///
-/// # Safety
-/// `src` must be valid for strided reads and `dst` writable for `dst_len * elem_size` bytes.
-pub unsafe fn resize_raw(
-    src_shape: &[usize],
-    src: *const u8,
-    src_elem_strides: &[isize],
-    dst: *mut u8,
-    dst_len: usize,
-    elem_size: usize,
-) {
-    if dst_len == 0 || elem_size == 0 {
-        return;
+/// When `one` is true, `at` must contain a single scalar position before which all of `values` are
+/// inserted along `axis`. When `one` is false, `at` must be sorted in ascending order.
+pub fn insert(
+    a: &Array,
+    at: &[usize],
+    one: bool,
+    values: &Array,
+    axis: Option<isize>,
+) -> Result<Array> {
+    let (src, ax) = match axis {
+        None => (ravel_c(a), 0),
+        Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
+    };
+    let ndim = src.ndim();
+    let dim = src.shape()[ax];
+    if at.iter().any(|&i| i > dim) || (one && at.len() != 1) {
+        return Err(Error::InvalidValue);
     }
-    let src_len: usize = src_shape.iter().product();
-    if src_len == 0 {
-        unsafe { dst.write_bytes(0, dst_len * elem_size) };
-        return;
+    if !one && at.windows(2).any(|w| w[0] > w[1]) {
+        return Err(Error::InvalidValue);
     }
-    if dst_len >= src_len {
-        unsafe {
-            copy_strided_c(src_shape, src, src_elem_strides, dst, elem_size);
-            let mut filled = src_len * elem_size;
-            let total = dst_len * elem_size;
-            while filled < total {
-                let chunk = filled.min(total - filled);
-                dst.add(filled).copy_from_nonoverlapping(dst, chunk);
-                filled += chunk;
+    let mut v = cast_checked_array(values, src.dtype())?;
+    if one {
+        let k = ndim.checked_sub(v.ndim()).ok_or(Error::InvalidValue)?;
+        let mut shape = vec![1usize; k];
+        shape.extend_from_slice(v.shape());
+        let mut strides = vec![0isize; k];
+        strides.extend_from_slice(v.strides());
+        shape[..=ax].rotate_left(1);
+        strides[..=ax].rotate_left(1);
+        v = v.view(0, &shape, &strides)?;
+    }
+    let count = if one { v.shape()[ax] } else { at.len() };
+    let fits = v.ndim() == 0
+        || (one && axis.is_some())
+        || (!one && axis.is_some() && v.ndim() <= ndim)
+        || (axis.is_none() && v.ndim() == 1 && v.shape()[0] == count);
+    if !fits {
+        return Err(Error::InvalidValue);
+    }
+    let mut out_shape = src.shape().to_vec();
+    out_shape[ax] = dim.checked_add(count).ok_or(Error::Overflow)?;
+    let mut val_shape = out_shape.clone();
+    val_shape[ax] = count;
+    let v = v.broadcast_to(&val_shape)?;
+    let order = if axis.is_some() && src.is_f_contiguous() && !src.is_c_contiguous() {
+        Order::F
+    } else {
+        Order::C
+    };
+    let out = Array::zeros(src.dtype(), &out_shape, order)?;
+    if out.is_empty() {
+        return Ok(out);
+    }
+
+    let mut from = Vec::with_capacity(out_shape[ax]);
+    if one {
+        from.extend((0..at[0]).map(|i| (true, i)));
+        from.extend((0..count).map(|j| (false, j)));
+        from.extend((at[0]..dim).map(|i| (true, i)));
+    } else {
+        let mut next = 0usize;
+        for i in 0..=dim {
+            while next < at.len() && at[next] == i {
+                from.push((false, next));
+                next += 1;
+            }
+            if i < dim {
+                from.push((true, i));
             }
         }
-        return;
     }
-    // `dst_len < src_len`: copy the first `dst_len` C-order elements.
-    let ndim = src_shape.len();
-    if ndim == 0 {
-        unsafe { dst.copy_from_nonoverlapping(src, elem_size) };
-        return;
+
+    for (k, (from_src, i)) in from.into_iter().enumerate() {
+        let part = if from_src { &src } else { &v };
+        let dst_slab = out.slice(ax, k, 1, 1)?;
+        let src_slab = part.slice(ax, i, 1, 1)?;
+        copy_same_dtype(&dst_slab, &src_slab)?;
     }
-    let inner = src_shape[ndim - 1];
-    let step = src_elem_strides[ndim - 1];
-    let mut written = 0usize;
-    lines(src_shape, [src_elem_strides], |_, [start]| unsafe {
-        if written >= dst_len {
-            return;
-        }
-        let take = inner.min(dst_len - written);
-        let row = src.offset(start * elem_size as isize);
-        if step == 1 {
-            dst.add(written * elem_size)
-                .copy_from_nonoverlapping(row, take * elem_size);
-        } else {
-            for i in 0..take {
-                dst.add((written + i) * elem_size).copy_from_nonoverlapping(
-                    row.offset(i as isize * step * elem_size as isize),
-                    elem_size,
-                );
-            }
-        }
-        written += take;
-    });
+    Ok(out)
 }
 
-/// Finds non-zero slice `[start, end)` bounds along each axis in `axes` for `trim_zeros`.
-///
-/// # Safety
-/// `a` must be valid for reads matching `shape` and `elem_strides`.
-pub unsafe fn trim_bounds<T: Element>(
-    shape: &[usize],
-    a: (*const T, &[isize]),
-    axes: &[usize],
-    front: bool,
-    back: bool,
-) -> Vec<(usize, usize)> {
-    let mut bounds: Vec<(usize, usize)> = shape.iter().map(|&n| (0, n)).collect();
-    if shape.contains(&0) {
-        return bounds;
+/// Returns a new array with `shape`, repeating `a` cyclically in row-major order (`numpy.resize`).
+pub fn resize(a: &Array, shape: &[usize]) -> Result<Array> {
+    let out = Array::zeros(a.dtype(), shape, Order::C)?;
+    let out_len = out.len();
+    let src_len = a.len();
+    if out_len == 0 || src_len == 0 {
+        return Ok(out);
+    }
+    with_item!(a.dtype(), T => {
+        let flat = ravel_c(a);
+        let src = flat.as_slice::<T>().ok_or(Error::InvalidValue)?;
+        let mut data = Vec::with_capacity(out_len);
+        while data.len() < out_len {
+            let take = src_len.min(out_len - data.len());
+            data.extend_from_slice(&src[..take]);
+        }
+        Array::from_vec(data, shape)
+    })
+}
+
+fn any_truthy(a: &Array) -> Result<bool> {
+    if a.is_empty() {
+        return Ok(false);
+    }
+    let mut found = false;
+    match a.dtype() {
+        DType::Bool => a.for_each_strided::<RawBool>(|v| found |= bool::from(v))?,
+        DType::I8 => a.for_each_strided::<i8>(|v| found |= v != 0)?,
+        DType::U8 => a.for_each_strided::<u8>(|v| found |= v != 0)?,
+        DType::I16 => a.for_each_strided::<i16>(|v| found |= v != 0)?,
+        DType::U16 => a.for_each_strided::<u16>(|v| found |= v != 0)?,
+        DType::I32 => a.for_each_strided::<i32>(|v| found |= v != 0)?,
+        DType::U32 => a.for_each_strided::<u32>(|v| found |= v != 0)?,
+        DType::I64 => a.for_each_strided::<i64>(|v| found |= v != 0)?,
+        DType::U64 => a.for_each_strided::<u64>(|v| found |= v != 0)?,
+        DType::F16 => a.for_each_strided::<crate::half::f16>(|v| found |= v.to_f32() != 0.0)?,
+        DType::F32 => a.for_each_strided::<f32>(|v| found |= v != 0.0)?,
+        DType::F64 => a.for_each_strided::<f64>(|v| found |= v != 0.0)?,
+        DType::C64 => {
+            a.for_each_strided::<Complex<f32>>(|v| found |= v.re != 0.0 || v.im != 0.0)?
+        }
+        DType::C128 => {
+            a.for_each_strided::<Complex<f64>>(|v| found |= v.re != 0.0 || v.im != 0.0)?
+        }
+        DType::Opaque { .. } => return Err(Error::InvalidValue),
+    }
+    Ok(found)
+}
+
+/// Returns a zero-copy view of `a` with leading and/or trailing zero slices trimmed along `axes`
+/// (`numpy.trim_zeros`).
+pub fn trim_zeros(a: &Array, axes: &[usize], front: bool, back: bool) -> Result<Array> {
+    let ndim = a.ndim();
+    if ndim == 0 || axes.iter().any(|&ax| ax >= ndim) {
+        return Err(Error::InvalidValue);
+    }
+    if a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let mut cur = a.view(0, a.shape(), a.strides())?;
+    if cur.is_empty() {
+        return Ok(cur);
     }
     for &ax in axes {
-        let len = shape[ax];
+        let len = cur.shape()[ax];
         let mut s = 0usize;
         let mut e = len;
-        let has_nonzero = |idx: usize| -> bool {
-            let mut sub_shape = [1usize; MAX_NDIM];
-            let mut sub_strides = [0isize; MAX_NDIM];
-            let mut k = 0usize;
-            for (d, (&dim, &st)) in shape.iter().zip(a.1.iter()).enumerate() {
-                if d != ax {
-                    sub_shape[k] = dim;
-                    sub_strides[k] = st;
-                    k += 1;
-                }
-            }
-            let base = unsafe { a.0.offset(idx as isize * a.1[ax]) };
-            if k == 0 {
-                return unsafe { (*base).truthy() };
-            }
-            let mut found = false;
-            let last_n = sub_shape[k - 1];
-            let last_st = sub_strides[k - 1];
-            lines(&sub_shape[..k], [&sub_strides[..k]], |_, [at]| unsafe {
-                if found {
-                    return;
-                }
-                let p = base.offset(at);
-                for i in 0..last_n {
-                    if (*p.offset(i as isize * last_st)).truthy() {
-                        found = true;
-                        return;
-                    }
-                }
-            });
-            found
-        };
         if front {
-            while s < e && !has_nonzero(s) {
+            while s < e && !any_truthy(&cur.slice(ax, s, 1, 1)?)? {
                 s += 1;
             }
         }
         if back {
-            while e > s && !has_nonzero(e - 1) {
+            while e > s && !any_truthy(&cur.slice(ax, e - 1, 1, 1)?)? {
                 e -= 1;
             }
         }
-        bounds[ax] = (s, e);
+        cur = cur.slice(ax, s, 1, e - s)?;
     }
-    bounds
+    Ok(cur)
 }
 
-/// Computes `(out_shape, out_byte_strides, start_byte_offset)` for `diagonal`.
-///
-/// Returns `None` if `axis1 == axis2` or axes are out of bounds for `shape.len() >= 2`.
-pub fn diagonal_layout(
-    shape: &[usize],
-    byte_strides: &[isize],
-    offset: isize,
-    axis1: usize,
-    axis2: usize,
-) -> Option<(Vec<usize>, Vec<isize>, isize)> {
+/// Fills the main diagonal of `a` (`ndim >= 2`) cyclically with values from `val`
+/// (`numpy.fill_diagonal`).
+pub fn fill_diagonal(a: &Array, val: &Array, wrap: bool) -> Result<()> {
+    let shape = a.shape();
     let ndim = shape.len();
-    if ndim < 2 || axis1 >= ndim || axis2 >= ndim || axis1 == axis2 {
-        return None;
+    if ndim < 2 || (ndim > 2 && shape.windows(2).any(|w| w[0] != w[1])) {
+        return Err(Error::InvalidValue);
     }
-    let n1 = shape[axis1] as isize;
-    let n2 = shape[axis2] as isize;
-    let diag_len = if offset >= 0 {
-        (n2 - offset).min(n1).max(0) as usize
-    } else {
-        (n1 + offset).min(n2).max(0) as usize
-    };
-    let byte_offset = if diag_len == 0 {
-        0
-    } else if offset >= 0 {
-        offset * byte_strides[axis2]
-    } else {
-        (-offset) * byte_strides[axis1]
-    };
-    let mut new_shape = Vec::with_capacity(ndim - 1);
-    let mut new_strides = Vec::with_capacity(ndim - 1);
-    for d in 0..ndim {
-        if d != axis1 && d != axis2 {
-            new_shape.push(shape[d]);
-            new_strides.push(byte_strides[d]);
-        }
+    check_writable(a)?;
+    if a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
     }
-    new_shape.push(diag_len);
-    new_strides.push(byte_strides[axis1] + byte_strides[axis2]);
-    Some((new_shape, new_strides, byte_offset))
-}
+    let safe_val = detach_if_shares(a, val);
+    let casted = cast_checked_array(&safe_val, a.dtype())?;
+    let mut vals = Vec::with_capacity(casted.len());
+    casted.for_each_scalar(|_, s| vals.push(s))?;
+    if vals.is_empty() {
+        return Err(Error::InvalidValue);
+    }
+    if a.is_empty() {
+        return Ok(());
+    }
 
-/// Fills the main diagonal of an array of `ndim >= 2` cyclically from `val[0..val_len]`.
-///
-/// # Safety
-/// `data` must be writable across the diagonal entries of `shape` / `byte_strides` and `val` must
-/// be valid for `val_len * elem_size` bytes.
-pub unsafe fn fill_diagonal_raw(
-    shape: &[usize],
-    mut data: *mut u8,
-    byte_strides: &[isize],
-    val: *const u8,
-    val_len: usize,
-    elem_size: usize,
-    wrap: bool,
-) {
-    let ndim = shape.len();
-    if ndim < 2 || val_len == 0 || elem_size == 0 || shape.contains(&0) {
-        return;
-    }
-    let diag_step: isize = byte_strides.iter().sum();
     if ndim == 2 {
-        let step_rows = if wrap { shape[1] + 1 } else { shape[0] };
+        let (rows, cols) = (shape[0], shape[1]);
+        let step_rows = if wrap { cols + 1 } else { rows };
         let mut r = 0usize;
         let mut k = 0usize;
-        while r < shape[0] {
-            let count = (shape[0] - r).min(shape[1]);
-            let base = unsafe { data.offset(r as isize * byte_strides[0]) };
+        while r < rows {
+            let count = (rows - r).min(cols);
             for i in 0..count {
-                let src = unsafe { val.add((k % val_len) * elem_size) };
-                unsafe {
-                    base.offset(i as isize * diag_step)
-                        .copy_from_nonoverlapping(src, elem_size);
-                }
+                a.set_scalar(&[r + i, i], vals[k % vals.len()])?;
                 k += 1;
             }
             if !wrap {
@@ -424,366 +621,882 @@ pub unsafe fn fill_diagonal_raw(
             }
             r += step_rows;
         }
-        return;
+        return Ok(());
     }
+
     let count = *shape.iter().min().unwrap_or(&0);
+    let mut coord = vec![0usize; ndim];
     for i in 0..count {
-        let src = unsafe { val.add((i % val_len) * elem_size) };
-        unsafe {
-            data.copy_from_nonoverlapping(src, elem_size);
-            data = data.offset(diag_step);
-        }
+        coord.fill(i);
+        a.set_scalar(&coord, vals[i % vals.len()])?;
     }
+    Ok(())
 }
 
-/// Normalizes coordinate `i` along an axis of length `len` according to `mode`.
-pub fn resolve_index(
-    i: i64,
-    len: usize,
-    mode: IndexMode,
-) -> core::result::Result<usize, IndexError> {
-    if len == 0 {
-        return Err(IndexError);
+/// Convenience wrapper for [`fill_diagonal`] with a [`Scalar`] value.
+pub fn fill_diagonal_scalar(a: &Array, val: Scalar, wrap: bool) -> Result<()> {
+    let arr = Array::from_scalar(val)?;
+    fill_diagonal(a, &arr, wrap)
+}
+
+/// Indices of non-zero elements, one row per non-zero coordinate (`numpy.argwhere`).
+pub fn argwhere(a: &Array) -> Result<Array> {
+    if a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
     }
-    match mode {
-        IndexMode::Raise => {
-            if i < 0 || i as usize >= len {
-                Err(IndexError)
-            } else {
-                Ok(i as usize)
+    let ndim = a.ndim();
+    let mut coords = Vec::new();
+    let mut count = 0usize;
+    a.for_each_scalar(|coord, s| {
+        if s.to_bool() {
+            for &c in coord {
+                coords.push(c as isize);
+            }
+            count += 1;
+        }
+    })?;
+    intp_from_isize(coords, &[count, ndim])
+}
+
+/// Elements of `a` where flattened `cond` is true (`numpy.extract`).
+pub fn extract(cond: &Array, a: &Array) -> Result<Array> {
+    if cond.len() != a.len() {
+        return Err(Error::InvalidValue);
+    }
+    let flags = true_positions_1d(&ravel_c(cond))?;
+    let flat_a = ravel_c(a);
+    take_axis_indices(&flat_a, &flags, 0, Order::C)
+}
+
+/// Selected slices of `a` along `axis` where `cond` is true (`numpy.compress`).
+pub fn compress(cond: &Array, a: &Array, axis: Option<isize>) -> Result<Array> {
+    if cond.ndim() != 1 {
+        return Err(Error::InvalidValue);
+    }
+    let (src, ax) = match axis {
+        None => (ravel_c(a), 0),
+        Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
+    };
+    if cond.shape()[0] > src.shape()[ax] {
+        return Err(Error::InvalidValue);
+    }
+    let at = true_positions_1d(cond)?;
+    take_axis_indices(&src, &at, ax, Order::C)
+}
+
+/// Constructs an array from an index array and a sequence of choice arrays (`numpy.choose`).
+pub fn choose(idx: &Array, choices: &[Array], mode: IndexMode) -> Result<Array> {
+    if choices.is_empty() || !is_index_dtype(idx.dtype()) {
+        return Err(Error::InvalidValue);
+    }
+    let ops: Vec<Operand> = choices.iter().map(|c| Operand::Array(c.dtype())).collect();
+    let dtype = result_type(&ops)?;
+    let cast: Vec<Array> = choices
+        .iter()
+        .map(|c| cast_checked_array(c, dtype))
+        .collect::<Result<_>>()?;
+
+    let mut shapes: Vec<&[usize]> = Vec::with_capacity(cast.len() + 1);
+    shapes.push(idx.shape());
+    for c in &cast {
+        shapes.push(c.shape());
+    }
+    let out_shape = broadcast_many(&shapes)?;
+    if out_shape.is_empty() {
+        return Err(Error::InvalidValue);
+    }
+
+    let b_idx = idx.broadcast_to(&out_shape)?;
+    let b_choices: Vec<Array> = cast
+        .iter()
+        .map(|c| c.broadcast_to(&out_shape))
+        .collect::<Result<_>>()?;
+
+    let mut out_scalars = Vec::with_capacity(b_idx.len());
+    let mut err: Option<Error> = None;
+    b_idx.for_each_scalar(|coord, s| {
+        if err.is_some() {
+            return;
+        }
+        let raw = s.to_i64().expect("integer index");
+        match resolve_index(raw, b_choices.len(), mode) {
+            Ok(c) => match b_choices[c].get_scalar(coord) {
+                Ok(v) => out_scalars.push(v),
+                Err(e) => err = Some(e),
+            },
+            Err(_) => {
+                err = Some(Error::IndexOutOfRange {
+                    index: raw as isize,
+                    len: b_choices.len(),
+                });
             }
         }
-        IndexMode::Wrap => Ok(i.rem_euclid(len as i64) as usize),
-        IndexMode::Clip => Ok(i.clamp(0, len as i64 - 1) as usize),
+    })?;
+    if let Some(e) = err {
+        return Err(e);
     }
+    vec_from_scalars(out_scalars, dtype, &out_shape)
 }
 
-/// Converts multi-dimensional coordinate arrays into flat linear indices.
-pub fn ravel_multi_index_raw(
-    multi_index: &[&[i64]],
+/// Elements chosen from `choices` depending on boolean `conds`, falling back to `default`
+/// (`numpy.select`).
+pub fn select(conds: &[Array], choices: &[Array], default: Scalar) -> Result<Array> {
+    if conds.is_empty() || conds.len() != choices.len() {
+        return Err(Error::InvalidValue);
+    }
+    if conds.iter().any(|c| c.dtype() != DType::Bool) {
+        return Err(Error::IncompatibleDType {
+            expected: DType::Bool,
+            got: conds
+                .iter()
+                .find(|c| c.dtype() != DType::Bool)
+                .map_or(DType::Bool, Array::dtype),
+        });
+    }
+    let mut ops: Vec<Operand> = choices.iter().map(|c| Operand::Array(c.dtype())).collect();
+    ops.push(Operand::Array(default.dtype()));
+    let dtype = result_type(&ops)?;
+    let default_val = default.cast_checked(dtype)?;
+    let cast: Vec<Array> = choices
+        .iter()
+        .map(|c| cast_checked_array(c, dtype))
+        .collect::<Result<_>>()?;
+
+    let mut shapes: Vec<&[usize]> = Vec::with_capacity(conds.len() + cast.len());
+    for c in conds {
+        shapes.push(c.shape());
+    }
+    for ch in &cast {
+        shapes.push(ch.shape());
+    }
+    let out_shape = broadcast_many(&shapes)?;
+    if out_shape.is_empty() {
+        return Err(Error::InvalidValue);
+    }
+
+    let b_conds: Vec<Array> = conds
+        .iter()
+        .map(|c| c.broadcast_to(&out_shape))
+        .collect::<Result<_>>()?;
+    let b_choices: Vec<Array> = cast
+        .iter()
+        .map(|c| c.broadcast_to(&out_shape))
+        .collect::<Result<_>>()?;
+
+    let total: usize = out_shape.iter().product();
+    let mut out_scalars = Vec::with_capacity(total);
+    let mut cond_flags: Vec<Vec<RawBool>> = Vec::with_capacity(b_conds.len());
+    for c in &b_conds {
+        cond_flags.push(c.to_vec::<RawBool>().ok_or(Error::InvalidValue)?);
+    }
+    let mut coord = vec![0usize; out_shape.len()];
+    #[allow(clippy::needless_range_loop)]
+    for flat in 0..total {
+        flat_to_coord(flat, &out_shape, &mut coord);
+        let hit = (0..b_conds.len()).find(|&k| bool::from(cond_flags[k][flat]));
+        let val = match hit {
+            Some(k) => b_choices[k].get_scalar(&coord)?,
+            None => default_val,
+        };
+        out_scalars.push(val);
+    }
+    vec_from_scalars(out_scalars, dtype, &out_shape)
+}
+
+fn values_for(a: &Array, vals: &Array) -> Result<Vec<Scalar>> {
+    let safe = detach_if_shares(a, vals);
+    let casted = cast_checked_array(&safe, a.dtype())?;
+    let mut out = Vec::with_capacity(casted.len());
+    casted.for_each_scalar(|_, s| out.push(s))?;
+    Ok(out)
+}
+
+/// Replaces specified flat elements of `a` with `vals` cyclically (`numpy.put`).
+pub fn put(a: &Array, ind: &Array, vals: &Array, mode: IndexMode) -> Result<()> {
+    check_writable(a)?;
+    if a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let flat_ind = read_indices_i64(ind)?;
+    let v = values_for(a, vals)?;
+    if !flat_ind.is_empty() && v.is_empty() {
+        return Err(Error::InvalidValue);
+    }
+    let total = a.len();
+    let resolved: Vec<usize> = flat_ind
+        .iter()
+        .map(|&raw| {
+            let adj = if mode == IndexMode::Raise && raw < 0 {
+                raw + total as i64
+            } else {
+                raw
+            };
+            resolve_index(adj, total, mode).map_err(|_| Error::IndexOutOfRange {
+                index: raw as isize,
+                len: total,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let mut coord = vec![0usize; a.ndim()];
+    for (k, &pos) in resolved.iter().enumerate() {
+        flat_to_coord(pos, a.shape(), &mut coord);
+        a.set_scalar(&coord, v[k % v.len()])?;
+    }
+    Ok(())
+}
+
+/// Convenience wrapper for [`put`] with a [`Scalar`] value.
+pub fn put_scalar(a: &Array, ind: &Array, val: Scalar, mode: IndexMode) -> Result<()> {
+    let arr = Array::from_scalar(val)?;
+    put(a, ind, &arr, mode)
+}
+
+/// Changes elements of `a` based on conditional `mask` and `vals` (`numpy.place`).
+pub fn place(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
+    check_writable(a)?;
+    if mask.shape() != a.shape() {
+        return Err(Error::ShapeMismatch);
+    }
+    if a.dtype().is_opaque() || mask.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let safe_mask = detach_if_shares(a, mask);
+    let bool_mask = cast_checked_array(&safe_mask, DType::Bool)?;
+    let v = values_for(a, vals)?;
+    let mut k = 0usize;
+    let mut err: Option<Error> = None;
+    bool_mask.for_each_scalar(|coord, s| {
+        if err.is_some() {
+            return;
+        }
+        if s.to_bool() {
+            if v.is_empty() {
+                err = Some(Error::InvalidValue);
+                return;
+            }
+            if let Err(e) = a.set_scalar(coord, v[k % v.len()]) {
+                err = Some(e);
+            }
+            k += 1;
+        }
+    })?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Changes elements of `a` based on `mask` and `vals`, indexing `vals` by flat position
+/// (`numpy.putmask`).
+pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
+    check_writable(a)?;
+    if a.dtype().is_opaque() || mask.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let b_mask = if mask.ndim() == 0 {
+        mask.broadcast_to(a.shape())?
+    } else if mask.shape() == a.shape() {
+        mask.clone()
+    } else {
+        return Err(Error::ShapeMismatch);
+    };
+    let safe_mask = detach_if_shares(a, &b_mask);
+    let bool_mask = cast_checked_array(&safe_mask, DType::Bool)?;
+    let v = values_for(a, vals)?;
+    if !a.is_empty() && v.is_empty() {
+        return Err(Error::InvalidValue);
+    }
+    let mut k = 0usize;
+    let mut err: Option<Error> = None;
+    bool_mask.for_each_scalar(|coord, s| {
+        if err.is_some() {
+            return;
+        }
+        if s.to_bool()
+            && let Err(e) = a.set_scalar(coord, v[k % v.len()])
+        {
+            err = Some(e);
+        }
+        k += 1;
+    })?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Gathers values from `a` along `axis` at 1-D slices specified by `idx` (`numpy.take_along_axis`).
+pub fn take_along_axis(a: &Array, idx: &Array, axis: Option<isize>) -> Result<Array> {
+    if !is_index_dtype(idx.dtype()) || a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let (src, ax) = match axis {
+        None if idx.ndim() == 1 => (ravel_c(a), 0),
+        None => return Err(Error::InvalidValue),
+        Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
+    };
+    let ndim = src.ndim();
+    if idx.ndim() != ndim {
+        return Err(Error::ShapeMismatch);
+    }
+    let (sh, ih) = (src.shape(), idx.shape());
+    let mut out_shape = Vec::with_capacity(ndim);
+    for d in 0..ndim {
+        out_shape.push(if d == ax || sh[d] == 1 {
+            ih[d]
+        } else if ih[d] == sh[d] || ih[d] == 1 {
+            sh[d]
+        } else {
+            return Err(Error::ShapeMismatch);
+        });
+    }
+    if out_shape.contains(&0) {
+        return Array::zeros(src.dtype(), &out_shape, Order::C);
+    }
+
+    // Broadcast non-axis dimensions of `idx` onto `out_shape`.
+    let mut idx_bshape = out_shape.clone();
+    idx_bshape[ax] = ih[ax];
+    let b_idx = idx.broadcast_to(&idx_bshape)?;
+    let axis_len = sh[ax];
+    let mut out_scalars = Vec::with_capacity(out_shape.iter().product());
+    let mut src_coord = vec![0usize; ndim];
+    let mut err: Option<Error> = None;
+    b_idx.for_each_scalar(|coord, s| {
+        if err.is_some() {
+            return;
+        }
+        let mut i = s.to_i64().expect("integer index");
+        if i < 0 {
+            i += axis_len as i64;
+        }
+        if i < 0 || i as usize >= axis_len {
+            err = Some(Error::IndexOutOfRange {
+                index: i as isize,
+                len: axis_len,
+            });
+            return;
+        }
+        for d in 0..ndim {
+            src_coord[d] = if d == ax {
+                i as usize
+            } else if sh[d] == 1 {
+                0
+            } else {
+                coord[d]
+            };
+        }
+        match src.get_scalar(&src_coord) {
+            Ok(v) => out_scalars.push(v),
+            Err(e) => err = Some(e),
+        }
+    })?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    vec_from_scalars(out_scalars, src.dtype(), &out_shape)
+}
+
+/// Puts values into `a` along `axis` at 1-D slices specified by `idx` (`numpy.put_along_axis`).
+pub fn put_along_axis(a: &Array, idx: &Array, vals: &Array, axis: isize) -> Result<()> {
+    check_writable(a)?;
+    if !is_index_dtype(idx.dtype()) || a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let ndim = a.ndim();
+    let ax = resolve_axis(axis, ndim)?;
+    if idx.ndim() != ndim {
+        return Err(Error::ShapeMismatch);
+    }
+    let (sh, ih) = (a.shape(), idx.shape());
+    let mut iter_shape = Vec::with_capacity(ndim);
+    for d in 0..ndim {
+        iter_shape.push(if d == ax {
+            ih[d]
+        } else if ih[d] == sh[d] || ih[d] == 1 {
+            sh[d]
+        } else {
+            return Err(Error::ShapeMismatch);
+        });
+    }
+    if iter_shape.contains(&0) {
+        return Ok(());
+    }
+    let safe_idx = detach_if_shares(a, idx);
+    let safe_vals = detach_if_shares(a, vals);
+    let casted_vals = cast_checked_array(&safe_vals, a.dtype())?;
+    let b_idx = safe_idx.broadcast_to(&iter_shape)?;
+    let b_vals = casted_vals.broadcast_to(&iter_shape)?;
+
+    let axis_len = sh[ax];
+    let mut dst_coord = vec![0usize; ndim];
+    let mut err: Option<Error> = None;
+    b_idx.for_each_scalar(|coord, s| {
+        if err.is_some() {
+            return;
+        }
+        let mut i = s.to_i64().expect("integer index");
+        if i < 0 {
+            i += axis_len as i64;
+        }
+        if i < 0 || i as usize >= axis_len {
+            err = Some(Error::IndexOutOfRange {
+                index: i as isize,
+                len: axis_len,
+            });
+            return;
+        }
+        dst_coord.copy_from_slice(coord);
+        dst_coord[ax] = i as usize;
+        match b_vals.get_scalar(coord) {
+            Ok(v) => {
+                if let Err(e) = a.set_scalar(&dst_coord, v) {
+                    err = Some(e);
+                }
+            }
+            Err(e) => err = Some(e),
+        }
+    })?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Converts a tuple of index arrays into an array of flat indices (`numpy.ravel_multi_index`).
+pub fn ravel_multi_index(
+    multi: &[Array],
     dims: &[usize],
     mode: IndexMode,
-    f_order: bool,
-    out: &mut [i64],
-) -> core::result::Result<(), IndexError> {
-    if multi_index.len() != dims.len() || dims.is_empty() {
-        return Err(IndexError);
+    fortran: bool,
+) -> Result<Array> {
+    if multi.len() != dims.len() || dims.is_empty() {
+        return Err(Error::InvalidValue);
     }
-    let n = out.len();
-    let ndim = dims.len();
-    // NumPy refuses dims whose size does not fit in `intp`.
-    dims.iter()
-        .try_fold(1usize, |a, &b| a.checked_mul(b))
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or(IndexError)?;
-    let mut strides = vec![1usize; ndim];
-    if f_order {
-        for d in 1..ndim {
-            strides[d] = strides[d - 1].checked_mul(dims[d - 1]).ok_or(IndexError)?;
-        }
-    } else {
-        for d in (0..ndim - 1).rev() {
-            strides[d] = strides[d + 1].checked_mul(dims[d + 1]).ok_or(IndexError)?;
-        }
-    }
-    for (k, slot) in out.iter_mut().enumerate().take(n) {
-        let mut flat = 0usize;
-        for d in 0..ndim {
-            let coord = resolve_index(multi_index[d][k], dims[d], mode)?;
-            flat += coord * strides[d];
-        }
-        *slot = flat as i64;
-    }
-    Ok(())
-}
-
-/// Converts flat linear indices into multi-dimensional coordinate columns.
-pub fn unravel_index_raw(
-    indices: &[i64],
-    shape: &[usize],
-    f_order: bool,
-    outs: &mut [Vec<i64>],
-) -> core::result::Result<(), IndexError> {
-    if shape.len() != outs.len() {
-        return Err(IndexError);
-    }
-    let total: usize = shape
+    let shapes: Vec<&[usize]> = multi.iter().map(Array::shape).collect();
+    let out_shape = broadcast_many(&shapes)?;
+    let coords: Vec<Vec<i64>> = multi
         .iter()
-        .try_fold(1usize, |a, &b| a.checked_mul(b))
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or(IndexError)?;
-    for col in outs.iter_mut() {
-        col.clear();
-        col.reserve(indices.len());
+        .map(|m| read_indices_i64(&m.broadcast_to(&out_shape)?))
+        .collect::<Result<_>>()?;
+    let slices: Vec<&[i64]> = coords.iter().map(Vec::as_slice).collect();
+    let total: usize = out_shape.iter().product();
+    let mut out = vec![0i64; total];
+    ravel_multi_index_raw(&slices, dims, mode, fortran, &mut out)
+        .map_err(|_| Error::InvalidValue)?;
+    if INTP == DType::I64 {
+        Array::from_vec(out, &out_shape)
+    } else {
+        intp_from_isize(out.into_iter().map(|v| v as isize).collect(), &out_shape)
     }
-    for &idx in indices {
-        if idx < 0 || idx as usize >= total {
-            return Err(IndexError);
-        }
-        let mut rem = idx as usize;
-        if f_order {
-            for (d, &dim) in shape.iter().enumerate() {
-                outs[d].push((rem % dim) as i64);
-                rem /= dim;
-            }
-        } else {
-            for (d, &dim) in shape.iter().enumerate().rev() {
-                outs[d].push((rem % dim) as i64);
-                rem /= dim;
-            }
-        }
-    }
-    Ok(())
 }
 
-/// Gathers values along `axis` at per-element `indices` (supporting negative indices and non-axis
-/// broadcasting) into C-contiguous `out`.
-///
-/// Returns `false` if any index is out of `[-dim, dim)`.
-///
-/// # Safety
-/// Pointers and element strides must match `out_shape`, `arr_elem_strides`, `idx_elem_strides`.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn take_along_axis_raw(
-    out_shape: &[usize],
-    axis: usize,
-    arr_axis_len: usize,
-    arr: (*const u8, &[isize]),
-    idx: (*const i64, &[isize]),
-    out: *mut u8,
-    elem_size: usize,
-) -> bool {
-    if out_shape.contains(&0) || elem_size == 0 {
-        return true;
+/// Converts a flat index array into a tuple of coordinate arrays (`numpy.unravel_index`).
+pub fn unravel_index(idx: &Array, dims: &[usize], fortran: bool) -> Result<Vec<Array>> {
+    if dims.is_empty() {
+        return Err(Error::InvalidValue);
     }
-    let ndim = out_shape.len();
-    let arr_step = arr.1[axis] * elem_size as isize;
-    let idx_step = idx.1[axis];
-    let mut out_strides = [1usize; MAX_NDIM];
-    for d in (0..ndim - 1).rev() {
-        out_strides[d] = out_strides[d + 1] * out_shape[d + 1];
+    let flat = read_indices_i64(idx)?;
+    let mut cols = vec![Vec::new(); dims.len()];
+    unravel_index_raw(&flat, dims, fortran, &mut cols).map_err(|_| Error::InvalidValue)?;
+    cols.into_iter()
+        .map(|c| {
+            if INTP == DType::I64 {
+                Array::from_vec(c, idx.shape())
+            } else {
+                intp_from_isize(c.into_iter().map(|v| v as isize).collect(), idx.shape())
+            }
+        })
+        .collect()
+}
+
+/// Constructs an open mesh from multiple 1-D sequences (`numpy.ix_`).
+pub fn ix(arrays: &[Array]) -> Result<Vec<Array>> {
+    let ndim = arrays.len();
+    if ndim > MAX_NDIM {
+        return Err(Error::TooManyDims(ndim));
     }
-    let out_step = out_strides[axis] * elem_size;
-    // One axis more than `ndim`: `lines` leaves the last axis to us, and that is this unit one.
-    let mut outer_shape = [1usize; MAX_NDIM + 1];
-    let mut arr_outer = [0isize; MAX_NDIM + 1];
-    let mut idx_outer = [0isize; MAX_NDIM + 1];
-    let mut out_outer = [0isize; MAX_NDIM + 1];
-    for d in 0..ndim {
-        if d != axis {
-            outer_shape[d] = out_shape[d];
-            arr_outer[d] = arr.1[d];
-            idx_outer[d] = idx.1[d];
-            out_outer[d] = out_strides[d] as isize;
+    arrays
+        .iter()
+        .enumerate()
+        .map(|(ax, a)| {
+            if a.ndim() != 1 {
+                return Err(Error::InvalidValue);
+            }
+            let col = if a.dtype() == DType::Bool {
+                let pos = true_positions_1d(a)?;
+                let len = pos.len();
+                intp_from_isize(pos.into_iter().map(|p| p as isize).collect(), &[len])?
+            } else if a.dtype().is_integer() {
+                a.copy(Order::C)
+            } else {
+                return Err(Error::InvalidValue);
+            };
+            let mut shape = vec![1usize; ndim];
+            shape[ax] = col.len();
+            col.reshape(&shape).ok_or(Error::InvalidValue)
+        })
+        .collect()
+}
+
+/// Packs the elements of a binary-valued array into bits in a `uint8` array (`numpy.packbits`).
+pub fn packbits(a: &Array, axis: Option<isize>, order: BitOrder) -> Result<Array> {
+    if !a.dtype().is_integer() && a.dtype() != DType::Bool {
+        return Err(Error::InvalidValue);
+    }
+    let (src, ax) = match axis {
+        None => (ravel_c(a), 0),
+        Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
+    };
+    let bool_src = cast_checked_array(&src, DType::Bool)?;
+    let mut out_shape = bool_src.shape().to_vec();
+    out_shape[ax] = out_shape[ax].div_ceil(8);
+    let out = Array::zeros(DType::U8, &out_shape, Order::C)?;
+    if out.is_empty() {
+        return Ok(out);
+    }
+    let mut packed_rows: Vec<Vec<u8>> = Vec::new();
+    bool_src.for_each_row::<RawBool>(ax as isize, |_, row| {
+        let out_len = row.len().div_ceil(8);
+        let mut packed = Vec::with_capacity(out_len);
+        for chunk in row.chunks(8) {
+            let mut byte = 0u8;
+            for (j, &flag) in chunk.iter().enumerate() {
+                if bool::from(flag) {
+                    let bit = match order {
+                        BitOrder::Big => 7 - j,
+                        BitOrder::Little => j,
+                    };
+                    byte |= 1u8 << bit;
+                }
+            }
+            packed.push(byte);
         }
+        packed_rows.push(packed);
+    })?;
+    let mut row_idx = 0usize;
+    out.for_each_row_mut::<u8>(ax as isize, |_, row| {
+        row.copy_from_slice(&packed_rows[row_idx]);
+        row_idx += 1;
+    })?;
+    Ok(out)
+}
+
+/// Unpacks elements of a `uint8` array into a binary-valued `uint8` array (`numpy.unpackbits`).
+pub fn unpackbits(
+    a: &Array,
+    axis: Option<isize>,
+    count: Option<isize>,
+    order: BitOrder,
+) -> Result<Array> {
+    if a.dtype() != DType::U8 {
+        return Err(Error::IncompatibleDType {
+            expected: DType::U8,
+            got: a.dtype(),
+        });
     }
+    let (src, ax) = match axis {
+        None => (ravel_c(a), 0),
+        Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
+    };
+    let bits = src.shape()[ax].checked_mul(8).ok_or(Error::Overflow)?;
+    let out_len = match count {
+        None => bits,
+        Some(c) if c >= 0 => c as usize,
+        Some(c) => bits.saturating_sub(c.unsigned_abs()),
+    };
+    let mut out_shape = src.shape().to_vec();
+    out_shape[ax] = out_len;
+    let out = Array::zeros(DType::U8, &out_shape, Order::C)?;
+    if out.is_empty() {
+        return Ok(out);
+    }
+    let mut unpacked_rows: Vec<Vec<u8>> = Vec::new();
+    src.for_each_row::<u8>(ax as isize, |_, row| {
+        let copy_bits = out_len.min(row.len() * 8);
+        let mut unpacked = vec![0u8; out_len];
+        for (bit_idx, slot) in unpacked.iter_mut().enumerate().take(copy_bits) {
+            let byte = row[bit_idx / 8];
+            let j = bit_idx % 8;
+            let shift = match order {
+                BitOrder::Big => 7 - j,
+                BitOrder::Little => j,
+            };
+            *slot = (byte >> shift) & 1;
+        }
+        unpacked_rows.push(unpacked);
+    })?;
+    let mut row_idx = 0usize;
+    out.for_each_row_mut::<u8>(ax as isize, |_, row| {
+        row.copy_from_slice(&unpacked_rows[row_idx]);
+        row_idx += 1;
+    })?;
+    Ok(out)
+}
+
+/// Returns `true` if every element of `a` is finite (`numpy.asarray_chkfinite` predicate).
+pub fn all_finite(a: &Array) -> bool {
     let mut ok = true;
-    let lane = out_shape[axis];
-    lines(
-        &outer_shape[..=ndim],
-        [
-            &arr_outer[..=ndim],
-            &idx_outer[..=ndim],
-            &out_outer[..=ndim],
-        ],
-        |_, at| unsafe {
-            if !ok {
-                return;
-            }
-            let ap = arr.0.offset(at[0] * elem_size as isize);
-            let ip = idx.0.offset(at[1]);
-            let op = out.offset(at[2] * elem_size as isize);
-            for k in 0..lane as isize {
-                let mut i = *ip.offset(k * idx_step);
-                if i < 0 {
-                    i += arr_axis_len as isize as i64;
-                }
-                if i < 0 || i as usize >= arr_axis_len {
-                    ok = false;
-                    return;
-                }
-                op.offset(k * out_step as isize)
-                    .copy_from_nonoverlapping(ap.offset(i as isize * arr_step), elem_size);
-            }
-        },
-    );
+    match a.dtype() {
+        DType::F32 => {
+            let _ = a.for_each_strided::<f32>(|v| ok &= v.is_finite());
+        }
+        DType::F64 => {
+            let _ = a.for_each_strided::<f64>(|v| ok &= v.is_finite());
+        }
+        DType::C64 => {
+            let _ = a.for_each_strided::<Complex<f32>>(|v| {
+                ok &= v.re.is_finite() && v.im.is_finite();
+            });
+        }
+        DType::C128 => {
+            let _ = a.for_each_strided::<Complex<f64>>(|v| {
+                ok &= v.re.is_finite() && v.im.is_finite();
+            });
+        }
+        _ => {}
+    }
     ok
 }
 
-/// Scatters `values` into `arr` along `axis` at per-element `indices`.
-///
-/// Returns `false` if any index is out of `[-dim, dim)`.
-///
-/// # Safety
-/// Pointers and element strides must match `iter_shape` (`arr` and `idx` non-axis broadcast shape).
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn put_along_axis_raw(
-    iter_shape: &[usize],
-    axis: usize,
-    arr_axis_len: usize,
-    arr: (*mut u8, &[isize]),
-    idx: (*const i64, &[isize]),
-    vals: (*const u8, &[isize]),
-    elem_size: usize,
-) -> bool {
-    if iter_shape.contains(&0) || elem_size == 0 {
-        return true;
-    }
-    let ndim = iter_shape.len();
-    let arr_step = arr.1[axis] * elem_size as isize;
-    let idx_step = idx.1[axis];
-    let val_step = vals.1[axis] * elem_size as isize;
-    // One axis more than `ndim`: `lines` leaves the last axis to us, and that is this unit one.
-    let mut outer_shape = [1usize; MAX_NDIM + 1];
-    let mut arr_outer = [0isize; MAX_NDIM + 1];
-    let mut idx_outer = [0isize; MAX_NDIM + 1];
-    let mut val_outer = [0isize; MAX_NDIM + 1];
-    for d in 0..ndim {
-        if d != axis {
-            outer_shape[d] = iter_shape[d];
-            arr_outer[d] = arr.1[d];
-            idx_outer[d] = idx.1[d];
-            val_outer[d] = vals.1[d];
-        }
-    }
-    let mut ok = true;
-    let lane = iter_shape[axis];
-    lines(
-        &outer_shape[..=ndim],
-        [
-            &arr_outer[..=ndim],
-            &idx_outer[..=ndim],
-            &val_outer[..=ndim],
-        ],
-        |_, at| unsafe {
-            if !ok {
-                return;
-            }
-            let ap = arr.0.offset(at[0] * elem_size as isize);
-            let ip = idx.0.offset(at[1]);
-            let vp = vals.0.offset(at[2] * elem_size as isize);
-            for k in 0..lane as isize {
-                let mut i = *ip.offset(k * idx_step);
-                if i < 0 {
-                    i += arr_axis_len as i64;
-                }
-                if i < 0 || i as usize >= arr_axis_len {
-                    ok = false;
-                    return;
-                }
-                ap.offset(i as isize * arr_step)
-                    .copy_from_nonoverlapping(vp.offset(k * val_step), elem_size);
-            }
-        },
-    );
-    ok
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Packs boolean `0/1` flags (or typed truthy elements via a normalized `u8` mask) along `axis`
-/// into `u8` bytes.
-///
-/// # Safety
-/// `src` is readable strided by `src_strides` (`T: Element`), `out` writable strided by
-/// `out_strides` over `out_shape` (where `out_shape[axis] == shape[axis].div_ceil(8)`).
-pub unsafe fn packbits_raw<T: Element>(
-    shape: &[usize],
-    axis: usize,
-    src: (*const T, &[isize]),
-    out: (*mut u8, &[isize]),
-    bitorder: BitOrder,
-) {
-    if shape.contains(&0) {
-        return;
+    fn f64_arr(v: Vec<f64>, shape: &[usize]) -> Array {
+        Array::from_vec(v, shape).unwrap()
     }
-    let ndim = shape.len();
-    let in_len = shape[axis];
-    let out_len = in_len.div_ceil(8);
-    let sa_step = src.1[axis];
-    let so_step = out.1[axis];
-    let mut outer = [1usize; MAX_NDIM];
-    let mut src_outer = [0isize; MAX_NDIM];
-    let mut out_outer = [0isize; MAX_NDIM];
-    for d in 0..ndim {
-        if d != axis {
-            outer[d] = shape[d];
-            src_outer[d] = src.1[d];
-            out_outer[d] = out.1[d];
-        }
-    }
-    lines(
-        &outer[..ndim],
-        [&src_outer[..ndim], &out_outer[..ndim]],
-        |_, at| unsafe {
-            let sp = src.0.offset(at[0]);
-            let op = out.0.offset(at[1]);
-            for b in 0..out_len {
-                let mut byte = 0u8;
-                let base = b * 8;
-                let rem = (in_len - base).min(8);
-                for j in 0..rem {
-                    if (*sp.offset((base + j) as isize * sa_step)).truthy() {
-                        let bit = match bitorder {
-                            BitOrder::Big => 7 - j,
-                            BitOrder::Little => j,
-                        };
-                        byte |= 1u8 << bit;
-                    }
-                }
-                *op.offset(b as isize * so_step) = byte;
-            }
-        },
-    );
-}
 
-/// Unpacks `u8` bytes along `axis` into `0/1` bytes in `out` (`out_axis_len` output bits per line).
-///
-/// # Safety
-/// `src` (`u8`) and `out` (`u8`) must match `shape` / `out_axis_len` and their element strides.
-pub unsafe fn unpackbits_raw(
-    shape: &[usize],
-    axis: usize,
-    src: (*const u8, &[isize]),
-    out_axis_len: usize,
-    out: (*mut u8, &[isize]),
-    bitorder: BitOrder,
-) {
-    if shape.contains(&0) || out_axis_len == 0 {
-        return;
+    #[test]
+    fn copyto_casting_overlap_and_mask() {
+        let dst = Array::zeros(DType::F64, &[2, 3], Order::C).unwrap();
+        let src = Array::from_vec(vec![1i32, 2, 3], &[3]).unwrap();
+        let mask = Array::from_vec(vec![RawBool(1), RawBool(0), RawBool(1)], &[3]).unwrap();
+        copyto(&dst, &src, Casting::SameKind, Some(&mask)).unwrap();
+        assert_eq!(
+            dst.to_vec::<f64>().unwrap(),
+            vec![1.0, 0.0, 3.0, 1.0, 0.0, 3.0]
+        );
+
+        // Casting check rejects unsafe complex -> real under SameKind, allows under Unsafe.
+        let c = Array::from_vec(vec![Complex::new(5.0f64, 2.0)], &[]).unwrap();
+        assert!(copyto(&dst, &c, Casting::SameKind, None).is_err());
+        copyto(&dst, &c, Casting::Unsafe, None).unwrap();
+        assert_eq!(dst.to_vec::<f64>().unwrap(), vec![5.0; 6]);
+
+        // Overlap safety: copy reversed slice onto forward array.
+        let seq = Array::from_vec(vec![1.0f64, 2.0, 3.0, 4.0], &[4]).unwrap();
+        let rev = seq.slice(0, 3, -1, 4).unwrap();
+        copyto(&seq, &rev, Casting::No, None).unwrap();
+        assert_eq!(seq.to_vec::<f64>().unwrap(), vec![4.0, 3.0, 2.0, 1.0]);
+
+        // Read-only and broadcast internal overlap rejected.
+        let bcast = Array::from_scalar(Scalar::F64(1.0))
+            .unwrap()
+            .broadcast_to(&[2, 2])
+            .unwrap();
+        assert!(copyto_scalar(&bcast, Scalar::F64(2.0), Casting::Safe, None).is_err());
+        let mut ro = seq.clone();
+        ro.set_read_only();
+        assert_eq!(
+            copyto_scalar(&ro, Scalar::F64(0.0), Casting::Safe, None).unwrap_err(),
+            Error::ReadOnly
+        );
     }
-    let ndim = shape.len();
-    let in_len = shape[axis];
-    let sa_step = src.1[axis];
-    let so_step = out.1[axis];
-    let mut outer = [1usize; MAX_NDIM];
-    let mut src_outer = [0isize; MAX_NDIM];
-    let mut out_outer = [0isize; MAX_NDIM];
-    for d in 0..ndim {
-        if d != axis {
-            outer[d] = shape[d];
-            src_outer[d] = src.1[d];
-            out_outer[d] = out.1[d];
-        }
+
+    #[test]
+    fn astype_with_orders_and_copy() {
+        let a = Array::from_vec(vec![1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]).unwrap();
+        let same = astype_with(&a, DType::F64, CopyOrder::C, Casting::Safe, false).unwrap();
+        assert!(same.shares_storage(&a));
+
+        let f_copy = astype_with(&a, DType::F64, CopyOrder::F, Casting::Safe, false).unwrap();
+        assert!(!f_copy.shares_storage(&a));
+        assert!(f_copy.is_f_contiguous());
+
+        let k_cast = astype_with(&f_copy, DType::C128, CopyOrder::K, Casting::Safe, true).unwrap();
+        assert!(k_cast.is_f_contiguous());
+        assert_eq!(k_cast.dtype(), DType::C128);
+
+        assert!(astype_with(&a, DType::I32, CopyOrder::K, Casting::Safe, true).is_err());
+        let u = astype_with(&a, DType::I32, CopyOrder::C, Casting::Unsafe, true).unwrap();
+        assert_eq!(u.to_vec::<i32>().unwrap(), vec![1, 2, 3, 4, 5, 6]);
     }
-    let max_bits = in_len * 8;
-    lines(
-        &outer[..ndim],
-        [&src_outer[..ndim], &out_outer[..ndim]],
-        |_, at| unsafe {
-            let sp = src.0.offset(at[0]);
-            let op = out.0.offset(at[1]);
-            let copy_bits = out_axis_len.min(max_bits);
-            for bit_idx in 0..copy_bits {
-                let byte = *sp.offset((bit_idx / 8) as isize * sa_step);
-                let j = bit_idx % 8;
-                let shift = match bitorder {
-                    BitOrder::Big => 7 - j,
-                    BitOrder::Little => j,
-                };
-                *op.offset(bit_idx as isize * so_step) = (byte >> shift) & 1;
-            }
-            for bit_idx in copy_bits..out_axis_len {
-                *op.offset(bit_idx as isize * so_step) = 0;
-            }
-        },
-    );
+
+    #[test]
+    fn pad_modes_64d_and_shape_ops() {
+        let a = f64_arr(vec![10.0, 20.0, 30.0], &[3]);
+        let pc = pad(&a, &[(2, 1)], PadMode::Constant, Scalar::F64(-1.0)).unwrap();
+        assert_eq!(
+            pc.to_vec::<f64>().unwrap(),
+            vec![-1.0, -1.0, 10.0, 20.0, 30.0, -1.0]
+        );
+
+        let pr = pad(&a, &[(2, 2)], PadMode::Reflect, Scalar::F64(0.0)).unwrap();
+        assert_eq!(
+            pr.to_vec::<f64>().unwrap(),
+            vec![30.0, 20.0, 10.0, 20.0, 30.0, 20.0, 10.0]
+        );
+
+        let ps = pad(&a, &[(2, 2)], PadMode::Symmetric, Scalar::F64(0.0)).unwrap();
+        assert_eq!(
+            ps.to_vec::<f64>().unwrap(),
+            vec![20.0, 10.0, 10.0, 20.0, 30.0, 30.0, 20.0]
+        );
+
+        let pe = pad(&a, &[(1, 1)], PadMode::Edge, Scalar::F64(0.0)).unwrap();
+        assert_eq!(
+            pe.to_vec::<f64>().unwrap(),
+            vec![10.0, 10.0, 20.0, 30.0, 30.0]
+        );
+
+        let pw = pad(&a, &[(1, 2)], PadMode::Wrap, Scalar::F64(0.0)).unwrap();
+        assert_eq!(
+            pw.to_vec::<f64>().unwrap(),
+            vec![30.0, 10.0, 20.0, 30.0, 10.0, 20.0]
+        );
+
+        // 2D corner order test (match NumPy)
+        let m = f64_arr(vec![1.0, 2.0, 3.0, 4.0], &[2, 2]);
+        let pm = pad(&m, &[(1, 0), (1, 0)], PadMode::Edge, Scalar::F64(0.0)).unwrap();
+        assert_eq!(pm.shape(), &[3, 3]);
+        assert_eq!(
+            pm.to_vec::<f64>().unwrap(),
+            vec![1.0, 1.0, 2.0, 1.0, 1.0, 2.0, 3.0, 3.0, 4.0]
+        );
+
+        let ap = append(&a, &f64_arr(vec![40.0], &[1]), None).unwrap();
+        assert_eq!(ap.to_vec::<f64>().unwrap(), vec![10.0, 20.0, 30.0, 40.0]);
+        let dl = delete(&ap, &[1, 2], None).unwrap();
+        assert_eq!(dl.to_vec::<f64>().unwrap(), vec![10.0, 40.0]);
+        let ins = insert(&dl, &[1], false, &f64_arr(vec![99.0], &[1]), None).unwrap();
+        assert_eq!(ins.to_vec::<f64>().unwrap(), vec![10.0, 99.0, 40.0]);
+
+        let r = resize(&a, &[2, 2]).unwrap();
+        assert_eq!(r.to_vec::<f64>().unwrap(), vec![10.0, 20.0, 30.0, 10.0]);
+
+        let z = f64_arr(vec![0.0, 0.0, 1.0, 0.0, 2.0, 0.0], &[6]);
+        let tz = trim_zeros(&z, &[0], true, true).unwrap();
+        assert!(tz.shares_storage(&z));
+        assert_eq!(tz.to_vec::<f64>().unwrap(), vec![1.0, 0.0, 2.0]);
+
+        // 64D pad
+        let s64 = [1usize; MAX_NDIM];
+        let mut pw64 = [(0usize, 0usize); MAX_NDIM];
+        pw64[63] = (1, 1);
+        let a64 = Array::ones(DType::I32, &s64, Order::C).unwrap();
+        let p64 = pad(&a64, &pw64, PadMode::Constant, Scalar::I32(9)).unwrap();
+        assert_eq!(p64.ndim(), 64);
+        assert_eq!(p64.to_vec::<i32>().unwrap(), vec![9, 1, 9]);
+    }
+
+    #[test]
+    fn selection_and_writes_with_overlap() {
+        let a = f64_arr(vec![0.0, 1.0, 0.0, 2.0], &[2, 2]);
+        let w = argwhere(&a).unwrap();
+        assert_eq!(w.shape(), &[2, 2]);
+        assert_eq!(w.to_vec::<i64>().unwrap(), vec![0, 1, 1, 1]);
+
+        let cond = Array::from_vec(vec![RawBool(0), RawBool(1)], &[2]).unwrap();
+        let c = compress(&cond, &a, Some(0)).unwrap();
+        assert_eq!(c.to_vec::<f64>().unwrap(), vec![0.0, 2.0]);
+        assert_eq!(
+            extract(&a, &a).unwrap().to_vec::<f64>().unwrap(),
+            vec![1.0, 2.0]
+        );
+
+        let idx = Array::from_vec(vec![1i64, 0], &[2]).unwrap();
+        let x = f64_arr(vec![0.0, 1.0], &[2]);
+        let y = Array::from_vec(vec![10i32, 20], &[2]).unwrap();
+        let ch = choose(&idx, &[x.clone(), y], IndexMode::Raise).unwrap();
+        assert_eq!(ch.to_vec::<f64>().unwrap(), vec![10.0, 1.0]);
+
+        let sel = select(&[cond], &[x], Scalar::I64(-1)).unwrap();
+        assert_eq!(sel.to_vec::<f64>().unwrap(), vec![-1.0, 1.0]);
+
+        // Self-overlapping place & put
+        let arr = f64_arr(vec![1.0, 2.0, 3.0, 4.0], &[4]);
+        let mask =
+            Array::from_vec(vec![RawBool(1), RawBool(0), RawBool(1), RawBool(0)], &[4]).unwrap();
+        let rev_vals = arr.slice(0, 3, -1, 4).unwrap();
+        place(&arr, &mask, &rev_vals).unwrap();
+        assert_eq!(arr.to_vec::<f64>().unwrap(), vec![4.0, 2.0, 3.0, 4.0]);
+
+        putmask(&arr, &mask, &f64_arr(vec![8.0, 9.0], &[2])).unwrap();
+        assert_eq!(arr.to_vec::<f64>().unwrap(), vec![8.0, 2.0, 8.0, 4.0]);
+
+        put(
+            &arr,
+            &Array::from_vec(vec![-1i64, 1], &[2]).unwrap(),
+            &f64_arr(vec![5.0], &[1]),
+            IndexMode::Raise,
+        )
+        .unwrap();
+        assert_eq!(arr.to_vec::<f64>().unwrap(), vec![8.0, 5.0, 8.0, 5.0]);
+
+        let m = f64_arr(vec![0.0, 1.0, 2.0, 3.0], &[2, 2]);
+        let ix_arr = Array::from_vec(vec![1i64, 0], &[2, 1]).unwrap();
+        let tk = take_along_axis(&m, &ix_arr, Some(1)).unwrap();
+        assert_eq!(tk.to_vec::<f64>().unwrap(), vec![1.0, 2.0]);
+        put_along_axis(&m, &ix_arr, &f64_arr(vec![-1.0], &[1]), 1).unwrap();
+        assert_eq!(m.to_vec::<f64>().unwrap(), vec![0.0, -1.0, -1.0, 3.0]);
+
+        let diag_m = Array::zeros(DType::I32, &[3, 3], Order::C).unwrap();
+        fill_diagonal(
+            &diag_m,
+            &Array::from_vec(vec![7i32, 8], &[2]).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            diag_m.to_vec::<i32>().unwrap(),
+            vec![7, 0, 0, 0, 8, 0, 0, 0, 7]
+        );
+    }
+
+    #[test]
+    fn indices_bits_and_all_finite() {
+        let r = Array::from_vec(vec![1i64, 2], &[2]).unwrap();
+        let c = Array::from_vec(vec![0i64, 3], &[2]).unwrap();
+        let flat = ravel_multi_index(&[r, c], &[3, 4], IndexMode::Raise, false).unwrap();
+        assert_eq!(flat.to_vec::<i64>().unwrap(), vec![4, 11]);
+        let back = unravel_index(&flat, &[3, 4], false).unwrap();
+        assert_eq!(back[1].to_vec::<i64>().unwrap(), vec![0, 3]);
+
+        let ixs = ix(&[
+            Array::from_vec(vec![RawBool(1), RawBool(0), RawBool(1)], &[3]).unwrap(),
+            Array::from_vec(vec![10i32, 20], &[2]).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(ixs[0].shape(), &[2, 1]);
+        assert_eq!(ixs[1].shape(), &[1, 2]);
+        assert_eq!(ixs[0].to_vec::<i64>().unwrap(), vec![0, 2]);
+
+        let bits = Array::from_vec(vec![1u8, 0, 1], &[3]).unwrap();
+        let p = packbits(&bits, None, BitOrder::Big).unwrap();
+        assert_eq!(p.to_vec::<u8>().unwrap(), vec![0b1010_0000]);
+        let u = unpackbits(&p, None, Some(3), BitOrder::Big).unwrap();
+        assert_eq!(u.to_vec::<u8>().unwrap(), vec![1, 0, 1]);
+
+        let c_nan = Array::from_vec(vec![Complex::new(1.0f32, f32::NAN)], &[1]).unwrap();
+        assert!(!all_finite(&c_nan));
+        assert!(all_finite(&Array::from_vec(vec![1i32, 2], &[2]).unwrap()));
+
+        // Pad empty axis in constant mode succeeds, non-constant fails.
+        let empty = Array::zeros(DType::F64, &[0], Order::C).unwrap();
+        let pe = pad(&empty, &[(1, 2)], PadMode::Constant, Scalar::F64(3.0)).unwrap();
+        assert_eq!(pe.to_vec::<f64>().unwrap(), vec![3.0, 3.0, 3.0]);
+        assert!(pad(&empty, &[(1, 1)], PadMode::Edge, Scalar::F64(0.0)).is_err());
+
+        // 64D copyto with broadcasting & where mask
+        let s64 = [1usize; MAX_NDIM];
+        let dst64 = Array::zeros(DType::C128, &s64, Order::C).unwrap();
+        let src64 = Array::from_scalar(Scalar::C64(Complex::new(2.0, -3.0))).unwrap();
+        let m64 = Array::from_vec(vec![RawBool(1)], &s64).unwrap();
+        copyto(&dst64, &src64, Casting::Safe, Some(&m64)).unwrap();
+        assert_eq!(
+            dst64.get_scalar(&[0; 64]).unwrap(),
+            Scalar::C128(Complex::new(2.0, -3.0))
+        );
+    }
 }

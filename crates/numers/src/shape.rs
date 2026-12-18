@@ -1,860 +1,1340 @@
-//! Parts of arrays, other shapes, and several arrays joined into one.
+//! Shape manipulation, zero-copy views, broadcasting, joining, and splitting on [`Array`].
 
-use std::ops::{Range, RangeFrom, RangeFull, RangeTo};
+#![forbid(unsafe_code)]
 
-use crate::walk::{self, broadcast_strides};
-use crate::{Array, AsView, Error, MAX_NDIM, Result, View};
+use crate::array::Array;
+use crate::dtype::{DType, Item, promote_types};
+use crate::error::{Error, Result};
+use crate::kernels::complex::Complex;
+use crate::kernels::element::{Cast, RawBool};
+use crate::kernels::shape::{copy_into, repeat_into, roll_into, tile_into};
+use crate::layout::{
+    Dims, MAX_NDIM, Order, Strides, axis_order, broadcast_many, checked_count, contiguous_strides,
+    normalize_axes, resolve_axis,
+};
 
-/// What to take from one axis. Made by [`s!`](crate::s).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Slice {
-    /// One position. The axis disappears.
-    At(isize),
-    /// `start:stop:step` in Python.
-    Range {
-        start: Option<isize>,
-        stop: Option<isize>,
-        step: isize,
-    },
-}
-
-impl From<isize> for Slice {
-    fn from(i: isize) -> Self {
-        Slice::At(i)
+/// Resolves a shape specification that may contain a single `-1` wildcard against `total` elements.
+pub fn resolve_shape(raw: &[i64], total: usize) -> Result<Vec<usize>> {
+    if raw.len() > MAX_NDIM {
+        return Err(Error::TooManyDims(raw.len()));
     }
-}
-
-macro_rules! ranges {
-    ($($range:ty, $r:ident => $start:expr, $stop:expr;)*) => {$(
-        impl From<$range> for Slice {
-            fn from(r: $range) -> Self {
-                Slice::from((r, 1))
+    let mut neg_idx = None;
+    let mut known = 1usize;
+    let mut out = vec![0usize; raw.len()];
+    for (i, &d) in raw.iter().enumerate() {
+        if d < 0 {
+            if d != -1 || neg_idx.is_some() {
+                return Err(Error::InvalidValue);
             }
-        }
-        impl From<($range, isize)> for Slice {
-            fn from(($r, step): ($range, isize)) -> Self {
-                Slice::Range { start: $start, stop: $stop, step }
-            }
-        }
-    )*};
-}
-ranges! {
-    Range<isize>, r => Some(r.start), Some(r.end);
-    RangeFrom<isize>, r => Some(r.start), None;
-    RangeTo<isize>, r => None, Some(r.end);
-    RangeFull, _r => None, None;
-}
-
-/// The index of a part of an array, one entry for each axis: a position, a range, or a pair of a
-/// range and a step. Negative numbers count from the end, as in NumPy.
-///
-/// | NumPy | Rust |
-/// |---|---|
-/// | `a[0]` | `a.slice(s![0])?` |
-/// | `a[:, -1]` | `a.slice(s![.., -1])?` |
-/// | `a[1:3, ::2]` | `a.slice(s![1..3, (.., 2)])?` |
-/// | `a[::-1]` | `a.slice(s![(.., -1)])?` |
-#[macro_export]
-macro_rules! s {
-    ($($x:expr),* $(,)?) => { &[$($crate::Slice::from($x)),*] as &[$crate::Slice] };
-}
-
-/// The first position, the number of positions and the step for an axis of length `n`.
-fn resolve(slice: Slice, n: usize) -> Result<(isize, usize, isize)> {
-    let len = n as isize;
-    let from_end = |i: isize| if i < 0 { i + len } else { i };
-    match slice {
-        Slice::At(i) => match from_end(i) {
-            at if (0..len).contains(&at) => Ok((at, 1, 0)),
-            _ => Err(Error::IndexOutOfRange { index: i, len: n }),
-        },
-        Slice::Range { step: 0, .. } => Err(Error::ZeroStep),
-        Slice::Range { start, stop, step } => {
-            // As in Python: a range may exceed the axis, it is cut off.
-            let (low, high) = if step > 0 { (0, len) } else { (-1, len - 1) };
-            let (first, last) = if step > 0 { (low, high) } else { (high, low) };
-            let start = start.map_or(first, |i| from_end(i).clamp(low, high));
-            let stop = stop.map_or(last, |i| from_end(i).clamp(low, high));
-            let distance = if step > 0 { stop - start } else { start - stop };
-            let count = match distance {
-                ..=0 => 0,
-                d => (d as usize - 1) / step.unsigned_abs() + 1,
-            };
-            Ok((start, count, step))
+            neg_idx = Some(i);
+        } else {
+            let du = d as usize;
+            known = known.checked_mul(du).ok_or(Error::InvalidValue)?;
+            out[i] = du;
         }
     }
-}
-
-impl<'a, T> View<'a, T> {
-    /// A part of the array. Axes without an entry in `index` are kept whole. Nothing is copied.
-    ///
-    /// ```
-    /// # use numers::{Array, s};
-    /// let a = Array::arange(0, 12, 1)?.reshape(&[3, 4])?;
-    /// assert_eq!(a.slice(s![1, 1..3])?.to_array().as_slice(), &[5, 6]);
-    /// assert_eq!(a.slice(s![(.., -2), -1])?.to_array().as_slice(), &[11, 3]);
-    /// # Ok::<(), numers::Error>(())
-    /// ```
-    pub fn slice(&self, index: &[Slice]) -> Result<View<'a, T>> {
-        let (shape, strides) = (self.shape(), self.layout.strides());
-        if index.len() > shape.len() {
-            return Err(Error::AxisOutOfRange {
-                axis: index.len() - 1,
-                ndim: shape.len(),
-            });
-        }
-        let (mut new_shape, mut new_strides) = ([0; MAX_NDIM], [0; MAX_NDIM]);
-        let (mut ndim, mut offset) = (0, 0isize);
-        for (axis, (&n, &stride)) in shape.iter().zip(strides).enumerate() {
-            let all = Slice::from(..);
-            let slice = *index.get(axis).unwrap_or(&all);
-            let (start, count, step) = resolve(slice, n)?;
-            // Wrapping: without elements the numbers mean nothing, with them they are in bounds.
-            offset = offset.wrapping_add(start.wrapping_mul(stride));
-            if !matches!(slice, Slice::At(_)) {
-                (new_shape[ndim], new_strides[ndim]) = (count, stride.wrapping_mul(step));
-                ndim += 1;
-            }
-        }
-        // SAFETY: every element of the new view is an element of this one.
-        unsafe {
-            View::from_raw_parts(
-                self.ptr.wrapping_offset(offset),
-                &new_shape[..ndim],
-                &new_strides[..ndim],
-            )
-        }
-    }
-
-    /// The axes in another order: axis `i` of the result is axis `axes[i]` of this array. Nothing
-    /// is copied.
-    pub fn permute(&self, axes: &[usize]) -> Result<View<'a, T>> {
-        let (shape, strides) = (self.shape(), self.layout.strides());
-        let ndim = shape.len();
-        let mut seen = [false; MAX_NDIM];
-        let (mut new_shape, mut new_strides) = ([0; MAX_NDIM], [0; MAX_NDIM]);
-        for (i, &axis) in axes.iter().enumerate() {
-            if axis >= ndim {
-                return Err(Error::AxisOutOfRange { axis, ndim });
-            }
-            if std::mem::replace(&mut seen[axis], true) {
-                return Err(Error::NotAPermutation);
-            }
-            (new_shape[i], new_strides[i]) = (shape[axis], strides[axis]);
-        }
-        if axes.len() != ndim {
-            return Err(Error::NotAPermutation);
-        }
-        // SAFETY: the same elements in another order.
-        unsafe { View::from_raw_parts(self.ptr, &new_shape[..ndim], &new_strides[..ndim]) }
-    }
-
-    /// The array repeated along new axes and axes of length 1. Nothing is copied.
-    pub fn broadcast_to(&self, shape: &[usize]) -> Result<View<'a, T>> {
-        if shape.len() > MAX_NDIM {
-            return Err(Error::TooManyDims(shape.len()));
-        }
-        if crate::array::count(shape).is_none() {
+    if let Some(idx) = neg_idx {
+        if known == 0 || !total.is_multiple_of(known) {
             return Err(Error::LengthMismatch {
-                data: 0,
-                shape: usize::MAX,
+                data: total,
+                shape: known,
             });
         }
-        let strides = broadcast_strides(self.shape(), self.layout.strides(), shape)?;
-        // SAFETY: the strides of repeated axes are 0, so only existing elements are read.
-        unsafe { View::from_raw_parts(self.ptr, shape, &strides[..shape.len()]) }
+        out[idx] = total / known;
+    } else if known != total {
+        return Err(Error::LengthMismatch {
+            data: total,
+            shape: known,
+        });
+    }
+    Ok(out)
+}
+
+/// Returns `Some(Order::C)` or `Some(Order::F)` if `a`'s non-trivial axes follow C or F order,
+/// or `None` for any mixed layout.
+pub fn memory_order(a: &Array) -> Option<Order> {
+    let shape = a.shape();
+    let ndim = shape.len();
+    if ndim <= 1 {
+        return Some(Order::C);
+    }
+    let strides = a.element_strides();
+    let order = axis_order(ndim, &[&strides[..ndim]]).ok()?;
+    let mut long = order.iter().copied().filter(|&i| shape[i] != 1);
+    if long.clone().is_sorted() {
+        Some(Order::C)
+    } else if long.by_ref().rev().is_sorted() {
+        Some(Order::F)
+    } else {
+        None
     }
 }
 
-impl<T> View<'_, T> {
-    /// The array with a new axis of length 1.
-    pub(crate) fn with_axis(&self, axis: usize) -> Result<Self> {
-        let (mut shape, mut strides) = (self.shape().to_vec(), self.layout.strides().to_vec());
-        if axis > shape.len() {
-            let ndim = shape.len() + 1;
-            return Err(Error::AxisOutOfRange { axis, ndim });
+/// Attempts zero-copy stride computation for reshaping `old_shape`/`old_strides` into `new_shape`.
+pub(crate) fn view_reshape_strides(
+    old_shape: &[usize],
+    old_strides: &[isize],
+    elem_size: usize,
+    new_shape: &[usize],
+    order: Order,
+) -> Option<Strides> {
+    if new_shape.len() > MAX_NDIM {
+        return None;
+    }
+    let total = checked_count(old_shape)?;
+    if total == 0 {
+        return contiguous_strides(new_shape, elem_size, order).ok();
+    }
+    let f_order = order == Order::F;
+    let mut expected = elem_size as isize;
+    let is_contig = if f_order {
+        (0..old_shape.len()).all(|i| {
+            let ok = old_shape[i] == 1 || old_strides[i] == expected;
+            expected = expected.saturating_mul(old_shape[i] as isize);
+            ok
+        })
+    } else {
+        (0..old_shape.len()).rev().all(|i| {
+            let ok = old_shape[i] == 1 || old_strides[i] == expected;
+            expected = expected.saturating_mul(old_shape[i] as isize);
+            ok
+        })
+    };
+    if is_contig {
+        return contiguous_strides(new_shape, elem_size, order).ok();
+    }
+
+    let mut chunks = [(0usize, 0isize); MAX_NDIM];
+    let mut n_chunks = 0usize;
+    let mut push_chunk = |d: usize, st: isize| {
+        if d == 1 {
+            return;
         }
-        shape.insert(axis, 1);
-        strides.insert(axis, 0);
-        // SAFETY: an axis of length 1 adds no elements.
-        unsafe { View::from_raw_parts(self.ptr, &shape, &strides) }
-    }
-}
-
-impl<T: Copy> View<'_, T> {
-    /// A copy that owns its elements.
-    pub fn to_array(&self) -> Array<T> {
-        self.map(|x| x)
-    }
-}
-
-impl<T> Array<T> {
-    /// See [`View::slice`].
-    pub fn slice(&self, index: &[Slice]) -> Result<View<'_, T>> {
-        self.view().slice(index)
-    }
-
-    /// The same elements, in row-major order, in another shape. Nothing is copied.
-    pub fn reshape(self, shape: &[usize]) -> Result<Self> {
-        Array::from_vec(self.into_vec(), shape)
-    }
-}
-
-impl<T: Copy> Array<T> {
-    /// Writes `value` to a part of the array, `a[index] = value` in NumPy. The shape of `value`
-    /// broadcasts.
-    ///
-    /// ```
-    /// # use numers::{Array, s};
-    /// let mut a = Array::zeros(&[2, 3])?;
-    /// a.assign(s![.., 1..], &Array::from_vec(vec![7, 8], &[2])?)?;
-    /// assert_eq!(a.as_slice(), &[0, 7, 8, 0, 7, 8]);
-    /// # Ok::<(), numers::Error>(())
-    /// ```
-    pub fn assign(&mut self, index: &[Slice], value: &impl AsView<T>) -> Result<()> {
-        let part = self.slice(index)?;
-        let value = value.as_view().broadcast_to(part.shape())?;
-        let layout = part.layout;
-        if value.shape().contains(&0) {
-            return Ok(());
+        if n_chunks > 0 && st == chunks[n_chunks - 1].1 * chunks[n_chunks - 1].0 as isize {
+            chunks[n_chunks - 1].0 *= d;
+        } else {
+            chunks[n_chunks] = (d, st);
+            n_chunks += 1;
         }
-        // SAFETY: the part has elements, and they are elements of `self`.
-        let offset = unsafe { part.ptr.byte_offset_from(self.as_slice().as_ptr()) };
-        // SAFETY: `value` cannot overlap with `self`, which is borrowed mutably.
-        unsafe {
-            let out = self.as_mut_slice().as_mut_ptr().byte_offset(offset);
-            copy(value, out, layout.strides());
+    };
+    if f_order {
+        for i in 0..old_shape.len() {
+            push_chunk(old_shape[i], old_strides[i]);
         }
-        Ok(())
+    } else {
+        for i in (0..old_shape.len()).rev() {
+            push_chunk(old_shape[i], old_strides[i]);
+        }
     }
+
+    let mut out = Strides::filled(new_shape.len(), 0).ok()?;
+    let mut chunk_idx = 0usize;
+    let mut rem = if n_chunks > 0 { chunks[0].0 } else { 1 };
+    let mut stride = if n_chunks > 0 {
+        chunks[0].1
+    } else {
+        elem_size as isize
+    };
+    let step_axis = |i: usize,
+                     chunk_idx: &mut usize,
+                     rem: &mut usize,
+                     stride: &mut isize,
+                     out: &mut Strides|
+     -> bool {
+        let d = new_shape[i];
+        if d == 1 {
+            out[i] = *stride;
+            return true;
+        }
+        if *rem == 1 {
+            *chunk_idx += 1;
+            if *chunk_idx >= n_chunks {
+                return false;
+            }
+            *rem = chunks[*chunk_idx].0;
+            *stride = chunks[*chunk_idx].1;
+        }
+        if !rem.is_multiple_of(d) {
+            return false;
+        }
+        out[i] = *stride;
+        *stride *= d as isize;
+        *rem /= d;
+        true
+    };
+    if f_order {
+        for i in 0..new_shape.len() {
+            if !step_axis(i, &mut chunk_idx, &mut rem, &mut stride, &mut out) {
+                return None;
+            }
+        }
+    } else {
+        for i in (0..new_shape.len()).rev() {
+            if !step_axis(i, &mut chunk_idx, &mut rem, &mut stride, &mut out) {
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
-/// Copies all elements of `a`.
-///
-/// # Safety
-/// `out` must be valid for writes at every element of the shape of `a` and not overlap with it.
-unsafe fn copy<T: Copy>(a: View<T>, out: *mut T, strides: &[isize]) {
-    // SAFETY: `a` is a valid view, the caller promises the rest.
-    unsafe {
-        let from = (a.ptr, a.layout.strides());
-        walk::unary(a.shape(), from, (out, strides), |x| x)
+/// Reshapes `a` to `shape` in `order`, returning a zero-copy view when possible unless
+/// `copy == Some(true)`. Fails if `copy == Some(false)` and a copy would be needed.
+pub fn reshape(a: &Array, shape: &[usize], order: Order, copy: Option<bool>) -> Result<Array> {
+    if shape.len() > MAX_NDIM {
+        return Err(Error::TooManyDims(shape.len()));
     }
+    let need = checked_count(shape).ok_or(Error::InvalidValue)?;
+    if need != a.len() {
+        return Err(Error::LengthMismatch {
+            data: a.len(),
+            shape: need,
+        });
+    }
+    if copy != Some(true)
+        && let Some(strides) =
+            view_reshape_strides(a.shape(), a.strides(), a.dtype().size(), shape, order)
+    {
+        return a.view(0, shape, &strides);
+    }
+    if copy == Some(false) {
+        return Err(Error::InvalidValue);
+    }
+    let copied = a.copy(order);
+    let strides = contiguous_strides(shape, a.dtype().size(), order)?;
+    copied.view(0, shape, &strides)
 }
 
-/// Joins arrays along an existing axis. All other axes must have the same length.
-///
-/// ```
-/// # use numers::{Array, concatenate};
-/// let a = Array::from_vec(vec![1, 2, 3, 4], &[2, 2])?;
-/// let b = Array::from_vec(vec![5, 6], &[2, 1])?;
-/// assert_eq!(concatenate(&[&a, &b], 1)?.as_slice(), &[1, 2, 5, 3, 4, 6]);
-/// # Ok::<(), numers::Error>(())
-/// ```
-pub fn concatenate<T: Copy>(arrays: &[impl AsView<T>], axis: usize) -> Result<Array<T>> {
-    let first = arrays.first().ok_or(Error::Empty)?.as_view();
-    let ndim = first.shape().len();
-    if axis >= ndim {
-        return Err(Error::AxisOutOfRange { axis, ndim });
+impl Array {
+    /// Reshapes `self` to `raw` (resolving at most one `-1` wildcard) in `order`, returning a
+    /// zero-copy view when strides allow it and copying otherwise.
+    pub fn reshape_copy(&self, raw: &[i64], order: Order) -> Result<Array> {
+        let shape = resolve_shape(raw, self.len())?;
+        reshape(self, &shape, order, None)
     }
-    let mut shape = first.shape().to_vec();
-    shape[axis] = 0;
-    for a in arrays {
-        let a = a.as_view();
-        let fits = |i: usize| i == axis || a.shape()[i] == shape[i];
-        if a.shape().len() != ndim || !(0..ndim).all(fits) {
+
+    /// Flattens `self` to 1-D in `order`, returning a view when contiguous in `order` or copying
+    /// otherwise.
+    pub fn ravel(&self, order: Order) -> Result<Array> {
+        let total = self.len();
+        let es = self.dtype().size();
+        let is_view = view_reshape_strides(self.shape(), self.strides(), es, &[total], order)
+            .is_some_and(|s| total < 2 || s[0] == es as isize);
+        reshape(self, &[total], order, (!is_view).then_some(true))
+    }
+
+    /// Flattens `self` to 1-D in `order`, always returning a fresh copy.
+    pub fn flatten(&self, order: Order) -> Array {
+        reshape(self, &[self.len()], order, Some(true)).expect("1-D shape fits MAX_NDIM")
+    }
+
+    /// Permutes axes of `self` (reversing them when `axes` is `None`). Always a zero-copy view.
+    pub fn transpose(&self, axes: Option<&[isize]>) -> Result<Array> {
+        match axes {
+            None => Ok(self.t()),
+            Some(ax) => {
+                if ax.len() != self.ndim() {
+                    return Err(Error::NotAPermutation);
+                }
+                let norm = normalize_axes(ax, self.ndim()).map_err(|e| match e {
+                    Error::InvalidValue => Error::NotAPermutation,
+                    other => other,
+                })?;
+                self.permute(&norm)
+            }
+        }
+    }
+
+    /// Swaps `axis1` and `axis2` without copying.
+    pub fn swapaxes(&self, axis1: isize, axis2: isize) -> Result<Array> {
+        let ndim = self.ndim();
+        let ax1 = resolve_axis(axis1, ndim)?;
+        let ax2 = resolve_axis(axis2, ndim)?;
+        let mut axes = Dims::filled(ndim, 0)?;
+        for (i, slot) in axes.iter_mut().enumerate() {
+            *slot = i;
+        }
+        axes.swap(ax1, ax2);
+        self.permute(&axes)
+    }
+
+    /// Moves axes in `source` to `destination` without copying.
+    pub fn moveaxis(&self, source: &[isize], destination: &[isize]) -> Result<Array> {
+        let ndim = self.ndim();
+        if source.len() != destination.len() {
             return Err(Error::ShapeMismatch);
         }
-        shape[axis] += a.shape()[axis];
-    }
-    // SAFETY: the parts lie one after another along `axis` and fill the result.
-    Ok(unsafe {
-        Array::build(&shape, |out: *mut T, strides| {
-            let mut at = 0;
-            for a in arrays {
-                let a = a.as_view();
-                copy(a, out.wrapping_offset(at * strides[axis]), strides);
-                at += a.shape()[axis] as isize;
+        let src = normalize_axes(source, ndim).map_err(|e| match e {
+            Error::InvalidValue => Error::NotAPermutation,
+            other => other,
+        })?;
+        let dst = normalize_axes(destination, ndim).map_err(|e| match e {
+            Error::InvalidValue => Error::NotAPermutation,
+            other => other,
+        })?;
+        let mut seen_s = [false; MAX_NDIM];
+        let mut seen_d = [false; MAX_NDIM];
+        for (&s, &d) in src.iter().zip(dst.iter()) {
+            seen_s[s] = true;
+            seen_d[d] = true;
+        }
+        let mut axes = Dims::filled(ndim, 0)?;
+        for (&s, &d) in src.iter().zip(dst.iter()) {
+            axes[d] = s;
+        }
+        let mut rem = (0..ndim).filter(|i| !seen_s[*i]);
+        for (i, slot) in axes.iter_mut().enumerate() {
+            if !seen_d[i] {
+                *slot = rem.next().expect("remaining axes match");
             }
-        })
-    })
-}
-
-/// Joins arrays of the same shape along a new axis.
-///
-/// ```
-/// # use numers::{Array, stack};
-/// let (a, b) = (Array::arange(0, 3, 1)?, Array::arange(3, 6, 1)?);
-/// assert_eq!(stack(&[&a, &b], 0)?.shape(), &[2, 3]);
-/// assert_eq!(stack(&[&a, &b], 1)?.as_slice(), &[0, 3, 1, 4, 2, 5]);
-/// # Ok::<(), numers::Error>(())
-/// ```
-pub fn stack<T: Copy>(arrays: &[impl AsView<T>], axis: usize) -> Result<Array<T>> {
-    let views = arrays.iter().map(|a| a.as_view().with_axis(axis));
-    let views: Vec<_> = views.collect::<Result<_>>()?;
-    concatenate(&views, axis)
-}
-
-/// Joins arrays vertically (along axis 0; 1-D arrays become `(1, n)`).
-pub fn vstack<T: Copy>(arrays: &[impl AsView<T>]) -> Result<Array<T>> {
-    if arrays.is_empty() {
-        return Err(Error::Empty);
+        }
+        self.permute(&axes)
     }
-    let views: Vec<View<'_, T>> = arrays
-        .iter()
-        .map(|a| {
-            let v = a.as_view();
-            if v.shape().len() == 1 {
-                v.with_axis(0)
+
+    /// Rolls `axis` backwards until it lies before `start`, without copying.
+    pub fn rollaxis(&self, axis: isize, start: isize) -> Result<Array> {
+        let ndim = self.ndim();
+        let ax = resolve_axis(axis, ndim)?;
+        let start = if start < 0 {
+            start + ndim as isize
+        } else {
+            start
+        };
+        let start = usize::try_from(start).map_err(|_| Error::InvalidValue)?;
+        if start > ndim {
+            return Err(Error::AxisOutOfRange { axis: start, ndim });
+        }
+        if ax == start || ax + 1 == start {
+            return Ok(self.clone());
+        }
+        let mut axes: Vec<usize> = (0..ndim).collect();
+        axes.remove(ax);
+        let ins = if start > ax { start - 1 } else { start };
+        axes.insert(ins, ax);
+        self.permute(&axes)
+    }
+
+    /// Removes axes of length 1 without copying.
+    pub fn squeeze(&self, axes: Option<&[isize]>) -> Result<Array> {
+        let shape = self.shape();
+        let strides = self.strides();
+        let ndim = shape.len();
+        let mut drop = [false; MAX_NDIM];
+        match axes {
+            None => {
+                for (i, &d) in shape.iter().enumerate() {
+                    drop[i] = d == 1;
+                }
+            }
+            Some(ax_list) => {
+                let norm = normalize_axes(ax_list, ndim)?;
+                for &ax in norm.iter() {
+                    if shape[ax] != 1 {
+                        return Err(Error::InvalidValue);
+                    }
+                    drop[ax] = true;
+                }
+            }
+        }
+        let mut ns = Vec::with_capacity(ndim);
+        let mut nst = Vec::with_capacity(ndim);
+        for i in 0..ndim {
+            if !drop[i] {
+                ns.push(shape[i]);
+                nst.push(strides[i]);
+            }
+        }
+        self.view(0, &ns, &nst)
+    }
+
+    /// Inserts axes of length 1 at `axes` without copying.
+    pub fn expand_dims(&self, axes: &[isize]) -> Result<Array> {
+        let shape = self.shape();
+        let strides = self.strides();
+        let out_ndim = shape.len() + axes.len();
+        if out_ndim > MAX_NDIM {
+            return Err(Error::TooManyDims(out_ndim));
+        }
+        let norm = normalize_axes(axes, out_ndim)?;
+        let mut inserted = [false; MAX_NDIM];
+        for &pos in norm.iter() {
+            inserted[pos] = true;
+        }
+        let mut ns = Dims::filled(out_ndim, 0)?;
+        let mut nst = Strides::filled(out_ndim, 0)?;
+        let mut j = 0usize;
+        for i in 0..out_ndim {
+            if inserted[i] {
+                ns[i] = 1;
+                nst[i] = 0;
             } else {
-                Ok(v)
+                ns[i] = shape[j];
+                nst[i] = strides[j];
+                j += 1;
             }
-        })
-        .collect::<Result<_>>()?;
-    concatenate(&views, 0)
+        }
+        self.view(0, &ns, &nst)
+    }
+
+    /// Reverses elements along `axes` (all axes when `None`) without copying.
+    pub fn flip(&self, axes: Option<&[isize]>) -> Result<Array> {
+        let ndim = self.ndim();
+        let ax_list: Dims = match axes {
+            None => {
+                let mut d = Dims::filled(ndim, 0)?;
+                for (i, slot) in d.iter_mut().enumerate() {
+                    *slot = i;
+                }
+                d
+            }
+            Some(raw) => normalize_axes(raw, ndim)?,
+        };
+        let shape = self.shape();
+        let mut strides = self.strides().to_vec();
+        let mut delta = 0isize;
+        let empty = self.is_empty();
+        for &ax in ax_list.iter() {
+            if !empty && shape[ax] > 1 {
+                delta += (shape[ax] as isize - 1) * strides[ax];
+            }
+            strides[ax] = -strides[ax];
+        }
+        self.view(delta, shape, &strides)
+    }
+
+    /// Rotates `self` by `k * 90` degrees in the `(axes.0, axes.1)` plane without copying.
+    pub fn rot90(&self, k: isize, axes: (isize, isize)) -> Result<Array> {
+        let ndim = self.ndim();
+        if ndim < 2 {
+            return Err(Error::ShapeMismatch);
+        }
+        let a0 = resolve_axis(axes.0, ndim)?;
+        let a1 = resolve_axis(axes.1, ndim)?;
+        if a0 == a1 {
+            return Err(Error::NotAPermutation);
+        }
+        let mut shape = self.shape().to_vec();
+        let mut strides = self.strides().to_vec();
+        let mut delta = 0isize;
+        let empty = self.is_empty();
+        let mut flip_one = |ax: usize, st: &mut [isize]| {
+            if !empty && shape[ax] > 1 {
+                delta += (shape[ax] as isize - 1) * st[ax];
+            }
+            st[ax] = -st[ax];
+        };
+        match k.rem_euclid(4) {
+            0 => {}
+            1 => {
+                flip_one(a1, &mut strides);
+                shape.swap(a0, a1);
+                strides.swap(a0, a1);
+            }
+            2 => {
+                flip_one(a0, &mut strides);
+                flip_one(a1, &mut strides);
+            }
+            _ => {
+                flip_one(a0, &mut strides);
+                shape.swap(a0, a1);
+                strides.swap(a0, a1);
+            }
+        }
+        self.view(delta, &shape, &strides)
+    }
+
+    /// Shifts elements along `axes` (or the flattened array when `None`) by `shift`.
+    pub fn roll(&self, shift: &[isize], axes: Option<&[isize]>) -> Result<Array> {
+        match axes {
+            None => {
+                if shift.len() != 1 {
+                    return Err(Error::InvalidValue);
+                }
+                let flat = self.ravel(Order::C)?;
+                let out_flat = Array::zeros(self.dtype(), flat.shape(), Order::C)?;
+                roll_into(&flat, &out_flat, &[shift[0]])?;
+                reshape(&out_flat, self.shape(), Order::C, None)
+            }
+            Some(ax_list) => {
+                if shift.is_empty() || (shift.len() != 1 && shift.len() != ax_list.len()) {
+                    return Err(Error::ShapeMismatch);
+                }
+                let mut total_shifts = [0isize; MAX_NDIM];
+                for (i, &raw_ax) in ax_list.iter().enumerate() {
+                    let ax = resolve_axis(raw_ax, self.ndim())?;
+                    let sh = if shift.len() == 1 { shift[0] } else { shift[i] };
+                    total_shifts[ax] += sh;
+                }
+                let out = Array::zeros(self.dtype(), self.shape(), Order::C)?;
+                roll_into(self, &out, &total_shifts[..self.ndim()])?;
+                Ok(out)
+            }
+        }
+    }
+
+    /// Convenience single-shift version of [`Array::roll`].
+    pub fn roll_axis(&self, shift: isize, axis: Option<isize>) -> Result<Array> {
+        match axis {
+            None => self.roll(&[shift], None),
+            Some(ax) => self.roll(&[shift], Some(&[ax])),
+        }
+    }
+
+    /// Repeats elements along `axis` (or the flattened array when `None`) according to `repeats`.
+    pub fn repeat(&self, repeats: &[usize], axis: Option<isize>) -> Result<Array> {
+        let (src, ax) = match axis {
+            None => (self.ravel(Order::C)?, 0usize),
+            Some(ax) => (self.clone(), resolve_axis(ax, self.ndim())?),
+        };
+        let shape = src.shape();
+        if repeats.len() != 1 && repeats.len() != shape[ax] {
+            return Err(Error::ShapeMismatch);
+        }
+        let new_len = if repeats.len() == 1 {
+            shape[ax]
+                .checked_mul(repeats[0])
+                .ok_or(Error::InvalidValue)?
+        } else {
+            repeats
+                .iter()
+                .try_fold(0usize, |acc, &r| acc.checked_add(r))
+                .ok_or(Error::InvalidValue)?
+        };
+        let mut out_shape = shape.to_vec();
+        out_shape[ax] = new_len;
+        let out = Array::zeros(src.dtype(), &out_shape, Order::C)?;
+        repeat_into(&src, &out, ax, repeats)?;
+        Ok(out)
+    }
+
+    /// Tiles `self` according to `reps`.
+    pub fn tile(&self, reps: &[usize]) -> Result<Array> {
+        let ndim = self.ndim().max(reps.len());
+        if ndim > MAX_NDIM {
+            return Err(Error::TooManyDims(ndim));
+        }
+        if ndim == 0 {
+            return Ok(self.copy(Order::C));
+        }
+        let mut out_shape = vec![1usize; ndim];
+        let a_lead = ndim - self.ndim();
+        let r_lead = ndim - reps.len();
+        for (i, &d) in self.shape().iter().enumerate() {
+            out_shape[a_lead + i] *= d;
+        }
+        for (i, &r) in reps.iter().enumerate() {
+            out_shape[r_lead + i] = out_shape[r_lead + i]
+                .checked_mul(r)
+                .ok_or(Error::InvalidValue)?;
+        }
+        let out = Array::zeros(self.dtype(), &out_shape, Order::C)?;
+        tile_into(self, &out)?;
+        Ok(out)
+    }
 }
 
-/// Joins arrays horizontally (along axis 1, or axis 0 for 1-D arrays).
-pub fn hstack<T: Copy>(arrays: &[impl AsView<T>]) -> Result<Array<T>> {
-    let first = arrays.first().ok_or(Error::Empty)?.as_view();
-    let axis = usize::from(first.shape().len() > 1);
-    concatenate(arrays, axis)
+/// Promotes `a` to at least 1 dimension without copying.
+pub fn atleast_1d(a: &Array) -> Result<Array> {
+    if a.ndim() == 0 {
+        a.view(0, &[1], &[0])
+    } else {
+        Ok(a.clone())
+    }
 }
 
-/// Joins arrays depth-wise (along axis 2, promoting <3-D arrays).
-pub fn dstack<T: Copy>(arrays: &[impl AsView<T>]) -> Result<Array<T>> {
+/// Promotes `a` to at least 2 dimensions without copying.
+pub fn atleast_2d(a: &Array) -> Result<Array> {
+    match a.ndim() {
+        0 => a.view(0, &[1, 1], &[0, 0]),
+        1 => a.view(0, &[1, a.shape()[0]], &[0, a.strides()[0]]),
+        _ => Ok(a.clone()),
+    }
+}
+
+/// Promotes `a` to at least 3 dimensions without copying.
+pub fn atleast_3d(a: &Array) -> Result<Array> {
+    match a.ndim() {
+        0 => a.view(0, &[1, 1, 1], &[0, 0, 0]),
+        1 => a.view(0, &[1, a.shape()[0], 1], &[0, a.strides()[0], 0]),
+        2 => a.view(
+            0,
+            &[a.shape()[0], a.shape()[1], 1],
+            &[a.strides()[0], a.strides()[1], 0],
+        ),
+        _ => Ok(a.clone()),
+    }
+}
+
+/// Promotes `a` to at least `target_nd` dimensions without copying.
+pub fn atleast_nd(a: &Array, target_nd: usize) -> Result<Array> {
+    if target_nd > MAX_NDIM {
+        return Err(Error::TooManyDims(target_nd));
+    }
+    match target_nd {
+        0 => Ok(a.clone()),
+        1 => atleast_1d(a),
+        2 => atleast_2d(a),
+        3 => atleast_3d(a),
+        n if a.ndim() >= n => Ok(a.clone()),
+        n => {
+            let lead = n - a.ndim();
+            let mut shape = Vec::with_capacity(n);
+            let mut strides = Vec::with_capacity(n);
+            shape.resize(lead, 1);
+            strides.resize(lead, 0);
+            shape.extend_from_slice(a.shape());
+            strides.extend_from_slice(a.strides());
+            a.view(0, &shape, &strides)
+        }
+    }
+}
+
+/// Broadcasts `arrays` to a common shape as read-only zero-copy views.
+pub fn broadcast_arrays(arrays: &[&Array]) -> Result<Vec<Array>> {
     if arrays.is_empty() {
         return Err(Error::Empty);
     }
-    let views: Vec<View<'_, T>> = arrays
+    let shapes: Vec<&[usize]> = arrays.iter().map(|a| a.shape()).collect();
+    let target = broadcast_many(&shapes)?;
+    if checked_count(&target).is_none() {
+        return Err(Error::InvalidValue);
+    }
+    arrays
         .iter()
         .map(|a| {
-            let v = a.as_view();
-            match v.shape().len() {
-                0 => v.with_axis(0)?.with_axis(1)?.with_axis(2),
-                1 => v.with_axis(0)?.with_axis(2),
-                2 => v.with_axis(2),
-                _ => Ok(v),
-            }
+            let mut view = a.broadcast_to(&target)?;
+            view.set_read_only();
+            Ok(view)
         })
-        .collect::<Result<_>>()?;
-    concatenate(&views, 2)
+        .collect()
 }
 
-/// Computes the common broadcast shape of several shapes.
-///
-/// ```
-/// # use numers::broadcast_shapes;
-/// assert_eq!(broadcast_shapes(&[&[2, 1][..], &[3][..]])?, vec![2, 3]);
-/// # Ok::<(), numers::Error>(())
-/// ```
-pub fn broadcast_shapes(shapes: &[&[usize]]) -> Result<Vec<usize>> {
-    let ndim = shapes.iter().map(|s| s.len()).max().unwrap_or(0);
-    if ndim > MAX_NDIM {
-        return Err(Error::TooManyDims(ndim));
+/// Mode for [`join`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinMode {
+    Concatenate(Option<isize>),
+    Stack(isize),
+    Vstack,
+    Hstack,
+    Dstack,
+    ColumnStack,
+}
+
+fn cast_real_to<I: Item + Cast<f64> + Cast<O>, O: Item>(a: &Array) -> Result<Array> {
+    a.map_unary::<I, O>(|x| Cast::<O>::cast(x))
+}
+
+fn cast_real_to_c64<I: Item + Cast<f64>>(a: &Array) -> Result<Array> {
+    a.map_unary::<I, Complex<f32>>(|x| Complex::new(Cast::<f64>::cast(x) as f32, 0.0))
+}
+
+fn cast_real_to_c128<I: Item + Cast<f64>>(a: &Array) -> Result<Array> {
+    a.map_unary::<I, Complex<f64>>(|x| Complex::new(Cast::<f64>::cast(x), 0.0))
+}
+
+/// Casts `a` to `dtype`, supporting all 13 numeric types (disallowing complex-to-real and opaque).
+pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
+    let from = a.dtype();
+    if from == dtype {
+        return Ok(a.clone());
     }
-    let mut out = vec![1usize; ndim];
-    for &s in shapes {
-        let lead = ndim - s.len();
-        for (d, &n) in out[lead..].iter_mut().zip(s) {
-            if *d == 1 {
-                *d = n;
-            } else if n != 1 && n != *d {
+    if from.is_opaque() || dtype.is_opaque() {
+        return Err(Error::CastError { from, to: dtype });
+    }
+    if dtype == DType::Bool {
+        return match from {
+            DType::Bool => Ok(a.clone()),
+            DType::I8 => a.map_unary::<i8, RawBool>(|x| RawBool::from(x != 0)),
+            DType::U8 => a.map_unary::<u8, RawBool>(|x| RawBool::from(x != 0)),
+            DType::I16 => a.map_unary::<i16, RawBool>(|x| RawBool::from(x != 0)),
+            DType::U16 => a.map_unary::<u16, RawBool>(|x| RawBool::from(x != 0)),
+            DType::I32 => a.map_unary::<i32, RawBool>(|x| RawBool::from(x != 0)),
+            DType::U32 => a.map_unary::<u32, RawBool>(|x| RawBool::from(x != 0)),
+            DType::I64 => a.map_unary::<i64, RawBool>(|x| RawBool::from(x != 0)),
+            DType::U64 => a.map_unary::<u64, RawBool>(|x| RawBool::from(x != 0)),
+            DType::F16 => {
+                a.map_unary::<crate::half::f16, RawBool>(|x| RawBool::from(x.to_f32() != 0.0))
+            }
+            DType::F32 => a.map_unary::<f32, RawBool>(|x| RawBool::from(x != 0.0)),
+            DType::F64 => a.map_unary::<f64, RawBool>(|x| RawBool::from(x != 0.0)),
+            DType::C64 => {
+                a.map_unary::<Complex<f32>, RawBool>(|z| RawBool::from(z.re != 0.0 || z.im != 0.0))
+            }
+            DType::C128 => {
+                a.map_unary::<Complex<f64>, RawBool>(|z| RawBool::from(z.re != 0.0 || z.im != 0.0))
+            }
+            DType::Opaque { .. } => unreachable!(),
+        };
+    }
+    if from.is_complex() && !dtype.is_complex() {
+        return Err(Error::CastError { from, to: dtype });
+    }
+    if from == DType::F16 || dtype == DType::F16 {
+        return a.astype(dtype);
+    }
+    if from == DType::C64 && dtype == DType::C128 {
+        return a.map_unary::<Complex<f32>, Complex<f64>>(|z| {
+            Complex::new(f64::from(z.re), f64::from(z.im))
+        });
+    }
+    if from == DType::C128 && dtype == DType::C64 {
+        return a
+            .map_unary::<Complex<f64>, Complex<f32>>(|z| Complex::new(z.re as f32, z.im as f32));
+    }
+    macro_rules! dispatch_to {
+        ($src_ty:ty) => {
+            match dtype {
+                DType::I8 => cast_real_to::<$src_ty, i8>(a),
+                DType::U8 => cast_real_to::<$src_ty, u8>(a),
+                DType::I16 => cast_real_to::<$src_ty, i16>(a),
+                DType::U16 => cast_real_to::<$src_ty, u16>(a),
+                DType::I32 => cast_real_to::<$src_ty, i32>(a),
+                DType::U32 => cast_real_to::<$src_ty, u32>(a),
+                DType::I64 => cast_real_to::<$src_ty, i64>(a),
+                DType::U64 => cast_real_to::<$src_ty, u64>(a),
+                DType::F32 => cast_real_to::<$src_ty, f32>(a),
+                DType::F64 => cast_real_to::<$src_ty, f64>(a),
+                DType::C64 => cast_real_to_c64::<$src_ty>(a),
+                DType::C128 => cast_real_to_c128::<$src_ty>(a),
+                DType::Bool | DType::F16 | DType::Opaque { .. } => unreachable!(),
+            }
+        };
+    }
+    match from {
+        DType::Bool => dispatch_to!(RawBool),
+        DType::I8 => dispatch_to!(i8),
+        DType::U8 => dispatch_to!(u8),
+        DType::I16 => dispatch_to!(i16),
+        DType::U16 => dispatch_to!(u16),
+        DType::I32 => dispatch_to!(i32),
+        DType::U32 => dispatch_to!(u32),
+        DType::I64 => dispatch_to!(i64),
+        DType::U64 => dispatch_to!(u64),
+        DType::F32 => dispatch_to!(f32),
+        DType::F64 => dispatch_to!(f64),
+        DType::F16 | DType::C64 | DType::C128 | DType::Opaque { .. } => unreachable!(),
+    }
+}
+
+fn common_join_dtype(arrays: &[&Array]) -> Result<DType> {
+    let mut common = arrays[0].dtype();
+    for a in &arrays[1..] {
+        if a.dtype() != common {
+            common = promote_types(common, a.dtype())?;
+        }
+    }
+    Ok(common)
+}
+
+/// Joins `arrays` according to `mode`, promoting dtypes when needed.
+pub fn join(arrays: &[&Array], mode: JoinMode) -> Result<Array> {
+    if arrays.is_empty() {
+        return Err(Error::Empty);
+    }
+    let common = common_join_dtype(arrays)?;
+    let mut shaped = Vec::with_capacity(arrays.len());
+    for &a in arrays {
+        let a = match mode {
+            JoinMode::Concatenate(None) => a.ravel(Order::C)?,
+            JoinMode::Concatenate(Some(_)) => {
+                if a.ndim() == 0 {
+                    return Err(Error::InvalidValue);
+                }
+                a.clone()
+            }
+            JoinMode::Stack(_) => a.clone(),
+            JoinMode::Vstack => atleast_2d(a)?,
+            JoinMode::Hstack => a.clone(),
+            JoinMode::Dstack => atleast_3d(a)?,
+            JoinMode::ColumnStack => match a.ndim() {
+                0 => a.view(0, &[1, 1], &[0, 0])?,
+                1 => a.view(0, &[a.shape()[0], 1], &[a.strides()[0], 0])?,
+                _ => a.clone(),
+            },
+        };
+        shaped.push(cast_array(&a, common)?);
+    }
+
+    let axis: usize;
+    let mut out_shape: Vec<usize>;
+    match mode {
+        JoinMode::Stack(raw_ax) => {
+            let out_ndim = shaped[0].ndim() + 1;
+            if out_ndim > MAX_NDIM {
+                return Err(Error::TooManyDims(out_ndim));
+            }
+            axis = resolve_axis(raw_ax, out_ndim)?;
+            let base = shaped[0].shape().to_vec();
+            if shaped.iter().any(|a| a.shape() != base.as_slice()) {
                 return Err(Error::ShapeMismatch);
+            }
+            for a in &mut shaped {
+                *a = a.expand_dims(&[axis as isize])?;
+            }
+            out_shape = shaped[0].shape().to_vec();
+            out_shape[axis] = shaped.len();
+        }
+        JoinMode::Hstack => {
+            let ndim = shaped[0].ndim();
+            if ndim == 0 {
+                axis = 0;
+                if shaped.iter().any(|a| a.ndim() != 0) {
+                    return Err(Error::ShapeMismatch);
+                }
+                for a in &mut shaped {
+                    *a = a.view(0, &[1], &[0])?;
+                }
+                out_shape = vec![shaped.len()];
+            } else {
+                axis = usize::from(ndim > 1);
+                out_shape = shaped[0].shape().to_vec();
+                out_shape[axis] = 0;
+                for a in &shaped {
+                    if a.ndim() != ndim
+                        || (0..ndim).any(|i| i != axis && a.shape()[i] != out_shape[i])
+                    {
+                        return Err(Error::ShapeMismatch);
+                    }
+                    out_shape[axis] += a.shape()[axis];
+                }
+            }
+        }
+        JoinMode::Concatenate(ax_opt) => {
+            let ndim = shaped[0].ndim();
+            axis = match ax_opt {
+                None => 0,
+                Some(ax) => resolve_axis(ax, ndim)?,
+            };
+            out_shape = shaped[0].shape().to_vec();
+            out_shape[axis] = 0;
+            for a in &shaped {
+                if a.ndim() != ndim || (0..ndim).any(|i| i != axis && a.shape()[i] != out_shape[i])
+                {
+                    return Err(Error::ShapeMismatch);
+                }
+                out_shape[axis] += a.shape()[axis];
+            }
+        }
+        JoinMode::Vstack | JoinMode::Dstack | JoinMode::ColumnStack => {
+            axis = match mode {
+                JoinMode::Dstack => 2,
+                JoinMode::ColumnStack => 1,
+                _ => 0,
+            };
+            let ndim = shaped[0].ndim();
+            out_shape = shaped[0].shape().to_vec();
+            out_shape[axis] = 0;
+            for a in &shaped {
+                if a.ndim() != ndim || (0..ndim).any(|i| i != axis && a.shape()[i] != out_shape[i])
+                {
+                    return Err(Error::ShapeMismatch);
+                }
+                out_shape[axis] += a.shape()[axis];
+            }
+        }
+    }
+
+    let out = Array::zeros(common, &out_shape, Order::C)?;
+    if !out_shape.contains(&0) {
+        let mut offset = 0usize;
+        for a in &shaped {
+            let len = a.shape()[axis];
+            if len > 0 {
+                let dst_slice = out.slice(axis, offset, 1, len)?;
+                copy_into(a, &dst_slice)?;
+                offset += len;
             }
         }
     }
     Ok(out)
 }
 
-impl<'a, T> View<'a, T> {
-    /// Swaps two axes without copying.
-    pub fn swapaxes(&self, axis1: usize, axis2: usize) -> Result<View<'a, T>> {
-        let ndim = self.shape().len();
-        if axis1 >= ndim {
-            return Err(Error::AxisOutOfRange { axis: axis1, ndim });
-        }
-        if axis2 >= ndim {
-            return Err(Error::AxisOutOfRange { axis: axis2, ndim });
-        }
-        let mut axes: Vec<usize> = (0..ndim).collect();
-        axes.swap(axis1, axis2);
-        self.permute(&axes)
-    }
+/// Concatenates `arrays` along `axis` (or flattens each when `axis` is `None`).
+pub fn concatenate(arrays: &[&Array], axis: Option<isize>) -> Result<Array> {
+    join(arrays, JoinMode::Concatenate(axis))
+}
 
-    /// Removes all axes of length 1 without copying.
-    pub fn squeeze(&self) -> View<'a, T> {
-        let (shape, strides) = (self.shape(), self.layout.strides());
-        let (mut ns, mut nst, mut n) = ([0; MAX_NDIM], [0; MAX_NDIM], 0);
-        for (&d, &s) in shape.iter().zip(strides) {
-            if d != 1 {
-                ns[n] = d;
-                nst[n] = s;
-                n += 1;
+/// Joins `arrays` of identical shape along a new `axis`.
+pub fn stack(arrays: &[&Array], axis: isize) -> Result<Array> {
+    join(arrays, JoinMode::Stack(axis))
+}
+
+/// Stacks `arrays` vertically (axis 0 after `atleast_2d`).
+pub fn vstack(arrays: &[&Array]) -> Result<Array> {
+    join(arrays, JoinMode::Vstack)
+}
+
+/// Alias for [`vstack`].
+pub fn row_stack(arrays: &[&Array]) -> Result<Array> {
+    vstack(arrays)
+}
+
+/// Stacks `arrays` horizontally (axis 1, or axis 0 for 1-D arrays).
+pub fn hstack(arrays: &[&Array]) -> Result<Array> {
+    join(arrays, JoinMode::Hstack)
+}
+
+/// Stacks `arrays` depth-wise (axis 2 after `atleast_3d`).
+pub fn dstack(arrays: &[&Array]) -> Result<Array> {
+    join(arrays, JoinMode::Dstack)
+}
+
+/// Stacks 1-D arrays as columns into a 2-D array.
+pub fn column_stack(arrays: &[&Array]) -> Result<Array> {
+    join(arrays, JoinMode::ColumnStack)
+}
+
+/// Nested block specification for [`block`].
+#[derive(Clone, Debug)]
+pub enum Block<'a> {
+    Array(&'a Array),
+    List(Vec<Block<'a>>),
+}
+
+fn inspect_block(b: &Block<'_>, depth: usize) -> Result<(usize, usize, DType)> {
+    match b {
+        Block::Array(a) => Ok((depth, a.ndim(), a.dtype())),
+        Block::List(items) => {
+            if items.is_empty() {
+                return Err(Error::Empty);
             }
-        }
-        // SAFETY: subset of axes, same memory.
-        unsafe { View::from_raw_parts(self.ptr, &ns[..n], &nst[..n]) }.expect("ndim <= MAX_NDIM")
-    }
-
-    /// Inserts a new axis of length 1 at `axis` without copying.
-    pub fn expand_dims(&self, axis: usize) -> Result<View<'a, T>> {
-        self.with_axis(axis)
-    }
-
-    /// Reverses elements along `axis` without copying.
-    pub fn flip(&self, axis: usize) -> Result<View<'a, T>> {
-        let (shape, strides) = (self.shape(), self.layout.strides());
-        let ndim = shape.len();
-        if axis >= ndim {
-            return Err(Error::AxisOutOfRange { axis, ndim });
-        }
-        let mut ns = [0; MAX_NDIM];
-        let mut nst = [0; MAX_NDIM];
-        ns[..ndim].copy_from_slice(shape);
-        nst[..ndim].copy_from_slice(strides);
-        let len = ns[axis];
-        let mut ptr = self.ptr;
-        if len > 1 {
-            ptr = ptr.wrapping_offset((len as isize - 1) * nst[axis]);
-        }
-        nst[axis] = -nst[axis];
-        // SAFETY: reversed stride stays inside the exact same elements.
-        unsafe { View::from_raw_parts(ptr, &ns[..ndim], &nst[..ndim]) }
-    }
-
-    /// Rotates 2-D or N-D array by `k * 90` degrees in the `(axes.0, axes.1)` plane without copying.
-    pub fn rot90(&self, k: isize, axes: (usize, usize)) -> Result<View<'a, T>> {
-        let ndim = self.shape().len();
-        let (a0, a1) = axes;
-        if a0 >= ndim {
-            return Err(Error::AxisOutOfRange { axis: a0, ndim });
-        }
-        if a1 >= ndim {
-            return Err(Error::AxisOutOfRange { axis: a1, ndim });
-        }
-        if a0 == a1 {
-            return Err(Error::NotAPermutation);
-        }
-        match k.rem_euclid(4) {
-            0 => unsafe { View::from_raw_parts(self.ptr, self.shape(), self.layout.strides()) },
-            1 => self.flip(a1)?.swapaxes(a0, a1),
-            2 => self.flip(a0)?.flip(a1),
-            _ => self.flip(a0)?.swapaxes(a0, a1),
+            let (mut max_depth, mut max_ndim, mut common) = inspect_block(&items[0], depth + 1)?;
+            for item in &items[1..] {
+                let (d, nd, dt) = inspect_block(item, depth + 1)?;
+                max_depth = max_depth.max(d);
+                max_ndim = max_ndim.max(nd);
+                if dt != common {
+                    common = promote_types(common, dt)?;
+                }
+            }
+            Ok((max_depth, max_ndim, common))
         }
     }
 }
 
-impl<'a, T: Copy> View<'a, T> {
-    /// Splits the view into `sections` equal parts along `axis`.
-    pub fn split(&self, sections: usize, axis: usize) -> Result<Vec<View<'a, T>>> {
-        let shape = self.shape();
-        if axis >= shape.len() {
-            return Err(Error::AxisOutOfRange {
-                axis,
-                ndim: shape.len(),
-            });
-        }
-        if sections == 0 || !shape[axis].is_multiple_of(sections) {
-            return Err(Error::ShapeMismatch);
-        }
-        let step = shape[axis] / sections;
-        let cuts: Vec<usize> = (1..sections).map(|i| i * step).collect();
-        self.split_at(&cuts, axis)
-    }
-
-    /// Splits the view at explicit indices `indices` along `axis`.
-    pub fn split_at(&self, indices: &[usize], axis: usize) -> Result<Vec<View<'a, T>>> {
-        let (shape, strides) = (self.shape(), self.layout.strides());
-        let ndim = shape.len();
-        if axis >= ndim {
-            return Err(Error::AxisOutOfRange { axis, ndim });
-        }
-        let len = shape[axis];
-        let mut out = Vec::with_capacity(indices.len() + 1);
-        let mut prev = 0isize;
-        for &idx in indices {
-            let cur = idx.min(len) as isize;
-            let count = (cur - prev).max(0) as usize;
-            let mut ns = shape.to_vec();
-            ns[axis] = count;
-            let ptr = if count == 0 {
-                self.ptr
+fn eval_block(
+    b: &Block<'_>,
+    depth: usize,
+    max_depth: usize,
+    final_ndim: usize,
+    common: DType,
+) -> Result<Array> {
+    match b {
+        Block::Array(a) => {
+            let padded = if a.ndim() < final_ndim {
+                let lead = final_ndim - a.ndim();
+                let mut shape = Vec::with_capacity(final_ndim);
+                let mut strides = Vec::with_capacity(final_ndim);
+                shape.resize(lead, 1);
+                strides.resize(lead, 0);
+                shape.extend_from_slice(a.shape());
+                strides.extend_from_slice(a.strides());
+                a.view(0, &shape, &strides)?
             } else {
-                self.ptr.wrapping_offset(prev * strides[axis])
+                (*a).clone()
             };
-            // SAFETY: sub-slice lies inside `self`.
-            out.push(unsafe { View::from_raw_parts(ptr, &ns, strides) }?);
-            prev = cur;
+            cast_array(&padded, common)
         }
-        let count = (len as isize - prev).max(0) as usize;
-        let mut ns = shape.to_vec();
-        ns[axis] = count;
-        let ptr = if count == 0 {
-            self.ptr
-        } else {
-            self.ptr.wrapping_offset(prev * strides[axis])
+        Block::List(items) => {
+            let parts: Vec<Array> = items
+                .iter()
+                .map(|item| eval_block(item, depth + 1, max_depth, final_ndim, common))
+                .collect::<Result<_>>()?;
+            if parts.len() == 1 {
+                return Ok(parts.into_iter().next().expect("non-empty"));
+            }
+            let axis = final_ndim - max_depth + depth;
+            let refs: Vec<&Array> = parts.iter().collect();
+            concatenate(&refs, Some(axis as isize))
+        }
+    }
+}
+
+/// Assembles an array from nested lists of blocks, matching NumPy's `numpy.block`.
+pub fn block(blocks: &Block<'_>) -> Result<Array> {
+    let (max_depth, max_ndim, common) = inspect_block(blocks, 0)?;
+    let final_ndim = max_depth.max(max_ndim);
+    if final_ndim > MAX_NDIM {
+        return Err(Error::TooManyDims(final_ndim));
+    }
+    if max_depth == 0 {
+        return match blocks {
+            Block::Array(a) => Ok(a.copy(Order::C)),
+            Block::List(_) => unreachable!(),
         };
-        out.push(unsafe { View::from_raw_parts(ptr, &ns, strides) }?);
-        Ok(out)
     }
+    eval_block(blocks, 0, max_depth, final_ndim, common)
 }
 
-impl<T: Copy> View<'_, T> {
-    /// Flattened 1-D array in row-major order.
-    pub fn ravel(&self) -> Array<T> {
-        let shape = self.shape();
-        let n: usize = shape.iter().product();
-        let mut out: Vec<T> = Vec::with_capacity(n);
-        if n > 0 {
-            let dst = out.as_mut_ptr().cast::<u8>();
-            // SAFETY: `self` is valid for `n` elements; `dst` has capacity `n`.
-            unsafe {
-                copy_strided_c(
-                    shape,
-                    self.ptr.cast(),
-                    self.layout.strides(),
-                    dst,
-                    size_of::<T>(),
-                );
-                out.set_len(n);
-            }
-        }
-        Array::from_vec(out, &[n]).expect("1-D shape fits")
-    }
+/// Splits `a` into `sections` equal views along `axis`.
+pub fn split(a: &Array, sections: usize, axis: isize) -> Result<Vec<Array>> {
+    split_sections(a, sections, axis, true)
 }
 
-impl<T: Copy> Array<T> {
-    /// Swaps two axes, returning a view.
-    pub fn swapaxes(&self, axis1: usize, axis2: usize) -> Result<View<'_, T>> {
-        self.view().swapaxes(axis1, axis2)
+/// Splits `a` into `sections` views along `axis`. If `equal_only` is true, `shape[axis]` must
+/// be divisible by `sections`.
+pub fn split_sections(
+    a: &Array,
+    sections: usize,
+    axis: isize,
+    equal_only: bool,
+) -> Result<Vec<Array>> {
+    if sections == 0 {
+        return Err(Error::InvalidValue);
     }
-
-    /// Removes all axes of length 1, returning a view.
-    pub fn squeeze(&self) -> View<'_, T> {
-        self.view().squeeze()
+    let ax = resolve_axis(axis, a.ndim())?;
+    let len = a.shape()[ax];
+    if equal_only && !len.is_multiple_of(sections) {
+        return Err(Error::ShapeMismatch);
     }
-
-    /// Inserts an axis of length 1 at `axis`, returning a view.
-    pub fn expand_dims(&self, axis: usize) -> Result<View<'_, T>> {
-        self.view().expand_dims(axis)
+    let base_sz = len / sections;
+    let rem = len % sections;
+    let mut out = Vec::with_capacity(sections);
+    let mut prev = 0usize;
+    for i in 0..sections {
+        let count = base_sz + usize::from(i < rem);
+        out.push(a.slice(ax, prev, 1, count)?);
+        prev += count;
     }
-
-    /// Reverses elements along `axis`, returning a view.
-    pub fn flip(&self, axis: usize) -> Result<View<'_, T>> {
-        self.view().flip(axis)
-    }
-
-    /// Rotates by `k * 90` degrees in `(axes.0, axes.1)`, returning a view.
-    pub fn rot90(&self, k: isize, axes: (usize, usize)) -> Result<View<'_, T>> {
-        self.view().rot90(k, axes)
-    }
-
-    /// Flattened 1-D array in row-major order.
-    pub fn ravel(&self) -> Array<T> {
-        self.view().ravel()
-    }
-
-    /// Rolls elements along `axis` by `shift`.
-    pub fn roll(&self, shift: isize, axis: usize) -> Result<Array<T>> {
-        let shape = self.shape();
-        if axis >= shape.len() {
-            return Err(Error::AxisOutOfRange {
-                axis,
-                ndim: shape.len(),
-            });
-        }
-        // SAFETY: `self` is valid; output is fresh memory of the same shape.
-        Ok(unsafe {
-            Array::build(shape, |out: *mut T, so| {
-                roll_raw(
-                    shape,
-                    axis,
-                    shift,
-                    (
-                        self.as_slice().as_ptr().cast(),
-                        self.view().layout.strides(),
-                    ),
-                    (out.cast(), so),
-                    size_of::<T>(),
-                );
-            })
-        })
-    }
-
-    /// Repeats each element `repeats` times along `axis`.
-    pub fn repeat(&self, repeats: usize, axis: usize) -> Result<Array<T>> {
-        let shape = self.shape();
-        if axis >= shape.len() {
-            return Err(Error::AxisOutOfRange {
-                axis,
-                ndim: shape.len(),
-            });
-        }
-        let mut out_shape = shape.to_vec();
-        out_shape[axis] *= repeats;
-        let rep = [repeats];
-        // SAFETY: `self` is valid; output is fresh memory of `out_shape`.
-        Ok(unsafe {
-            Array::build(&out_shape, |out: *mut T, so| {
-                repeat_raw(
-                    shape,
-                    axis,
-                    &rep,
-                    (
-                        self.as_slice().as_ptr().cast(),
-                        self.view().layout.strides(),
-                    ),
-                    (out.cast(), so),
-                    size_of::<T>(),
-                );
-            })
-        })
-    }
-
-    /// Repeats the array according to `reps`.
-    pub fn tile(&self, reps: &[usize]) -> Result<Array<T>> {
-        let shape = self.shape();
-        let ndim = shape.len().max(reps.len());
-        if ndim > MAX_NDIM {
-            return Err(Error::TooManyDims(ndim));
-        }
-        let mut out_shape = vec![1usize; ndim];
-        let a_lead = ndim - shape.len();
-        let r_lead = ndim - reps.len();
-        for (i, &d) in shape.iter().enumerate() {
-            out_shape[a_lead + i] *= d;
-        }
-        for (i, &r) in reps.iter().enumerate() {
-            out_shape[r_lead + i] *= r;
-        }
-        // SAFETY: `self` is valid; output is fresh memory of `out_shape`.
-        Ok(unsafe {
-            Array::build(&out_shape, |out: *mut T, so| {
-                tile_raw(
-                    shape,
-                    (
-                        self.as_slice().as_ptr().cast(),
-                        self.view().layout.strides(),
-                    ),
-                    &out_shape,
-                    (out.cast(), so),
-                    size_of::<T>(),
-                );
-            })
-        })
-    }
+    Ok(out)
 }
 
-/// Copies elements of `src` (with element `strides`) into contiguous C-order buffer `dst`.
-///
-/// # Safety
-/// `src` must be valid for `shape` and `strides`; `dst` must hold `shape.iter().product() * elem_size` bytes.
-pub unsafe fn copy_strided_c(
-    shape: &[usize],
-    src: *const u8,
-    strides: &[isize],
-    mut dst: *mut u8,
-    elem_size: usize,
-) {
-    if shape.contains(&0) {
-        return;
-    }
-    if shape.is_empty() {
-        unsafe { dst.copy_from_nonoverlapping(src, elem_size) };
-        return;
-    }
-    let last = shape[shape.len() - 1];
-    let step = strides[shape.len() - 1] * elem_size as isize;
-    walk::lines(shape, [strides], |_, [off]| unsafe {
-        let row = src.offset(off * elem_size as isize);
-        if step == elem_size as isize {
-            let bytes = last * elem_size;
-            dst.copy_from_nonoverlapping(row, bytes);
-            dst = dst.add(bytes);
+/// Splits `a` into `sections` near-equal views along `axis` (allowing unequal sizes).
+pub fn array_split(a: &Array, sections: usize, axis: isize) -> Result<Vec<Array>> {
+    split_sections(a, sections, axis, false)
+}
+
+/// Splits `a` at explicit `indices` along `axis` into zero-copy views.
+pub fn split_indices(a: &Array, indices: &[isize], axis: isize) -> Result<Vec<Array>> {
+    let ax = resolve_axis(axis, a.ndim())?;
+    let len = a.shape()[ax];
+    let mut out = Vec::with_capacity(indices.len() + 1);
+    let mut prev = 0usize;
+    for &idx in indices {
+        let cur = if idx < 0 {
+            (idx + len as isize).max(0) as usize
         } else {
-            for i in 0..last as isize {
-                dst.copy_from_nonoverlapping(row.offset(i * step), elem_size);
-                dst = dst.add(elem_size);
-            }
-        }
-    });
+            (idx as usize).min(len)
+        };
+        let count = cur.saturating_sub(prev);
+        out.push(a.slice(ax, prev.min(len), 1, count)?);
+        prev = cur;
+    }
+    let count = len.saturating_sub(prev);
+    out.push(a.slice(ax, prev.min(len), 1, count)?);
+    Ok(out)
 }
 
-/// Copies elements of `src` into contiguous Fortran-order buffer `dst`.
-///
-/// # Safety
-/// As for [`copy_strided_c`].
-pub unsafe fn copy_strided_f(
-    shape: &[usize],
-    src: *const u8,
-    strides: &[isize],
-    dst: *mut u8,
-    elem_size: usize,
-) {
-    if shape.contains(&0) {
-        return;
+/// Splits `a` horizontally (along axis 1 if `ndim > 1`, else axis 0) into equal `sections`.
+pub fn hsplit(a: &Array, sections: usize) -> Result<Vec<Array>> {
+    if a.ndim() == 0 {
+        return Err(Error::InvalidValue);
     }
-    let ndim = shape.len();
-    let mut rev_shape = shape.to_vec();
-    rev_shape.reverse();
-    let mut rev_strides = strides[..ndim].to_vec();
-    rev_strides.reverse();
-    unsafe { copy_strided_c(&rev_shape, src, &rev_strides, dst, elem_size) };
+    let ax = isize::from(a.ndim() > 1);
+    split_sections(a, sections, ax, true)
 }
 
-/// Copies `src` (`shape`) into `dst` (`shape`) with arbitrary byte-element strides.
-///
-/// # Safety
-/// `src` and `dst` must be valid for `shape` with element strides and not overlap.
-pub unsafe fn copy_strided_to(
-    shape: &[usize],
-    src: (*const u8, &[isize]),
-    dst: (*mut u8, &[isize]),
-    elem_size: usize,
-) {
-    if shape.contains(&0) {
-        return;
+/// Splits `a` horizontally at explicit `indices`.
+pub fn hsplit_indices(a: &Array, indices: &[isize]) -> Result<Vec<Array>> {
+    if a.ndim() == 0 {
+        return Err(Error::InvalidValue);
     }
-    if shape.is_empty() {
-        unsafe { dst.0.copy_from_nonoverlapping(src.0, elem_size) };
-        return;
+    let ax = isize::from(a.ndim() > 1);
+    split_indices(a, indices, ax)
+}
+
+/// Splits `a` vertically (along axis 0, requiring `ndim >= 2`) into equal `sections`.
+pub fn vsplit(a: &Array, sections: usize) -> Result<Vec<Array>> {
+    if a.ndim() < 2 {
+        return Err(Error::InvalidValue);
     }
-    let es = elem_size as isize;
-    walk::walk(shape, [dst.1, src.1], |at, len, step| unsafe {
-        let (d0, s0) = (dst.0.offset(at[0] * es), src.0.offset(at[1] * es));
-        if step == [1, 1] {
-            d0.copy_from_nonoverlapping(s0, len * elem_size);
+    split_sections(a, sections, 0, true)
+}
+
+/// Splits `a` vertically at explicit `indices`.
+pub fn vsplit_indices(a: &Array, indices: &[isize]) -> Result<Vec<Array>> {
+    if a.ndim() < 2 {
+        return Err(Error::InvalidValue);
+    }
+    split_indices(a, indices, 0)
+}
+
+/// Splits `a` depth-wise (along axis 2, requiring `ndim >= 3`) into equal `sections`.
+pub fn dsplit(a: &Array, sections: usize) -> Result<Vec<Array>> {
+    if a.ndim() < 3 {
+        return Err(Error::InvalidValue);
+    }
+    split_sections(a, sections, 2, true)
+}
+
+/// Splits `a` depth-wise at explicit `indices`.
+pub fn dsplit_indices(a: &Array, indices: &[isize]) -> Result<Vec<Array>> {
+    if a.ndim() < 3 {
+        return Err(Error::InvalidValue);
+    }
+    split_indices(a, indices, 2)
+}
+
+/// Unstacks `a` along `axis` into zero-copy views with `axis` removed.
+pub fn unstack(a: &Array, axis: isize) -> Result<Vec<Array>> {
+    if a.ndim() == 0 {
+        return Err(Error::InvalidValue);
+    }
+    let ax = resolve_axis(axis, a.ndim())?;
+    let shape = a.shape();
+    let strides = a.strides();
+    let len = shape[ax];
+    let mut ns = shape.to_vec();
+    ns.remove(ax);
+    let st_ax = strides[ax];
+    let mut nst = strides.to_vec();
+    nst.remove(ax);
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let delta = if ns.contains(&0) {
+            0
         } else {
-            let (sd, ss) = (step[0] * es, step[1] * es);
-            for i in 0..len as isize {
-                d0.offset(i * sd)
-                    .copy_from_nonoverlapping(s0.offset(i * ss), elem_size);
-            }
-        }
-    });
+            i as isize * st_ax
+        };
+        out.push(a.view(delta, &ns, &nst)?);
+    }
+    Ok(out)
 }
 
-/// Shifts elements along `axis` by `shift` positions.
-///
-/// # Safety
-/// `src` and `dst` must be valid for `shape` and not overlap.
-pub unsafe fn roll_raw(
-    shape: &[usize],
-    axis: usize,
-    shift: isize,
-    src: (*const u8, &[isize]),
-    dst: (*mut u8, &[isize]),
-    elem_size: usize,
-) {
-    let n = shape[axis];
-    if n == 0 || shape.contains(&0) {
-        return;
-    }
-    let sh = shift.rem_euclid(n as isize) as usize;
-    let es = elem_size as isize;
-    let (sa, sd) = (src.1[axis] * es, dst.1[axis] * es);
-    let mut outer = [1usize; MAX_NDIM];
-    outer[..shape.len()].copy_from_slice(shape);
-    outer[axis] = 1;
-    walk::walk(
-        &outer[..shape.len()],
-        [dst.1, src.1],
-        |at, len, step| unsafe {
-            for i in 0..len as isize {
-                let sp = src.0.offset((at[1] + i * step[1]) * es);
-                let dp = dst.0.offset((at[0] + i * step[0]) * es);
-                for j in 0..n {
-                    let to = (j + sh) % n;
-                    dp.offset(to as isize * sd)
-                        .copy_from_nonoverlapping(sp.offset(j as isize * sa), elem_size);
-                }
-            }
-        },
-    );
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
 
-/// Repeats elements along `axis` according to `repeats` (length 1 or `shape[axis]`).
-///
-/// # Safety
-/// `src` must be valid for `shape` and `dst` for `shape` with `axis` scaled by sum of `repeats`.
-pub unsafe fn repeat_raw(
-    shape: &[usize],
-    axis: usize,
-    repeats: &[usize],
-    src: (*const u8, &[isize]),
-    dst: (*mut u8, &[isize]),
-    elem_size: usize,
-) {
-    let n = shape[axis];
-    if n == 0 || shape.contains(&0) {
-        return;
+    fn arr<T: Item>(v: Vec<T>, shape: &[usize]) -> Array {
+        Array::from_vec(v, shape).unwrap()
     }
-    let es = elem_size as isize;
-    let (sa, sd) = (src.1[axis] * es, dst.1[axis] * es);
-    let mut outer = [1usize; MAX_NDIM];
-    outer[..shape.len()].copy_from_slice(shape);
-    outer[axis] = 1;
-    walk::walk(
-        &outer[..shape.len()],
-        [dst.1, src.1],
-        |at, len, step| unsafe {
-            for i in 0..len as isize {
-                let sp = src.0.offset((at[1] + i * step[1]) * es);
-                let dp = dst.0.offset((at[0] + i * step[0]) * es);
-                let mut out_j = 0isize;
-                for j in 0..n {
-                    let r = if repeats.len() == 1 {
-                        repeats[0]
-                    } else {
-                        repeats[j]
-                    };
-                    let src_elem = sp.offset(j as isize * sa);
-                    for _ in 0..r {
-                        dp.offset(out_j * sd)
-                            .copy_from_nonoverlapping(src_elem, elem_size);
-                        out_j += 1;
-                    }
-                }
-            }
-        },
-    );
-}
 
-/// Tiles `src` (`src_shape`) into `dst` (`dst_shape`).
-///
-/// # Safety
-/// `src` and `dst` must be valid for `src_shape` and `dst_shape`.
-pub unsafe fn tile_raw(
-    src_shape: &[usize],
-    src: (*const u8, &[isize]),
-    dst_shape: &[usize],
-    dst: (*mut u8, &[isize]),
-    elem_size: usize,
-) {
-    if dst_shape.contains(&0) {
-        return;
+    #[test]
+    fn reshape_copy_views_and_ravel_flatten() {
+        let a = arr((0..12i64).collect(), &[3, 4]);
+        let r = a.reshape_copy(&[2, -1], Order::C).unwrap();
+        assert!(Arc::ptr_eq(r.storage(), a.storage()));
+        assert_eq!(r.shape(), &[2, 6]);
+
+        let r_f = a.reshape_copy(&[-1, 2], Order::F).unwrap();
+        assert!(!Arc::ptr_eq(r_f.storage(), a.storage()));
+        assert_eq!(r_f.shape(), &[6, 2]);
+        assert!(r_f.is_f_contiguous());
+        assert_eq!(
+            r_f.to_vec::<i64>().unwrap(),
+            [0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11]
+        );
+
+        let rav = a.ravel(Order::C).unwrap();
+        assert!(Arc::ptr_eq(rav.storage(), a.storage()));
+        assert_eq!(rav.shape(), &[12]);
+
+        let fl = a.flatten(Order::C);
+        assert!(!Arc::ptr_eq(fl.storage(), a.storage()));
+        assert_eq!(fl.to_vec::<i64>().unwrap(), (0..12).collect::<Vec<_>>());
+
+        let t = a.transpose(None).unwrap();
+        assert!(Arc::ptr_eq(t.storage(), a.storage()));
+        assert_eq!(t.shape(), &[4, 3]);
+        assert!(!Arc::ptr_eq(
+            t.ravel(Order::C).unwrap().storage(),
+            a.storage()
+        ));
+        assert!(reshape(&t, &[12], Order::C, Some(false)).is_err());
+
+        assert!(a.reshape_copy(&[-1, -1], Order::C).is_err());
+        assert!(a.reshape_copy(&[5, -1], Order::C).is_err());
     }
-    let ndim = dst_shape.len();
-    let lead = ndim - src_shape.len();
-    let mut pad_shape = [1usize; MAX_NDIM];
-    let mut pad_strides = [0isize; MAX_NDIM];
-    pad_shape[lead..ndim].copy_from_slice(src_shape);
-    pad_strides[lead..ndim].copy_from_slice(src.1);
-    let es = elem_size as isize;
-    let last = dst_shape[ndim - 1];
-    let last_src = pad_shape[ndim - 1];
-    let sd_last = dst.1[ndim - 1] * es;
-    let ss_last = pad_strides[ndim - 1] * es;
-    walk::lines(dst_shape, [dst.1], |idx, [od]| unsafe {
-        let mut os = 0isize;
-        for ax in 0..ndim - 1 {
-            os += (idx[ax] % pad_shape[ax]) as isize * pad_strides[ax];
-        }
-        let sp = src.0.offset(os * es);
-        let dp = dst.0.offset(od * es);
-        for c in 0..last {
-            dp.offset(c as isize * sd_last)
-                .copy_from_nonoverlapping(sp.offset((c % last_src) as isize * ss_last), elem_size);
-        }
-    });
+
+    #[test]
+    fn axis_reordering_flip_rot90_and_10d_64d() {
+        let a = arr((0..24i32).collect(), &[2, 3, 4]);
+        let sw = a.swapaxes(0, -1).unwrap();
+        assert!(Arc::ptr_eq(sw.storage(), a.storage()));
+        assert_eq!(sw.shape(), &[4, 3, 2]);
+
+        let mv = a.moveaxis(&[0, -1], &[-1, 0]).unwrap();
+        assert_eq!(mv.shape(), &[4, 3, 2]);
+        let rl = a.rollaxis(2, 0).unwrap();
+        assert_eq!(rl.shape(), &[4, 2, 3]);
+
+        let exp = a.expand_dims(&[0, -1]).unwrap();
+        assert!(Arc::ptr_eq(exp.storage(), a.storage()));
+        assert_eq!(exp.shape(), &[1, 2, 3, 4, 1]);
+        let sq = exp.squeeze(None).unwrap();
+        assert_eq!(sq.shape(), &[2, 3, 4]);
+        assert!(a.squeeze(Some(&[0])).is_err());
+
+        let m = arr((0..6i64).collect(), &[2, 3]);
+        let flp = m.flip(Some(&[-1])).unwrap();
+        assert!(Arc::ptr_eq(flp.storage(), m.storage()));
+        assert_eq!(flp.to_vec::<i64>().unwrap(), [2, 1, 0, 5, 4, 3]);
+
+        let rot = m.rot90(1, (0, 1)).unwrap();
+        assert_eq!(rot.shape(), &[3, 2]);
+        assert_eq!(rot.to_vec::<i64>().unwrap(), [2, 5, 1, 4, 0, 3]);
+
+        // 10D transpose/flip/roll
+        let s10 = [2, 1, 2, 1, 2, 1, 2, 1, 1, 3];
+        let a10 = Array::from_vec((0..48i32).collect(), &s10).unwrap();
+        let t10 = a10.transpose(None).unwrap();
+        assert_eq!(t10.shape(), &[3, 1, 1, 2, 1, 2, 1, 2, 1, 2]);
+        let f10 = a10.flip(Some(&[0, -1])).unwrap();
+        assert_eq!(
+            f10.get_scalar(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
+            crate::Scalar::I32(26)
+        );
+        let r10 = a10.roll(&[1, -1], Some(&[0, -1])).unwrap();
+        assert_eq!(r10.shape(), &s10);
+        assert_eq!(
+            r10.get_scalar(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
+            crate::Scalar::I32(25)
+        );
+
+        // 64D transpose/flip/roll/squeeze/expand_dims/split/tile
+        let mut s64 = [1usize; MAX_NDIM];
+        s64[0] = 2;
+        s64[63] = 3;
+        let a64 = Array::from_vec((0..6i32).collect(), &s64).unwrap();
+        let t64 = a64.transpose(None).unwrap();
+        assert_eq!(t64.ndim(), 64);
+        assert_eq!(t64.shape()[0], 3);
+        assert_eq!(t64.shape()[63], 2);
+
+        let f64 = a64.flip(Some(&[-1])).unwrap();
+        assert_eq!(f64.to_vec::<i32>().unwrap(), [2, 1, 0, 5, 4, 3]);
+        let r64 = a64.roll(&[1], Some(&[-1])).unwrap();
+        assert_eq!(r64.to_vec::<i32>().unwrap(), [2, 0, 1, 5, 3, 4]);
+        let sq64 = a64.squeeze(None).unwrap();
+        assert_eq!(sq64.shape(), &[2, 3]);
+
+        let sp64 = split(&a64, 3, -1).unwrap();
+        assert_eq!(sp64.len(), 3);
+        assert_eq!(sp64[1].shape()[63], 1);
+        let tile64 = a64.tile(&[1, 2]).unwrap();
+        assert_eq!(tile64.shape()[63], 6);
+
+        let cat64 = concatenate(&[&a64, &a64], Some(0)).unwrap();
+        assert_eq!(cat64.ndim(), 64);
+        assert_eq!(cat64.shape()[0], 4);
+        let mut s63 = [1usize; 63];
+        s63[62] = 2;
+        let a63 = Array::zeros(DType::I32, &s63, Order::C).unwrap();
+        let st64 = stack(&[&a63, &a63], 0).unwrap();
+        assert_eq!(st64.ndim(), 64);
+        assert_eq!(st64.shape()[0], 2);
+        let blk64 = block(&Block::List(vec![Block::Array(&a64), Block::Array(&a64)])).unwrap();
+        assert_eq!(blk64.ndim(), 64);
+        assert_eq!(blk64.shape()[63], 6);
+    }
+
+    #[test]
+    fn join_stack_block_split_and_repeat_tile() {
+        let a = arr(vec![1i32, 2], &[2]);
+        let b = arr(vec![3.0f64, 4.0], &[2]);
+        let cat = concatenate(&[&a, &b], Some(0)).unwrap();
+        assert_eq!(cat.dtype(), DType::F64);
+        assert_eq!(cat.to_vec::<f64>().unwrap(), [1.0, 2.0, 3.0, 4.0]);
+
+        let st = stack(&[&a, &a], 1).unwrap();
+        assert_eq!(st.shape(), &[2, 2]);
+        assert_eq!(st.to_vec::<i32>().unwrap(), [1, 1, 2, 2]);
+
+        assert_eq!(vstack(&[&a, &a]).unwrap().shape(), &[2, 2]);
+        assert_eq!(row_stack(&[&a, &a]).unwrap().shape(), &[2, 2]);
+        assert_eq!(hstack(&[&a, &a]).unwrap().shape(), &[4]);
+        assert_eq!(dstack(&[&a, &a]).unwrap().shape(), &[1, 2, 2]);
+        assert_eq!(
+            column_stack(&[&a, &a]).unwrap().to_vec::<i32>().unwrap(),
+            [1, 1, 2, 2]
+        );
+
+        let m1 = arr(vec![1i32, 2, 3, 4], &[2, 2]);
+        let m2 = arr(vec![5i32, 6], &[2, 1]);
+        let m3 = arr(vec![7i32, 8, 9], &[1, 3]);
+        let blk = block(&Block::List(vec![
+            Block::List(vec![Block::Array(&m1), Block::Array(&m2)]),
+            Block::Array(&m3),
+        ]))
+        .unwrap();
+        assert_eq!(blk.shape(), &[3, 3]);
+        assert_eq!(blk.to_vec::<i32>().unwrap(), [1, 2, 5, 3, 4, 6, 7, 8, 9]);
+
+        let m = arr((0..12i32).collect(), &[3, 4]);
+        let hs = hsplit(&m, 2).unwrap();
+        assert_eq!(hs[0].to_vec::<i32>().unwrap(), [0, 1, 4, 5, 8, 9]);
+        let vs = vsplit_indices(&m, &[1, 2]).unwrap();
+        assert_eq!(vs.len(), 3);
+        let asp = array_split(&arr(vec![0, 1, 2, 3, 4], &[5]), 2, 0).unwrap();
+        assert_eq!(asp[0].len(), 3);
+        assert_eq!(asp[1].len(), 2);
+
+        let un = unstack(&m, 0).unwrap();
+        assert_eq!(un.len(), 3);
+        assert_eq!(un[2].to_vec::<i32>().unwrap(), [8, 9, 10, 11]);
+
+        assert_eq!(
+            arr(vec![1, 2], &[2])
+                .repeat(&[2, 3], Some(0))
+                .unwrap()
+                .to_vec::<i32>()
+                .unwrap(),
+            [1, 1, 2, 2, 2]
+        );
+        assert_eq!(
+            arr(vec![1, 2], &[2])
+                .tile(&[2, 2])
+                .unwrap()
+                .to_vec::<i32>()
+                .unwrap(),
+            [1, 2, 1, 2, 1, 2, 1, 2]
+        );
+    }
+
+    #[test]
+    fn opaque_and_complex_support() {
+        let d = DType::opaque(8, 8).unwrap();
+        let op = Array::zeros(d, &[2, 3], Order::C).unwrap();
+        assert_eq!(op.reshape_copy(&[3, 2], Order::C).unwrap().shape(), &[3, 2]);
+        assert_eq!(op.transpose(None).unwrap().shape(), &[3, 2]);
+        assert_eq!(op.flip(Some(&[0])).unwrap().shape(), &[2, 3]);
+        assert_eq!(op.rot90(1, (0, 1)).unwrap().shape(), &[3, 2]);
+        assert_eq!(op.roll(&[1], Some(&[1])).unwrap().shape(), &[2, 3]);
+        assert_eq!(op.repeat(&[2], Some(0)).unwrap().shape(), &[4, 3]);
+        assert_eq!(op.tile(&[2, 2]).unwrap().shape(), &[4, 6]);
+        assert_eq!(concatenate(&[&op, &op], Some(0)).unwrap().shape(), &[4, 3]);
+        assert_eq!(stack(&[&op, &op], 0).unwrap().shape(), &[2, 2, 3]);
+        assert_eq!(split(&op, 2, 0).unwrap().len(), 2);
+        assert_eq!(op.ravel(Order::C).unwrap().shape(), &[6]);
+        assert_eq!(op.flatten(Order::F).shape(), &[6]);
+        assert_eq!(op.swapaxes(0, 1).unwrap().shape(), &[3, 2]);
+        assert_eq!(op.moveaxis(&[0], &[1]).unwrap().shape(), &[3, 2]);
+        assert_eq!(op.rollaxis(1, 0).unwrap().shape(), &[3, 2]);
+        assert_eq!(
+            op.expand_dims(&[0]).unwrap().squeeze(None).unwrap().shape(),
+            &[2, 3]
+        );
+        assert_eq!(broadcast_arrays(&[&op]).unwrap()[0].shape(), &[2, 3]);
+        assert_eq!(unstack(&op, 0).unwrap().len(), 2);
+        assert_eq!(
+            block(&Block::List(vec![Block::Array(&op), Block::Array(&op)]))
+                .unwrap()
+                .shape(),
+            &[2, 6]
+        );
+
+        let c = arr(
+            vec![Complex::new(1.0f32, 2.0), Complex::new(3.0, -4.0)],
+            &[2],
+        );
+        let f = arr(vec![5.0f64, 6.0], &[2]);
+        let joined = concatenate(&[&c, &f], Some(0)).unwrap();
+        assert_eq!(joined.dtype(), DType::C128);
+        assert_eq!(joined.shape(), &[4]);
+        assert_eq!(
+            joined.get_scalar(&[2]).unwrap(),
+            crate::Scalar::C128(Complex::new(5.0, 0.0))
+        );
+    }
 }

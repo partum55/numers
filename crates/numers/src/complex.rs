@@ -1,570 +1,615 @@
-//! Complex number type (`Complex<T>`) and complex array operations.
+//! Complex number operations on unified [`Array`]s (`real`, `imag`, `conj`, `angle`,
+//! `real_if_close`, `iscomplex`, `isreal`, `iscomplexobj`, `isrealobj`, `sort_complex`).
+
+#![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 
-use crate::element::{Float, RawBool};
-use crate::sort::rows;
-use crate::walk;
-use crate::{Array, AsView, Error, MAX_NDIM, Result};
+pub use crate::kernels::complex::Complex;
+use crate::kernels::complex::{ComplexFloat, cmp_complex};
+use crate::kernels::element::{Cast, RawBool};
+use crate::{Array, DType, Error, Item, Result, axis_order};
 
-/// A complex number with `#[repr(C)]` memory layout matching NumPy's `complex64` / `complex128`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Complex<T> {
-    pub re: T,
-    pub im: T,
-}
-
-impl<T> Complex<T> {
-    /// Creates a new complex number `re + im * i`.
-    #[inline(always)]
-    pub const fn new(re: T, im: T) -> Self {
-        Self { re, im }
+/// Returns the real floating-point dtype corresponding to a complex dtype (`C64 -> F32`, `C128 -> F64`).
+pub fn real_dtype(d: DType) -> Option<DType> {
+    match d {
+        DType::C64 => Some(DType::F32),
+        DType::C128 => Some(DType::F64),
+        _ => None,
     }
 }
 
-impl<T: ComplexFloat> Complex<T> {
-    /// Zero (`0 + 0i`).
-    #[inline(always)]
-    pub fn zero() -> Self {
-        Self::new(T::ZERO, T::ZERO)
-    }
-
-    /// Complex conjugate `re - im * i`.
-    #[inline(always)]
-    pub fn conj(self) -> Self {
-        Self::new(self.re, -self.im)
-    }
-
-    /// Squared Euclidean norm `re^2 + im^2`.
-    #[inline(always)]
-    pub fn norm_sq(self) -> T {
-        self.re * self.re + self.im * self.im
-    }
-
-    /// Magnitude `hypot(re, im)`.
-    #[inline(always)]
-    pub fn abs(self) -> T {
-        Float::hypot(self.re, self.im)
-    }
-
-    /// Principal phase angle in `(-pi, pi]`, matching NumPy's `arctan2(im, re)`.
-    #[inline(always)]
-    pub fn arg(self) -> T {
-        self.im.atan2_val(self.re)
-    }
-
-    /// Construct from polar coordinates `r * (cos(theta) + i sin(theta))`.
-    #[inline(always)]
-    pub fn from_polar(r: T, theta: T) -> Self {
-        let (s, c) = theta.sin_cos_val();
-        Self::new(r * c, r * s)
-    }
-
-    /// Whether either component is NaN.
-    #[inline(always)]
-    pub fn is_nan(self) -> bool {
-        self.re.is_nan_val() || self.im.is_nan_val()
+/// Returns the complex dtype corresponding to `d` (`F32`/`C64 -> C64`, other numeric -> `C128`).
+pub fn complex_dtype(d: DType) -> Option<DType> {
+    match d {
+        DType::Opaque { .. } => None,
+        DType::F32 | DType::C64 => Some(DType::C64),
+        _ => Some(DType::C128),
     }
 }
 
-impl<T: ComplexFloat> Add for Complex<T> {
-    type Output = Self;
-    #[inline(always)]
-    fn add(self, rhs: Self) -> Self {
-        Self::new(self.re + rhs.re, self.im + rhs.im)
+/// Allocates a new array of `dtype` and `shape` preserving `like`'s `"K"` axis order even when
+/// axis lengths differ from `like` (e.g. padded/cropped FFT axes).
+pub(crate) fn alloc_k_order_like(like: &Array, dtype: DType, shape: &[usize]) -> Result<Array> {
+    let ndim = shape.len();
+    if ndim != like.ndim() {
+        return Err(Error::ShapeMismatch);
     }
-}
-
-impl<T: ComplexFloat> AddAssign for Complex<T> {
-    #[inline(always)]
-    fn add_assign(&mut self, rhs: Self) {
-        self.re = self.re + rhs.re;
-        self.im = self.im + rhs.im;
+    if ndim <= 1 || shape.contains(&0) {
+        return Array::zeros(dtype, shape, crate::Order::C);
     }
-}
-
-impl<T: ComplexFloat> Sub for Complex<T> {
-    type Output = Self;
-    #[inline(always)]
-    fn sub(self, rhs: Self) -> Self {
-        Self::new(self.re - rhs.re, self.im - rhs.im)
+    let order = axis_order(ndim, &[like.strides()])?;
+    let mut laid = crate::Dims::filled(ndim, 0)?;
+    let mut back = crate::Dims::filled(ndim, 0)?;
+    for (i, &ax) in order.iter().enumerate() {
+        laid[i] = shape[ax];
+        back[ax] = i;
     }
+    Array::zeros(dtype, &laid, crate::Order::C)?.permute(&back)
 }
 
-impl<T: ComplexFloat> SubAssign for Complex<T> {
-    #[inline(always)]
-    fn sub_assign(&mut self, rhs: Self) {
-        self.re = self.re - rhs.re;
-        self.im = self.im - rhs.im;
-    }
-}
-
-impl<T: ComplexFloat> Mul for Complex<T> {
-    type Output = Self;
-    #[inline(always)]
-    fn mul(self, rhs: Self) -> Self {
-        Self::new(
-            self.re * rhs.re - self.im * rhs.im,
-            self.re * rhs.im + self.im * rhs.re,
-        )
-    }
-}
-
-impl<T: ComplexFloat> MulAssign for Complex<T> {
-    #[inline(always)]
-    fn mul_assign(&mut self, rhs: Self) {
-        *self = *self * rhs;
-    }
-}
-
-impl<T: ComplexFloat> Mul<T> for Complex<T> {
-    type Output = Self;
-    #[inline(always)]
-    fn mul(self, rhs: T) -> Self {
-        Self::new(self.re * rhs, self.im * rhs)
-    }
-}
-
-impl<T: ComplexFloat> Div for Complex<T> {
-    type Output = Self;
-    #[inline(always)]
-    fn div(self, rhs: Self) -> Self {
-        let d = rhs.norm_sq();
-        Self::new(
-            (self.re * rhs.re + self.im * rhs.im) / d,
-            (self.im * rhs.re - self.re * rhs.im) / d,
-        )
-    }
-}
-
-impl<T: ComplexFloat> Neg for Complex<T> {
-    type Output = Self;
-    #[inline(always)]
-    fn neg(self) -> Self {
-        Self::new(-self.re, -self.im)
-    }
-}
-
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for f32 {}
-    impl Sealed for f64 {}
-}
-
-/// Real floating-point scalar types (`f32`, `f64`) supported by [`Complex<T>`] and FFTs.
-pub trait ComplexFloat:
-    sealed::Sealed
-    + Float
-    + Add<Output = Self>
-    + Sub<Output = Self>
-    + Mul<Output = Self>
-    + Div<Output = Self>
-    + Neg<Output = Self>
-    + PartialOrd
+/// Converts any real numeric [`Array`] into a fresh K-order array of float type `F` (`f32` or `f64`).
+pub(crate) fn cast_real_to_float<F: Item>(a: &Array) -> Result<Array>
+where
+    RawBool: Cast<F>,
+    i8: Cast<F>,
+    u8: Cast<F>,
+    i16: Cast<F>,
+    u16: Cast<F>,
+    i32: Cast<F>,
+    u32: Cast<F>,
+    i64: Cast<F>,
+    u64: Cast<F>,
+    f32: Cast<F>,
+    f64: Cast<F>,
+    crate::half::f16: Cast<F>,
 {
-    const ZERO: Self;
-    const ONE: Self;
-    const HALF: Self;
-    const PI_VAL: Self;
-    const RAD_TO_DEG: Self;
-    const EPSILON_F64: f64;
-
-    fn from_f64_val(v: f64) -> Self;
-    fn to_f64_val(self) -> f64;
-    fn abs_val(self) -> Self;
-    fn atan2_val(self, x: Self) -> Self;
-    fn sin_cos_val(self) -> (Self, Self);
-    fn is_nan_val(self) -> bool;
-    fn cos_sin_f64(angle: f64) -> (Self, Self);
-}
-
-impl ComplexFloat for f32 {
-    const ZERO: Self = 0.0;
-    const ONE: Self = 1.0;
-    const HALF: Self = 0.5;
-    const PI_VAL: Self = std::f32::consts::PI;
-    const RAD_TO_DEG: Self = (180.0 / std::f64::consts::PI) as f32;
-    const EPSILON_F64: f64 = f32::EPSILON as f64;
-
-    #[inline(always)]
-    fn from_f64_val(v: f64) -> Self {
-        v as f32
-    }
-    #[inline(always)]
-    fn to_f64_val(self) -> f64 {
-        self as f64
-    }
-    #[inline(always)]
-    fn abs_val(self) -> Self {
-        self.abs()
-    }
-    #[inline(always)]
-    fn atan2_val(self, x: Self) -> Self {
-        self.atan2(x)
-    }
-    #[inline(always)]
-    fn sin_cos_val(self) -> (Self, Self) {
-        self.sin_cos()
-    }
-    #[inline(always)]
-    fn is_nan_val(self) -> bool {
-        self.is_nan()
-    }
-    #[inline(always)]
-    fn cos_sin_f64(angle: f64) -> (Self, Self) {
-        let (s, c) = angle.sin_cos();
-        (c as f32, s as f32)
-    }
-}
-
-impl ComplexFloat for f64 {
-    const ZERO: Self = 0.0;
-    const ONE: Self = 1.0;
-    const HALF: Self = 0.5;
-    const PI_VAL: Self = std::f64::consts::PI;
-    const RAD_TO_DEG: Self = 180.0 / std::f64::consts::PI;
-    const EPSILON_F64: f64 = f64::EPSILON;
-
-    #[inline(always)]
-    fn from_f64_val(v: f64) -> Self {
-        v
-    }
-    #[inline(always)]
-    fn to_f64_val(self) -> f64 {
-        self
-    }
-    #[inline(always)]
-    fn abs_val(self) -> Self {
-        self.abs()
-    }
-    #[inline(always)]
-    fn atan2_val(self, x: Self) -> Self {
-        self.atan2(x)
-    }
-    #[inline(always)]
-    fn sin_cos_val(self) -> (Self, Self) {
-        self.sin_cos()
-    }
-    #[inline(always)]
-    fn is_nan_val(self) -> bool {
-        self.is_nan()
-    }
-    #[inline(always)]
-    fn cos_sin_f64(angle: f64) -> (Self, Self) {
-        let (s, c) = angle.sin_cos();
-        (c, s)
-    }
-}
-
-#[inline]
-fn cmp_float_nan_last<T: ComplexFloat>(a: T, b: T) -> Ordering {
-    match (a.is_nan_val(), b.is_nan_val()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
-    }
-}
-
-/// NumPy-compatible lexicographic ordering `(re, im)` with any NaN sorted last (`-0.0 == +0.0`).
-#[inline]
-pub fn cmp_complex<T: ComplexFloat>(a: &Complex<T>, b: &Complex<T>) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (false, true) => Ordering::Less,
-        (true, false) => Ordering::Greater,
-        _ => cmp_float_nan_last(a.re, b.re).then_with(|| cmp_float_nan_last(a.im, b.im)),
-    }
-}
-
-/// Computes `angle` for strided complex elements.
-///
-/// # Safety
-/// Same requirements as [`crate::raw::unary`].
-pub unsafe fn angle_complex_raw<T: ComplexFloat>(
-    shape: &[usize],
-    a: (*const Complex<T>, &[isize]),
-    out: (*mut T, &[isize]),
-    deg: bool,
-) {
-    unsafe {
-        walk::unary(shape, a, out, |z| {
-            let v = z.im.atan2_val(z.re);
-            if deg { v * T::RAD_TO_DEG } else { v }
+    if a.dtype().is_complex() || a.dtype().is_opaque() {
+        return Err(Error::CastError {
+            from: a.dtype(),
+            to: F::DTYPE,
         });
     }
-}
-
-/// Computes `angle` for strided real floating-point elements (`atan2(+0.0, re)`).
-///
-/// # Safety
-/// Same requirements as [`crate::raw::unary`].
-pub unsafe fn angle_real_raw<T: ComplexFloat>(
-    shape: &[usize],
-    a: (*const T, &[isize]),
-    out: (*mut T, &[isize]),
-    deg: bool,
-) {
-    unsafe {
-        walk::unary(shape, a, out, |re| {
-            let v = T::ZERO.atan2_val(re);
-            if deg { v * T::RAD_TO_DEG } else { v }
-        });
+    if a.dtype() == F::DTYPE {
+        return Ok(a.clone());
+    }
+    match a.dtype() {
+        DType::Bool => a.map_unary(|x: RawBool| Cast::<F>::cast(x)),
+        DType::I8 => a.map_unary(|x: i8| Cast::<F>::cast(x)),
+        DType::U8 => a.map_unary(|x: u8| Cast::<F>::cast(x)),
+        DType::I16 => a.map_unary(|x: i16| Cast::<F>::cast(x)),
+        DType::U16 => a.map_unary(|x: u16| Cast::<F>::cast(x)),
+        DType::I32 => a.map_unary(|x: i32| Cast::<F>::cast(x)),
+        DType::U32 => a.map_unary(|x: u32| Cast::<F>::cast(x)),
+        DType::I64 => a.map_unary(|x: i64| Cast::<F>::cast(x)),
+        DType::U64 => a.map_unary(|x: u64| Cast::<F>::cast(x)),
+        DType::F16 => a.map_unary(|x: crate::half::f16| Cast::<F>::cast(x)),
+        DType::F32 => a.map_unary(|x: f32| Cast::<F>::cast(x)),
+        DType::F64 => a.map_unary(|x: f64| Cast::<F>::cast(x)),
+        DType::C64 | DType::C128 | DType::Opaque { .. } => unreachable!(),
     }
 }
 
-/// Computes complex conjugate for strided complex elements.
-///
-/// # Safety
-/// Same requirements as [`crate::raw::unary`].
-pub unsafe fn conj_raw<T: ComplexFloat>(
-    shape: &[usize],
-    a: (*const Complex<T>, &[isize]),
-    out: (*mut Complex<T>, &[isize]),
-) {
-    unsafe {
-        walk::unary(shape, a, out, Complex::conj);
-    }
-}
-
-/// Computes `iscomplex` (`im != 0`) for strided complex elements.
-///
-/// # Safety
-/// Same requirements as [`crate::raw::unary`].
-pub unsafe fn iscomplex_raw<T: ComplexFloat>(
-    shape: &[usize],
-    a: (*const Complex<T>, &[isize]),
-    out: (*mut RawBool, &[isize]),
-) {
-    unsafe {
-        walk::unary(shape, a, out, |z| RawBool::from(z.im != T::ZERO));
-    }
-}
-
-/// Computes `isreal` (`im == 0`) for strided complex elements.
-///
-/// # Safety
-/// Same requirements as [`crate::raw::unary`].
-pub unsafe fn isreal_raw<T: ComplexFloat>(
-    shape: &[usize],
-    a: (*const Complex<T>, &[isize]),
-    out: (*mut RawBool, &[isize]),
-) {
-    unsafe {
-        walk::unary(shape, a, out, |z| RawBool::from(z.im == T::ZERO));
-    }
-}
-
-/// Returns `true` iff every element satisfies `|im| < tol` (using `tol * eps` if `tol > 1.0`).
-///
-/// # Safety
-/// Every element reachable via `shape` and `a` must be valid for reads.
-pub unsafe fn all_imag_close_raw<T: ComplexFloat>(
-    shape: &[usize],
-    a: (*const Complex<T>, &[isize]),
-    tol: f64,
-) -> bool {
-    let thresh = if tol > 1.0 { T::EPSILON_F64 * tol } else { tol };
-    let Some(plan) = walk::Plan::new(shape, [a.1]) else {
-        return true;
-    };
-    let mut ok = true;
-    plan.range(0, plan.len(), |at, len, step| {
-        if !ok {
-            return;
-        }
-        let ptr = unsafe { a.0.offset(at[0]) };
-        let s = step[0];
-        for i in 0..len as isize {
-            let z = unsafe { *ptr.offset(i * s) };
-            if z.im.abs_val().to_f64_val().partial_cmp(&thresh) != Some(Ordering::Less) {
-                ok = false;
-                return;
-            }
-        }
-    });
-    ok
-}
-
-/// Sorts complex rows along `axis` using NumPy's `(re, im)` order with NaNs last.
-///
-/// # Safety
-/// Same requirements as [`crate::raw::unary`].
-pub unsafe fn sort_complex_rows<T: ComplexFloat>(
-    shape: &[usize],
-    axis: usize,
-    a: (*const Complex<T>, &[isize]),
-    out: (*mut Complex<T>, &[isize]),
-) {
-    let (n, sa, so) = (shape[axis] as isize, a.1[axis], out.1[axis]);
-    let mut scratch = Vec::with_capacity(n as usize);
-    unsafe {
-        rows(shape, axis, a, out, |src, dst| {
-            scratch.clear();
-            for i in 0..n {
-                scratch.push(*src.offset(i * sa));
-            }
-            scratch.sort_unstable_by(cmp_complex);
-            for (i, &val) in scratch.iter().enumerate() {
-                dst.offset(i as isize * so).write(val);
-            }
-        });
-    }
-}
-
-fn c_strides(shape: &[usize]) -> [isize; MAX_NDIM] {
-    let mut out = [0isize; MAX_NDIM];
-    let mut step = 1isize;
-    for i in (0..shape.len()).rev() {
-        out[i] = step;
-        step *= shape[i] as isize;
-    }
-    out
-}
-
-/// Returns the complex conjugate of every element.
-pub fn conj<T: ComplexFloat>(a: impl AsView<Complex<T>>) -> Array<Complex<T>> {
-    let v = a.as_view();
-    let shape = v.shape();
-    let mut out = Array::zeros(shape).expect("valid shape");
-    let so = c_strides(shape);
-    unsafe {
-        conj_raw(
-            shape,
-            (v.ptr, v.layout.strides()),
-            (out.as_mut_slice().as_mut_ptr(), &so[..shape.len()]),
-        );
-    }
-    out
-}
-
-/// Extracts the real part of a complex array.
-pub fn real<T: ComplexFloat>(a: impl AsView<Complex<T>>) -> Array<T> {
-    let v = a.as_view();
-    let shape = v.shape();
-    let mut out = Array::zeros(shape).expect("valid shape");
-    let so = c_strides(shape);
-    unsafe {
-        walk::unary(
-            shape,
-            (v.ptr, v.layout.strides()),
-            (out.as_mut_slice().as_mut_ptr(), &so[..shape.len()]),
-            |z| z.re,
-        );
-    }
-    out
-}
-
-/// Extracts the imaginary part of a complex array.
-pub fn imag<T: ComplexFloat>(a: impl AsView<Complex<T>>) -> Array<T> {
-    let v = a.as_view();
-    let shape = v.shape();
-    let mut out = Array::zeros(shape).expect("valid shape");
-    let so = c_strides(shape);
-    unsafe {
-        walk::unary(
-            shape,
-            (v.ptr, v.layout.strides()),
-            (out.as_mut_slice().as_mut_ptr(), &so[..shape.len()]),
-            |z| z.im,
-        );
-    }
-    out
-}
-
-/// Computes the counterclockwise angle in `(-pi, pi]` (or degrees if `deg`).
-pub fn angle<T: ComplexFloat>(a: impl AsView<Complex<T>>, deg: bool) -> Array<T> {
-    let v = a.as_view();
-    let shape = v.shape();
-    let mut out = Array::zeros(shape).expect("valid shape");
-    let so = c_strides(shape);
-    unsafe {
-        angle_complex_raw(
-            shape,
-            (v.ptr, v.layout.strides()),
-            (out.as_mut_slice().as_mut_ptr(), &so[..shape.len()]),
-            deg,
-        );
-    }
-    out
-}
-
-/// Returns `true` for each element whose imaginary part is non-zero.
-pub fn iscomplex<T: ComplexFloat>(a: impl AsView<Complex<T>>) -> Array<bool> {
-    let v = a.as_view();
-    let shape = v.shape();
-    let mut out = Array::zeros(shape).expect("valid shape");
-    let so = c_strides(shape);
-    unsafe {
-        walk::unary(
-            shape,
-            (v.ptr, v.layout.strides()),
-            (out.as_mut_slice().as_mut_ptr(), &so[..shape.len()]),
-            |z| z.im != T::ZERO,
-        );
-    }
-    out
-}
-
-/// Returns `true` for each element whose imaginary part is zero.
-pub fn isreal<T: ComplexFloat>(a: impl AsView<Complex<T>>) -> Array<bool> {
-    let v = a.as_view();
-    let shape = v.shape();
-    let mut out = Array::zeros(shape).expect("valid shape");
-    let so = c_strides(shape);
-    unsafe {
-        walk::unary(
-            shape,
-            (v.ptr, v.layout.strides()),
-            (out.as_mut_slice().as_mut_ptr(), &so[..shape.len()]),
-            |z| z.im == T::ZERO,
-        );
-    }
-    out
-}
-
-/// If all imaginary parts have magnitude below `tol` (times `eps` when `tol > 1`), returns the
-/// real part; otherwise returns `Err(copy)` of the complex array.
-pub fn real_if_close<T: ComplexFloat>(
-    a: impl AsView<Complex<T>>,
-    tol: f64,
-) -> std::result::Result<Array<T>, Array<Complex<T>>> {
-    let v = a.as_view();
-    let shape = v.shape();
-    if unsafe { all_imag_close_raw(shape, (v.ptr, v.layout.strides()), tol) } {
-        Ok(real(v))
+/// Zero-copy view of the real (`at = 0`) or imaginary (`at = 1`) part of a complex array.
+fn complex_part(a: &Array, at: usize) -> Result<Array> {
+    let real_dt = real_dtype(a.dtype()).ok_or(Error::InvalidValue)?;
+    // On an empty complex array `storage.len()` may be 0, so a non-zero offset would exceed bounds.
+    let delta = if a.is_empty() {
+        0
     } else {
-        let mut out = Array::zeros(shape).expect("valid shape");
-        let so = c_strides(shape);
-        unsafe {
-            walk::unary(
-                shape,
-                (v.ptr, v.layout.strides()),
-                (out.as_mut_slice().as_mut_ptr(), &so[..shape.len()]),
-                |z| z,
-            );
-        }
-        Err(out)
+        (at * real_dt.size()) as isize
+    };
+    a.view_with_dtype(real_dt, delta, a.shape(), a.strides())
+}
+
+/// `numpy.real`: returns a zero-copy view of the real part for complex arrays, or a view/clone for real arrays.
+pub fn real(a: &Array) -> Result<Array> {
+    if a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    match real_dtype(a.dtype()) {
+        Some(_) => complex_part(a, 0),
+        None => Ok(a.clone()),
     }
 }
 
-/// Sorts a complex array along its last axis by `(re, im)` with NaNs last.
-pub fn sort_complex<T: ComplexFloat>(a: impl AsView<Complex<T>>) -> Result<Array<Complex<T>>> {
-    let v = a.as_view();
-    let shape = v.shape();
-    if shape.is_empty() {
+/// `numpy.imag`: returns a zero-copy view of the imaginary part for complex arrays, or read-only zeros for real arrays.
+pub fn imag(a: &Array) -> Result<Array> {
+    if a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    match real_dtype(a.dtype()) {
+        Some(_) => complex_part(a, 1),
+        None => {
+            let mut z = Array::alloc_k_order(a.dtype(), a.shape(), &[a])?;
+            z.set_read_only();
+            Ok(z)
+        }
+    }
+}
+
+/// `numpy.real_if_close`: returns a zero-copy view of the real part when every imaginary part is
+/// within `tol` (in units of machine epsilon when `tol > 1`), or `None` otherwise.
+pub fn real_if_close(a: &Array, tol: f64) -> Result<Option<Array>> {
+    let d = a.dtype();
+    if d.is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    if real_dtype(d).is_none() {
+        return Ok(None);
+    }
+    if a.is_empty() {
+        return complex_part(a, 0).map(Some);
+    }
+    let mut close = true;
+    match d {
+        DType::C64 => {
+            let thresh = if tol > 1.0 {
+                f32::EPSILON_F64 * tol
+            } else {
+                tol
+            };
+            a.for_each_strided::<Complex<f32>>(|z| {
+                if close && f64::from(z.im.abs()).partial_cmp(&thresh) != Some(Ordering::Less) {
+                    close = false;
+                }
+            })?;
+        }
+        DType::C128 => {
+            let thresh = if tol > 1.0 {
+                f64::EPSILON_F64 * tol
+            } else {
+                tol
+            };
+            a.for_each_strided::<Complex<f64>>(|z| {
+                if close && z.im.abs().partial_cmp(&thresh) != Some(Ordering::Less) {
+                    close = false;
+                }
+            })?;
+        }
+        _ => unreachable!(),
+    }
+    if close {
+        complex_part(a, 0).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// `numpy.conjugate`: complex conjugate for complex arrays, or value copy for real numeric arrays.
+pub fn conj(a: &Array, out: Option<&Array>) -> Result<Array> {
+    let d = a.dtype();
+    if d.is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let target = match out {
+        Some(o) => {
+            if !o.is_writeable() {
+                return Err(Error::ReadOnly);
+            }
+            if o.shape() != a.shape() {
+                return Err(Error::ShapeMismatch);
+            }
+            if o.dtype() != d {
+                return Err(Error::IncompatibleDType {
+                    expected: d,
+                    got: o.dtype(),
+                });
+            }
+            if o.has_internal_overlap() {
+                return Err(Error::InvalidValue);
+            }
+            o.clone()
+        }
+        None => Array::alloc_k_order(d, a.shape(), &[a])?,
+    };
+    if a.is_empty() {
+        return Ok(target);
+    }
+    if !d.is_complex() && a.same_layout(&target) {
+        return Ok(target);
+    }
+    macro_rules! map_id {
+        ($t:ty) => {
+            a.map_unary_into::<$t, $t>(&target, |x| x)?
+        };
+    }
+    match d {
+        DType::C64 => a.map_unary_into::<Complex<f32>, Complex<f32>>(&target, Complex::conj)?,
+        DType::C128 => a.map_unary_into::<Complex<f64>, Complex<f64>>(&target, Complex::conj)?,
+        DType::Bool => map_id!(RawBool),
+        DType::I8 => map_id!(i8),
+        DType::U8 => map_id!(u8),
+        DType::I16 => map_id!(i16),
+        DType::U16 => map_id!(u16),
+        DType::I32 => map_id!(i32),
+        DType::U32 => map_id!(u32),
+        DType::I64 => map_id!(i64),
+        DType::U64 => map_id!(u64),
+        DType::F16 => map_id!(crate::half::f16),
+        DType::F32 => map_id!(f32),
+        DType::F64 => map_id!(f64),
+        DType::Opaque { .. } => unreachable!(),
+    }
+    Ok(target)
+}
+
+/// `numpy.angle(a, deg)`: counterclockwise phase angle in `(-pi, pi]` (or degrees when `deg = true`).
+pub fn angle(a: &Array, deg: bool) -> Result<Array> {
+    let d = a.dtype();
+    if d.is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    match d {
+        // atan2 in float32 rounded to float16, then NumPy's `a *= 180/pi` in float16.
+        DType::F16 => {
+            let r = angle(&crate::half::widen(a)?, false)?.astype(DType::F16)?;
+            if !deg {
+                return Ok(r);
+            }
+            let f = crate::half::f16::from_f64(f64::RAD_TO_DEG).to_f32();
+            r.map_unary(|x: crate::half::f16| crate::half::f16::from_f32(x.to_f32() * f))
+        }
+        DType::C64 => a.map_unary(|z: Complex<f32>| {
+            let v = z.im.atan2(z.re);
+            if deg { v * f32::RAD_TO_DEG } else { v }
+        }),
+        DType::C128 => a.map_unary(|z: Complex<f64>| {
+            let v = z.im.atan2(z.re);
+            if deg { v * f64::RAD_TO_DEG } else { v }
+        }),
+        DType::Bool | DType::I8 | DType::U8 | DType::I16 | DType::U16 | DType::F32 => {
+            macro_rules! ang32 {
+                ($t:ty) => {
+                    a.map_unary(|x: $t| {
+                        let re: f32 = Cast::<f32>::cast(x);
+                        let v = 0.0_f32.atan2(re);
+                        if deg { v * f32::RAD_TO_DEG } else { v }
+                    })
+                };
+            }
+            match d {
+                DType::Bool => ang32!(RawBool),
+                DType::I8 => ang32!(i8),
+                DType::U8 => ang32!(u8),
+                DType::I16 => ang32!(i16),
+                DType::U16 => ang32!(u16),
+                DType::F32 => ang32!(f32),
+                _ => unreachable!(),
+            }
+        }
+        DType::I32 | DType::U32 | DType::I64 | DType::U64 | DType::F64 => {
+            macro_rules! ang64 {
+                ($t:ty) => {
+                    a.map_unary(|x: $t| {
+                        let re: f64 = Cast::<f64>::cast(x);
+                        let v = 0.0_f64.atan2(re);
+                        if deg { v * f64::RAD_TO_DEG } else { v }
+                    })
+                };
+            }
+            match d {
+                DType::I32 => ang64!(i32),
+                DType::U32 => ang64!(u32),
+                DType::I64 => ang64!(i64),
+                DType::U64 => ang64!(u64),
+                DType::F64 => ang64!(f64),
+                _ => unreachable!(),
+            }
+        }
+        DType::Opaque { .. } => unreachable!(),
+    }
+}
+
+fn is_complex_or_real(a: &Array, want_real: bool) -> Result<Array> {
+    let d = a.dtype();
+    if d.is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    match d {
+        DType::C64 => a.map_unary(|z: Complex<f32>| RawBool::from((z.im == 0.0) == want_real)),
+        DType::C128 => a.map_unary(|z: Complex<f64>| RawBool::from((z.im == 0.0) == want_real)),
+        _ => {
+            if want_real {
+                let b = RawBool::from(true);
+                let out = Array::alloc_k_order(DType::Bool, a.shape(), &[a])?;
+                out.for_each_strided_mut::<RawBool>(|x| *x = b)?;
+                Ok(out)
+            } else {
+                Array::alloc_k_order(DType::Bool, a.shape(), &[a])
+            }
+        }
+    }
+}
+
+/// `numpy.iscomplex`: elementwise boolean array testing `im != 0`.
+pub fn iscomplex(a: &Array) -> Result<Array> {
+    is_complex_or_real(a, false)
+}
+
+/// `numpy.isreal`: elementwise boolean array testing `im == 0`.
+pub fn isreal(a: &Array) -> Result<Array> {
+    is_complex_or_real(a, true)
+}
+
+/// `numpy.iscomplexobj`: returns `true` iff `a` has a complex dtype.
+pub fn iscomplexobj(a: &Array) -> bool {
+    a.dtype().is_complex()
+}
+
+/// `numpy.isrealobj`: returns `true` iff `a` does not have a complex dtype.
+pub fn isrealobj(a: &Array) -> bool {
+    !a.dtype().is_complex()
+}
+
+/// `numpy.sort_complex`: sorts `a` along its last axis by `(re, im)` with NaNs last.
+///
+/// Output dtype matches NumPy 2.x: `complex64` for `complex64`, `int8`, `uint8`, `int16`,
+/// `uint16`; `complex128` for all other numeric types (`bool`, 32/64-bit ints, floats, `complex128`).
+pub fn sort_complex(a: &Array) -> Result<Array> {
+    let d = a.dtype();
+    if d.is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    if a.ndim() == 0 {
         return Err(Error::AxisOutOfRange { axis: 0, ndim: 0 });
     }
-    let mut out = Array::zeros(shape)?;
-    let so = c_strides(shape);
-    unsafe {
-        sort_complex_rows(
-            shape,
-            shape.len() - 1,
-            (v.ptr, v.layout.strides()),
-            (out.as_mut_slice().as_mut_ptr(), &so[..shape.len()]),
-        );
+    let out = match d {
+        DType::C64 => a.copy_with(crate::CopyOrder::K),
+        DType::C128 => a.copy_with(crate::CopyOrder::K),
+        DType::I8 => a.map_unary(|x: i8| Complex::new(Cast::<f32>::cast(x), 0.0))?,
+        DType::U8 => a.map_unary(|x: u8| Complex::new(Cast::<f32>::cast(x), 0.0))?,
+        DType::I16 => a.map_unary(|x: i16| Complex::new(Cast::<f32>::cast(x), 0.0))?,
+        DType::U16 => a.map_unary(|x: u16| Complex::new(Cast::<f32>::cast(x), 0.0))?,
+        DType::Bool => a.map_unary(|x: RawBool| Complex::new(Cast::<f64>::cast(x), 0.0))?,
+        DType::I32 => a.map_unary(|x: i32| Complex::new(Cast::<f64>::cast(x), 0.0))?,
+        DType::U32 => a.map_unary(|x: u32| Complex::new(Cast::<f64>::cast(x), 0.0))?,
+        DType::I64 => a.map_unary(|x: i64| Complex::new(Cast::<f64>::cast(x), 0.0))?,
+        DType::U64 => a.map_unary(|x: u64| Complex::new(Cast::<f64>::cast(x), 0.0))?,
+        DType::F32 => a.map_unary(|x: f32| Complex::new(Cast::<f64>::cast(x), 0.0))?,
+        DType::F64 => a.map_unary(|x: f64| Complex::new(x, 0.0))?,
+        DType::F16 => a.map_unary(|x: crate::half::f16| Complex::new(x.to_f64(), 0.0))?,
+        DType::Opaque { .. } => unreachable!(),
+    };
+    if out.is_empty() {
+        return Ok(out);
+    }
+    match out.dtype() {
+        DType::C64 => out.for_each_row_mut::<Complex<f32>>(-1, |_, row| {
+            row.sort_unstable_by(cmp_complex);
+        })?,
+        DType::C128 => out.for_each_row_mut::<Complex<f64>>(-1, |_, row| {
+            row.sort_unstable_by(cmp_complex);
+        })?,
+        _ => unreachable!(),
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Order, Scalar};
+
+    fn c128(v: &[(f64, f64)], shape: &[usize]) -> Array {
+        let data: Vec<_> = v.iter().map(|&(re, im)| Complex::new(re, im)).collect();
+        Array::from_vec(data, shape).unwrap()
+    }
+
+    fn c64(v: &[(f32, f32)], shape: &[usize]) -> Array {
+        let data: Vec<_> = v.iter().map(|&(re, im)| Complex::new(re, im)).collect();
+        Array::from_vec(data, shape).unwrap()
+    }
+
+    #[test]
+    fn real_and_imag_views_and_empty() {
+        let a = c128(&[(1.0, 2.0), (3.0, -4.0)], &[2]);
+        let r = real(&a).unwrap();
+        let i = imag(&a).unwrap();
+        assert!(r.shares_storage(&a));
+        assert!(i.shares_storage(&a));
+        assert_eq!(r.to_vec::<f64>().unwrap(), [1.0, 3.0]);
+        assert_eq!(i.to_vec::<f64>().unwrap(), [2.0, -4.0]);
+
+        // Mutating through view updates original complex array.
+        i.set_scalar(&[0], Scalar::F64(99.0)).unwrap();
+        assert_eq!(a.to_vec::<Complex<f64>>().unwrap()[0].im, 99.0);
+
+        // Real input -> real shares storage, imag is read-only zeros preserving K-order.
+        let f = Array::zeros(DType::F32, &[2, 3], Order::F).unwrap();
+        f.set_scalar(&[1, 2], Scalar::F32(5.5)).unwrap();
+        assert!(real(&f).unwrap().shares_storage(&f));
+        let zi = imag(&f).unwrap();
+        assert_eq!(zi.dtype(), DType::F32);
+        assert!(!zi.is_writeable());
+        assert!(zi.is_f_contiguous());
+        assert_eq!(
+            zi.set_scalar(&[0, 0], Scalar::F32(1.0)),
+            Err(Error::ReadOnly)
+        );
+
+        // 0-length complex array must not fail offset bounds check on `imag`.
+        let empty = Array::zeros(DType::C128, &[2, 0], Order::C).unwrap();
+        let empty_im = imag(&empty).unwrap();
+        assert_eq!(
+            (empty_im.dtype(), empty_im.shape()),
+            (DType::F64, &[2, 0][..])
+        );
+        assert!(empty_im.shares_storage(&empty));
+    }
+
+    #[test]
+    fn real_if_close_and_predicates() {
+        let close = c64(&[(1.0, 1e-7), (2.0, -1e-7)], &[2]);
+        let view = real_if_close(&close, 100.0).unwrap().unwrap();
+        assert_eq!(view.dtype(), DType::F32);
+        assert!(view.shares_storage(&close));
+
+        let far = c128(&[(1.0, 1.0), (2.0, 0.0)], &[2]);
+        assert!(real_if_close(&far, 100.0).unwrap().is_none());
+
+        let with_nan = c128(&[(1.0, f64::NAN)], &[1]);
+        assert!(real_if_close(&with_nan, 100.0).unwrap().is_none());
+
+        let real_arr = Array::from_vec(vec![1i32, 2], &[2]).unwrap();
+        assert!(real_if_close(&real_arr, 100.0).unwrap().is_none());
+
+        let mixed = c128(&[(1.0, 0.0), (2.0, 1e-9), (3.0, f64::NAN)], &[3]);
+        assert_eq!(
+            iscomplex(&mixed)
+                .unwrap()
+                .to_vec::<RawBool>()
+                .unwrap()
+                .into_iter()
+                .map(bool::from)
+                .collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        assert_eq!(
+            isreal(&mixed)
+                .unwrap()
+                .to_vec::<RawBool>()
+                .unwrap()
+                .into_iter()
+                .map(bool::from)
+                .collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        assert_eq!(
+            isreal(&real_arr)
+                .unwrap()
+                .to_vec::<RawBool>()
+                .unwrap()
+                .into_iter()
+                .map(bool::from)
+                .collect::<Vec<_>>(),
+            [true, true]
+        );
+        assert!(iscomplexobj(&mixed) && !isrealobj(&mixed));
+        assert!(!iscomplexobj(&real_arr) && isrealobj(&real_arr));
+    }
+
+    #[test]
+    fn conj_complex_real_overlap_and_errors() {
+        let a = c128(&[(1.0, 2.0), (3.0, -4.0), (5.0, 6.0), (7.0, -8.0)], &[2, 2]);
+        let c = conj(&a, None).unwrap();
+        assert_eq!(
+            c.to_vec::<Complex<f64>>().unwrap(),
+            [
+                Complex::new(1.0, -2.0),
+                Complex::new(3.0, 4.0),
+                Complex::new(5.0, -6.0),
+                Complex::new(7.0, 8.0),
+            ]
+        );
+
+        // Overlapping transposed out must not corrupt read-before-write.
+        let at = a.t();
+        conj(&a, Some(&at)).unwrap();
+        assert_eq!(
+            a.to_vec::<Complex<f64>>().unwrap(),
+            [
+                Complex::new(1.0, -2.0),
+                Complex::new(5.0, -6.0),
+                Complex::new(3.0, 4.0),
+                Complex::new(7.0, 8.0),
+            ]
+        );
+
+        // Real inputs work on all numeric dtypes.
+        let ri = Array::from_vec(vec![1i32, -2, 3], &[3]).unwrap();
+        assert_eq!(
+            conj(&ri, None).unwrap().to_vec::<i32>().unwrap(),
+            [1, -2, 3]
+        );
+        conj(&ri, Some(&ri)).unwrap();
+
+        // Semantic errors on `out`.
+        let mut ro = Array::zeros(DType::C128, &[2, 2], Order::C).unwrap();
+        ro.set_read_only();
+        assert_eq!(conj(&a, Some(&ro)).unwrap_err(), Error::ReadOnly);
+        let bad_shape = Array::zeros(DType::C128, &[4], Order::C).unwrap();
+        assert_eq!(
+            conj(&a, Some(&bad_shape)).unwrap_err(),
+            Error::ShapeMismatch
+        );
+        let bad_dt = Array::zeros(DType::C64, &[2, 2], Order::C).unwrap();
+        assert_eq!(
+            conj(&a, Some(&bad_dt)).unwrap_err(),
+            Error::IncompatibleDType {
+                expected: DType::C128,
+                got: DType::C64
+            }
+        );
+    }
+
+    #[test]
+    fn angle_all_dtypes_and_signs() {
+        let z = c128(&[(1.0, 1.0), (-0.0, 0.0), (-1.0, -0.0)], &[3]);
+        let degs = angle(&z, true).unwrap().to_vec::<f64>().unwrap();
+        assert!((degs[0] - 45.0).abs() < 1e-12);
+        assert!((degs[1] - 180.0).abs() < 1e-12);
+        assert!((degs[2] + 180.0).abs() < 1e-12);
+
+        let u = Array::from_vec(vec![0u8, 2], &[2]).unwrap();
+        let au = angle(&u, false).unwrap();
+        assert_eq!(au.dtype(), DType::F32);
+        assert_eq!(au.to_vec::<f32>().unwrap(), [0.0, 0.0]);
+
+        let i8a = Array::from_vec(vec![-3i8, 5], &[2]).unwrap();
+        let ai8 = angle(&i8a, false).unwrap();
+        assert_eq!(ai8.dtype(), DType::F32);
+        assert!((ai8.to_vec::<f32>().unwrap()[0] - std::f32::consts::PI).abs() < 1e-6);
+
+        let b = Array::from_vec(vec![RawBool::from(true), RawBool::from(false)], &[2]).unwrap();
+        let ab = angle(&b, false).unwrap();
+        assert_eq!(ab.dtype(), DType::F32);
+        assert_eq!(ab.to_vec::<f32>().unwrap(), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn sort_complex_strided_f_order_nan_and_10d() {
+        let f_in = Array::from_vec(
+            vec![
+                Complex::new(2.0f64, 0.0),
+                Complex::new(1.0, f64::NAN),
+                Complex::new(1.0, 2.0),
+                Complex::new(1.0, -2.0),
+                Complex::new(f64::NAN, 1.0),
+                Complex::new(-0.0, 0.0),
+            ],
+            &[2, 3],
+        )
+        .unwrap()
+        .copy(Order::F);
+        let sorted = sort_complex(&f_in).unwrap();
+        assert!(sorted.is_f_contiguous());
+        let v = sorted.to_vec::<Complex<f64>>().unwrap();
+        assert_eq!(v[0], Complex::new(1.0, 2.0));
+        assert_eq!(v[1], Complex::new(2.0, 0.0));
+        assert_eq!(v[2].re, 1.0);
+        assert!(v[2].im.is_nan());
+        assert_eq!(v[3], Complex::new(-0.0, 0.0));
+        assert_eq!(v[4], Complex::new(1.0, -2.0));
+        assert!(v[5].re.is_nan());
+
+        // Dtype table matching NumPy 2.x
+        let f32a = Array::from_vec(vec![3.0f32, 1.0], &[2]).unwrap();
+        assert_eq!(sort_complex(&f32a).unwrap().dtype(), DType::C128);
+        let i16a = Array::from_vec(vec![3i16, 1], &[2]).unwrap();
+        assert_eq!(sort_complex(&i16a).unwrap().dtype(), DType::C64);
+        let ba = Array::from_vec(vec![RawBool::from(true), RawBool::from(false)], &[2]).unwrap();
+        assert_eq!(sort_complex(&ba).unwrap().dtype(), DType::C128);
+
+        // 10D support
+        let d10 = Array::ones(DType::C64, &[1, 2, 1, 1, 1, 1, 1, 1, 1, 3], Order::C).unwrap();
+        assert_eq!(sort_complex(&d10).unwrap().ndim(), 10);
+
+        // 0D and Opaque errors
+        let z0 = Array::from_scalar(Scalar::F64(1.0)).unwrap();
+        assert!(sort_complex(&z0).is_err());
+        let op = Array::zeros(DType::opaque(8, 8).unwrap(), &[2], Order::C).unwrap();
+        assert_eq!(real(&op).unwrap_err(), Error::InvalidValue);
+        assert_eq!(conj(&op, None).unwrap_err(), Error::InvalidValue);
+    }
 }

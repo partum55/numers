@@ -1,0 +1,102 @@
+# NumPy compatibility
+
+`numers` reimplements NumPy 2.x in pure Rust (`crates/numers`). NumPy is not a dependency of the
+crate, and interop happens only at the Python boundary through the buffer protocol,
+`__array_interface__` and DLPack. This file covers what is implemented, where numers deliberately
+differs from NumPy, and what is still missing.
+
+## Coverage
+
+| NumPy | numers module |
+| --- | --- |
+| `ndarray`, dtypes, casting, promotion (NEP 50) | `array`, `dtype`, `scalar`, `layout`, `storage` |
+| ufuncs, `out=`, `where=`, `casting=`, `errstate` | `ufunc`, `err_state` |
+| reductions, cumulative and `nan*` functions | `reduce` |
+| shape manipulation, indexing, sorting | `shape`, `index`, `sort` |
+| array creation, `manip`, math functions, histograms, set routines | `create`, `manip`, `math_fn` |
+| complex helpers, `numpy.fft`, `numpy.linalg`, `numpy.random` (`Generator`, `RandomState`) | `complex`, `fft`, `linalg`, `random` |
+| `array_repr`, `array_str`, `array2string`, print options | `print` |
+| `.npy`: `save` / `load` | `io` |
+| `.npz`: `savez`, `savez_compressed`, `load` | `io_npz` |
+| `loadtxt`, `savetxt`, `genfromtxt`, `fromstring` | `io_text` |
+| `frombuffer`, `fromfile`, `ndarray.tofile` | `io_binary` |
+| `poly`, `roots`, `polyval`, `polyfit`, `polyadd`/`sub`/`mul`/`div`/`der`/`int` | `poly` |
+| `numpy.polynomial`: `*val`, `*add`, `*sub`, `*der`, `*vander`, `*fit` for the power, Chebyshev, Legendre, Laguerre, Hermite and HermiteE bases | `poly` (`Basis`) |
+| `numpy.testing`: `assert_array_equal`, `assert_allclose`, `assert_almost_equal`, `assert_approx_equal`, `assert_array_less`, `assert_array_max_ulp` | `testing` |
+| `finfo`, `iinfo` | `limits` (`DType::finfo`, `DType::iinfo`) |
+| `base_repr`, `binary_repr`, `format_float_positional`, `format_float_scientific`, `fix`, `isfortran`, `isdtype`, `issubdtype` | `misc` |
+
+How these are checked:
+- `.npz` reading is tested on archives that NumPy wrote.
+- printf formatting, `savetxt` output, polynomial results, assertion messages and float formatting are compared against goldens that NumPy generated (`crates/numers/tests/data/gen_track_c_cases.py`). The tests do not need NumPy to run.
+
+## Intentional differences
+
+### Architecture
+- **A single `int64`.** NumPy's `long` and `long long` distinction is gone.
+- **No `numpy.matrix`.** Use 2-d arrays.
+- **No `legacy='1.13'` print options.**
+- **Up to 64 dimensions.** `Layout` keeps up to 8 axes inline and handles up to 64 in total.
+- **Rust-native state.** `ErrState` and `PrintOptions` are thread-local Rust state. Python's `with errstate(...)` and `with printoptions(...)` wrap them.
+
+### Python layer
+- **Ufunc methods are the core's.** `ufunc.reduce` works for the ufuncs that are core reductions (`add`, `multiply`, `maximum`, `minimum`, `fmax`, `fmin`, the bitwise ufuncs, `logical_and/or/xor`); other binary ufuncs raise `NotImplementedError`. `ufunc.reduceat`, `ufunc.signature`, `ufunc.types` and `ufunc.identity` are not ported.
+- **`divmod`, `frexp`, `modf`, `ldexp` and `matmul` are functions**, not ufunc objects: no `out=`, `where=` or methods.
+- **`dtype=` on a ufunc casts the inputs to that dtype** (under `casting=`) and runs that loop; NumPy's `signature=` is not ported.
+- **Error handling has no `'log'` mode**, and `seterrcall` takes only callables (called as `func(kind, flag)`). `errstate` is thread-local, not a context variable.
+- **`Array` methods not ported:** in-place `resize`, `byteswap`, `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `take` supports only `mode='raise'`; `sort`/`argsort` take no `order=` (no structured dtypes); `setflags` changes only `write`.
+- **`linspace`/`logspace`/`geomspace` take scalar `start`/`stop` only** (no array endpoints, no `axis=`).
+- **`nan*` functions, `median`, `percentile`, `quantile` and `ptp` take no `dtype=`/`out=`/`where=`/`weights=`** (`NotImplementedError`); the `nan` quantiles support `method='linear'` only, the others `linear`, `lower`, `higher`, `midpoint`, `nearest`. `median([])` raises instead of returning NaN with a warning.
+- **`unique` has no `axis=`; `pad` supports the `constant`, `edge`, `reflect`, `symmetric` and `wrap` modes with one constant value.**
+- **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `vectorize` has no `signature=`, and `frompyfunc` is `vectorize` (no object dtype).
+- **`linalg`:** `eigvals`/`eig` of a real matrix with real eigenvalues give real arrays (NumPy 2.5 gives complex); `qr` has no `mode='raw'`; `svd(hermitian=True)` is the plain SVD; `cross` takes `axis=` only; `matrix_rank` has no `rtol=`.
+- **I/O:** `load` reads whole files (no `mmap_mode=`) and `NpzFile` loads every entry at once; `loadtxt` has no `converters=`/`quotechar=`; text encodings are UTF-8 and Latin-1.
+- **NumPy interop:** `numers.Array` has no `__array_ufunc__`/`__array_function__`: NumPy functions called on numers arrays convert them with `__array__` (zero-copy) and return NumPy arrays. `__array_namespace__` returns `numers`. DLPack export is versioned (1.0, with the read-only flag) when the consumer asks for it, else legacy.
+- **NumPy takes numers types as dtypes.** `numpy.dtype(numers.float64)` and `numpy.zeros(3, dtype=numers.dtype('f4'))` work through `__numpy_dtype__`, which looks NumPy up in `sys.modules` and never imports it. `metadata` is not passed on.
+- **`dtype(..., metadata=)` lives on the Python dtype object only.** It survives `dtype(d)`, pickling, copying, `promote_types(d, d)`, `result_type(d)` and `iinfo(d).dtype`. Arrays do not keep it: `zeros(3, dtype=d).dtype.metadata` is `None` (NumPy keeps it on the array, its views, copies and some results), and so `asarray(a, dtype=d)` is `a` itself when only the metadata differs. `align=` and `copy=` are accepted and have no effect, as there are no structured dtypes.
+- **Known gaps:** `IndexError` messages lack the axis number (the core does not report it); Python-int scalar arithmetic does not warn on overflow beyond what the core reports.
+- **`set_printoptions` has no `formatter=`, `override_repr=` or `legacy=`.**
+
+### I/O
+- **`frombuffer` copies a borrowed slice.** `frombuffer_owned` takes over an owned buffer without copying when its elements are aligned, and returns a read-only array in that case. The Python layer is responsible for zero-copy views of Python buffers.
+- **`fromstring` supports text mode only.** An element that cannot be parsed is an error. NumPy instead stops at that element with a `DeprecationWarning`. The binary mode (`sep=""`) is `frombuffer`.
+- **`savez` refuses duplicate names.** It writes ZIP64 records only where sizes need them, whereas NumPy forces them on every entry. NumPy reads both forms.
+- **`genfromtxt` has no `names`, `converters` or structured output.** Missing, empty and unparseable fields become `filling_values`. The defaults are NaN for floats, `-1` for integers and `False` for booleans.
+- **The printf formatter used by `savetxt` and `tofile` is a subset.** It supports conversions `d i u f F e E g G x X o s` with flags `-+ 0#`, width and precision. It does not support `%r`, `%c` or mapping keys.
+- **`loadtxt` drops some arguments.** `converters` and `quotechar` are left to the Python layer.
+
+### Polynomials
+- **Legacy `poly*` results are always `float64`, or `complex128` when an input is complex.** NumPy keeps integer dtypes for `polyadd`, `polysub`, `polymul`, `polyder` and `polyval`.
+- **Fits (`polyfit`, `Basis` fits) take real data only.**
+- **The `numpy.polynomial` classes (`Polynomial`, `Chebyshev`, ... with domain and window) are not ported**; `numers.polynomial.<basis>` has the `*val`, `*add`, `*sub`, `*der`, `*vander` and `*fit` functions.
+
+### Testing
+- **Assertion failures are values.** They come back as `AssertionDiff`, not as a panic. Its `Display` is NumPy's message, and its fields (`Reason::Mismatch` with counts, first index and max abs/rel difference) are available to callers.
+
+### float16
+- **Arithmetic goes through float32 as in NumPy's loops**: inputs widen exactly, a weak Python scalar rounds to float16 first, and results round back with NumPy's overflow and underflow flags. `sum`, `prod`, `mean`, `dot`, `matmul`, `einsum` and `correlate` accumulate in float32 and round once; `cumsum`, `cumprod`, `accumulate`, `round`, `var` and `std` round each step like NumPy.
+- **A sum along a non-contiguous axis rounds once.** NumPy adds row by row there and rounds to float16 after each row, so `np.full((200, 100), 0.1, np.float16).sum(axis=0)` is `19.9` in NumPy and `20.0` here. This is the float32 pairwise-summation difference made visible by float16's precision.
+- **Casts do not report overflow.** `astype(float16)` of `1e5` gives `inf` without NumPy's `overflow encountered in cast`, as for other casts. `nextafter` and `spacing` do not report their overflow either.
+- **Not implemented for float16** (`Error::NotImplemented`): `linalg.norm`, `nanmean`/`nanvar`/`nanstd`, `var`/`std` with `where` or `initial`, and `nextafter`/`spacing` with `where`. `numpy.linalg` rejects float16 as NumPy does (`Error::UnsupportedDType`).
+
+### Misc
+- **`isscalar` is not in Rust.** A Rust `Array` is never a scalar, so `isscalar` is a type check in the Python layer.
+- **`fix` follows the `trunc` ufunc**, so it has the same dtype rules.
+
+### numpy.random
+- **The same seed gives NumPy's numbers**, for `Generator` on `PCG64` or `MT19937`, and for the legacy `RandomState` and the module-level functions (`seed`, `rand`, `randn`, `randint`, `normal`, ...), which share one global `RandomState` that threads can use at once. The exceptions are the `multivariate_normal` methods below.
+- **`PCG64DXSM`, `Philox` and `SFC64` are not ported** (`AttributeError`).
+- **`multivariate_normal` with `method='svd'` or `'eigh'` can draw differently from NumPy for the same seed.** `'svd'` is the default of `Generator` and the only method of `RandomState`. The factor's singular/eigen-vector signs come from faer, not LAPACK; NumPy's own depend on the LAPACK it was built with. The distribution is the same, and so is the number of draws taken. `method='cholesky'` matches NumPy exactly for 2-d covariances; from 3-d on, NumPy's BLAS `x @ L.T` can round the last bit differently. The `svd` positive-semidefinite check of `Generator` is not NumPy's `allclose` test (that of `RandomState` is).
+- **Not ported:** `BitGenerator.lock`/`capsule`/`ctypes`/`cffi`, reading pickles made by NumPy, and `SeedSequence` objects other than numers' own (`ISeedSequence`).
+- **Object and string arrays** cannot be drawn from or shuffled, as elsewhere in numers; lists of any objects can be shuffled.
+- **Parameter errors** have NumPy's types, and for `RandomState` its text. A range that overflows in `uniform` is an `OverflowError` with the core's generic message.
+
+## Not yet implemented
+
+The following need new `DType` variants and a separate design decision:
+- `str_`/`bytes_` and `numpy.strings`;
+- `datetime64`/`timedelta64`, including the business-day functions;
+- structured dtypes, including `genfromtxt(names=...)`;
+- `numpy.ma`.
+
+Callable-based APIs (`vectorize`, `frompyfunc`, `apply_along_axis`, `apply_over_axes`, `fromfunction`, `fromiter`) live in the Python layer. They use the Rust building blocks `misc::apply_along_axis` and `misc::from_iter`.

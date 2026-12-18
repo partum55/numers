@@ -1,0 +1,1437 @@
+//! `numers.random`: `Generator`, the bit generators and `SeedSequence` on the core's NumPy-exact
+//! [`numers::random`]. Arguments are converted here; every draw is one core call in [`guard`].
+//! `RandomState` is in `random_legacy.rs`.
+#![forbid(unsafe_code)]
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use pyo3::exceptions::{
+    PyAttributeError, PyNotImplementedError, PyRuntimeWarning, PyTypeError, PyUserWarning,
+    PyValueError,
+};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyFloat, PyString, PyTuple, PyType};
+
+use numers::random::{BitGenerator, IntParam, LAM_MAX, Mt19937, MvNormMethod, Param, RandomState};
+use numers::{Array, DType, Generator, Pcg64, SeedSequence};
+
+use crate::array::{PyArray, result};
+use crate::convert::{shape_of, to_array};
+use crate::dtype::to_dtype;
+use crate::error::{guard, repr, to_py};
+use crate::scalar::builtin;
+
+type Obj<'py> = Bound<'py, PyAny>;
+
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PySeedSequence>()?;
+    m.add_class::<PyBitGenerator>()?;
+    m.add_class::<PyPcg64>()?;
+    m.add_class::<PyMt19937>()?;
+    m.add_class::<PyGenerator>()?;
+    m.add_class::<crate::random_legacy::PyRandomState>()
+}
+
+/// NumPy's `_coerce_to_uint32_array`: an int as little-endian 32-bit words (`[0]` for 0), a
+/// string of an int, or a sequence of those, concatenated.
+fn words(obj: &Obj<'_>) -> PyResult<Vec<u32>> {
+    if obj.is_instance_of::<PyString>() {
+        let int = obj.py().import("builtins")?.getattr("int")?;
+        return words(&int.call1((obj, 0))?);
+    }
+    // An array has `__index__` too, but only a 0-d one is an int.
+    if let Ok(n) = obj.call_method0("__index__") {
+        if n.lt(0)? {
+            return Err(PyValueError::new_err("expected non-negative integer"));
+        }
+        let bits: usize = n.call_method0("bit_length")?.extract()?;
+        let b = n.call_method1("to_bytes", (bits.div_ceil(32).max(1) * 4, "little"))?;
+        let b = b.cast::<PyBytes>()?.as_bytes();
+        return Ok(b
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect());
+    }
+    let mut out = Vec::new();
+    for item in obj.try_iter().map_err(|_| not_int(obj))? {
+        out.extend(words(&item?)?);
+    }
+    Ok(out)
+}
+
+fn not_int(obj: &Obj<'_>) -> PyErr {
+    PyTypeError::new_err(format!(
+        "SeedSequence expects int or sequence of ints for entropy not {}",
+        repr(obj)
+    ))
+}
+
+/// `numpy.random.SeedSequence`.
+#[pyclass(name = "SeedSequence", module = "numers.random")]
+pub struct PySeedSequence {
+    inner: SeedSequence,
+    /// The `entropy` as given (or drawn from the OS), as NumPy reports it.
+    entropy: Py<PyAny>,
+}
+
+#[pymethods]
+impl PySeedSequence {
+    #[new]
+    #[pyo3(signature = (entropy=None, *, spawn_key=None, pool_size=4, n_children_spawned=0))]
+    fn new(
+        py: Python<'_>,
+        entropy: Option<Obj<'_>>,
+        spawn_key: Option<Obj<'_>>,
+        pool_size: usize,
+        n_children_spawned: u32,
+    ) -> PyResult<Self> {
+        if pool_size < 4 {
+            return Err(PyValueError::new_err(
+                "The size of the entropy pool should be at least 4",
+            ));
+        }
+        let key = spawn_key
+            .as_ref()
+            .map(words)
+            .transpose()?
+            .unwrap_or_default();
+        let given = entropy.as_ref().map(words).transpose()?;
+        let mut inner = SeedSequence::from_words(given, key, pool_size);
+        inner.n_children_spawned = n_children_spawned;
+        let entropy = match entropy {
+            Some(e) => e.unbind(),
+            None => {
+                let v = inner
+                    .entropy
+                    .iter()
+                    .rev()
+                    .fold(0u128, |a, &w| (a << 32) | u128::from(w));
+                v.into_pyobject(py)?.into_any().unbind()
+            }
+        };
+        Ok(PySeedSequence { inner, entropy })
+    }
+
+    #[getter]
+    fn entropy(&self, py: Python<'_>) -> Py<PyAny> {
+        self.entropy.clone_ref(py)
+    }
+
+    #[getter]
+    fn spawn_key<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.inner.spawn_key)
+    }
+
+    #[getter]
+    fn pool_size(&self) -> usize {
+        self.inner.pool_size
+    }
+
+    #[getter]
+    fn n_children_spawned(&self) -> u32 {
+        self.inner.n_children_spawned
+    }
+
+    #[getter]
+    fn pool(&self, py: Python<'_>) -> PyResult<PyArray> {
+        let p = self.inner.pool.clone();
+        let n = p.len();
+        Ok(PyArray::new(guard(py, "pool", || {
+            Array::from_vec(p, &[n])
+        })?))
+    }
+
+    #[getter]
+    fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("entropy", &self.entropy)?;
+        d.set_item("spawn_key", self.spawn_key(py)?)?;
+        d.set_item("pool_size", self.inner.pool_size)?;
+        d.set_item("n_children_spawned", self.inner.n_children_spawned)?;
+        Ok(d)
+    }
+
+    #[pyo3(signature = (n_words, dtype=None))]
+    fn generate_state(
+        &self,
+        py: Python<'_>,
+        n_words: usize,
+        dtype: Option<&Obj<'_>>,
+    ) -> PyResult<PyArray> {
+        let s = &self.inner;
+        let a = match dtype.map(to_dtype).transpose()?.unwrap_or(DType::U32) {
+            DType::U32 => guard(py, "generate_state", || {
+                Array::from_vec(s.generate_state_u32(n_words), &[n_words])
+            })?,
+            DType::U64 => guard(py, "generate_state", || {
+                Array::from_vec(s.generate_state_u64(n_words), &[n_words])
+            })?,
+            _ => return Err(PyValueError::new_err("only support uint32 or uint64")),
+        };
+        Ok(PyArray::new(a))
+    }
+
+    fn spawn(&mut self, py: Python<'_>, n_children: usize) -> Vec<PySeedSequence> {
+        let kids = self.inner.spawn(n_children);
+        kids.into_iter()
+            .map(|inner| PySeedSequence {
+                inner,
+                entropy: self.entropy.clone_ref(py),
+            })
+            .collect()
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Bound<'py, PyAny>, (Py<PyAny>,))> {
+        let (py, s) = (slf.py(), slf.borrow());
+        let kwargs = s.state(py)?;
+        kwargs.del_item("entropy")?;
+        let partial = py.import("functools")?.getattr("partial")?;
+        let make = partial.call((slf.get_type(),), Some(&kwargs))?;
+        Ok((make, (s.entropy(py),)))
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let mut s = format!(
+            "SeedSequence(\n    entropy={},\n",
+            repr(self.entropy.bind(py))
+        );
+        if !self.inner.spawn_key.is_empty() {
+            s += &format!("    spawn_key={},\n", repr(self.spawn_key(py)?.as_any()));
+        }
+        if self.inner.pool_size != 4 {
+            s += &format!("    pool_size={},\n", self.inner.pool_size);
+        }
+        if self.inner.n_children_spawned != 0 {
+            s += &format!(
+                "    n_children_spawned={},\n",
+                self.inner.n_children_spawned
+            );
+        }
+        Ok(s + ")")
+    }
+}
+
+/// The base of the bit generators. It owns the core state that every `Generator` and
+/// `RandomState` on it draws from, behind the lock that NumPy calls `lock`.
+#[pyclass(name = "BitGenerator", module = "numers.random", subclass, frozen)]
+pub struct PyBitGenerator {
+    /// A `Generator` and room for the normal draw that the `RandomState` in use has cached.
+    core: Mutex<RandomState>,
+    /// `None` after legacy seeding.
+    seed_seq: Mutex<Option<Py<PySeedSequence>>>,
+}
+
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl PyBitGenerator {
+    fn from_seed<B: Into<BitGenerator>>(
+        py: Python<'_>,
+        seed: Option<Obj<'_>>,
+        make: impl Fn(SeedSequence) -> B,
+    ) -> PyResult<Self> {
+        let seq = match seed {
+            Some(s) if s.is_instance_of::<PySeedSequence>() => s.cast_into()?,
+            s => Bound::new(py, PySeedSequence::new(py, s, None, 4, 0)?)?,
+        };
+        let rng = make(seq.borrow().inner.clone());
+        Ok(PyBitGenerator {
+            core: Mutex::new(RandomState::from_bit_generator(rng)),
+            seed_seq: Mutex::new(Some(seq.unbind())),
+        })
+    }
+
+    /// Runs `f` on the core state. The lock is only ever waited for without the GIL, so threads
+    /// that share a bit generator queue up instead of deadlocking.
+    pub fn with<T: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut RandomState) -> T + Send) -> T {
+        py.detach(|| f(&mut lock(&self.core)))
+    }
+
+    pub fn rng(&self, py: Python<'_>) -> BitGenerator {
+        self.with(py, |s| s.generator.rng.clone())
+    }
+
+    pub fn set_rng(&self, py: Python<'_>, rng: BitGenerator) {
+        self.with(py, |s| s.generator.rng = rng);
+    }
+
+    /// NumPy's `_legacy_seeding`, for a MT19937.
+    pub fn legacy_seed(&self, py: Python<'_>, seed: Option<&Obj<'_>>) -> PyResult<()> {
+        self.set_rng(py, legacy_mt19937(py, seed)?.into());
+        *lock(&self.seed_seq) = None;
+        Ok(())
+    }
+
+    /// A `size=` draw of `f` for the operation `op`.
+    pub fn run<T: Send>(
+        &self,
+        py: Python<'_>,
+        op: &str,
+        f: impl FnOnce(&mut RandomState) -> numers::Result<T> + Send,
+    ) -> PyResult<T> {
+        guard(py, op, || f(&mut lock(&self.core)))
+    }
+}
+
+/// The state `numpy.random.seed(seed)` gives: an int, an array of ints, or `None` for the OS.
+fn legacy_mt19937(py: Python<'_>, seed: Option<&Obj<'_>>) -> PyResult<Mt19937> {
+    let Some(seed) = seed else {
+        let mut mt = Mt19937::from_seed_sequence(SeedSequence::from_words(None, Vec::new(), 4));
+        mt.seed_seq = None;
+        return Ok(mt);
+    };
+    let seed = match seed.call_method0("squeeze") {
+        Ok(s) => s,
+        Err(_) => seed.clone(),
+    };
+    if let Ok(n) = seed.call_method0("__index__") {
+        let n = n
+            .extract()
+            .map_err(|_| PyValueError::new_err("Seed must be between 0 and 2**32 - 1"))?;
+        return Ok(Mt19937::from_seed(n));
+    }
+    let a = arr(&seed)?;
+    guard(py, "seed", || Mt19937::from_seed_values(&a))
+}
+
+/// The name NumPy gives the class of `rng`.
+pub fn rng_name(rng: &BitGenerator) -> &'static str {
+    match rng {
+        BitGenerator::Pcg64(_) => "PCG64",
+        BitGenerator::Mt19937(_) => "MT19937",
+    }
+}
+
+/// `BitGenerator.state`.
+pub fn state_dict<'py>(py: Python<'py>, rng: &BitGenerator) -> PyResult<Bound<'py, PyDict>> {
+    let (d, inner) = (PyDict::new(py), PyDict::new(py));
+    d.set_item("bit_generator", rng_name(rng))?;
+    d.set_item("state", &inner)?;
+    match rng {
+        BitGenerator::Pcg64(r) => {
+            inner.set_item("state", r.state)?;
+            inner.set_item("inc", r.inc)?;
+            d.set_item("has_uint32", i32::from(r.has_uint32))?;
+            d.set_item("uinteger", r.uinteger)?;
+        }
+        BitGenerator::Mt19937(r) => {
+            let (key, pos) = r.state();
+            let key = guard(py, "state", || Array::from_vec(key.to_vec(), &[key.len()]))?;
+            inner.set_item("key", Py::new(py, PyArray::new(key))?)?;
+            inner.set_item("pos", pos)?;
+        }
+    }
+    Ok(d)
+}
+
+/// Puts a [`state_dict`] back into `rng`.
+pub fn restore(rng: &mut BitGenerator, value: &Obj<'_>) -> PyResult<()> {
+    if !value.is_instance_of::<PyDict>() {
+        return Err(PyTypeError::new_err("state must be a dict"));
+    }
+    let name = value.call_method1("get", ("bit_generator", ""))?;
+    if !name.eq(rng_name(rng))? {
+        return Err(PyValueError::new_err(format!(
+            "state must be for a {} PRNG",
+            rng_name(rng)
+        )));
+    }
+    let st = value.get_item("state")?;
+    match rng {
+        BitGenerator::Pcg64(r) => {
+            r.state = st.get_item("state")?.extract()?;
+            r.inc = st.get_item("inc")?.extract()?;
+            r.has_uint32 = value.get_item("has_uint32")?.extract::<i64>()? != 0;
+            r.uinteger = value.get_item("uinteger")?.extract()?;
+        }
+        BitGenerator::Mt19937(r) => {
+            let (key, pos) = (arr(&st.get_item("key")?)?, st.get_item("pos")?);
+            let pos = usize::try_from(pos.extract::<i64>()?).unwrap_or(usize::MAX);
+            guard(value.py(), "state", || {
+                let key = key.astype(DType::U32)?.to_vec::<u32>();
+                r.set_state(&key.expect("uint32"), pos)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// A Python int modulo 2**128, as NumPy's `advance` takes it.
+fn wrap128(n: &Obj<'_>) -> PyResult<u128> {
+    n.call_method0("__index__")?
+        .call_method1("__and__", (u128::MAX,))?
+        .extract()
+}
+
+#[pymethods]
+impl PyBitGenerator {
+    #[new]
+    #[pyo3(signature = (seed=None))]
+    fn new(seed: Option<&Obj<'_>>) -> PyResult<Self> {
+        let _ = seed;
+        Err(PyNotImplementedError::new_err(
+            "BitGenerator is a base class and cannot be instantized",
+        ))
+    }
+
+    #[getter]
+    fn seed_seq(&self, py: Python<'_>) -> Option<Py<PySeedSequence>> {
+        lock(&self.seed_seq).as_ref().map(|s| s.clone_ref(py))
+    }
+
+    #[getter]
+    fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        state_dict(py, &self.rng(py))
+    }
+
+    #[setter]
+    fn set_state(&self, value: &Obj<'_>) -> PyResult<()> {
+        let mut rng = self.rng(value.py());
+        match value.cast::<PyTuple>() {
+            Ok(t) => restore(&mut rng, &legacy_state(t)?)?,
+            Err(_) => restore(&mut rng, value)?,
+        }
+        self.set_rng(value.py(), rng);
+        Ok(())
+    }
+
+    #[pyo3(signature = (jumps=None))]
+    fn jumped<'py>(
+        slf: &Bound<'py, Self>,
+        jumps: Option<&Obj<'py>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        let rng = match slf.get().rng(py) {
+            BitGenerator::Pcg64(r) => r.jumped(jumps.map_or(Ok(1), wrap128)?).into(),
+            BitGenerator::Mt19937(r) => {
+                let n: i64 = jumps.map_or(Ok(1), |j| j.extract())?;
+                r.jumped(usize::try_from(n).unwrap_or(0)).into()
+            }
+        };
+        // As NumPy: a fresh, unseeded bit generator given the jumped state.
+        let next = slf.get_type().call0()?;
+        next.cast::<Self>()?.get().set_rng(py, rng);
+        Ok(next)
+    }
+
+    #[pyo3(signature = (size=None, output=true))]
+    fn random_raw(
+        &self,
+        py: Python<'_>,
+        size: Option<&Obj<'_>>,
+        output: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let sz = shape(size)?;
+        let a = self.run(py, "random_raw", |s| {
+            s.generator.rng.random_raw(sz.as_deref().unwrap_or(&[]))
+        })?;
+        if !output {
+            return Ok(py.None());
+        }
+        sample(py, a, sz.is_none())
+    }
+
+    fn spawn<'py>(slf: &Bound<'py, Self>, n_children: usize) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        let py = slf.py();
+        let seq = slf.get().seed_seq(py).ok_or_else(|| {
+            PyTypeError::new_err("The underlying SeedSequence does not implement spawning.")
+        })?;
+        let kids = seq.bind(py).borrow_mut().spawn(py, n_children);
+        kids.into_iter()
+            .map(|s| slf.get_type().call1((s,)))
+            .collect()
+    }
+
+    /// Pickles the state and the seed sequence, as NumPy.
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+        let (py, s) = (slf.py(), slf.get());
+        (slf.get_type(), (0,), (s.state(py)?, s.seed_seq(py))).into_pyobject(py)
+    }
+
+    fn __setstate__(&self, state: (Obj<'_>, Option<Py<PySeedSequence>>)) -> PyResult<()> {
+        *lock(&self.seed_seq) = state.1;
+        self.set_state(&state.0)
+    }
+}
+
+/// `("MT19937", key, pos, has_gauss, gauss)` as a dict.
+pub fn legacy_state<'py>(t: &Bound<'py, PyTuple>) -> PyResult<Obj<'py>> {
+    if !t.get_item(0)?.eq("MT19937")? || !matches!(t.len(), 3 | 5) {
+        return Err(PyValueError::new_err(
+            "set_state can only be used with legacy MT19937 state instances.",
+        ));
+    }
+    let (d, inner) = (PyDict::new(t.py()), PyDict::new(t.py()));
+    inner.set_item("key", t.get_item(1)?)?;
+    inner.set_item("pos", t.get_item(2)?)?;
+    d.set_item("bit_generator", "MT19937")?;
+    d.set_item("state", inner)?;
+    if t.len() == 5 {
+        d.set_item("has_gauss", t.get_item(3)?)?;
+        d.set_item("gauss", t.get_item(4)?)?;
+    }
+    Ok(d.into_any())
+}
+
+/// `numpy.random.PCG64`.
+#[pyclass(name = "PCG64", module = "numers.random", extends = PyBitGenerator, subclass, frozen)]
+pub struct PyPcg64;
+
+#[pymethods]
+impl PyPcg64 {
+    #[new]
+    #[pyo3(signature = (seed=None))]
+    fn new(py: Python<'_>, seed: Option<Obj<'_>>) -> PyResult<PyClassInitializer<Self>> {
+        let base = PyBitGenerator::from_seed(py, seed, Pcg64::from_seed_sequence)?;
+        Ok(PyClassInitializer::from(base).add_subclass(PyPcg64))
+    }
+
+    fn advance<'py>(slf: Bound<'py, Self>, delta: &Obj<'_>) -> PyResult<Bound<'py, Self>> {
+        let d = wrap128(delta)?;
+        slf.as_super().get().with(slf.py(), |s| {
+            if let BitGenerator::Pcg64(r) = &mut s.generator.rng {
+                r.advance(d);
+            }
+        });
+        Ok(slf)
+    }
+}
+
+/// `numpy.random.MT19937`.
+#[pyclass(name = "MT19937", module = "numers.random", extends = PyBitGenerator, subclass, frozen)]
+pub struct PyMt19937;
+
+#[pymethods]
+impl PyMt19937 {
+    #[new]
+    #[pyo3(signature = (seed=None))]
+    pub fn new(py: Python<'_>, seed: Option<Obj<'_>>) -> PyResult<PyClassInitializer<Self>> {
+        let base = PyBitGenerator::from_seed(py, seed, Mt19937::from_seed_sequence)?;
+        Ok(PyClassInitializer::from(base).add_subclass(PyMt19937))
+    }
+
+    fn _legacy_seeding(slf: &Bound<'_, Self>, seed: Option<&Obj<'_>>) -> PyResult<()> {
+        slf.as_super().get().legacy_seed(slf.py(), seed)
+    }
+}
+
+/// The bit generator given to `Generator` or `RandomState`.
+pub fn bit_generator_of(obj: &Obj<'_>) -> PyResult<Py<PyBitGenerator>> {
+    if obj.is_instance_of::<PyType>() {
+        return Err(PyValueError::new_err(
+            "Invalid bit generator. The bit generator must be instantized.",
+        ));
+    }
+    match obj.cast::<PyBitGenerator>() {
+        Ok(b) => Ok(b.clone().unbind()),
+        Err(_) => Err(PyAttributeError::new_err(format!(
+            "{} is not a numers.random bit generator",
+            repr(obj)
+        ))),
+    }
+}
+
+/// The shape a `size=` argument gives: `None`, an int or a sequence of ints.
+fn shape(size: Option<&Obj<'_>>) -> PyResult<Option<Vec<usize>>> {
+    size.map(shape_of).transpose()
+}
+
+/// A `size=` argument that is not `None`, for `RandomState`'s signatures.
+pub struct Size(pub Vec<usize>);
+
+impl<'py> FromPyObject<'_, 'py> for Size {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        shape_of(&obj).map(Size)
+    }
+}
+
+/// A draw as NumPy returns it: a Python scalar when no `size` was given and the parameters
+/// were scalars, else an array (0-d for `size=()`).
+pub fn sample(py: Python<'_>, a: Array, scalar: bool) -> PyResult<Py<PyAny>> {
+    if scalar && a.ndim() == 0 {
+        let s = a.get_scalar(&[]).map_err(|e| to_py(py, e, "item"))?;
+        return Ok(builtin(py, s)?.unbind());
+    }
+    Ok(Py::new(py, PyArray::new(a))?.into_any())
+}
+
+/// A float parameter: a Python number stays a scalar, anything else becomes an array.
+pub enum F {
+    S(f64),
+    A(Array),
+}
+
+impl<'py> FromPyObject<'_, 'py> for F {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        fp(&obj)
+    }
+}
+
+impl F {
+    pub fn p(&self) -> Param<'_> {
+        match self {
+            F::S(v) => Param::Scalar(*v),
+            F::A(a) => Param::Array(a),
+        }
+    }
+}
+
+fn fp(o: &Obj<'_>) -> PyResult<F> {
+    if !o.is_instance_of::<PyArray>()
+        && let Ok(v) = o.extract::<f64>()
+    {
+        return Ok(F::S(v));
+    }
+    Ok(F::A(to_array(o, None)?.0))
+}
+
+/// `fp` of an optional argument, `default` when it is missing.
+fn fpd(o: Option<&Obj<'_>>, default: f64) -> PyResult<F> {
+    o.map_or(Ok(F::S(default)), fp)
+}
+
+/// An integer parameter, as [`F`].
+pub enum I {
+    S(i128),
+    A(Array),
+}
+
+impl<'py> FromPyObject<'_, 'py> for I {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        ip(&obj)
+    }
+}
+
+impl I {
+    pub fn p(&self) -> IntParam<'_> {
+        match self {
+            I::S(v) => IntParam::Wide(*v),
+            I::A(a) => IntParam::Array(a),
+        }
+    }
+}
+
+/// Python floats, also in a list, are truncated; an array must hold integers.
+fn ip(o: &Obj<'_>) -> PyResult<I> {
+    let is_array = o.is_instance_of::<PyArray>() || o.hasattr("__array_interface__")?;
+    if is_array {
+        ints(o, false)
+    } else {
+        ints(o, true)
+    }
+}
+
+/// A bound of `randint` or `integers`, which truncate float arrays too.
+pub fn bound(o: &Obj<'_>) -> PyResult<I> {
+    ints(o, true)
+}
+
+fn ints(o: &Obj<'_>, truncate: bool) -> PyResult<I> {
+    if !o.is_instance_of::<PyArray>()
+        && let Ok(v) = o.extract::<i128>()
+    {
+        return Ok(I::S(v));
+    }
+    let a = to_array(o, None)?.0;
+    Ok(I::A(if truncate && a.dtype().kind_char() == 'f' {
+        guard(o.py(), "astype", || a.astype(DType::I64))?
+    } else {
+        a
+    }))
+}
+
+/// An int, numers integer scalar or other `__index__` object that is not an array.
+pub fn int_like(o: &Obj<'_>) -> Option<i64> {
+    if o.is_instance_of::<PyArray>() || o.is_instance_of::<PyFloat>() {
+        return None;
+    }
+    o.call_method0("__index__").ok()?.extract().ok()
+}
+
+pub fn arr(o: &Obj<'_>) -> PyResult<Array> {
+    Ok(to_array(o, None)?.0)
+}
+
+/// Shuffles the items of a mutable sequence with the permutation of `0..n` that `perm` draws:
+/// the same swaps as on an array.
+pub fn shuffle_items(x: &Obj<'_>, perm: impl FnOnce(usize) -> PyResult<Array>) -> PyResult<()> {
+    let (py, n) = (x.py(), x.len()?);
+    if !x.is_instance(&py.import("collections.abc")?.getattr("Sequence")?)? {
+        let msg = format!(
+            "you are shuffling a '{}' object which is not a subclass of 'Sequence'; `shuffle` is \
+             not guaranteed to behave correctly. E.g., non-numpy array/tensor objects with view \
+             semantics may contain duplicates after shuffling.",
+            x.get_type().name()?
+        );
+        let msg = std::ffi::CString::new(msg).expect("no NUL in a type name");
+        PyErr::warn(py, &py.get_type::<PyUserWarning>(), &msg, 1)?;
+    }
+    let perm = perm(n)?.to_vec::<i64>().unwrap_or_default();
+    let items = perm
+        .iter()
+        .map(|&i| x.get_item(i))
+        .collect::<PyResult<Vec<_>>>()?;
+    for (i, item) in items.into_iter().enumerate() {
+        x.set_item(i, item)?;
+    }
+    Ok(())
+}
+
+/// The array that `x` is or shares memory with, for shuffling in place.
+pub fn in_place(x: &Obj<'_>) -> PyResult<Option<Array>> {
+    if x.is_instance_of::<PyArray>() || x.hasattr("__array_interface__")? {
+        return arr(x).map(Some);
+    }
+    Ok(None)
+}
+
+/// The array of an `out=` argument, checked against `size=` and `dtype=`.
+fn out_array(o: &Bound<'_, PyArray>, size: Option<&Obj<'_>>, dt: DType) -> PyResult<Array> {
+    let a = o.borrow().inner.clone();
+    if shape(size)?.is_some_and(|s| s != a.shape()) {
+        return Err(PyValueError::new_err(
+            "size must match out.shape when used together",
+        ));
+    }
+    if a.dtype() != dt {
+        return Err(PyTypeError::new_err(format!(
+            "Supplied output array has the wrong type. Expected {}, got {}",
+            dt.name(),
+            a.dtype().name()
+        )));
+    }
+    Ok(a)
+}
+
+/// `numpy.random.Generator` on any of the bit generators.
+#[pyclass(name = "Generator", module = "numers.random", subclass, frozen)]
+pub struct PyGenerator {
+    bit_generator: Py<PyBitGenerator>,
+}
+
+impl PyGenerator {
+    /// Runs `f` on the core generator of the bit generator.
+    fn run<T: Send>(
+        &self,
+        py: Python<'_>,
+        op: &str,
+        f: impl FnOnce(&mut Generator) -> numers::Result<T> + Send,
+    ) -> PyResult<T> {
+        let bg = self.bit_generator.bind(py).get();
+        bg.run(py, op, |s| f(&mut s.generator))
+    }
+
+    /// A distribution with a `size=` argument.
+    fn draw(
+        &self,
+        py: Python<'_>,
+        op: &str,
+        size: Option<&Obj<'_>>,
+        f: impl FnOnce(&mut Generator, Option<&[usize]>) -> numers::Result<Array> + Send,
+    ) -> PyResult<Py<PyAny>> {
+        let sz = shape(size)?;
+        let a = self.run(py, op, |g| f(g, sz.as_deref()))?;
+        sample(py, a, sz.is_none())
+    }
+
+    /// `random`, `standard_normal` and `standard_exponential`: `dtype=` and `out=`.
+    #[allow(clippy::too_many_arguments)]
+    fn floats(
+        &self,
+        py: Python<'_>,
+        op: &str,
+        size: Option<&Obj<'_>>,
+        dtype: Option<&Obj<'_>>,
+        out: Option<Bound<'_, PyArray>>,
+        new: fn(&mut Generator, &[usize], DType) -> numers::Result<Array>,
+        into: fn(&mut Generator, &Array) -> numers::Result<()>,
+    ) -> PyResult<Py<PyAny>> {
+        let dt = dtype.map(to_dtype).transpose()?.unwrap_or(DType::F64);
+        if let Some(o) = out {
+            let a = out_array(&o, size, dt)?;
+            self.run(py, op, |g| into(g, &a))?;
+            return Ok(o.into_any().unbind());
+        }
+        self.draw(py, op, size, move |g, s| new(g, s.unwrap_or(&[]), dt))
+    }
+}
+
+#[pymethods]
+impl PyGenerator {
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _poisson_lam_max: f64 = LAM_MAX;
+
+    #[new]
+    fn new(bit_generator: &Obj<'_>) -> PyResult<Self> {
+        Ok(PyGenerator {
+            bit_generator: bit_generator_of(bit_generator)?,
+        })
+    }
+
+    #[getter]
+    fn bit_generator(&self, py: Python<'_>) -> Py<PyBitGenerator> {
+        self.bit_generator.clone_ref(py)
+    }
+
+    fn __str__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let bg = slf.get().bit_generator.bind(slf.py()).get_type();
+        Ok(format!("{}({})", slf.get_type().name()?, bg.name()?))
+    }
+
+    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        Ok(format!(
+            "{} at 0x{:X}",
+            Self::__str__(slf)?,
+            slf.as_ptr() as usize
+        ))
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> (Bound<'py, PyType>, (Py<PyBitGenerator>,)) {
+        (slf.get_type(), (slf.get().bit_generator(slf.py()),))
+    }
+
+    fn spawn<'py>(slf: &Bound<'py, Self>, n_children: usize) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        let bg = slf.get().bit_generator.bind(slf.py());
+        PyBitGenerator::spawn(bg, n_children)?
+            .into_iter()
+            .map(|b| slf.get_type().call1((b,)))
+            .collect()
+    }
+
+    #[pyo3(signature = (size=None, dtype=None, out=None))]
+    fn random(
+        &self,
+        py: Python<'_>,
+        size: Option<&Obj<'_>>,
+        dtype: Option<&Obj<'_>>,
+        out: Option<Bound<'_, PyArray>>,
+    ) -> PyResult<Py<PyAny>> {
+        self.floats(
+            py,
+            "random",
+            size,
+            dtype,
+            out,
+            Generator::random,
+            Generator::random_into,
+        )
+    }
+
+    #[pyo3(signature = (size=None, dtype=None, out=None))]
+    fn standard_normal(
+        &self,
+        py: Python<'_>,
+        size: Option<&Obj<'_>>,
+        dtype: Option<&Obj<'_>>,
+        out: Option<Bound<'_, PyArray>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (new, into) = (Generator::standard_normal, Generator::standard_normal_into);
+        self.floats(py, "standard_normal", size, dtype, out, new, into)
+    }
+
+    #[pyo3(signature = (size=None, dtype=None, method="zig", out=None))]
+    fn standard_exponential(
+        &self,
+        py: Python<'_>,
+        size: Option<&Obj<'_>>,
+        dtype: Option<&Obj<'_>>,
+        method: &str,
+        out: Option<Bound<'_, PyArray>>,
+    ) -> PyResult<Py<PyAny>> {
+        if method != "zig" {
+            // As NumPy, for any other name.
+            let (new, into) = (
+                Generator::standard_exponential_inv,
+                Generator::standard_exponential_inv_into,
+            );
+            return self.floats(py, "standard_exponential", size, dtype, out, new, into);
+        }
+        let (new, into) = (
+            Generator::standard_exponential,
+            Generator::standard_exponential_into,
+        );
+        self.floats(py, "standard_exponential", size, dtype, out, new, into)
+    }
+
+    #[pyo3(signature = (low, high=None, size=None, dtype=None, endpoint=false))]
+    fn integers(
+        &self,
+        py: Python<'_>,
+        low: &Obj<'_>,
+        high: Option<&Obj<'_>>,
+        size: Option<&Obj<'_>>,
+        dtype: Option<&Obj<'_>>,
+        endpoint: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let (lo, hi) = (bound(low)?, high.map(bound).transpose()?);
+        let dt = dtype.map(to_dtype).transpose()?.unwrap_or(DType::I64);
+        let sz = shape(size)?;
+        let a = self.run(py, "integers", |g| {
+            g.integers(lo.p(), hi.as_ref().map(I::p), sz.as_deref(), dt, endpoint)
+        })?;
+        match sz.is_none() && a.ndim() == 0 && dt != DType::Bool {
+            true => result(py, a, None),
+            false => sample(py, a, sz.is_none()),
+        }
+    }
+
+    fn bytes<'py>(&self, py: Python<'py>, length: usize) -> PyResult<Bound<'py, PyBytes>> {
+        let b = self.run(py, "bytes", |g| Ok(g.bytes(length)))?;
+        Ok(PyBytes::new(py, &b))
+    }
+
+    #[pyo3(signature = (a, size=None, replace=true, p=None, axis=0, shuffle=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn choice(
+        &self,
+        py: Python<'_>,
+        a: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+        replace: bool,
+        p: Option<&Obj<'_>>,
+        axis: isize,
+        shuffle: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let p = p
+            .map(|p| to_array(p, Some(DType::F64)))
+            .transpose()?
+            .map(|t| t.0);
+        let sz = shape(size)?;
+        let s = sz.clone().unwrap_or_default();
+        if let Some(n) = int_like(a) {
+            let n = usize::try_from(n).map_err(|_| {
+                PyValueError::new_err("a must be a positive integer unless no samples are taken")
+            })?;
+            let r = self.run(py, "choice", |g| {
+                g.choice_range(n, &s, replace, p.as_ref(), shuffle)
+            })?;
+            return sample(py, r, sz.is_none());
+        }
+        let a = arr(a)?;
+        let r = self.run(py, "choice", |g| {
+            g.choice(&a, &s, replace, p.as_ref(), axis, shuffle)
+        })?;
+        match sz {
+            None => result(py, r, None),
+            Some(_) => Ok(Py::new(py, PyArray::new(r))?.into_any()),
+        }
+    }
+
+    #[pyo3(signature = (x, axis=0))]
+    fn permutation(&self, py: Python<'_>, x: &Obj<'_>, axis: isize) -> PyResult<PyArray> {
+        let r = match int_like(x) {
+            Some(n) => {
+                let n = usize::try_from(n)
+                    .map_err(|_| PyValueError::new_err("negative dimensions are not allowed"))?;
+                self.run(py, "permutation", |g| g.permutation_range(n))?
+            }
+            None => {
+                let a = arr(x)?;
+                self.run(py, "permutation", |g| g.permutation(&a, axis))?
+            }
+        };
+        Ok(PyArray::new(r))
+    }
+
+    /// Shuffles an array in place along `axis`, or a mutable sequence (a list) along its items.
+    #[pyo3(signature = (x, axis=0))]
+    fn shuffle(&self, py: Python<'_>, x: &Obj<'_>, axis: isize) -> PyResult<()> {
+        if let Some(a) = in_place(x)? {
+            return self.run(py, "shuffle", |g| g.shuffle(&a, axis));
+        }
+        if axis != 0 {
+            return Err(PyNotImplementedError::new_err(
+                "Axis argument is only supported on ndarray objects",
+            ));
+        }
+        shuffle_items(x, |n| self.run(py, "shuffle", |g| g.permutation_range(n)))
+    }
+
+    #[pyo3(signature = (x, *, axis=None, out=None))]
+    fn permuted(
+        &self,
+        py: Python<'_>,
+        x: &Obj<'_>,
+        axis: Option<isize>,
+        out: Option<Bound<'_, PyArray>>,
+    ) -> PyResult<Py<PyAny>> {
+        let a = arr(x)?;
+        let o = out.as_ref().map(|o| o.borrow().inner.clone());
+        let r = self.run(py, "permuted", |g| g.permuted(&a, axis, o.as_ref()))?;
+        result(py, r, out)
+    }
+
+    // Continuous distributions.
+
+    #[pyo3(signature = (shape, size=None, dtype=None, out=None))]
+    fn standard_gamma(
+        &self,
+        py: Python<'_>,
+        shape: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+        dtype: Option<&Obj<'_>>,
+        out: Option<Bound<'_, PyArray>>,
+    ) -> PyResult<Py<PyAny>> {
+        let k = fp(shape)?;
+        let dt = dtype.map(to_dtype).transpose()?.unwrap_or(DType::F64);
+        if let Some(o) = out {
+            let a = out_array(&o, size, dt)?;
+            self.run(py, "standard_gamma", |g| g.standard_gamma_into(k.p(), &a))?;
+            return Ok(o.into_any().unbind());
+        }
+        self.draw(py, "standard_gamma", size, move |g, s| match dt {
+            DType::F64 => g.standard_gamma(k.p(), s),
+            DType::F32 => g.standard_gamma_f32(k.p(), s),
+            got => Err(numers::Error::IncompatibleDType {
+                expected: DType::F64,
+                got,
+            }),
+        })
+    }
+
+    #[pyo3(signature = (size=None))]
+    fn standard_cauchy(&self, py: Python<'_>, size: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
+        self.draw(py, "standard_cauchy", size, |g, s| {
+            g.standard_cauchy(s.unwrap_or(&[]))
+        })
+    }
+
+    #[pyo3(signature = (df, size=None))]
+    fn standard_t(
+        &self,
+        py: Python<'_>,
+        df: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let d = fp(df)?;
+        self.draw(py, "standard_t", size, move |g, s| g.standard_t(d.p(), s))
+    }
+
+    #[pyo3(signature = (loc=None, scale=None, size=None))]
+    fn normal(
+        &self,
+        py: Python<'_>,
+        loc: Option<&Obj<'_>>,
+        scale: Option<&Obj<'_>>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (l, sc) = (fpd(loc, 0.0)?, fpd(scale, 1.0)?);
+        self.draw(py, "normal", size, move |g, s| g.normal(l.p(), sc.p(), s))
+    }
+
+    #[pyo3(signature = (low=None, high=None, size=None))]
+    fn uniform(
+        &self,
+        py: Python<'_>,
+        low: Option<&Obj<'_>>,
+        high: Option<&Obj<'_>>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (l, h) = (fpd(low, 0.0)?, fpd(high, 1.0)?);
+        self.draw(py, "uniform", size, move |g, s| g.uniform(l.p(), h.p(), s))
+    }
+
+    #[pyo3(signature = (scale=None, size=None))]
+    fn exponential(
+        &self,
+        py: Python<'_>,
+        scale: Option<&Obj<'_>>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let sc = fpd(scale, 1.0)?;
+        self.draw(py, "exponential", size, move |g, s| {
+            g.exponential(sc.p(), s)
+        })
+    }
+
+    #[pyo3(signature = (shape, scale=None, size=None))]
+    fn gamma(
+        &self,
+        py: Python<'_>,
+        shape: &Obj<'_>,
+        scale: Option<&Obj<'_>>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (k, sc) = (fp(shape)?, fpd(scale, 1.0)?);
+        self.draw(py, "gamma", size, move |g, s| g.gamma(k.p(), sc.p(), s))
+    }
+
+    #[pyo3(signature = (a, b, size=None))]
+    fn beta(
+        &self,
+        py: Python<'_>,
+        a: &Obj<'_>,
+        b: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (a, b) = (fp(a)?, fp(b)?);
+        self.draw(py, "beta", size, move |g, s| g.beta(a.p(), b.p(), s))
+    }
+
+    #[pyo3(signature = (df, size=None))]
+    fn chisquare(
+        &self,
+        py: Python<'_>,
+        df: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let d = fp(df)?;
+        self.draw(py, "chisquare", size, move |g, s| g.chisquare(d.p(), s))
+    }
+
+    #[pyo3(signature = (dfnum, dfden, size=None))]
+    fn f(
+        &self,
+        py: Python<'_>,
+        dfnum: &Obj<'_>,
+        dfden: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (n, d) = (fp(dfnum)?, fp(dfden)?);
+        self.draw(py, "f", size, move |g, s| g.f(n.p(), d.p(), s))
+    }
+
+    #[pyo3(signature = (loc=None, scale=None, size=None))]
+    fn gumbel(
+        &self,
+        py: Python<'_>,
+        loc: Option<&Obj<'_>>,
+        scale: Option<&Obj<'_>>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (l, sc) = (fpd(loc, 0.0)?, fpd(scale, 1.0)?);
+        self.draw(py, "gumbel", size, move |g, s| g.gumbel(l.p(), sc.p(), s))
+    }
+
+    #[pyo3(signature = (loc=None, scale=None, size=None))]
+    fn laplace(
+        &self,
+        py: Python<'_>,
+        loc: Option<&Obj<'_>>,
+        scale: Option<&Obj<'_>>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (l, sc) = (fpd(loc, 0.0)?, fpd(scale, 1.0)?);
+        self.draw(py, "laplace", size, move |g, s| g.laplace(l.p(), sc.p(), s))
+    }
+
+    #[pyo3(signature = (loc=None, scale=None, size=None))]
+    fn logistic(
+        &self,
+        py: Python<'_>,
+        loc: Option<&Obj<'_>>,
+        scale: Option<&Obj<'_>>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (l, sc) = (fpd(loc, 0.0)?, fpd(scale, 1.0)?);
+        self.draw(py, "logistic", size, move |g, s| {
+            g.logistic(l.p(), sc.p(), s)
+        })
+    }
+
+    #[pyo3(signature = (mean=None, sigma=None, size=None))]
+    fn lognormal(
+        &self,
+        py: Python<'_>,
+        mean: Option<&Obj<'_>>,
+        sigma: Option<&Obj<'_>>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (m, sg) = (fpd(mean, 0.0)?, fpd(sigma, 1.0)?);
+        self.draw(py, "lognormal", size, move |g, s| {
+            g.lognormal(m.p(), sg.p(), s)
+        })
+    }
+
+    #[pyo3(signature = (df, nonc, size=None))]
+    fn noncentral_chisquare(
+        &self,
+        py: Python<'_>,
+        df: &Obj<'_>,
+        nonc: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (d, n) = (fp(df)?, fp(nonc)?);
+        self.draw(py, "noncentral_chisquare", size, move |g, s| {
+            g.noncentral_chisquare(d.p(), n.p(), s)
+        })
+    }
+
+    #[pyo3(signature = (dfnum, dfden, nonc, size=None))]
+    fn noncentral_f(
+        &self,
+        py: Python<'_>,
+        dfnum: &Obj<'_>,
+        dfden: &Obj<'_>,
+        nonc: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (a, b, c) = (fp(dfnum)?, fp(dfden)?, fp(nonc)?);
+        self.draw(py, "noncentral_f", size, move |g, s| {
+            g.noncentral_f(a.p(), b.p(), c.p(), s)
+        })
+    }
+
+    #[pyo3(signature = (a, size=None))]
+    fn pareto(&self, py: Python<'_>, a: &Obj<'_>, size: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
+        let a = fp(a)?;
+        self.draw(py, "pareto", size, move |g, s| g.pareto(a.p(), s))
+    }
+
+    #[pyo3(signature = (a, size=None))]
+    fn power(&self, py: Python<'_>, a: &Obj<'_>, size: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
+        let a = fp(a)?;
+        self.draw(py, "power", size, move |g, s| g.power(a.p(), s))
+    }
+
+    #[pyo3(signature = (scale=None, size=None))]
+    fn rayleigh(
+        &self,
+        py: Python<'_>,
+        scale: Option<&Obj<'_>>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let sc = fpd(scale, 1.0)?;
+        self.draw(py, "rayleigh", size, move |g, s| g.rayleigh(sc.p(), s))
+    }
+
+    #[pyo3(signature = (left, mode, right, size=None))]
+    fn triangular(
+        &self,
+        py: Python<'_>,
+        left: &Obj<'_>,
+        mode: &Obj<'_>,
+        right: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (l, m, r) = (fp(left)?, fp(mode)?, fp(right)?);
+        self.draw(py, "triangular", size, move |g, s| {
+            g.triangular(l.p(), m.p(), r.p(), s)
+        })
+    }
+
+    #[pyo3(signature = (mu, kappa, size=None))]
+    fn vonmises(
+        &self,
+        py: Python<'_>,
+        mu: &Obj<'_>,
+        kappa: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (m, k) = (fp(mu)?, fp(kappa)?);
+        self.draw(py, "vonmises", size, move |g, s| {
+            g.vonmises(m.p(), k.p(), s)
+        })
+    }
+
+    #[pyo3(signature = (mean, scale, size=None))]
+    fn wald(
+        &self,
+        py: Python<'_>,
+        mean: &Obj<'_>,
+        scale: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (m, sc) = (fp(mean)?, fp(scale)?);
+        self.draw(py, "wald", size, move |g, s| g.wald(m.p(), sc.p(), s))
+    }
+
+    #[pyo3(signature = (a, size=None))]
+    fn weibull(&self, py: Python<'_>, a: &Obj<'_>, size: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
+        let a = fp(a)?;
+        self.draw(py, "weibull", size, move |g, s| g.weibull(a.p(), s))
+    }
+
+    #[pyo3(signature = (alpha, size=None))]
+    fn dirichlet(
+        &self,
+        py: Python<'_>,
+        alpha: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let a = arr(alpha)?;
+        self.draw(py, "dirichlet", size, move |g, s| g.dirichlet(&a, s))
+    }
+
+    /// `check_valid='warn'` warns and draws anyway, which is `'ignore'` after the warning: the
+    /// core checks before it draws, so the failed check leaves the stream untouched.
+    #[pyo3(signature = (mean, cov, size=None, check_valid="warn", tol=1e-8, *, method="svd"))]
+    #[allow(clippy::too_many_arguments)]
+    fn multivariate_normal(
+        &self,
+        py: Python<'_>,
+        mean: &Obj<'_>,
+        cov: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+        check_valid: &str,
+        tol: f64,
+        method: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let method = match method {
+            "svd" => MvNormMethod::Svd,
+            "eigh" => MvNormMethod::Eigh,
+            "cholesky" => MvNormMethod::Cholesky,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "method must be one of {'eigh', 'svd', 'cholesky'}",
+                ));
+            }
+        };
+        if !["warn", "raise", "ignore"].contains(&check_valid) {
+            return Err(PyValueError::new_err(
+                "check_valid must equal 'warn', 'raise', or 'ignore'",
+            ));
+        }
+        let (m, c, sz) = (arr(mean)?, arr(cov)?, shape(size)?);
+        if m.dtype().is_complex() || c.dtype().is_complex() {
+            return Err(PyTypeError::new_err("mean and cov must not be complex"));
+        }
+        let draw = |check| {
+            let s = sz.as_deref();
+            self.run(py, "multivariate_normal", |g| {
+                g.multivariate_normal(&m, &c, s, tol, method, check)
+            })
+        };
+        let a = match draw(check_valid != "ignore") {
+            Err(e) if check_valid == "warn" && e.is_instance_of::<PyValueError>(py) => {
+                let msg = c"covariance is not symmetric positive-semidefinite.";
+                PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), msg, 1)?;
+                draw(false)?
+            }
+            r => r?,
+        };
+        Ok(Py::new(py, PyArray::new(a))?.into_any())
+    }
+
+    // Discrete distributions.
+
+    #[pyo3(signature = (n, p, size=None))]
+    fn binomial(
+        &self,
+        py: Python<'_>,
+        n: &Obj<'_>,
+        p: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (n, p) = (ip(n)?, fp(p)?);
+        self.draw(py, "binomial", size, move |g, s| {
+            g.binomial(n.p(), p.p(), s)
+        })
+    }
+
+    #[pyo3(signature = (n, p, size=None))]
+    fn negative_binomial(
+        &self,
+        py: Python<'_>,
+        n: &Obj<'_>,
+        p: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (n, p) = (fp(n)?, fp(p)?);
+        self.draw(py, "negative_binomial", size, move |g, s| {
+            g.negative_binomial(n.p(), p.p(), s)
+        })
+    }
+
+    #[pyo3(signature = (lam=None, size=None))]
+    fn poisson(
+        &self,
+        py: Python<'_>,
+        lam: Option<&Obj<'_>>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let l = fpd(lam, 1.0)?;
+        self.draw(py, "poisson", size, move |g, s| g.poisson(l.p(), s))
+    }
+
+    #[pyo3(signature = (a, size=None))]
+    fn zipf(&self, py: Python<'_>, a: &Obj<'_>, size: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
+        let a = fp(a)?;
+        self.draw(py, "zipf", size, move |g, s| g.zipf(a.p(), s))
+    }
+
+    #[pyo3(signature = (p, size=None))]
+    fn geometric(
+        &self,
+        py: Python<'_>,
+        p: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let p = fp(p)?;
+        self.draw(py, "geometric", size, move |g, s| g.geometric(p.p(), s))
+    }
+
+    #[pyo3(signature = (ngood, nbad, nsample, size=None))]
+    fn hypergeometric(
+        &self,
+        py: Python<'_>,
+        ngood: &Obj<'_>,
+        nbad: &Obj<'_>,
+        nsample: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (a, b, n) = (ip(ngood)?, ip(nbad)?, ip(nsample)?);
+        self.draw(py, "hypergeometric", size, move |g, s| {
+            g.hypergeometric(a.p(), b.p(), n.p(), s)
+        })
+    }
+
+    #[pyo3(signature = (p, size=None))]
+    fn logseries(
+        &self,
+        py: Python<'_>,
+        p: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let p = fp(p)?;
+        self.draw(py, "logseries", size, move |g, s| g.logseries(p.p(), s))
+    }
+
+    #[pyo3(signature = (n, pvals, size=None))]
+    fn multinomial(
+        &self,
+        py: Python<'_>,
+        n: &Obj<'_>,
+        pvals: &Obj<'_>,
+        size: Option<&Obj<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (n, pv) = (ip(n)?, to_array(pvals, Some(DType::F64))?.0);
+        self.draw(py, "multinomial", size, move |g, s| {
+            g.multinomial(n.p(), &pv, s)
+        })
+    }
+
+    #[pyo3(signature = (colors, nsample, size=None, method="marginals"))]
+    fn multivariate_hypergeometric(
+        &self,
+        py: Python<'_>,
+        colors: &Obj<'_>,
+        nsample: i64,
+        size: Option<&Obj<'_>>,
+        method: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let draw = match method {
+            "marginals" => Generator::multivariate_hypergeometric,
+            "count" => Generator::multivariate_hypergeometric_count,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "method must be \"count\" or \"marginals\".",
+                ));
+            }
+        };
+        let c = arr(colors)?;
+        self.draw(py, "multivariate_hypergeometric", size, move |g, s| {
+            draw(g, &c, nsample, s)
+        })
+    }
+}

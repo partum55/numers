@@ -1,183 +1,266 @@
-//! Sorting, searching, picking and counting, against naive versions.
+//! Public-surface checks for the sort module: non-contiguous and 10-D inputs, stability,
+//! complex ordering with NaNs, result dtypes of median/percentile/searchsorted/unique, and error
+//! variants. Expected values come from NumPy 2.3.5.
 
-use numers::*;
+use numers::sort::{
+    QuantileMethod, SearchSide, SortKind, argpartition, argsort, median, partition, percentile,
+    searchsorted, searchsorted_with_sorter, sort, unique,
+};
+use numers::{Array, Complex, DType, Error, INTP, Item, Order, Scalar};
 
-fn arr<T>(data: Vec<T>, shape: &[usize]) -> Array<T> {
-    Array::from_vec(data, shape).unwrap()
+fn v<T: Item>(a: &Array) -> Vec<T> {
+    a.to_vec().expect("dtype matches")
 }
 
-/// Numbers with many repetitions.
-fn numbers(n: usize) -> Vec<i64> {
-    (0..n as i64).map(|x| (x * 7919 + 13) % 101 - 50).collect()
+fn i64s(data: &[i64], shape: &[usize]) -> Array {
+    Array::from_vec(data.to_vec(), shape).unwrap()
 }
 
-fn check_rows<T: Reduce + std::fmt::Debug>(data: Vec<T>) {
-    let n = data.len() / 6;
-    let a = arr(data, &[2, n, 3]);
-    let v = a.view();
-    let (sorted, order) = (a.sort_axis(1).unwrap(), a.argsort_axis(1).unwrap());
-    let (median, sums) = (a.median_axis(1).unwrap(), a.cumsum_axis(1).unwrap());
-    for (i, k) in (0..2).flat_map(|i| (0..3).map(move |k| (i, k))) {
-        let row: Vec<T> = (0..n).map(|j| *v.get(&[i, j, k]).unwrap()).collect();
-        let mut want = row.clone();
-        want.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let mut at: Vec<usize> = (0..n).collect();
-        at.sort_by(|&a, &b| row[a].partial_cmp(&row[b]).unwrap());
-        let mut sum = T::Sum::default();
-        for j in 0..n {
-            assert_eq!(sorted.view().get(&[i, j, k]), Some(&want[j]));
-            assert_eq!(order.view().get(&[i, j, k]), Some(&at[j]));
-            sum = sum.add(row[j].cast());
-            assert!(*sums.view().get(&[i, j, k]).unwrap() == sum);
-        }
-        let middle: f64 =
-            (Cast::<f64>::cast(want[n / 2]) + Cast::<f64>::cast(want[(n - 1) / 2])) / 2.0;
-        let got: f64 = (*median.view().get(&[i, k]).unwrap()).cast();
-        assert_eq!(got, middle);
+fn rev(a: &Array) -> Array {
+    a.slice(0, a.shape()[0] - 1, -1, a.shape()[0]).unwrap()
+}
+
+fn close(got: &[f64], want: &[f64]) {
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(want) {
+        assert!(
+            (g - w).abs() <= 1e-12 * w.abs().max(1.0),
+            "{got:?} vs {want:?}"
+        );
     }
 }
 
 #[test]
-fn rows_of_every_type() {
-    // 100 in a row is enough for counting instead of comparing.
-    for n in [6, 12, if cfg!(miri) { 60 } else { 600 }] {
-        let x = numbers(n);
-        check_rows(x.clone());
-        check_rows(x.iter().map(|&x| x as i8).collect());
-        check_rows(x.iter().map(|&x| x as i32).collect());
-        check_rows(x.iter().map(|&x| (x + 50) as u8).collect());
-        check_rows(x.iter().map(|&x| (x + 50) as u16).collect());
-        check_rows(x.iter().map(|&x| (x + 50) as u64).collect());
-        check_rows(x.iter().map(|&x| x as f32 / 4.0).collect());
-        check_rows(x.iter().map(|&x| x as f64 / 4.0).collect());
-        check_rows(x.iter().map(|&x| x > 0).collect());
-    }
+fn sort_transposed_with_nan() {
+    let x = Array::from_vec(vec![3.0, 1.0, 2.0, f64::NAN, -1.0, 0.0], &[2, 3]).unwrap();
+    let s = sort(&x.t(), Some(0), SortKind::Quicksort).unwrap();
+    assert_eq!(s.shape(), &[3, 2]);
+    let got = v::<f64>(&s);
+    assert_eq!(&got[..5], &[1.0, -1.0, 2.0, 0.0, 3.0]);
+    assert!(got[5].is_nan());
+    // the input view is untouched
+    assert!(x.get_scalar(&[1, 0]).unwrap().is_nan());
 }
 
 #[test]
-fn special_floats() {
-    let (nan, inf) = (f64::NAN, f64::INFINITY);
-    let a = arr(
+fn argsort_stable_on_reversed_view() {
+    let y = Array::from_vec(vec![2i16, 1, 2, 1, 2, 0], &[6]).unwrap();
+    let r = argsort(&rev(&y), None, SortKind::Stable).unwrap();
+    assert_eq!(r.dtype(), INTP);
+    assert_eq!(v::<i64>(&r), vec![0, 2, 4, 1, 3, 5]);
+    let m = argsort(&rev(&y), Some(-1), SortKind::Mergesort).unwrap();
+    assert_eq!(v::<i64>(&m), vec![0, 2, 4, 1, 3, 5]);
+}
+
+#[test]
+fn complex_lexicographic_with_nans() {
+    let z = Array::from_vec(
         vec![
-            nan,
-            1.0,
-            -inf,
-            -nan,
-            0.0,
-            inf,
-            -0.0,
-            -1.0,
-            f64::MIN_POSITIVE,
+            Complex::new(1.0, 2.0),
+            Complex::new(f64::NAN, 0.0),
+            Complex::new(1.0, 1.0),
+            Complex::new(0.0, 5.0),
+            Complex::new(1.0, f64::NAN),
         ],
-        &[9],
-    );
-    let sorted = a.sort();
+        &[5],
+    )
+    .unwrap();
+    let s = v::<Complex<f64>>(&sort(&z, None, SortKind::Quicksort).unwrap());
     assert_eq!(
-        sorted.as_slice()[..7],
-        [-inf, -1.0, 0.0, 0.0, f64::MIN_POSITIVE, 1.0, inf]
+        &s[..3],
+        &[
+            Complex::new(0.0, 5.0),
+            Complex::new(1.0, 1.0),
+            Complex::new(1.0, 2.0)
+        ]
     );
-    assert!(sorted.as_slice()[7..].iter().all(|x| x.is_nan()));
-    // Equal elements keep their order: the two zeros and the two NaN.
-    assert_eq!(a.argsort().as_slice(), &[2, 7, 4, 6, 8, 1, 5, 0, 3]);
-    assert_eq!(a.unique().as_slice().len(), 7);
-    assert!(a.median().is_nan() && a.quantile(0.5).is_nan());
-    let empty = arr(Vec::<f64>::new(), &[0]);
-    assert!(empty.median().is_nan() && empty.quantile(0.0).is_nan());
-    assert_eq!(empty.sort().as_slice(), &[0.0; 0]);
-    assert_eq!(empty.median_axis(0).unwrap_err(), Error::Empty);
+    assert!(s[3..].iter().all(|c| c.re.is_nan() || c.im.is_nan()));
+
+    let u = Array::from_vec(
+        vec![
+            Complex::new(1.0f32, 1.0),
+            Complex::new(1.0, 0.0),
+            Complex::new(1.0, 1.0),
+            Complex::new(0.0, 2.0),
+        ],
+        &[4],
+    )
+    .unwrap();
+    let r = unique(&u, false, false, false).unwrap();
     assert_eq!(
-        empty.sort_axis(1).unwrap_err(),
-        Error::AxisOutOfRange { axis: 1, ndim: 1 }
+        v::<Complex<f32>>(&r.values),
+        vec![
+            Complex::new(0.0, 2.0),
+            Complex::new(1.0, 0.0),
+            Complex::new(1.0, 1.0)
+        ]
     );
 }
 
 #[test]
-fn search_and_unique() {
-    let a = arr(numbers(300), &[300]);
-    let row = a.sort();
-    let v = arr((-60..60).rev().collect(), &[10, 12]);
-    let (left, right) = (
-        row.searchsorted(&v.view().t(), Side::Left),
-        row.searchsorted(&v, Side::Right),
-    );
-    let count = |f: &dyn Fn(i64) -> bool| row.as_slice().iter().filter(|&&x| f(x)).count();
-    for (i, &at) in left.unwrap().as_slice().iter().enumerate() {
-        let x = v.as_slice()[i % 10 * 12 + i / 10];
-        assert_eq!(at, count(&|y| y < x));
-    }
-    for (&x, &at) in v.as_slice().iter().zip(right.unwrap().as_slice()) {
-        assert_eq!(at, count(&|y| y <= x));
-    }
-    let all = a.unique_all();
-    assert_eq!(all.values, a.unique());
-    let (values, counts) =
-        raw::distinct_counts::<i64>(a.as_slice().iter().map(|x| x.key()).collect());
+fn ten_dim_sort_and_zero_d() {
+    let data: Vec<i64> = (0..1024).rev().collect();
+    let a = i64s(&data, &[2; 10]);
+    let s = v::<i64>(&sort(&a, Some(3), SortKind::Heapsort).unwrap());
+    assert_eq!(&s[..16], &(944..960).rev().collect::<Vec<_>>()[..]);
+    assert_eq!(&s[1020..], &[67, 66, 65, 64]);
+
+    let z = Array::from_scalar(Scalar::F64(5.0)).unwrap();
+    assert_eq!(sort(&z, None, SortKind::Quicksort).unwrap().shape(), &[1]);
+    assert!(matches!(
+        sort(&z, Some(-1), SortKind::Quicksort),
+        Err(Error::AxisOutOfRange { .. })
+    ));
+}
+
+#[test]
+fn sort_empty() {
+    let e = Array::zeros(DType::F32, &[0, 4], Order::C).unwrap();
     assert_eq!(
-        (values.as_slice(), counts.as_slice()),
-        (all.values.as_slice(), all.counts.as_slice())
+        sort(&e, Some(0), SortKind::Stable).unwrap().shape(),
+        &[0, 4]
     );
-    for (i, &x) in a.as_slice().iter().enumerate() {
-        let at = all.inverse.as_slice()[i];
-        assert_eq!(all.values.as_slice()[at], x);
-        assert_eq!(all.counts.as_slice()[at], count(&|y| y == x));
-        assert!(all.indices.as_slice()[at] <= i);
+    assert_eq!(
+        sort(&e, Some(1), SortKind::Stable).unwrap().shape(),
+        &[0, 4]
+    );
+    assert_eq!(argsort(&e, None, SortKind::Stable).unwrap().shape(), &[0]);
+}
+
+#[test]
+fn complex_nan_order() {
+    let z = Array::from_vec(
+        vec![
+            Complex::new(f64::NAN, 0.0),
+            Complex::new(1.0, f64::NAN),
+            Complex::new(1.0, 1.0),
+        ],
+        &[3],
+    )
+    .unwrap();
+    let s = v::<Complex<f64>>(&sort(&z, None, SortKind::Quicksort).unwrap());
+    assert_eq!(s[0], Complex::new(1.0, 1.0));
+    assert!(s[1].re == 1.0 && s[1].im.is_nan());
+    assert!(s[2].re.is_nan() && s[2].im == 0.0);
+}
+
+#[test]
+fn partition_invariants() {
+    let a = Array::from_vec(vec![9i32, 1, 8, 2, 7, 3], &[6]).unwrap();
+    let p = v::<i32>(&partition(&a, &[-2], None).unwrap());
+    assert_eq!(p[4], 8);
+    assert!(p[..4].iter().all(|&x| x <= 8) && p[5] >= 8);
+
+    let ap = argpartition(&a, &[1], None).unwrap();
+    assert_eq!(ap.dtype(), INTP);
+    let idx = v::<i64>(&ap);
+    let vals: Vec<i32> = idx
+        .iter()
+        .map(|&i| [9, 1, 8, 2, 7, 3][i as usize])
+        .collect();
+    assert_eq!(vals[1], 2);
+    assert!(vals[0] <= 2 && vals[2..].iter().all(|&x| x >= 2));
+    assert!(partition(&a, &[6], None).is_err());
+}
+
+#[test]
+fn median_and_percentile_dtypes() {
+    let a = Array::from_vec(vec![1i32, 2, 3, 4], &[4]).unwrap();
+    let m = median(&a, None, false).unwrap();
+    assert_eq!((m.dtype(), m.ndim()), (DType::F64, 0));
+    assert_eq!(m.get_scalar(&[]).unwrap(), Scalar::F64(2.5));
+    let f = Array::from_vec(vec![1.0f32, 2.0, 4.0], &[3]).unwrap();
+    assert_eq!(median(&f, None, false).unwrap().dtype(), DType::F32);
+
+    let g = i64s(&(0..12).collect::<Vec<_>>(), &[3, 4]);
+    let mk = median(&g.t(), Some(1), true).unwrap();
+    assert_eq!(mk.shape(), &[4, 1]);
+    assert_eq!(v::<f64>(&mk), vec![4.0, 5.0, 6.0, 7.0]);
+
+    let x = i64s(&[1, 3, 7, 15], &[4]);
+    let q = Array::from_vec(vec![10.0, 50.0, 95.0], &[3]).unwrap();
+    let pct = |m| percentile(&x, &q, None, m, false).unwrap();
+    close(
+        &v::<f64>(&pct(QuantileMethod::Linear)),
+        &[1.6, 5.0, 13.799999999999997],
+    );
+    close(&v::<f64>(&pct(QuantileMethod::Midpoint)), &[2.0, 5.0, 11.0]);
+}
+
+#[test]
+fn percentile_discrete_methods_keep_int_dtype() {
+    let x = i64s(&[1, 3, 7, 15], &[4]);
+    let q = Array::from_vec(vec![10.0, 50.0, 95.0], &[3]).unwrap();
+    for (m, want) in [
+        (QuantileMethod::Lower, [1, 3, 7]),
+        (QuantileMethod::Higher, [3, 7, 15]),
+        (QuantileMethod::Nearest, [1, 7, 15]),
+    ] {
+        assert_eq!(v::<i64>(&percentile(&x, &q, None, m, false).unwrap()), want);
     }
 }
 
 #[test]
-fn picks_and_counts() {
-    let a = arr(numbers(60), &[3, 4, 5]);
-    let t = a.view().t(); // not contiguous
-    for (v, shape) in [(a.view(), [3, 4, 5]), (t, [5, 4, 3])] {
-        for axis in 0..3 {
-            let at = [2, 0, 0, 1];
-            let b = v.take(&at, axis).unwrap();
-            for i in 0..b.as_slice().len() {
-                let (mut s, mut index, mut rest) = (shape, [0; 3], i);
-                s[axis] = 4;
-                for k in (0..3).rev() {
-                    (index[k], rest) = (rest % s[k], rest / s[k]);
-                }
-                index[axis] = at[index[axis]];
-                assert_eq!(Some(&b.as_slice()[i]), v.get(&index));
-            }
-        }
-        let positive = v.map(|x| x > 0);
-        let picked = v.select(&positive).unwrap();
-        let want: Vec<i64> = v
-            .to_array()
-            .into_vec()
-            .into_iter()
-            .filter(|&x| x > 0)
-            .collect();
-        assert_eq!(picked.as_slice(), want);
-        let at = positive.nonzero();
-        for (n, x) in want.iter().enumerate() {
-            let index: Vec<usize> = at.iter().map(|c| c.as_slice()[n]).collect();
-            assert_eq!(v.get(&index), Some(x));
-        }
-        let first = arr((0..shape[0]).map(|i| i != 1).collect(), &[shape[0]]);
-        let others: Vec<usize> = (0..shape[0]).filter(|&i| i != 1).collect();
-        assert_eq!(v.select(&first).unwrap(), v.take(&others, 0).unwrap());
-    }
+fn searchsorted_promotes_and_sorter() {
+    let a = Array::from_vec(vec![1i32, 3, 5], &[3]).unwrap();
+    let q = Array::from_vec(vec![2.5, 3.0, 6.0], &[3]).unwrap();
+    let l = searchsorted(&a, &q, SearchSide::Left).unwrap();
+    assert_eq!(l.dtype(), INTP);
+    assert_eq!(v::<i64>(&l), vec![1, 1, 3]);
     assert_eq!(
-        a.take(&[3], 0).unwrap_err(),
-        Error::IndexOutOfRange { index: 3, len: 3 }
-    );
-    assert_eq!(
-        a.select(&arr(vec![true], &[1])).unwrap_err(),
-        Error::ShapeMismatch
+        v::<i64>(&searchsorted(&a, &q, SearchSide::Right).unwrap()),
+        vec![1, 2, 3]
     );
 
-    let (counts, edges) = a.histogram(7, -20.0, 20.0).unwrap();
-    for (i, e) in edges.as_slice().windows(2).enumerate() {
-        let inside = |x: f64| x >= e[0] && (x < e[1] || i == 6 && x == e[1]);
-        let want = a.as_slice().iter().filter(|&&x| inside(x as f64)).count();
-        assert_eq!(counts.as_slice()[i], want);
-    }
-    assert!(a.histogram(0, 0.0, 1.0).is_err() && a.histogram(3, 1.0, f64::NAN).is_err());
+    let b = i64s(&[30, 10, 20], &[3]);
+    let s = searchsorted_with_sorter(
+        &b,
+        &i64s(&[15, 30], &[2]),
+        SearchSide::Left,
+        Some(&i64s(&[1, 2, 0], &[3])),
+    )
+    .unwrap();
+    assert_eq!(v::<i64>(&s), vec![1, 2]);
+}
+
+#[test]
+fn unique_all_outputs_on_2d() {
+    let u = Array::from_vec(vec![3i8, 1, 3, 2, 1, 1], &[2, 3]).unwrap();
+    let r = unique(&u, true, true, true).unwrap();
+    assert_eq!(r.values.dtype(), DType::I8);
+    assert_eq!(v::<i8>(&r.values), vec![1, 2, 3]);
+    assert_eq!(v::<i64>(&r.indices.unwrap()), vec![1, 3, 0]);
+    let inv = r.inverse.unwrap();
+    assert_eq!(inv.shape(), &[2, 3]);
+    assert_eq!(v::<i64>(&inv), vec![2, 0, 2, 1, 0, 0]);
+    assert_eq!(v::<i64>(&r.counts.unwrap()), vec![3, 1, 2]);
+}
+
+#[test]
+fn error_variants() {
+    let two_d = i64s(&[1, 2, 3, 4], &[2, 2]);
+    let q = i64s(&[1], &[1]);
     assert_eq!(
-        bincount(&arr(vec![2, 2], &[2]), 5).as_slice(),
-        &[0, 0, 2, 0, 0]
+        searchsorted(&two_d, &q, SearchSide::Left).err(),
+        Some(Error::InvalidValue)
+    );
+    let c = Array::from_vec(vec![Complex::new(1.0, 0.0)], &[1]).unwrap();
+    assert_eq!(median(&c, None, false).err(), Some(Error::InvalidValue));
+    assert!(matches!(
+        sort(&two_d, Some(2), SortKind::Quicksort),
+        Err(Error::AxisOutOfRange { .. })
+    ));
+    assert!(matches!(
+        argsort(&two_d, Some(-3), SortKind::Quicksort),
+        Err(Error::AxisOutOfRange { .. })
+    ));
+    let bad = Array::from_vec(vec![1.5], &[1]).unwrap();
+    assert!(percentile(&q, &bad, None, QuantileMethod::Linear, false).is_ok());
+    let over = Array::from_vec(vec![101.0], &[1]).unwrap();
+    assert!(percentile(&q, &over, None, QuantileMethod::Linear, false).is_err());
+    let sorter = i64s(&[0], &[1]);
+    assert_eq!(
+        searchsorted_with_sorter(&i64s(&[1, 2], &[2]), &q, SearchSide::Left, Some(&sorter)).err(),
+        Some(Error::ShapeMismatch)
     );
 }

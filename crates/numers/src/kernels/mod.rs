@@ -1,0 +1,15 @@
+//! Private low-level numeric kernels.
+
+pub(crate) mod complex;
+pub(crate) mod create;
+pub(crate) mod element;
+pub(crate) mod extra;
+pub(crate) mod fft;
+pub(crate) mod linalg_extra;
+pub(crate) mod manip;
+pub(crate) mod math;
+pub(crate) mod par;
+pub(crate) mod reduce;
+pub(crate) mod shape;
+pub(crate) mod ufunc_loops;
+pub(crate) mod walk;

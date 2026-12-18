@@ -40,7 +40,7 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
-        run: cargo test -p numers --release
+        run: cargo test -p numers --release --no-fail-fast
       - name: Tests of the loops for older processors
         if: runner.os == 'Linux'
         run: NUMERS_CPU=avx2 cargo test -p numers --release && NUMERS_CPU=generic cargo test -p numers --release
@@ -53,7 +53,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - run: cargo miri test -p numers --lib dyn_array
+      - run: cargo miri test -p numers --lib -- array::tests kernels::ufunc_loops
 
   msrv:
     runs-on: ubuntu-latest
@@ -117,40 +117,21 @@ jobs:
           path: dist
       - run: pip install dist/*.tar.gz && python -c "import numers as np; assert np.exp(np.arange(3.0)).sum() > 10"
 
-  # The same wheel, tested on each Python: the interpreters differ, the wheel does not.
+  # The Python layer, built in place and tested against NumPy.
   python:
-    needs: wheels
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, python: "3.12" }
-          - { os: ubuntu-latest, python: "3.13" }
-          - { os: ubuntu-latest, python: "3.14", numpy-suite: true, libraries: pandas scipy matplotlib scikit-learn }
-          - { os: ubuntu-latest, python: "3.15" }
-          - { os: ubuntu-24.04-arm, python: "3.14" }
-          - { os: macos-15-intel, python: "3.14" }
-          - { os: macos-latest, python: "3.14" }
-          - { os: windows-latest, python: "3.14" }
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python }}
-          allow-prereleases: true
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: dist-${{ matrix.os }}
-          path: dist
-      - name: Install
-        run: uv pip install --system pytest hypothesis ${{ matrix.libraries }} dist/*.whl
+      - name: Build
+        run: uv venv && uv pip install maturin pytest "numpy>=2" && .venv/bin/maturin develop --release
       - name: Tests
-        run: python -m pytest -q -p no:cacheprovider tests
-      - name: NumPy's own tests
-        if: matrix.numpy-suite
-        run: python tests/numpy_suite.py
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider tests

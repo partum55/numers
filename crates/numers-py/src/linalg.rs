@@ -1,365 +1,414 @@
-//! Products of vectors and matrices: `a @ b`, `numpy.dot`, `numpy.cross` and the like.
+//! Products (`dot`, `einsum`, `tensordot`, ...) and `numers.linalg` on the core.
+#![forbid(unsafe_code)]
 
-use std::ffi::c_int;
-use std::ptr::null_mut;
-
-use numers::MAX_NDIM;
-use numers::raw::{RawBool, binary, broadcast_shape, broadcast_strides, cross_raw, matmul_raw};
-use numpy::npyffi::{
-    NPY_ARRAY_C_CONTIGUOUS, NPY_ARRAY_WRITEABLE, PY_ARRAY_API, PY_UFUNC_API, PyArrayObject,
-};
-use pyo3::ffi::{self, PyObject};
+use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyString, PyTuple};
 
-use crate::array::{Types, adopt, fields, plain, types};
-use crate::operand::{Kind, Operand, with_type};
-use crate::ufunc::{DETACH_FROM, Op, WARN_ON_WRITE, common, memory_order, new_array, new_scalar};
+use numers::linalg::{self as la, EinsumOptimize, MatrixNormOrd, NormOrd};
+use numers::{Array, Casting};
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Product {
-    Matmul,
-    Dot,
-    Inner,
-    Vdot,
+use crate::array::{PyArray, axes_of, result};
+use crate::convert::{parse_order, to_array};
+use crate::error::guard;
+use crate::methods::dtype_opt;
+
+type Obj<'py> = Bound<'py, PyAny>;
+
+fn arr(o: &Obj<'_>) -> PyResult<Array> {
+    Ok(to_array(o, None)?.0)
 }
 
-/// `UFUNC_FPE_UNDERFLOW`
-const UNDERFLOW: c_int = 4;
+fn new(py: Python<'_>, a: Array) -> PyResult<Py<PyAny>> {
+    result(py, a, None)
+}
 
-/// Runs `f` and returns the floating point errors that it caused. Other Python threads may run
-/// meanwhile if there is a lot of `work`.
-pub unsafe fn watched(py: Python<'_>, kind: Kind, work: usize, f: impl FnOnce()) -> c_int {
-    unsafe {
-        if kind.is_float() {
-            PY_UFUNC_API.PyUFunc_clearfperr(py);
-        }
-        let thread = (work >= DETACH_FROM).then(|| ffi::PyEval_SaveThread());
-        f();
-        if let Some(thread) = thread {
-            ffi::PyEval_RestoreThread(thread);
-        }
-        if kind.is_float() {
-            PY_UFUNC_API.PyUFunc_getfperr(py)
-        } else {
-            0
-        }
+fn tuple(py: Python<'_>, parts: Vec<Array>) -> PyResult<Py<PyAny>> {
+    let items = parts
+        .into_iter()
+        .map(|p| Ok(Py::new(py, PyArray::new(p))?.into_any()))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(PyTuple::new(py, items)?.into_any().unbind())
+}
+
+/// `r` into `out` if given (core products have no `out`).
+fn into_out(py: Python<'_>, r: Array, out: Option<Bound<'_, PyArray>>) -> PyResult<Py<PyAny>> {
+    if let Some(o) = &out {
+        let dst = o.borrow().inner.clone();
+        guard(py, "out", || numers::ufunc::assign(&dst, &r))?;
     }
+    result(py, r, out)
 }
 
-/// Two arrays, neither of them a single number, and their common type.
-unsafe fn operands(
+/// Two-operand products: `dot`, `vdot`, `inner`, `outer`, `kron`, `matvec`, `vecmat`, `solve`.
+#[pyfunction]
+#[pyo3(signature = (kind, a, b, out=None))]
+pub fn _product(
     py: Python<'_>,
-    t: &Types,
-    args: &[*mut PyObject],
-) -> Option<([Operand; 2], Kind, c_int)> {
-    unsafe {
-        let [a, b] = *args else { return None };
-        let x = [Operand::new(py, t, a)?, Operand::new(py, t, b)?];
-        if x.iter().any(|x| x.ndim == 0) {
-            return None;
-        }
-        let (kind, type_num) = common(Op::Multiply, &x)?;
-        Some((x, kind, type_num))
-    }
+    kind: &str,
+    a: &Obj<'_>,
+    b: &Obj<'_>,
+    out: Option<Bound<'_, PyArray>>,
+) -> PyResult<Py<PyAny>> {
+    let (x, y) = (arr(a)?, arr(b)?);
+    let r = guard(py, kind, || match kind {
+        "dot" => la::dot(&x, &y),
+        "vdot" => la::vdot(&x, &y),
+        "inner" => la::inner(&x, &y),
+        "outer" => la::outer(&x, &y),
+        "kron" => la::kron(&x, &y),
+        "matvec" => la::matvec(&x, &y),
+        "vecmat" => la::vecmat(&x, &y),
+        "matmul" => la::matmul(&x, &y),
+        _ => la::solve(&x, &y),
+    })?;
+    into_out(py, r, out)
 }
 
-/// Like [`product`], but the result goes to the existing array `out`.
-pub unsafe fn product_into(
-    py: Python<'_>,
-    t: &Types,
-    what: Product,
-    args: &[*mut PyObject],
-    out: *mut PyObject,
-) -> Option<*mut PyObject> {
-    const READY: c_int = NPY_ARRAY_WRITEABLE | NPY_ARRAY_C_CONTIGUOUS;
-    unsafe {
-        let f = fields(t, out)?;
-        let target = Operand::from_array(f)?;
-        if f.flags & (READY | WARN_ON_WRITE) != READY || target.ndim == 0 {
-            return None;
-        }
-        // A new array first: `out` may overlap with the inputs.
-        let new = product(py, t, what, args)?;
-        if new.is_null() {
-            return Some(new);
-        }
-        let made = match fields(t, new) {
-            Some(made) => Operand::from_array(made)?,
-            None => {
-                ffi::Py_DECREF(new);
-                return None; // a scalar
-            }
-        };
-        let fits = made.type_num == target.type_num && made.shape() == target.shape();
-        let copied = fits && PY_ARRAY_API.PyArray_CopyInto(py, out.cast(), new.cast()) == 0;
-        ffi::Py_DECREF(new);
-        match (fits, copied) {
-            (false, _) => None, // NumPy converts the result or explains the mistake
-            (_, true) => Some(ffi::Py_NewRef(out)),
-            (_, false) => Some(null_mut()),
-        }
-    }
+#[pyfunction]
+#[pyo3(signature = (x1, x2, axis=-1))]
+pub fn _vecdot(py: Python<'_>, x1: &Obj<'_>, x2: &Obj<'_>, axis: isize) -> PyResult<Py<PyAny>> {
+    let (x, y) = (arr(x1)?, arr(x2)?);
+    new(py, guard(py, "vecdot", || la::vecdot(&x, &y, axis))?)
 }
 
-/// `None` means that NumPy has to do it, for example to explain why the shapes do not fit.
-pub unsafe fn product(
+#[pyfunction]
+#[pyo3(signature = (a, b, axis=-1))]
+pub fn _cross(py: Python<'_>, a: &Obj<'_>, b: &Obj<'_>, axis: isize) -> PyResult<Py<PyAny>> {
+    let (x, y) = (arr(a)?, arr(b)?);
+    new(py, guard(py, "cross", || la::cross(&x, &y, axis))?)
+}
+
+fn axis_list(o: &Obj<'_>, nd: usize) -> PyResult<Vec<usize>> {
+    let raw: Vec<isize> = o
+        .extract::<isize>()
+        .map(|i| vec![i])
+        .or_else(|_| o.extract())?;
+    raw.into_iter()
+        .map(|i| {
+            let j = if i < 0 { i + nd as isize } else { i };
+            usize::try_from(j).map_err(|_| PyValueError::new_err("axis out of bounds"))
+        })
+        .collect()
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, b, axes=None))]
+pub fn tensordot(
     py: Python<'_>,
-    t: &Types,
-    what: Product,
-    args: &[*mut PyObject],
-) -> Option<*mut PyObject> {
-    unsafe {
-        let (mut x, kind, type_num) = operands(py, t, args)?;
-        let [a, b] = &x;
-        let most = match what {
-            Product::Matmul => MAX_NDIM,
-            Product::Dot | Product::Inner => 2,
-            Product::Vdot => 1,
-        };
-        if a.ndim.max(b.ndim) > most {
-            return None;
-        }
-        let (outer_a, outer_b) = (a.ndim.saturating_sub(2), b.ndim.saturating_sub(2));
-        let (mut shape, stack) = broadcast_shape(&a.shape[..outer_a], &b.shape[..outer_b]).ok()?;
-        let outer = |x: &Operand, n: usize| {
-            broadcast_strides(&x.shape[..n], &x.strides[..n], &shape[..stack]).ok()
-        };
-        let (sa, sb) = (outer(a, outer_a)?, outer(b, outer_b)?);
-        if memory_order(&shape[..stack], &[&sa[..stack], &sb[..stack]]) != Some(0) {
-            return None; // a result in another order
-        }
-        x.iter_mut().for_each(|x| x.convert(kind));
-        let [a, b] = &x;
-
-        // The last two lengths and strides; a vector is a row on the left, a column on the right.
-        let size = kind.size() as isize;
-        let core = |x: &Operand| match x.ndim {
-            1 => ([1, x.shape[0]], [0, x.strides[0] / size]),
-            n => (
-                [x.shape[n - 2], x.shape[n - 1]],
-                [x.strides[n - 2] / size, x.strides[n - 1] / size],
-            ),
-        };
-        let (([m, k], sa), ([l, n], sb)) = (core(a), core(b));
-        let ([l, n], sb) = if b.ndim == 1 || what == Product::Inner {
-            ([n, l], [sb[1], sb[0]])
-        } else {
-            ([l, n], sb)
-        };
-        if k != l {
-            return None;
-        }
-
-        let strides = |x: &Operand, n: usize, core: [isize; 2]| {
-            let mut s = outer(x, n)?.map(|s| s / size).to_vec();
-            s.truncate(stack);
-            s.extend(core);
-            Some(s)
-        };
-        let (sa, sb) = (strides(a, outer_a, sa)?, strides(b, outer_b, sb)?);
-        let mut ndim = stack;
-        for (n, _) in [(m, a.ndim), (n, b.ndim)].iter().filter(|x| x.1 > 1) {
-            *shape.get_mut(ndim)? = *n;
-            ndim += 1;
-        }
-
-        let mut element = 0u64;
-        let (array, out) = if ndim == 0 {
-            (null_mut(), (&raw mut element).cast())
-        } else {
-            let array = new_array(py, t, type_num, &shape[..ndim], 0);
-            if array.is_null() {
-                return Some(array); // out of memory
+    a: &Obj<'_>,
+    b: &Obj<'_>,
+    axes: Option<&Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    let (x, y) = (arr(a)?, arr(b)?);
+    let (ax, bx) = match axes {
+        None => (
+            ((x.ndim().saturating_sub(2))..x.ndim()).collect(),
+            (0..2.min(y.ndim())).collect(),
+        ),
+        Some(n) if n.extract::<usize>().is_ok() => {
+            let n: usize = n.extract()?;
+            if n > x.ndim() || n > y.ndim() {
+                return Err(PyValueError::new_err("shape-mismatch for sum"));
             }
-            let data = (*array.cast::<PyArrayObject>()).fields.data;
-            (array, data.cast::<u8>())
-        };
-        // The result is in C order.
-        let mut so = vec![n as isize, 1];
-        let mut step = (m * n) as isize;
-        for &n in shape[..stack].iter().rev() {
-            so.insert(0, step);
-            step *= n as isize;
+            ((x.ndim() - n..x.ndim()).collect(), (0..n).collect())
         }
-        let stack = &shape[..stack];
-        let work = stack.iter().product::<usize>() * m * k * n;
-        let errors = watched(py, kind, work, || {
-            with_type!(kind, T => matmul_raw::<T>(
-                stack,
-                [m, k, n],
-                (a.data().cast(), &sa),
-                (b.data().cast(), &sb),
-                (out.cast(), &so),
-            ))
-        });
+        Some(pair) => (
+            axis_list(&pair.get_item(0)?, x.ndim())?,
+            axis_list(&pair.get_item(1)?, y.ndim())?,
+        ),
+    };
+    let r = guard(py, "tensordot", || la::tensordot(&x, &y, &ax, &bx))?;
+    Ok(Py::new(py, PyArray::new(r))?.into_any())
+}
 
-        let name = match what {
-            Product::Matmul => c"matmul",
-            _ => c"dot",
-        };
-        match errors {
-            _ if what == Product::Vdot => {}
-            0 => {}
-            UNDERFLOW if (t.report)(name.as_ptr(), errors) == 0 => {}
-            UNDERFLOW => {
-                ffi::Py_XDECREF(array);
-                return Some(null_mut());
-            }
-            // Rare, and filling up blocks with zeros can cause errors that NumPy does not see.
+fn optimize_of(o: Option<&Obj<'_>>) -> PyResult<EinsumOptimize> {
+    Ok(match o {
+        None => EinsumOptimize::None,
+        Some(o) if o.cast::<PyString>().is_ok() => match o.extract::<String>()?.as_str() {
+            "greedy" => EinsumOptimize::Greedy,
+            "optimal" => EinsumOptimize::Optimal,
             _ => {
-                ffi::Py_XDECREF(array);
-                return None;
+                return Err(PyValueError::new_err(
+                    "einsum: optimize must be 'greedy', 'optimal' or a bool",
+                ));
             }
-        }
-        if ndim == 0 {
-            return Some(new_scalar(py, type_num, out));
-        }
-        Some(array)
-    }
+        },
+        Some(o) if o.is_truthy()? => EinsumOptimize::Greedy,
+        Some(_) => EinsumOptimize::None,
+    })
 }
 
-/// `numpy.outer` for two vectors.
-pub unsafe fn outer(py: Python<'_>, t: &Types, args: &[*mut PyObject]) -> Option<*mut PyObject> {
-    unsafe {
-        let (mut x, kind, type_num) = operands(py, t, args)?;
-        x.iter_mut().for_each(|x| x.convert(kind));
-        let [a, b] = &x;
-        if a.ndim.max(b.ndim) > 1 {
-            return None;
-        }
-        let shape = [a.shape[0], b.shape[0]];
-        let new = new_array(py, t, type_num, &shape, 0);
-        if new.is_null() {
-            return Some(new);
-        }
-        let out = (*new.cast::<PyArrayObject>()).fields.data;
-        let size = kind.size() as isize;
-        let errors = watched(py, kind, shape[0] * shape[1], || {
-            with_type!(kind, T => binary::<T, T, T>(
-                &shape,
-                (a.data().cast(), &[a.strides[0] / size, 0]),
-                (b.data().cast(), &[0, b.strides[0] / size]),
-                (out.cast(), &[shape[1] as isize, 1]),
-                numers::Element::multiply,
-            ))
-        });
-        or_numpy(new, errors)
-    }
-}
-
-/// `numpy.cross` along the last axis.
-pub unsafe fn cross(py: Python<'_>, t: &Types, args: &[*mut PyObject]) -> Option<*mut PyObject> {
-    unsafe {
-        let (mut x, kind, type_num) = operands(py, t, args)?;
-        x.iter_mut().for_each(|x| x.convert(kind));
-        let [a, b] = &x;
-        if a.shape().last() != Some(&3) || b.shape().last() != Some(&3) || kind == Kind::Bool {
-            return None;
-        }
-        let (shape, ndim) = broadcast_shape(a.shape(), b.shape()).ok()?;
-        let shape = &shape[..ndim];
-        let new = new_array(py, t, type_num, shape, 0);
-        if new.is_null() {
-            return Some(new);
-        }
-        let out = (*new.cast::<PyArrayObject>()).fields.data;
-        let (sa, sb) = (a.elements(shape), b.elements(shape));
-        let mut so = [1; MAX_NDIM];
-        for i in (1..ndim).rev() {
-            so[i - 1] = so[i] * shape[i] as isize;
-        }
-        macro_rules! run {
-            ($($kind:ident $t:ty,)*) => {
-                match kind {
-                    $(Kind::$kind => cross_raw::<$t>(
-                        &shape[..ndim - 1],
-                        (a.data().cast(), &sa[..ndim]),
-                        (b.data().cast(), &sb[..ndim]),
-                        (out.cast(), &so[..ndim]),
-                    ),)*
-                    Kind::Bool => {}
-                }
-            };
-        }
-        let errors = watched(
-            py,
-            kind,
-            shape.iter().product(),
-            || run!(I8 i8, I16 i16, I32 i32, I64 i64, U8 u8, U16 u16, U32 u32, U64 u64, F32 f32, F64 f64,),
-        );
-        or_numpy(new, errors)
-    }
-}
-
-/// The result, unless NumPy has to repeat the work, because it names every step in its warnings.
-unsafe fn or_numpy(new: *mut PyObject, errors: c_int) -> Option<*mut PyObject> {
-    if errors == 0 {
-        return Some(new);
-    }
-    unsafe { ffi::Py_DECREF(new) };
-    None
-}
-
-/// `Array.dot(b, /, out=None)`
-pub unsafe extern "C" fn dot_method(
-    this: *mut PyObject,
-    args: *const *mut PyObject,
-    nargs: ffi::Py_ssize_t,
-    names: *mut PyObject,
-) -> *mut PyObject {
-    // SAFETY: Python calls methods while attached, with `nargs` positional arguments in `args`.
-    unsafe {
-        let py = Python::assume_attached();
-        let t = types(py);
-        let out = if names.is_null() {
-            nargs == 2
-        } else {
-            nargs == 1
-                && ffi::PyTuple_Size(names) == 1
-                && ffi::PyUnicode_CompareWithASCIIString(
-                    ffi::PyTuple_GetItem(names, 0),
-                    c"out".as_ptr(),
-                ) == 0
-        };
-        let result = if out {
-            product_into(py, t, Product::Dot, &[this, *args], *args.add(1))
-        } else if nargs == 1 && names.is_null() {
-            product(py, t, Product::Dot, &[this, *args])
-        } else {
-            None
-        };
-        if let Some(result) = result {
-            return result;
-        }
-        via_method(py, t, t.dot, this, args, nargs, names)
-    }
-}
-
-/// Calls an unbound method of `numpy.ndarray` with a plain array, so that NumPy does not come back
-/// for every step.
-pub unsafe fn via_method(
+#[pyfunction]
+#[pyo3(signature = (subscripts, *operands, out=None, dtype=None, order="K", casting="safe", optimize=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn einsum(
     py: Python<'_>,
-    t: &Types,
-    method: *mut PyObject,
-    this: *mut PyObject,
-    args: *const *mut PyObject,
-    nargs: ffi::Py_ssize_t,
-    names: *mut PyObject,
-) -> *mut PyObject {
-    unsafe {
-        let this = plain(py, t, this);
-        if this.is_null() {
-            return this;
-        }
-        let keywords = if names.is_null() {
-            0
-        } else {
-            ffi::PyTuple_Size(names)
-        };
-        let mut all = vec![this];
-        all.extend((0..(nargs + keywords) as usize).map(|i| *args.add(i)));
-        let result = ffi::PyObject_Vectorcall(method, all.as_ptr(), nargs as usize + 1, names);
-        ffi::Py_DECREF(this);
-        adopt(t, result)
+    subscripts: &str,
+    operands: &Bound<'_, PyTuple>,
+    out: Option<Bound<'_, PyArray>>,
+    dtype: Option<&Obj<'_>>,
+    order: &str,
+    casting: &str,
+    optimize: Option<&Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    let ops = operands
+        .iter()
+        .map(|o| arr(&o))
+        .collect::<PyResult<Vec<_>>>()?;
+    let refs: Vec<&Array> = ops.iter().collect();
+    let (dtype, order, opt) = (
+        dtype_opt(dtype)?,
+        parse_order(Some(order))?,
+        optimize_of(optimize)?,
+    );
+    let rule = Casting::parse(casting).map_err(|_| {
+        PyValueError::new_err(
+            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', or 'unsafe'",
+        )
+    })?;
+    let r = guard(py, "einsum", || {
+        la::einsum(subscripts, &refs, opt, order, dtype, rule)
+    })?;
+    into_out(py, r, out)
+}
+
+/// `einsum_path`: `(['einsum_path', (0, 1), ...], report)`.
+#[pyfunction]
+#[pyo3(signature = (subscripts, *operands, optimize=None))]
+pub fn einsum_path(
+    py: Python<'_>,
+    subscripts: &str,
+    operands: &Bound<'_, PyTuple>,
+    optimize: Option<&Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    let ops = operands
+        .iter()
+        .map(|o| arr(&o))
+        .collect::<PyResult<Vec<_>>>()?;
+    let shapes: Vec<&[usize]> = ops.iter().map(Array::shape).collect();
+    let opt = match optimize {
+        None => EinsumOptimize::Greedy,
+        o => optimize_of(o)?,
+    };
+    let p = guard(py, "einsum_path", || {
+        la::einsum_path(subscripts, &shapes, opt)
+    })?;
+    let mut path: Vec<Py<PyAny>> = vec![PyString::new(py, "einsum_path").into_any().unbind()];
+    for s in p.steps {
+        path.push(PyTuple::new(py, s)?.into_any().unbind());
     }
+    Ok((path, p.report).into_pyobject(py)?.into_any().unbind())
+}
+
+#[pyfunction]
+pub fn multi_dot(py: Python<'_>, arrays: Vec<Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+    let ops = arrays.iter().map(arr).collect::<PyResult<Vec<_>>>()?;
+    let refs: Vec<&Array> = ops.iter().collect();
+    new(py, guard(py, "multi_dot", || la::multi_dot(&refs))?)
+}
+
+fn matrix_ord(o: &Obj<'_>) -> PyResult<MatrixNormOrd> {
+    if let Ok(s) = o.extract::<String>() {
+        return match s.as_str() {
+            "fro" => Ok(MatrixNormOrd::Fro),
+            "nuc" => Ok(MatrixNormOrd::Nuc),
+            _ => Err(PyValueError::new_err("Invalid norm order for matrices.")),
+        };
+    }
+    let p: f64 = o.extract()?;
+    Ok(match p {
+        1.0 => MatrixNormOrd::P1,
+        -1.0 => MatrixNormOrd::Neg1,
+        2.0 => MatrixNormOrd::P2,
+        -2.0 => MatrixNormOrd::Neg2,
+        f64::INFINITY => MatrixNormOrd::Inf,
+        f64::NEG_INFINITY => MatrixNormOrd::NegInf,
+        _ => return Err(PyValueError::new_err("Invalid norm order for matrices.")),
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, ord=None, axis=None, keepdims=false))]
+pub fn norm(
+    py: Python<'_>,
+    x: &Obj<'_>,
+    ord: Option<&Obj<'_>>,
+    axis: Option<&Obj<'_>>,
+    keepdims: bool,
+) -> PyResult<Py<PyAny>> {
+    let a = arr(x)?;
+    let ord = match ord.filter(|o| !o.is_none()) {
+        None => None,
+        Some(o) => Some(match o.extract::<String>().as_deref() {
+            Ok("fro") => NormOrd::Fro,
+            Ok("nuc") => NormOrd::Nuc,
+            Ok(_) => return Err(PyValueError::new_err("Invalid norm order for vectors.")),
+            Err(_) => NormOrd::P(o.extract()?),
+        }),
+    };
+    let axes = axes_of(axis)?;
+    new(
+        py,
+        guard(py, "norm", || la::norm(&a, ord, axes.as_deref(), keepdims))?,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, axis=None, keepdims=false, ord=2.0))]
+pub fn vector_norm(
+    py: Python<'_>,
+    x: &Obj<'_>,
+    axis: Option<&Obj<'_>>,
+    keepdims: bool,
+    ord: f64,
+) -> PyResult<Py<PyAny>> {
+    let (a, axes) = (arr(x)?, axes_of(axis)?);
+    new(
+        py,
+        guard(py, "vector_norm", || {
+            la::vector_norm(&a, axes.as_deref(), keepdims, ord)
+        })?,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, keepdims=false, ord=None))]
+pub fn matrix_norm(
+    py: Python<'_>,
+    x: &Obj<'_>,
+    keepdims: bool,
+    ord: Option<&Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    let a = arr(x)?;
+    let o = match ord.filter(|o| !o.is_none()) {
+        Some(o) => matrix_ord(o)?,
+        None => MatrixNormOrd::Fro,
+    };
+    new(
+        py,
+        guard(py, "matrix_norm", || la::matrix_norm(&a, o, keepdims))?,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, p=None))]
+pub fn cond(py: Python<'_>, x: &Obj<'_>, p: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
+    let a = arr(x)?;
+    let p = p.filter(|p| !p.is_none()).map(matrix_ord).transpose()?;
+    new(py, guard(py, "cond", || la::cond(&a, p))?)
+}
+
+#[pyfunction]
+pub fn matrix_power(py: Python<'_>, a: &Obj<'_>, n: i64) -> PyResult<Py<PyAny>> {
+    let x = arr(a)?;
+    new(py, guard(py, "matrix_power", || la::matrix_power(&x, n))?)
+}
+
+#[pyfunction]
+#[pyo3(signature = (A, tol=None, hermitian=false, *, rtol=None))]
+#[allow(non_snake_case)]
+pub fn matrix_rank(
+    py: Python<'_>,
+    A: &Obj<'_>,
+    tol: Option<f64>,
+    hermitian: bool,
+    rtol: Option<f64>,
+) -> PyResult<Py<PyAny>> {
+    if rtol.is_some() {
+        return Err(PyNotImplementedError::new_err(
+            "numers: matrix_rank takes no rtol=",
+        ));
+    }
+    let x = arr(A)?;
+    new(
+        py,
+        guard(py, "matrix_rank", || la::matrix_rank(&x, tol, hermitian))?,
+    )
+}
+
+/// One-matrix decompositions and functions, by name; tuples for the multi-output ones.
+#[pyfunction]
+#[pyo3(signature = (kind, a, flag=false, rcond=None))]
+pub fn _decomp(
+    py: Python<'_>,
+    kind: &str,
+    a: &Obj<'_>,
+    flag: bool,
+    rcond: Option<f64>,
+) -> PyResult<Py<PyAny>> {
+    let x = arr(a)?;
+    match kind {
+        "inv" => new(py, guard(py, kind, || la::inv(&x))?),
+        "det" => new(py, guard(py, kind, || la::det(&x))?),
+        "cholesky" => new(py, guard(py, kind, || la::cholesky(&x, flag))?),
+        "svdvals" => new(py, guard(py, kind, || la::svdvals(&x))?),
+        "eigvalsh" => new(py, guard(py, kind, || la::eigvalsh(&x, flag))?),
+        "eigvals" => new(py, guard(py, kind, || la::eigvals(&x))?),
+        "pinv" => new(py, guard(py, kind, || la::pinv(&x, rcond, flag))?),
+        "slogdet" => {
+            let (s, l) = guard(py, kind, || la::slogdet(&x))?;
+            Ok(PyTuple::new(py, [new(py, s)?, new(py, l)?])?
+                .into_any()
+                .unbind())
+        }
+        "qr" => {
+            let (q, r) = guard(py, kind, || la::qr(&x, flag))?;
+            tuple(py, vec![q, r])
+        }
+        "svd" => {
+            let (u, s, vh) = guard(py, kind, || la::svd(&x, flag))?;
+            tuple(py, vec![u, s, vh])
+        }
+        "eigh" => {
+            let (w, v) = guard(py, kind, || la::eigh(&x, flag))?;
+            tuple(py, vec![w, v])
+        }
+        "eig" => {
+            let e = guard(py, kind, || la::eig(&x))?;
+            tuple(py, vec![e.eigenvalues, e.eigenvectors])
+        }
+        _ => Err(PyTypeError::new_err(format!(
+            "unknown decomposition {kind}"
+        ))),
+    }
+}
+
+/// `lstsq`: `(x, residuals, rank, s)`.
+#[pyfunction]
+#[pyo3(signature = (a, b, rcond=None))]
+pub fn lstsq(py: Python<'_>, a: &Obj<'_>, b: &Obj<'_>, rcond: Option<f64>) -> PyResult<Py<PyAny>> {
+    let (x, y) = (arr(a)?, arr(b)?);
+    let r = guard(py, "lstsq", || la::lstsq(&x, &y, rcond))?;
+    let items: [Py<PyAny>; 4] = [
+        Py::new(py, PyArray::new(r.x))?.into_any(),
+        Py::new(py, PyArray::new(r.residuals))?.into_any(),
+        r.rank.into_pyobject(py)?.into_any().unbind(),
+        Py::new(py, PyArray::new(r.s))?.into_any(),
+    ];
+    Ok(PyTuple::new(py, items)?.into_any().unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, b, axes=None))]
+pub fn tensorsolve(
+    py: Python<'_>,
+    a: &Obj<'_>,
+    b: &Obj<'_>,
+    axes: Option<Vec<isize>>,
+) -> PyResult<Py<PyAny>> {
+    let (x, y) = (arr(a)?, arr(b)?);
+    new(
+        py,
+        guard(py, "tensorsolve", || {
+            la::tensorsolve(&x, &y, axes.as_deref())
+        })?,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, ind=2))]
+pub fn tensorinv(py: Python<'_>, a: &Obj<'_>, ind: usize) -> PyResult<Py<PyAny>> {
+    let x = arr(a)?;
+    new(py, guard(py, "tensorinv", || la::tensorinv(&x, ind))?)
 }

@@ -1,1267 +1,3667 @@
-//! Sums, extremes and averages of an array or along one of its axes.
+#![forbid(unsafe_code)]
+//! Reductions, cumulative operations, averages, and NaN-skipping reductions on [`Array`].
+//!
+//! Consolidates standard reductions (`sum`, `prod`, `mean`, `var`, `std`, `min`, `max`, `any`,
+//! `all`, `argmax`, `argmin`, `norm`, bitwise/logical reductions) and NaN-skipping reductions
+//! (`nansum`, `nanprod`, `nanmin`, `nanmax`, `nanmean`, `nanvar`, `nanstd`, `nanargmax`,
+//! `nanargmin`, `nanmedian`, `nanquantile`, `nanpercentile`, `nancumsum`, `nancumprod`, `ptp`,
+//! `average`) onto unified [`Array`] and [`Scalar`], with full 64D axis support, `C64`/`C128`
+//! complex support, `where_` masks, `initial`, `out`, and [`crate::err_state::report`] wiring.
+//!
+//! ```
+//! use numers::reduce::{Reduction, reduce};
+//! use numers::{Array, DType, Scalar};
+//!
+//! let a = Array::from_vec(vec![1i8, 2, 3, 4, 5, 6], &[2, 3])?;
+//! let s = reduce(&a, Reduction::Sum, Some(&[0]), false, 0)?;
+//! assert_eq!(s.dtype(), DType::I64);
+//! assert_eq!(s.to_vec::<i64>(), Some(vec![5, 7, 9]));
+//! let m = reduce(&a, Reduction::Mean, None, false, 0)?;
+//! assert_eq!(m.get_scalar(&[])?, Scalar::F64(3.5));
+//! # Ok::<(), numers::Error>(())
+//! ```
 
-use crate::element::{Cast, Float, Reduce};
-use crate::walk::{Plan, simd, walk};
-use crate::{Array, AsView, Bits, Element, Error, MAX_NDIM, Number, Result, View};
+use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-/// Combines `get(from)` to `get(from + n - 1)`, for `n > 0`.
-///
-/// With 8 lanes this is NumPy's pairwise sum, to the bit: the rounding error grows with log(n). One
-/// lane goes strictly from left to right.
-///
-/// The two halves of long rows are summed on two threads: the same sums, so the same bits.
-///
-/// # Safety
-/// `get` and `op` may be called from several threads at once.
-macro_rules! pairwise {
-    ($(#[$attr:meta])* $name:ident) => {
-        $(#[$attr])*
-        unsafe fn $name<const L: usize, R: Copy>(
-            from: usize,
-            n: usize,
-            get: &impl Fn(usize) -> R,
-            op: &impl Fn(R, R) -> R,
-        ) -> R {
-            if L == 1 || n <= 128 {
-                return block::<L, R>(from, n, get, op);
-            }
-            let half = n / 2 - n / 2 % L;
-            let (a, b) = unsafe {
-                if n >= 1 << 18 {
-                    crate::par::join(
-                        || $name::<L, R>(from, half, get, op),
-                        || $name::<L, R>(from + half, n - half, get, op),
-                    )
-                } else {
-                    (
-                        $name::<L, R>(from, half, get, op),
-                        $name::<L, R>(from + half, n - half, get, op),
-                    )
-                }
-            };
-            op(a, b)
-        }
-    };
-}
-pairwise!(pairwise);
-#[cfg(target_arch = "x86_64")]
-pairwise!(
-    #[target_feature(enable = "avx2,fma")]
-    pairwise_avx2
-);
-#[cfg(target_arch = "x86_64")]
-pairwise!(
-    #[target_feature(enable = "avx512f,avx512cd,avx512bw,avx512dq,avx512vl,avx2,fma")]
-    pairwise_avx512
-);
+use crate::dtype::{Casting, DType, INTP, Item, can_cast, promote_types};
+use crate::err_state::{FpFlags, report};
+use crate::error::{Error, Result};
+use crate::half::{f16, narrow, widen};
+use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
+use crate::kernels::element::{Bits, Cast, Element, Float, Number, RawBool, Reduce};
+use crate::kernels::reduce::NUMPY_BUFFER;
+use crate::layout::{MAX_NDIM, Order, axis_order, normalize_axes, resolve_axis};
+use crate::ufunc::assign;
+use crate::{Array, Scalar};
 
-#[inline(always)]
-fn block<const L: usize, R: Copy>(
-    from: usize,
-    n: usize,
-    get: &impl Fn(usize) -> R,
-    op: &impl Fn(R, R) -> R,
-) -> R {
-    if L == 1 || n < L {
-        return (from + 1..from + n).fold(get(from), |r, i| op(r, get(i)));
-    }
-    let mut r: [R; L] = std::array::from_fn(|j| get(from + j));
-    let even = n - n % L;
-    for i in (L..even).step_by(L) {
-        // First load, then combine: that is what the compiler turns into SIMD.
-        let x: [R; L] = std::array::from_fn(|j| get(from + i + j));
-        for j in 0..L {
-            r[j] = op(r[j], x[j]);
-        }
-    }
-    let mut width = L;
-    while width > 1 {
-        width /= 2;
-        for j in 0..width {
-            r[j] = op(r[2 * j], r[2 * j + 1]);
-        }
-    }
-    (from + even..from + n).fold(r[0], |r, i| op(r, get(i)))
+/// What [`reduce`] computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reduction {
+    Sum,
+    Prod,
+    Max,
+    Min,
+    Mean,
+    Var,
+    Std,
+    Any,
+    All,
+    Argmax,
+    Argmin,
+    /// Euclidean norm (`numpy.linalg.norm`).
+    Norm,
+    BitwiseAnd,
+    BitwiseOr,
+    BitwiseXor,
+    LogicalXor,
+    Fmax,
+    Fmin,
 }
 
-/// [`pairwise`] from the start, compiled for [`crate::walk::level`].
-///
-/// # Safety
-/// `get` and `op` may be called from several threads at once: they may only read memory that
-/// nothing writes meanwhile.
-#[inline(always)]
-unsafe fn combine<const L: usize, R: Copy>(
-    n: usize,
-    get: impl Fn(usize) -> R,
-    op: &impl Fn(R, R) -> R,
-) -> R {
-    use crate::walk::{Level, level};
-    #[cfg(target_arch = "x86_64")]
-    match level() {
-        // SAFETY: the processor has what the level needs.
-        Level::Avx512 => return unsafe { pairwise_avx512::<L, R>(0, n, &get, op) },
-        Level::Avx2 => return unsafe { pairwise_avx2::<L, R>(0, n, &get, op) },
-        Level::Generic => {}
-    }
-    unsafe { pairwise::<L, R>(0, n, &get, op) }
+use Reduction::*;
+
+/// What [`nan_reduce`] computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NanOp {
+    Sum,
+    Prod,
+    Min,
+    Max,
+    Mean,
+    Var,
+    Std,
+    /// `numpy.ptp` (peak-to-peak `max - min`, propagates NaN).
+    Ptp,
 }
 
-/// `out = op(out, load(a, b))` for every element of `shape`. Strides count elements; those of `out`
-/// are 0 along the axes that disappear. `out` holds the start values.
-///
-/// `L` is the number of lanes, see `pairwise`. Longer rows are summed in pieces of `chunk`.
-///
-/// A whole array that is not one run of elements goes into one result in pieces of `buffer`
-/// elements, in the order of the walk, as NumPy does with its buffer: 8192 for `np.sum`, all of
-/// them for a sum over a temporary array, such as the squares in `np.var`.
-///
-/// # Safety
-/// As for [`crate::raw::binary`], and `out` must be initialized.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn fold<const L: usize, A: Copy, B: Copy, R: Copy>(
-    shape: &[usize],
-    a: (*const A, &[isize]),
-    b: (*const B, &[isize]),
-    out: (*mut R, &[isize]),
-    load: impl Fn(A, B) -> R,
-    op: impl Fn(R, R) -> R,
-    chunk: usize,
-    buffer: usize,
-) {
-    if L > 1 && out.1.iter().all(|&s| s == 0) {
-        let plan = Plan::new(shape, [a.1, b.1]);
-        if let Some(plan) = plan.filter(|p| p.inner > 0) {
-            return unsafe { buffered::<L, A, B, R>(&plan, a.0, b.0, out.0, load, op, buffer) };
-        }
-    }
-    walk(shape, [out.1, a.1, b.1], |at, len, step| unsafe {
-        let p = (out.0.offset(at[0]), a.0.offset(at[1]), b.0.offset(at[2]));
-        simd(
-            #[inline(always)]
-            || fold_run::<L, A, B, R>(p, len, step, &load, &op, chunk),
-        )
-    });
+/// Optional parameters for [`reduce_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReduceOptions<'a> {
+    pub keepdims: bool,
+    pub ddof: i64,
+    pub dtype: Option<DType>,
+    pub out: Option<&'a Array>,
+    pub initial: Option<Scalar>,
+    pub where_: Option<&'a Array>,
 }
 
-/// The size of NumPy's buffer, in elements: `np.getbufsize()`.
-pub const NUMPY_BUFFER: usize = 8192;
+/// Alias for [`ReduceOptions`].
+pub type Options<'a> = ReduceOptions<'a>;
 
-/// A whole array into one result, when it is not one run of elements: as NumPy, which copies
-/// pieces of `buffer` elements to a buffer, sums each pairwise and adds them up one after another.
-/// The pieces are summed on several threads.
-///
-/// # Safety
-/// As for [`fold`].
-unsafe fn buffered<const L: usize, A: Copy, B: Copy, R: Copy>(
-    plan: &Plan<2>,
-    a: *const A,
-    b: *const B,
-    out: *mut R,
-    load: impl Fn(A, B) -> R,
-    op: impl Fn(R, R) -> R,
-    buffer: usize,
-) {
-    let n = plan.len();
-    // NumPy fills its buffer with whole rows when they fit.
-    let row = plan.dims[plan.inner];
-    let buffer = if row <= buffer {
-        buffer - buffer % row
-    } else {
-        buffer
-    };
-    let piece_len = buffer.clamp(1, n);
-    let count = n.div_ceil(piece_len);
-    let mut sums: Vec<R> = Vec::with_capacity(count);
-    let slots = sums.as_mut_ptr() as usize; // an address, so that threads may share it
-    let sum = |piece: usize| {
-        let mut buffer = Vec::with_capacity(piece_len);
-        let to = n.min((piece + 1) * piece_len);
-        plan.range(piece * piece_len, to, |at, len, step| unsafe {
-            for i in 0..len as isize {
-                buffer.push(load(
-                    *a.offset(at[0] + i * step[0]),
-                    *b.offset(at[1] + i * step[1]),
-                ));
-            }
-        });
-        // SAFETY: the buffer is this thread's own.
-        unsafe { combine::<L, R>(buffer.len(), |i| buffer[i], &op) }
-    };
-    // SAFETY: every piece writes its own slot; the array is only read.
-    unsafe {
-        crate::par::pieces(count, 8, |from, to| {
-            for piece in from..to {
-                (slots as *mut R).add(piece).write(sum(piece));
-            }
-        });
-        sums.set_len(count);
-        *out = sums.into_iter().fold(*out, &op);
+/// The result dtype of `what` for elements of `dtype`, following NumPy rules.
+/// Returns `None` for unsupported combinations (such as bitwise on floats/complex or opaque dtypes).
+pub fn result_dtype(what: Reduction, dtype: DType) -> Option<DType> {
+    if dtype.is_opaque() {
+        return None;
     }
-}
-
-#[inline(always)]
-unsafe fn fold_run<const L: usize, A: Copy, B: Copy, R: Copy>(
-    (o, a, b): (*mut R, *const A, *const B),
-    len: usize,
-    step: [isize; 3],
-    load: &impl Fn(A, B) -> R,
-    op: &impl Fn(R, R) -> R,
-    chunk: usize,
-) {
-    unsafe {
-        match step {
-            [0, 1, 1] => {
-                *o = op(*o, combine::<L, R>(len, |i| load(*a.add(i), *b.add(i)), op));
-            }
-            [0, sa, sb] if sb != 0 => {
-                let get = |i| load(*a.offset(i as isize * sa), *b.offset(i as isize * sb));
-                *o = op(*o, combine::<L, R>(len, get, op));
-            }
-            [0, sa, _] => {
-                let b = *b;
-                if L == 1 {
-                    // One running result through all rows, as in NumPy.
-                    macro_rules! row {
-                        ($step:expr) => {
-                            (0..len as isize).fold(*o, |r, i| op(r, load(*a.offset(i * $step), b)))
-                        };
-                    }
-                    *o = if sa == 1 { row!(1) } else { row!(sa) };
-                    return;
-                }
-                for from in (0..len).step_by(chunk) {
-                    let (a, n) = (a.offset(from as isize * sa), chunk.min(len - from));
-                    let sum = if sa == 1 {
-                        combine::<L, R>(n, |i| load(*a.add(i), b), op)
-                    } else {
-                        combine::<L, R>(n, |i| load(*a.offset(i as isize * sa), b), op)
-                    };
-                    *o = op(*o, sum);
-                }
-            }
-            [1, 1, 0] => {
-                let b = *b;
-                for i in 0..len {
-                    *o.add(i) = op(*o.add(i), load(*a.add(i), b));
-                }
-            }
-            [1, 0, 1] => {
-                let a = *a;
-                for i in 0..len {
-                    *o.add(i) = op(*o.add(i), load(a, *b.add(i)));
-                }
-            }
-            [1, 1, 1] => {
-                for i in 0..len {
-                    *o.add(i) = op(*o.add(i), load(*a.add(i), *b.add(i)));
-                }
-            }
-            [so, sa, sb] => {
-                for i in 0..len as isize {
-                    let o = o.offset(i * so);
-                    *o = op(*o, load(*a.offset(i * sa), *b.offset(i * sb)));
-                }
-            }
-        }
-    }
-}
-
-/// Whether `test` holds for any element. Stops early.
-///
-/// # Safety
-/// As for [`crate::raw::unary`].
-pub unsafe fn any<T: Reduce>(
-    shape: &[usize],
-    a: (*const T, &[isize]),
-    test: impl Fn(T) -> bool,
-) -> bool {
-    const PIECE: usize = 4096;
-    let or = T::Mask::bitwise_or;
-    let mut found = false;
-    walk(shape, [a.1], |at, len, [step]| unsafe {
-        let a = a.0.offset(at[0]);
-        let mut from = 0;
-        while !found && from < len {
-            let n = PIECE.min(len - from);
-            let get = |i: usize| T::mask(test(*a.offset((from + i) as isize * step)));
-            found = combine::<1, _>(n, get, &or).truthy();
-            from += n;
-        }
-    });
-    found
-}
-
-/// The larger of two elements, or the smaller one.
-///
-/// `better` never sees NaN in a row of elements: checking for it once per piece is much faster.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Extreme {
-    Largest,
-    Smallest,
-}
-
-impl Extreme {
-    /// NaN if either is NaN.
-    #[inline(always)]
-    fn pick<T: Reduce>(self, a: T, b: T) -> T {
-        match self {
-            Extreme::Largest => a.maximum(b),
-            Extreme::Smallest => a.minimum(b),
-        }
-    }
-
-    /// Non-NaN element wins; NaN only if both are NaN.
-    #[inline(always)]
-    fn f_pick<T: Reduce>(self, a: T, b: T) -> T {
-        match self {
-            Extreme::Largest => a.fmax(b),
-            Extreme::Smallest => a.fmin(b),
-        }
-    }
-
-    /// The worst possible element, or infinity.
-    pub fn start<T: Reduce>(self) -> T {
-        match self {
-            Extreme::Largest => T::LOWEST,
-            Extreme::Smallest => T::HIGHEST,
-        }
-    }
-
-    /// Quiet NaN for float types, or [`Extreme::start`] for non-floats.
-    pub fn nan_start<T: Reduce>(self) -> T {
-        if T::FLOAT {
-            T::quiet_nan()
-        } else {
-            self.start()
-        }
-    }
-}
-
-/// The extreme of a row of `n > 0` elements and the position of the first one. NaN wins.
-#[inline(always)]
-#[allow(clippy::eq_op)] // only NaN differs from itself
-unsafe fn extreme_of<T: Reduce>(
-    n: usize,
-    get: impl Fn(usize) -> T,
-    what: Extreme,
-    position: bool,
-) -> (T, usize) {
-    let size = if T::FLOAT { 1024 } else { 4096 }; // of a piece
-    let (mut best, mut piece) = (get(0), 0);
-    for from in (0..n).step_by(size) {
-        let len = size.min(n - from);
-        let get = |i: usize| get(from + i);
-        macro_rules! row {
-            ($op:expr) => {
-                // SAFETY: `get` reads the array, which nothing writes.
-                unsafe {
-                    if T::FLOAT {
-                        combine::<16, T>(len, get, &$op)
-                    } else {
-                        combine::<1, T>(len, get, &$op)
-                    }
-                }
-            };
-        }
-        let here = match what {
-            Extreme::Largest => row!(|a: T, b: T| if a > b { a } else { b }),
-            Extreme::Smallest => row!(|a: T, b: T| if a < b { a } else { b }),
-        };
-        if T::FLOAT {
-            let nan = |i: usize| T::mask(get(i) != get(i));
-            // SAFETY: as above.
-            if unsafe { combine::<1, _>(len, nan, &T::Mask::bitwise_or) }.truthy() {
-                let i = (0..len).position(|i| nan(i).truthy()).unwrap_or(0);
-                return (get(i), from + i);
-            }
-        }
-        let new = what.pick(best, here);
-        if new != best {
-            (best, piece) = (new, from);
-        }
-    }
-    let mut at = piece;
-    while position && get(at) != best {
-        at += 1;
-    }
-    (best, at)
-}
-
-/// Like [`fold`] with the larger or smaller element of two. `out` holds [`Extreme::start`].
-///
-/// # Safety
-/// As for [`fold`].
-pub unsafe fn extreme<T: Reduce>(
-    shape: &[usize],
-    a: (*const T, &[isize]),
-    out: (*mut T, &[isize]),
-    what: Extreme,
-) {
-    walk(shape, [out.1, a.1], |at, len, step| unsafe {
-        let (o, a) = (out.0.offset(at[0]), a.0.offset(at[1]));
-        simd(
-            #[inline(always)]
-            || extreme_run::<T>(o, a, len, step, what),
-        )
-    });
-}
-
-#[inline(always)]
-unsafe fn extreme_run<T: Reduce>(
-    o: *mut T,
-    a: *const T,
-    len: usize,
-    step: [isize; 2],
-    what: Extreme,
-) {
-    unsafe {
-        match step {
-            [0, 1] => {
-                let (x, _) = extreme_of::<T>(len, |i| *a.add(i), what, false);
-                *o = what.pick(*o, x);
-            }
-            [0, s] => {
-                let (x, _) = extreme_of::<T>(len, |i| *a.offset(i as isize * s), what, false);
-                *o = what.pick(*o, x);
-            }
-            [1, 1] => {
-                for i in 0..len {
-                    *o.add(i) = what.pick(*o.add(i), *a.add(i));
-                }
-            }
-            [so, sa] => {
-                for i in 0..len as isize {
-                    *o.offset(i * so) = what.pick(*o.offset(i * so), *a.offset(i * sa));
-                }
-            }
-        }
-    }
-}
-
-/// Writes the position of the first extreme along `axis` to `out`. NaN counts as the extreme.
-///
-/// # Safety
-/// As for [`crate::raw::unary`], where `out` has one element along `axis`. `axis` must not be empty.
-pub unsafe fn arg<T: Reduce>(
-    shape: &[usize],
-    axis: usize,
-    a: (*const T, &[isize]),
-    out: (*mut usize, &[isize]),
-    what: Extreme,
-) {
-    unsafe {
-        arg_walk(shape, axis, a, out, |row, n, s| arg_run(row, n, s, what));
-    }
-}
-
-/// Writes the position of the first non-NaN extreme along `axis` to `out`. Returns `false` if any
-/// slice along `axis` contains only NaNs.
-///
-/// # Safety
-/// As for [`arg`].
-pub unsafe fn nan_arg<T: Reduce>(
-    shape: &[usize],
-    axis: usize,
-    a: (*const T, &[isize]),
-    out: (*mut usize, &[isize]),
-    what: Extreme,
-) -> bool {
-    if !T::FLOAT {
-        unsafe { arg(shape, axis, a, out, what) };
-        return true;
-    }
-    let mut all_valid = true;
-    unsafe {
-        arg_walk(shape, axis, a, out, |row, n, s| {
-            let (idx, valid) = if s == 1 {
-                let (_, idx, valid) = nan_extreme_of::<T>(n, |i| *row.add(i), what, true);
-                (idx, valid)
-            } else {
-                let (_, idx, valid) =
-                    nan_extreme_of::<T>(n, |i| *row.offset(i as isize * s), what, true);
-                (idx, valid)
-            };
-            all_valid &= valid;
-            idx
-        });
-    }
-    all_valid
-}
-
-unsafe fn arg_walk<T: Reduce>(
-    shape: &[usize],
-    axis: usize,
-    a: (*const T, &[isize]),
-    out: (*mut usize, &[isize]),
-    mut find: impl FnMut(*const T, usize, isize) -> usize,
-) {
-    let mut outer = [1; MAX_NDIM];
-    outer[..shape.len()].copy_from_slice(shape);
-    outer[axis] = 1;
-    let (n, s) = (shape[axis], a.1[axis]);
-    walk(
-        &outer[..shape.len()],
-        [out.1, a.1],
-        |at, len, step| unsafe {
-            for i in 0..len as isize {
-                let row = a.0.offset(at[1] + i * step[1]);
-                let o = out.0.offset(at[0] + i * step[0]);
-                o.write(simd(
-                    #[inline(always)]
-                    || find(row, n, s),
-                ));
-            }
+    let is_complex = dtype.is_complex();
+    let is_float = dtype.is_float();
+    Some(match what {
+        Sum | Prod => match dtype {
+            DType::F16
+            | DType::F32
+            | DType::F64
+            | DType::C64
+            | DType::C128
+            | DType::I64
+            | DType::U64 => dtype,
+            DType::U8 | DType::U16 | DType::U32 => DType::U64,
+            DType::Bool | DType::I8 | DType::I16 | DType::I32 => DType::I64,
+            DType::Opaque { .. } => return None,
         },
-    );
-}
-
-#[inline(always)]
-unsafe fn arg_run<T: Reduce>(a: *const T, n: usize, step: isize, what: Extreme) -> usize {
-    unsafe {
-        if step == 1 {
-            extreme_of::<T>(n, |i| *a.add(i), what, true).1
-        } else {
-            extreme_of::<T>(n, |i| *a.offset(i as isize * step), what, true).1
-        }
-    }
-}
-
-/// The non-NaN extreme of a row of `n > 0` elements and the position of the first one.
-/// Returns `(_, 0, false)` if all elements are NaN.
-#[inline(always)]
-unsafe fn nan_extreme_of<T: Reduce>(
-    n: usize,
-    get: impl Fn(usize) -> T,
-    what: Extreme,
-    position: bool,
-) -> (T, usize, bool) {
-    if !T::FLOAT {
-        let (v, at) = unsafe { extreme_of::<T>(n, get, what, position) };
-        return (v, at, true);
-    }
-    const SIZE: usize = 1024;
-    let (mut best, mut piece) = (T::quiet_nan(), 0);
-    for from in (0..n).step_by(SIZE) {
-        let len = SIZE.min(n - from);
-        // SAFETY: `get` reads the array, which nothing writes.
-        let here = unsafe { combine::<16, T>(len, |i| get(from + i), &|a, b| what.f_pick(a, b)) };
-        if !here.is_nan()
-            && (best.is_nan()
-                || match what {
-                    Extreme::Largest => here > best,
-                    Extreme::Smallest => here < best,
-                })
-        {
-            (best, piece) = (here, from);
-        }
-    }
-    if best.is_nan() {
-        return (best, 0, false);
-    }
-    let mut at = piece;
-    while position && get(at) != best {
-        at += 1;
-    }
-    (best, at, true)
-}
-
-/// Like [`extreme`], ignoring NaNs. `out` holds [`Extreme::nan_start`].
-///
-/// # Safety
-/// As for [`extreme`].
-pub unsafe fn nan_extreme<T: Reduce>(
-    shape: &[usize],
-    a: (*const T, &[isize]),
-    out: (*mut T, &[isize]),
-    what: Extreme,
-) {
-    if !T::FLOAT {
-        return unsafe { extreme(shape, a, out, what) };
-    }
-    walk(shape, [out.1, a.1], |at, len, step| unsafe {
-        let (o, a) = (out.0.offset(at[0]), a.0.offset(at[1]));
-        simd(
-            #[inline(always)]
-            || nan_extreme_run::<T>(o, a, len, step, what),
-        )
-    });
-}
-
-#[inline(always)]
-unsafe fn nan_extreme_run<T: Reduce>(
-    o: *mut T,
-    a: *const T,
-    len: usize,
-    step: [isize; 2],
-    what: Extreme,
-) {
-    unsafe {
-        match step {
-            [0, 1] => {
-                let (x, _, _) = nan_extreme_of::<T>(len, |i| *a.add(i), what, false);
-                *o = what.f_pick(*o, x);
-            }
-            [0, s] => {
-                let (x, _, _) =
-                    nan_extreme_of::<T>(len, |i| *a.offset(i as isize * s), what, false);
-                *o = what.f_pick(*o, x);
-            }
-            [1, 1] => {
-                for i in 0..len {
-                    *o.add(i) = what.f_pick(*o.add(i), *a.add(i));
-                }
-            }
-            [so, sa] => {
-                for i in 0..len as isize {
-                    *o.offset(i * so) = what.f_pick(*o.offset(i * so), *a.offset(i * sa));
-                }
-            }
-        }
-    }
-}
-
-impl<T: Copy> View<'_, T> {
-    /// A result full of `start`, for everything or for one axis. `run` gets its pointer and its
-    /// strides in the dimensions of `self`.
-    fn reduce<R: Copy>(
-        &self,
-        axis: Option<usize>,
-        start: R,
-        run: impl FnOnce(*mut R, &[isize]),
-    ) -> Result<Array<R>> {
-        let (mut shape, ndim) = ([1; MAX_NDIM], self.shape().len());
-        let mut left = [0; MAX_NDIM];
-        let mut kept = 0;
-        shape[..ndim].copy_from_slice(self.shape());
-        if let Some(axis) = axis {
-            self.check_axis(axis)?;
-            for i in (0..ndim).filter(|&i| i != axis) {
-                left[kept] = shape[i];
-                kept += 1;
-            }
-        }
-        let count = left[..kept].iter().product();
-        let mut out = Array::from_vec(vec![start; count], &left[..kept])?;
-        let mut strides = [0; MAX_NDIM];
-        let packed = out.view();
-        let mut from = packed.layout.strides().iter();
-        for i in (0..ndim).filter(|&i| axis.is_some_and(|axis| i != axis)) {
-            strides[i] = *from.next().expect("one stride for every axis that is left");
-        }
-        run(out.as_mut_slice().as_mut_ptr(), &strides[..ndim]);
-        Ok(out)
-    }
-
-    fn fold<const L: usize, R: Copy>(
-        &self,
-        axis: Option<usize>,
-        start: R,
-        load: impl Fn(T) -> R,
-        op: impl Fn(R, R) -> R,
-    ) -> Result<Array<R>> {
-        let a = (self.ptr, self.layout.strides());
-        let zeros = [0; MAX_NDIM];
-        let b = (std::ptr::from_ref(&()), &zeros[..self.shape().len()]);
-        // SAFETY: `out` has the shape of the result, the strides of the lost axes are 0.
-        self.reduce(axis, start, |out, strides| unsafe {
-            let out = (out, strides);
-            fold::<L, T, (), R>(
-                self.shape(),
-                a,
-                b,
-                out,
-                |x, _| load(x),
-                op,
-                usize::MAX,
-                NUMPY_BUFFER,
-            )
-        })
-    }
-
-    pub(crate) fn check_axis(&self, axis: usize) -> Result<()> {
-        let ndim = self.shape().len();
-        if axis < ndim {
-            Ok(())
-        } else {
-            Err(Error::AxisOutOfRange { axis, ndim })
-        }
-    }
-
-    fn count(&self, axis: Option<usize>) -> usize {
-        match axis {
-            Some(axis) => self.shape().get(axis).copied().unwrap_or(0),
-            None => self.shape().iter().product(),
-        }
-    }
-}
-
-impl<T: Reduce> View<'_, T> {
-    fn sums(&self, axis: Option<usize>) -> Result<Array<T::Sum>> {
-        let zero = T::Sum::default();
-        if T::FLOAT {
-            self.fold::<8, _>(axis, zero, T::cast, T::Sum::add)
-        } else {
-            self.fold::<1, _>(axis, zero, T::cast, T::Sum::add)
-        }
-    }
-
-    fn products(&self, axis: Option<usize>) -> Result<Array<T::Sum>> {
-        self.fold::<1, _>(axis, T::ONE, T::cast, T::Sum::multiply)
-    }
-
-    fn extremes(&self, axis: Option<usize>, what: Extreme) -> Result<Array<T>> {
-        if self.count(axis) == 0 && axis.is_none_or(|axis| axis < self.shape().len()) {
-            return Err(Error::Empty);
-        }
-        let a = (self.ptr, self.layout.strides());
-        // SAFETY: `out` has the shape of the result, the strides of the lost axes are 0.
-        self.reduce(axis, what.start(), |out, strides| unsafe {
-            extreme(self.shape(), a, (out, strides), what)
-        })
-    }
-
-    fn means(&self, axis: Option<usize>) -> Result<Array<T::Mean>> {
-        let mut sum = self.fold::<8, _>(axis, T::Mean::default(), T::cast, T::Mean::add)?;
-        let n = self.count(axis) as f64;
-        for x in sum.as_mut_slice() {
-            *x = T::average(*x, n);
-        }
-        Ok(sum)
-    }
-
-    fn variances(&self, axis: Option<usize>, ddof: usize) -> Result<Array<T::Mean>> {
-        let mean = self.means(axis)?;
-        let square = |x: T, mean: T::Mean| {
-            let d = Cast::<T::Mean>::cast(x).subtract(mean);
-            d.multiply(d)
-        };
-        let a = (self.ptr, self.layout.strides());
-        // SAFETY: `out` and `mean` have the shape of the result, the strides of the lost axes are 0.
-        let mut sum = self.reduce(axis, T::Mean::default(), |out, strides| unsafe {
-            let (mean, out) = ((mean.view().ptr, strides), (out, strides));
-            let all = usize::MAX; // NumPy sums the squares as a temporary array
-            fold::<8, _, _, _>(
-                self.shape(),
-                a,
-                mean,
-                out,
-                square,
-                T::Mean::add,
-                usize::MAX,
-                all,
-            )
-        })?;
-        let n = self.count(axis).saturating_sub(ddof) as f64;
-        for x in sum.as_mut_slice() {
-            *x = T::average(*x, n);
-        }
-        Ok(sum)
-    }
-
-    fn norms(&self, axis: Option<usize>) -> Result<Array<T::Mean>> {
-        let square = |x: T| {
-            let x: T::Mean = x.cast();
-            x.multiply(x)
-        };
-        Ok(self
-            .fold::<16, _>(axis, T::Mean::default(), square, T::Mean::add)?
-            .sqrt())
-    }
-
-    fn positions(&self, axis: usize, what: Extreme) -> Result<Array<usize>> {
-        self.check_axis(axis)?;
-        if self.shape()[axis] == 0 {
-            return Err(Error::Empty);
-        }
-        let mut shape = self.shape().to_vec();
-        shape[axis] = 1;
-        // SAFETY: `out` has one element along `axis`, which is not empty.
-        let out = unsafe {
-            Array::build(&shape, |out, strides| {
-                let a = (self.ptr, self.layout.strides());
-                arg(self.shape(), axis, a, (out, strides), what)
-            })
-        };
-        shape.remove(axis);
-        Array::from_vec(out.into_vec(), &shape)
-    }
-
-    fn position(&self, what: Extreme) -> Option<usize> {
-        let flat = self.map(|x| x).into_vec(); // in row-major order
-        let n = flat.len();
-        let flat = Array::from_vec(flat, &[n]).expect("one axis");
-        flat.view().positions(0, what).ok().map(only)
-    }
-
-    fn nan_sums(&self, axis: Option<usize>) -> Result<Array<T::Sum>> {
-        if !T::FLOAT {
-            return self.sums(axis);
-        }
-        let zero = T::Sum::default();
-        self.fold::<8, _>(
-            axis,
-            zero,
-            |x: T| if x.is_nan() { zero } else { x.cast() },
-            T::Sum::add,
-        )
-    }
-
-    fn nan_products(&self, axis: Option<usize>) -> Result<Array<T::Sum>> {
-        if !T::FLOAT {
-            return self.products(axis);
-        }
-        self.fold::<1, _>(
-            axis,
-            T::ONE,
-            |x: T| if x.is_nan() { T::ONE } else { x.cast() },
-            T::Sum::multiply,
-        )
-    }
-
-    fn nan_extremes(&self, axis: Option<usize>, what: Extreme) -> Result<Array<T>> {
-        if !T::FLOAT {
-            return self.extremes(axis, what);
-        }
-        if self.count(axis) == 0 && axis.is_none_or(|axis| axis < self.shape().len()) {
-            return Err(Error::Empty);
-        }
-        let a = (self.ptr, self.layout.strides());
-        // SAFETY: `out` has the shape of the result, the strides of the lost axes are 0.
-        self.reduce(axis, what.nan_start(), |out, strides| unsafe {
-            nan_extreme(self.shape(), a, (out, strides), what)
-        })
-    }
-
-    fn nan_mean_parts(&self, axis: Option<usize>) -> Result<Array<(T::Mean, usize)>> {
-        self.fold::<8, _>(
-            axis,
-            (T::Mean::default(), 0usize),
-            |x: T| {
-                if T::FLOAT && x.is_nan() {
-                    (T::Mean::default(), 0)
-                } else {
-                    (x.cast(), 1)
-                }
-            },
-            |(s1, c1), (s2, c2)| (s1.add(s2), c1 + c2),
-        )
-    }
-
-    fn nan_means(&self, axis: Option<usize>) -> Result<Array<T::Mean>> {
-        if !T::FLOAT {
-            return self.means(axis);
-        }
-        let parts = self.nan_mean_parts(axis)?;
-        let data = parts
-            .as_slice()
-            .iter()
-            .map(|&(sum, count)| T::average(sum, count as f64))
-            .collect();
-        Array::from_vec(data, parts.shape())
-    }
-
-    fn nan_variances(&self, axis: Option<usize>, ddof: usize) -> Result<Array<T::Mean>> {
-        if !T::FLOAT {
-            return self.variances(axis, ddof);
-        }
-        let parts = self.nan_mean_parts(axis)?;
-        let means_data: Vec<T::Mean> = parts
-            .as_slice()
-            .iter()
-            .map(|&(sum, count)| T::average(sum, count as f64))
-            .collect();
-        let means = Array::from_vec(means_data, parts.shape())?;
-        let square = |x: T, mean: T::Mean| {
-            if x.is_nan() {
-                T::Mean::default()
+        Max | Min | Fmax | Fmin => dtype,
+        Mean => {
+            if is_float || is_complex {
+                dtype
             } else {
-                let d = Cast::<T::Mean>::cast(x).subtract(mean);
-                d.multiply(d)
+                DType::F64
             }
-        };
-        let a = (self.ptr, self.layout.strides());
-        // SAFETY: `out` and `means` have the shape of the result, the strides of the lost axes are 0.
-        let mut sum = self.reduce(axis, T::Mean::default(), |out, strides| unsafe {
-            let (mean, out) = ((means.view().ptr, strides), (out, strides));
-            fold::<8, _, _, _>(
-                self.shape(),
-                a,
-                mean,
-                out,
-                square,
-                T::Mean::add,
-                usize::MAX,
-                usize::MAX,
-            )
-        })?;
-        for (x, &(_, count)) in sum.as_mut_slice().iter_mut().zip(parts.as_slice()) {
-            *x = if count <= ddof {
-                T::Mean::from_f64(f64::NAN)
-            } else {
-                T::average(*x, (count - ddof) as f64)
+        }
+        Var | Std | Norm => match dtype {
+            DType::F16 => DType::F16,
+            DType::C64 | DType::F32 => DType::F32,
+            DType::C128 | DType::F64 => DType::F64,
+            _ => DType::F64,
+        },
+        Any | All | LogicalXor => DType::Bool,
+        Argmax | Argmin => INTP,
+        BitwiseAnd | BitwiseOr | BitwiseXor => {
+            if is_float || is_complex {
+                return None;
+            }
+            dtype
+        }
+    })
+}
+
+fn sum_dtype(dtype: DType) -> Result<DType> {
+    result_dtype(Sum, dtype).ok_or(Error::InvalidValue)
+}
+
+fn real_of(dtype: DType) -> DType {
+    match dtype {
+        DType::C64 | DType::F32 => DType::F32,
+        _ => DType::F64,
+    }
+}
+
+/// Pairwise 8-lane reduction over a contiguous slice, matching NumPy's `NUMPY_BUFFER` accuracy.
+fn pairwise_fold<T: Copy>(slice: &[T], mut op: impl FnMut(T, T) -> T) -> T {
+    fn rec<T: Copy>(s: &[T], op: &mut impl FnMut(T, T) -> T) -> T {
+        if s.len() <= 128 {
+            if s.len() < 8 {
+                return s[1..].iter().copied().fold(s[0], &mut *op);
+            }
+            let mut r = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
+            let even = s.len() - (s.len() % 8);
+            for chunk in s[8..even].as_chunks::<8>().0 {
+                for j in 0..8 {
+                    r[j] = op(r[j], chunk[j]);
+                }
+            }
+            for j in 0..4 {
+                r[j] = op(r[2 * j], r[2 * j + 1]);
+            }
+            for j in 0..2 {
+                r[j] = op(r[2 * j], r[2 * j + 1]);
+            }
+            let mut acc = op(r[0], r[1]);
+            for &x in &s[even..] {
+                acc = op(acc, x);
+            }
+            return acc;
+        }
+        let mid = s.len() / 2 - (s.len() / 2) % 8;
+        let a = rec(&s[..mid], op);
+        let b = rec(&s[mid..], op);
+        op(a, b)
+    }
+    rec(slice, &mut op)
+}
+
+/// Accumulates elements in chunks of [`NUMPY_BUFFER`] and reduces each chunk pairwise.
+struct BufferedAcc<T: Copy> {
+    acc: T,
+    buf: Vec<T>,
+}
+
+impl<T: Copy> BufferedAcc<T> {
+    fn new(init: T) -> Self {
+        Self {
+            acc: init,
+            buf: Vec::with_capacity(NUMPY_BUFFER.min(1024)),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, val: T, mut op: impl FnMut(T, T) -> T) {
+        self.buf.push(val);
+        if self.buf.len() >= NUMPY_BUFFER {
+            let chunk = pairwise_fold(&self.buf, &mut op);
+            self.acc = op(self.acc, chunk);
+            self.buf.clear();
+        }
+    }
+
+    fn finish(mut self, mut op: impl FnMut(T, T) -> T) -> T {
+        if !self.buf.is_empty() {
+            let chunk = pairwise_fold(&self.buf, &mut op);
+            self.acc = op(self.acc, chunk);
+            self.buf.clear();
+        }
+        self.acc
+    }
+}
+
+/// Reduces `a` with `what` over `axes` (all axes when `None`).
+pub fn reduce(
+    a: &Array,
+    what: Reduction,
+    axes: Option<&[isize]>,
+    keepdims: bool,
+    ddof: i64,
+) -> Result<Array> {
+    reduce_with(
+        a,
+        what,
+        axes,
+        ReduceOptions {
+            keepdims,
+            ddof,
+            ..Default::default()
+        },
+    )
+}
+
+/// Reduces `a` with `what` over `axes`, supporting `keepdims`, `ddof`, `dtype`, `out`, `initial`,
+/// and `where_`.
+pub fn reduce_with(
+    a: &Array,
+    what: Reduction,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+) -> Result<Array> {
+    if a.dtype() == DType::F16 && matches!(opts.dtype, None | Some(DType::F16)) {
+        return reduce_f16(a, what, axes, opts);
+    }
+    let default_dtype = result_dtype(what, a.dtype()).ok_or(Error::InvalidValue)?;
+    if let Some(dt) = opts.dtype
+        && dt != default_dtype
+    {
+        return reduce_cast_dtype(a, what, axes, opts, dt);
+    }
+    reduce_inner(a, what, axes, opts, default_dtype)
+}
+
+/// NumPy's float16 reductions: `sum`, `prod` and `mean` accumulate in float32 and round once;
+/// `var` and `std` follow `_methods._var` step by step in float16.
+fn reduce_f16(
+    a: &Array,
+    what: Reduction,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+) -> Result<Array> {
+    use crate::ufunc::{Input, Ufunc, call_inputs};
+    let ufunc =
+        |op, x: &[Input]| call_inputs(op, x, None, None, Casting::SameKind).map(|d| d.array);
+    let r = match what {
+        Norm => return Err(Error::NotImplemented("norm of float16")),
+        Var | Std => {
+            if opts.where_.is_some() || opts.initial.is_some() {
+                return Err(Error::NotImplemented(
+                    "var/std of float16 with where or initial",
+                ));
+            }
+            let plan = plan_reduction(a, axes, true)?;
+            let n = plan.count as i64;
+            let keep = ReduceOptions {
+                keepdims: true,
+                out: None,
+                ..Default::default()
             };
-        }
-        Ok(sum)
-    }
-
-    fn nan_positions(&self, axis: usize, what: Extreme) -> Result<Array<usize>> {
-        if !T::FLOAT {
-            return self.positions(axis, what);
-        }
-        self.check_axis(axis)?;
-        if self.shape()[axis] == 0 {
-            return Err(Error::Empty);
-        }
-        let mut shape = self.shape().to_vec();
-        shape[axis] = 1;
-        let mut ok = true;
-        // SAFETY: `out` has one element along `axis`, which is not empty.
-        let out = unsafe {
-            Array::build(&shape, |out, strides| {
-                let a = (self.ptr, self.layout.strides());
-                ok = nan_arg(self.shape(), axis, a, (out, strides), what);
-            })
-        };
-        if !ok {
-            return Err(Error::Empty);
-        }
-        shape.remove(axis);
-        Array::from_vec(out.into_vec(), &shape)
-    }
-
-    fn nan_position(&self, what: Extreme) -> Option<usize> {
-        let flat = self.map(|x| x).into_vec(); // in row-major order
-        let n = flat.len();
-        let flat = Array::from_vec(flat, &[n]).expect("one axis");
-        flat.view().nan_positions(0, what).ok().map(only)
-    }
-}
-
-impl<T: Number + Reduce> View<'_, T> {
-    fn ptps(&self, axis: Option<usize>) -> Result<Array<T>> {
-        let mut max = self.extremes(axis, Extreme::Largest)?;
-        let min = self.extremes(axis, Extreme::Smallest)?;
-        for (hi, lo) in max.as_mut_slice().iter_mut().zip(min.as_slice()) {
-            *hi = hi.subtract(*lo);
-        }
-        Ok(max)
-    }
-
-    /// Peak-to-peak (`max - min`) over all elements. `None` if the array is empty.
-    ///
-    /// ```
-    /// # use numers::Array;
-    /// let a = Array::from_vec(vec![4_u8, 10, 2, 7], &[2, 2])?;
-    /// assert_eq!(a.ptp(), Some(8));
-    /// assert_eq!(a.ptp_axis(1)?.as_slice(), &[6, 5]);
-    /// # Ok::<(), numers::Error>(())
-    /// ```
-    pub fn ptp(&self) -> Option<T> {
-        self.ptps(None).ok().map(only)
-    }
-
-    /// Peak-to-peak (`max - min`) along an axis, which disappears.
-    pub fn ptp_axis(&self, axis: usize) -> Result<Array<T>> {
-        self.ptps(Some(axis))
-    }
-}
-
-impl<T: Number + Reduce> Array<T> {
-    /// Peak-to-peak (`max - min`) over all elements. `None` if the array is empty.
-    pub fn ptp(&self) -> Option<T> {
-        self.view().ptp()
-    }
-
-    /// Peak-to-peak (`max - min`) along an axis, which disappears.
-    pub fn ptp_axis(&self, axis: usize) -> Result<Array<T>> {
-        self.view().ptp_axis(axis)
-    }
-}
-
-fn only<T: Copy>(a: Array<T>) -> T {
-    a.as_slice()[0]
-}
-
-macro_rules! reductions {
-    ($($(#[$doc:meta])* fn $name:ident($self:ident $(, $arg:ident: $ty:ty)*) -> $out:ty $body:block)*) => {
-        impl<T: Reduce> View<'_, T> {$(
-            $(#[$doc])*
-            pub fn $name(&$self $(, $arg: $ty)*) -> $out $body
-        )*}
-        impl<T: Reduce> Array<T> {$(
-            $(#[$doc])*
-            pub fn $name(&self $(, $arg: $ty)*) -> $out {
-                self.view().$name($($arg),*)
+            let mean = ufunc(
+                Ufunc::Divide,
+                &[
+                    Input::Array(&reduce_with(a, Sum, axes, keep)?),
+                    Input::Int(n),
+                ],
+            )?;
+            let dev = ufunc(Ufunc::Subtract, &[Input::Array(a), Input::Array(&mean)])?;
+            let sq = ufunc(Ufunc::Multiply, &[Input::Array(&dev), Input::Array(&dev)])?;
+            let total = reduce_with(
+                &sq,
+                Sum,
+                axes,
+                ReduceOptions {
+                    keepdims: opts.keepdims,
+                    ..keep
+                },
+            )?;
+            let var = ufunc(
+                Ufunc::Divide,
+                &[Input::Array(&total), Input::Int((n - opts.ddof).max(0))],
+            )?;
+            if what == Var {
+                var
+            } else {
+                ufunc(Ufunc::Sqrt, &[Input::Array(&var)])?
             }
-        )*}
-    };
-}
-
-reductions! {
-    /// The sum. Integers are summed as `i64` or `u64`, floats pairwise, which keeps the rounding
-    /// error small.
-    ///
-    /// ```
-    /// # use numers::Array;
-    /// let a = Array::from_vec(vec![100_i8, 100, 100, 1, 2, 3], &[2, 3])?;
-    /// assert_eq!(a.sum(), 306);
-    /// assert_eq!(a.sum_axis(0)?.as_slice(), &[101, 102, 103]);
-    /// assert_eq!(a.sum_axis(1)?.as_slice(), &[300, 6]);
-    /// # Ok::<(), numers::Error>(())
-    /// ```
-    fn sum(self) -> T::Sum { only(self.sums(None).expect("no axis")) }
-    /// The sums along an axis, which disappears.
-    fn sum_axis(self, axis: usize) -> Result<Array<T::Sum>> { self.sums(Some(axis)) }
-    /// The product. Integers are multiplied as `i64` or `u64`.
-    fn prod(self) -> T::Sum { only(self.products(None).expect("no axis")) }
-    /// The products along an axis, which disappears.
-    fn prod_axis(self, axis: usize) -> Result<Array<T::Sum>> { self.products(Some(axis)) }
-    /// The largest element, or NaN if there is one. `None` if the array is empty.
-    ///
-    /// ```
-    /// # use numers::Array;
-    /// let a = Array::from_vec(vec![3.0, 7.0, 5.0], &[3])?;
-    /// assert_eq!((a.max(), a.argmax()), (Some(7.0), Some(1)));
-    /// # Ok::<(), numers::Error>(())
-    /// ```
-    fn max(self) -> Option<T> { self.extremes(None, Extreme::Largest).ok().map(only) }
-    /// The largest elements along an axis, which disappears.
-    fn max_axis(self, axis: usize) -> Result<Array<T>> {
-        self.extremes(Some(axis), Extreme::Largest)
-    }
-    /// The smallest element, or NaN if there is one. `None` if the array is empty.
-    fn min(self) -> Option<T> { self.extremes(None, Extreme::Smallest).ok().map(only) }
-    /// The smallest elements along an axis, which disappears.
-    fn min_axis(self, axis: usize) -> Result<Array<T>> {
-        self.extremes(Some(axis), Extreme::Smallest)
-    }
-    /// The average; NaN if the array is empty.
-    ///
-    /// ```
-    /// # use numers::Array;
-    /// let a = Array::from_vec(vec![1, 2, 3, 4], &[4])?;
-    /// assert_eq!((a.mean(), a.var(0), a.std(1)), (2.5, 1.25, (5.0_f64 / 3.0).sqrt()));
-    /// # Ok::<(), numers::Error>(())
-    /// ```
-    fn mean(self) -> T::Mean { only(self.means(None).expect("no axis")) }
-    /// The averages along an axis, which disappears.
-    fn mean_axis(self, axis: usize) -> Result<Array<T::Mean>> { self.means(Some(axis)) }
-    /// The variance. The sum of squares is divided by the number of elements minus `ddof`.
-    fn var(self, ddof: usize) -> T::Mean { only(self.variances(None, ddof).expect("no axis")) }
-    /// The variances along an axis, which disappears.
-    fn var_axis(self, axis: usize, ddof: usize) -> Result<Array<T::Mean>> {
-        self.variances(Some(axis), ddof)
-    }
-    /// The standard deviation, the square root of the variance.
-    fn std(self, ddof: usize) -> T::Mean { self.var(ddof).sqrt() }
-    /// The standard deviations along an axis, which disappears.
-    fn std_axis(self, axis: usize, ddof: usize) -> Result<Array<T::Mean>> {
-        Ok(self.var_axis(axis, ddof)?.sqrt())
-    }
-    /// The root of the sum of the squares, `np.linalg.norm`.
-    ///
-    /// ```
-    /// # use numers::Array;
-    /// let a = Array::from_vec(vec![3, 4, 5, 12], &[2, 2])?;
-    /// assert_eq!(a.norm_axis(1)?.as_slice(), &[5.0, 13.0]);
-    /// assert_eq!(a.norm(), 194.0_f64.sqrt());
-    /// # Ok::<(), numers::Error>(())
-    /// ```
-    fn norm(self) -> T::Mean { only(self.norms(None).expect("no axis")) }
-    /// The norms of the vectors along an axis, which disappears.
-    fn norm_axis(self, axis: usize) -> Result<Array<T::Mean>> { self.norms(Some(axis)) }
-    /// Whether any element differs from zero.
-    fn any(self) -> bool {
-        // SAFETY: a valid view.
-        unsafe { any(self.shape(), (self.ptr, self.layout.strides()), T::truthy) }
-    }
-    /// Whether any element along an axis differs from zero. The axis disappears.
-    fn any_axis(self, axis: usize) -> Result<Array<bool>> {
-        self.fold::<1, _>(Some(axis), false, T::truthy, |a, b| a | b)
-    }
-    /// Whether all elements differ from zero.
-    fn all(self) -> bool {
-        // SAFETY: a valid view.
-        !unsafe { any(self.shape(), (self.ptr, self.layout.strides()), |x: T| !x.truthy()) }
-    }
-    /// Whether all elements along an axis differ from zero. The axis disappears.
-    fn all_axis(self, axis: usize) -> Result<Array<bool>> {
-        self.fold::<1, _>(Some(axis), true, T::truthy, |a, b| a & b)
-    }
-    /// The position of the first largest element, or of the first NaN, in row-major order. `None` if
-    /// the array is empty.
-    fn argmax(self) -> Option<usize> { self.position(Extreme::Largest) }
-    /// The positions of the first largest elements along an axis, which disappears.
-    fn argmax_axis(self, axis: usize) -> Result<Array<usize>> { self.positions(axis, Extreme::Largest) }
-    /// The position of the first smallest element, or of the first NaN, in row-major order. `None` if
-    /// the array is empty.
-    fn argmin(self) -> Option<usize> { self.position(Extreme::Smallest) }
-    /// The positions of the first smallest elements along an axis, which disappears.
-    fn argmin_axis(self, axis: usize) -> Result<Array<usize>> { self.positions(axis, Extreme::Smallest) }
-    /// The sum, treating NaNs as zero.
-    ///
-    /// ```
-    /// # use numers::Array;
-    /// let a = Array::from_vec(vec![1.0, f64::NAN, 3.0], &[3])?;
-    /// assert_eq!(a.nansum(), 4.0);
-    /// assert_eq!(a.nanprod(), 3.0);
-    /// # Ok::<(), numers::Error>(())
-    /// ```
-    fn nansum(self) -> T::Sum { only(self.nan_sums(None).expect("no axis")) }
-    /// The sums along an axis, treating NaNs as zero. The axis disappears.
-    fn nansum_axis(self, axis: usize) -> Result<Array<T::Sum>> { self.nan_sums(Some(axis)) }
-    /// The product, treating NaNs as one.
-    fn nanprod(self) -> T::Sum { only(self.nan_products(None).expect("no axis")) }
-    /// The products along an axis, treating NaNs as one. The axis disappears.
-    fn nanprod_axis(self, axis: usize) -> Result<Array<T::Sum>> { self.nan_products(Some(axis)) }
-    /// The largest element, ignoring NaNs. `None` if the array is empty; NaN if all elements are NaN.
-    ///
-    /// ```
-    /// # use numers::Array;
-    /// let a = Array::from_vec(vec![f64::NAN, 7.0, 2.0, f64::NAN], &[4])?;
-    /// assert_eq!((a.nanmax(), a.nanmin(), a.nanargmax(), a.nanargmin()), (Some(7.0), Some(2.0), Some(1), Some(2)));
-    /// # Ok::<(), numers::Error>(())
-    /// ```
-    fn nanmax(self) -> Option<T> { self.nan_extremes(None, Extreme::Largest).ok().map(only) }
-    /// The largest non-NaN elements along an axis, which disappears.
-    fn nanmax_axis(self, axis: usize) -> Result<Array<T>> {
-        self.nan_extremes(Some(axis), Extreme::Largest)
-    }
-    /// The smallest element, ignoring NaNs. `None` if the array is empty; NaN if all elements are NaN.
-    fn nanmin(self) -> Option<T> { self.nan_extremes(None, Extreme::Smallest).ok().map(only) }
-    /// The smallest non-NaN elements along an axis, which disappears.
-    fn nanmin_axis(self, axis: usize) -> Result<Array<T>> {
-        self.nan_extremes(Some(axis), Extreme::Smallest)
-    }
-    /// The position of the first largest non-NaN element in row-major order. `None` if empty or all-NaN.
-    fn nanargmax(self) -> Option<usize> { self.nan_position(Extreme::Largest) }
-    /// The positions of the first largest non-NaN elements along an axis.
-    fn nanargmax_axis(self, axis: usize) -> Result<Array<usize>> {
-        self.nan_positions(axis, Extreme::Largest)
-    }
-    /// The position of the first smallest non-NaN element in row-major order. `None` if empty or all-NaN.
-    fn nanargmin(self) -> Option<usize> { self.nan_position(Extreme::Smallest) }
-    /// The positions of the first smallest non-NaN elements along an axis.
-    fn nanargmin_axis(self, axis: usize) -> Result<Array<usize>> {
-        self.nan_positions(axis, Extreme::Smallest)
-    }
-    /// The arithmetic mean, ignoring NaNs. NaN if empty or all-NaN.
-    ///
-    /// ```
-    /// # use numers::Array;
-    /// let a = Array::from_vec(vec![1.0, f64::NAN, 3.0], &[3])?;
-    /// assert_eq!((a.nanmean(), a.nanvar(0), a.nanstd(0)), (2.0, 1.0, 1.0));
-    /// # Ok::<(), numers::Error>(())
-    /// ```
-    fn nanmean(self) -> T::Mean { only(self.nan_means(None).expect("no axis")) }
-    /// The arithmetic means along an axis, ignoring NaNs.
-    fn nanmean_axis(self, axis: usize) -> Result<Array<T::Mean>> { self.nan_means(Some(axis)) }
-    /// The variance, ignoring NaNs. Divided by `valid_count - ddof`.
-    fn nanvar(self, ddof: usize) -> T::Mean { only(self.nan_variances(None, ddof).expect("no axis")) }
-    /// The variances along an axis, ignoring NaNs.
-    fn nanvar_axis(self, axis: usize, ddof: usize) -> Result<Array<T::Mean>> {
-        self.nan_variances(Some(axis), ddof)
-    }
-    /// The standard deviation, ignoring NaNs.
-    fn nanstd(self, ddof: usize) -> T::Mean { self.nanvar(ddof).sqrt() }
-    /// The standard deviations along an axis, ignoring NaNs.
-    fn nanstd_axis(self, axis: usize, ddof: usize) -> Result<Array<T::Mean>> {
-        Ok(self.nanvar_axis(axis, ddof)?.sqrt())
-    }
-    /// The arithmetic mean (unweighted average), matching [`Self::mean`].
-    fn average(self) -> T::Mean { self.mean() }
-    /// The arithmetic means along an axis (unweighted average).
-    fn average_axis(self, axis: usize) -> Result<Array<T::Mean>> { self.mean_axis(axis) }
-}
-
-/// The weighted average of `a` and the sum of the weights, over all elements or along `axis`.
-///
-/// When `weights` is `None`, every element has weight `1.0`.
-/// If `weights` is 1-D while `a` has more dimensions, `axis` must be `Some(ax)` with
-/// `weights.len() == a.shape()[ax]`.
-/// Returns [`Error::Empty`] if the array is empty or any weight sum is zero.
-///
-/// ```
-/// # use numers::{Array, average};
-/// let a = Array::from_vec(vec![1.0, 2.0, 3.0, 4.0], &[2, 2])?;
-/// let w = Array::from_vec(vec![1.0, 3.0], &[2])?;
-/// let (avg, sum) = average(&a, Some(&w), Some(1))?;
-/// assert_eq!(avg.as_slice(), &[1.75, 3.75]);
-/// assert_eq!(sum.as_slice(), &[4.0, 4.0]);
-/// # Ok::<(), numers::Error>(())
-/// ```
-pub fn average<T: Reduce, W: Reduce>(
-    a: &impl AsView<T>,
-    weights: Option<&impl AsView<W>>,
-    axis: Option<usize>,
-) -> Result<(Array<f64>, Array<f64>)> {
-    let a = a.as_view();
-    if let Some(ax) = axis {
-        a.check_axis(ax)?;
-    }
-    let count = a.count(axis);
-    if count == 0 {
-        return Err(Error::Empty);
-    }
-    let Some(w) = weights else {
-        let mean = match axis {
-            Some(ax) => a.mean_axis(ax)?,
-            None => Array::from_vec(vec![a.mean()], &[])?,
-        };
-        let avg = mean.map(|x| x.cast());
-        let sum = Array::full(avg.shape(), count as f64)?;
-        return Ok((avg, sum));
-    };
-    let w = w.as_view();
-    let ndim = a.shape().len();
-    let mut w_strides = [0isize; MAX_NDIM];
-    if w.shape() == a.shape() {
-        w_strides[..ndim].copy_from_slice(w.layout.strides());
-    } else if w.shape().len() == 1 {
-        let ax = match axis {
-            Some(ax) => ax,
-            None if ndim == 1 => 0,
-            None => return Err(Error::ShapeMismatch),
-        };
-        if w.shape()[0] != a.shape()[ax] {
-            return Err(Error::ShapeMismatch);
         }
-        w_strides[ax] = w.layout.strides()[0];
-    } else {
+        _ => {
+            let initial = opts
+                .initial
+                .map(|s| s.cast_unsafe(DType::F32))
+                .transpose()?;
+            let wide = reduce_with(
+                &widen(a)?,
+                what,
+                axes,
+                ReduceOptions {
+                    dtype: None,
+                    out: None,
+                    initial,
+                    ..opts
+                },
+            )?;
+            let mut flags = 0u8;
+            if wide.dtype() == DType::F32 {
+                wide.for_each_strided::<f32>(|x| flags |= crate::ufunc::narrow_f16(x).1)?;
+            }
+            if flags != 0 {
+                report(FpFlags::from_bits(flags), op_name(what))?;
+            }
+            narrow(wide)?
+        }
+    };
+    write_out_or_return(r, opts.out, what)
+}
+
+fn reduce_cast_dtype(
+    a: &Array,
+    what: Reduction,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+    dtype: DType,
+) -> Result<Array> {
+    if dtype.is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    match what {
+        Sum | Prod => {
+            if dtype == DType::Bool {
+                let converted = a.astype(DType::Bool)?;
+                let bool_op = if what == Sum { Any } else { All };
+                return reduce_inner(
+                    &converted,
+                    bool_op,
+                    axes,
+                    ReduceOptions {
+                        dtype: None,
+                        ..opts
+                    },
+                    DType::Bool,
+                );
+            }
+            if matches!(
+                dtype,
+                DType::F32 | DType::F64 | DType::C64 | DType::C128 | DType::I64 | DType::U64
+            ) {
+                let converted = a.astype(dtype)?;
+                return reduce_inner(
+                    &converted,
+                    what,
+                    axes,
+                    ReduceOptions {
+                        dtype: None,
+                        ..opts
+                    },
+                    dtype,
+                );
+            }
+            // Narrow integers: validate initial against `dtype`, reduce in 64-bit modular arithmetic,
+            // then narrow back to `dtype`.
+            if let Some(s) = opts.initial {
+                validate_scalar_for(s, dtype)?;
+            }
+            let converted = a.astype(dtype)?;
+            let wide = if dtype.is_unsigned() {
+                DType::U64
+            } else {
+                DType::I64
+            };
+            let wide_init = opts.initial.map(|s| s.cast_unsafe(wide).unwrap_or(s));
+            let tmp = reduce_inner(
+                &converted,
+                what,
+                axes,
+                ReduceOptions {
+                    dtype: None,
+                    out: None,
+                    initial: wide_init,
+                    ..opts
+                },
+                wide,
+            )?;
+            let narrowed = tmp.astype(dtype)?;
+            write_out_or_return(narrowed, opts.out, what)
+        }
+        Mean if matches!(dtype, DType::F32 | DType::F64 | DType::C64 | DType::C128) => {
+            let converted = a.astype(dtype)?;
+            reduce_inner(
+                &converted,
+                what,
+                axes,
+                ReduceOptions {
+                    dtype: None,
+                    ..opts
+                },
+                dtype,
+            )
+        }
+        Var | Std | Norm if matches!(dtype, DType::F32 | DType::F64) => {
+            let target_in = if a.dtype().is_complex() {
+                if dtype == DType::F32 {
+                    DType::C64
+                } else {
+                    DType::C128
+                }
+            } else {
+                dtype
+            };
+            let converted = a.astype(target_in)?;
+            reduce_inner(
+                &converted,
+                what,
+                axes,
+                ReduceOptions {
+                    dtype: None,
+                    ..opts
+                },
+                dtype,
+            )
+        }
+        BitwiseAnd | BitwiseOr | BitwiseXor if dtype.is_integer() || dtype == DType::Bool => {
+            let converted = a.astype(dtype)?;
+            reduce_inner(
+                &converted,
+                what,
+                axes,
+                ReduceOptions {
+                    dtype: None,
+                    ..opts
+                },
+                dtype,
+            )
+        }
+        Max | Min | Fmax | Fmin => {
+            let converted = a.astype(dtype)?;
+            reduce_inner(
+                &converted,
+                what,
+                axes,
+                ReduceOptions {
+                    dtype: None,
+                    ..opts
+                },
+                dtype,
+            )
+        }
+        _ => Err(Error::InvalidValue),
+    }
+}
+
+fn validate_scalar_for(s: Scalar, dtype: DType) -> Result<Scalar> {
+    if dtype == DType::Bool {
+        return Ok(Scalar::Bool(s.to_bool()));
+    }
+    if dtype.is_complex() {
+        let c = s.to_c128();
+        return Ok(if dtype == DType::C64 {
+            Scalar::C64(Complex::new(c.re as f32, c.im as f32))
+        } else {
+            Scalar::C128(c)
+        });
+    }
+    if matches!(dtype, DType::F32 | DType::F64) {
+        let x = s.to_f64().ok_or(Error::InvalidValue)?;
+        return Ok(if dtype == DType::F32 {
+            Scalar::F32(x as f32)
+        } else {
+            Scalar::F64(x)
+        });
+    }
+    // Integer target: check finite float truncation or int bounds.
+    match s {
+        Scalar::F32(f) => Scalar::F64(f64::from(f)).cast_checked_trunc(dtype),
+        Scalar::F64(f) => Scalar::F64(f).cast_checked_trunc(dtype),
+        other => other.cast_checked(dtype),
+    }
+}
+
+trait ScalarTruncExt {
+    fn cast_checked_trunc(self, to: DType) -> Result<Scalar>;
+}
+
+impl ScalarTruncExt for Scalar {
+    fn cast_checked_trunc(self, to: DType) -> Result<Scalar> {
+        let f = self.to_f64().ok_or(Error::InvalidValue)?;
+        if !f.is_finite() {
+            return Err(Error::InvalidValue);
+        }
+        let t = f.trunc();
+        if to == DType::U64 {
+            if (0.0..18446744073709551616.0).contains(&t) {
+                return Ok(Scalar::U64(t as u64));
+            }
+            return Err(Error::InvalidValue);
+        }
+        if t >= i64::MIN as f64 && t <= i64::MAX as f64 {
+            Scalar::I64(t as i64).cast_checked(to)
+        } else {
+            Err(Error::InvalidValue)
+        }
+    }
+}
+
+fn check_out(out: &Array, shape: &[usize], what: Reduction) -> Result<()> {
+    if out.shape() != shape {
         return Err(Error::ShapeMismatch);
     }
-    let w_strides = &w_strides[..ndim];
-    let a_strides = a.layout.strides();
-    let zeros = [0isize; MAX_NDIM];
-    let mut num = a.reduce(axis, 0.0_f64, |out, strides| unsafe {
-        fold::<8, T, W, f64>(
-            a.shape(),
-            (a.ptr, a_strides),
-            (w.ptr, w_strides),
-            (out, strides),
-            |x, y| Cast::<f64>::cast(x) * Cast::<f64>::cast(y),
-            |x, y| x + y,
-            usize::MAX,
-            NUMPY_BUFFER,
-        )
-    })?;
-    let den = a.reduce(axis, 0.0_f64, |out, strides| unsafe {
-        fold::<8, W, (), f64>(
-            a.shape(),
-            (w.ptr, w_strides),
-            (&(), &zeros[..ndim]),
-            (out, strides),
-            |y, _| Cast::<f64>::cast(y),
-            |x, y| x + y,
-            usize::MAX,
-            NUMPY_BUFFER,
-        )
-    })?;
-    if den.as_slice().contains(&0.0) {
+    if !out.is_writeable() {
+        return Err(Error::ReadOnly);
+    }
+    if out.has_internal_overlap() || out.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    if matches!(what, Argmax | Argmin) && out.dtype() != INTP {
+        return Err(Error::InvalidValue);
+    }
+    Ok(())
+}
+
+fn write_out_or_return(result: Array, out: Option<&Array>, what: Reduction) -> Result<Array> {
+    let Some(out) = out else {
+        return Ok(result);
+    };
+    check_out(out, result.shape(), what)?;
+    assign(out, &result)?;
+    Ok(out.clone())
+}
+
+struct ReductionPlan {
+    lost: [bool; MAX_NDIM],
+    left_shape: Vec<usize>,
+    left_strides: Vec<isize>,
+    count: usize,
+}
+
+/// Computes `lost` flags, `out_shape`, `out_strides_k` (for K-order allocation), and reduced `count`.
+fn plan_reduction(a: &Array, axes: Option<&[isize]>, keepdims: bool) -> Result<ReductionPlan> {
+    let ndim = a.ndim();
+    let shape = a.shape();
+    let mut lost = [false; MAX_NDIM];
+    match axes {
+        None => lost[..ndim].fill(true),
+        Some(ax) => {
+            let norm = normalize_axes(ax, ndim)?;
+            for &i in norm.iter() {
+                lost[i] = true;
+            }
+        }
+    }
+    let mut left_shape = Vec::new();
+    let mut left_strides = Vec::new();
+    let es = a.element_strides();
+    let mut count = 1usize;
+    for i in 0..ndim {
+        if lost[i] {
+            count = count.saturating_mul(shape[i]);
+            if keepdims {
+                left_shape.push(1);
+                left_strides.push(0);
+            }
+        } else {
+            left_shape.push(shape[i]);
+            let st = if shape[i] == 1 { 0 } else { es[i] };
+            left_strides.push(st);
+        }
+    }
+    Ok(ReductionPlan {
+        lost,
+        left_shape,
+        left_strides,
+        count,
+    })
+}
+
+fn alloc_reduced_k_order(
+    dtype: DType,
+    left_shape: &[usize],
+    left_strides: &[isize],
+    is_arg: bool,
+) -> Result<Array> {
+    if left_shape.is_empty() || is_arg {
+        return Array::zeros(dtype, left_shape, Order::C);
+    }
+    let kept = left_shape.len();
+    let order = axis_order(kept, &[left_strides])?;
+    let mut long = order.iter().filter(|&&i| left_shape[i] != 1);
+    if long.clone().is_sorted() {
+        Array::zeros(dtype, left_shape, Order::C)
+    } else if long.by_ref().rev().is_sorted() {
+        Array::zeros(dtype, left_shape, Order::F)
+    } else {
+        let laid: Vec<usize> = order.iter().map(|&i| left_shape[i]).collect();
+        let mut back = vec![0usize; kept];
+        for (i, &ax) in order.iter().enumerate() {
+            back[ax] = i;
+        }
+        Array::zeros(dtype, &laid, Order::C)?.permute(&back)
+    }
+}
+
+fn prepare_where_mask(mask: &Array, target_shape: &[usize]) -> Result<Array> {
+    if mask.dtype() != DType::Bool && !can_cast(mask.dtype(), DType::Bool, Casting::Safe) {
+        return Err(Error::CastError {
+            from: mask.dtype(),
+            to: DType::Bool,
+        });
+    }
+    let b = mask.broadcast_to(target_shape)?;
+    if b.dtype() == DType::Bool {
+        Ok(b)
+    } else {
+        b.astype(DType::Bool)
+    }
+}
+
+/// Builds permutation `[kept..., lost...]` and returns `(permuted, n_kept, inner_rows)` where
+/// `inner_rows` is the product of all lost axes except the last lost axis.
+fn permute_for_reduction(a: &Array, lost: &[bool]) -> Result<(Array, usize, usize)> {
+    let ndim = a.ndim();
+    let mut perm = Vec::with_capacity(ndim);
+    let mut n_kept = 0usize;
+    for (i, &is_lost) in lost[..ndim].iter().enumerate() {
+        if !is_lost {
+            perm.push(i);
+            n_kept += 1;
+        }
+    }
+    let mut lost_axes = Vec::new();
+    for (i, &is_lost) in lost[..ndim].iter().enumerate() {
+        if is_lost {
+            perm.push(i);
+            lost_axes.push(i);
+        }
+    }
+    let inner_rows = if lost_axes.len() <= 1 {
+        1
+    } else {
+        lost_axes[..lost_axes.len() - 1]
+            .iter()
+            .map(|&ax| a.shape()[ax])
+            .product()
+    };
+    Ok((a.permute(&perm)?, n_kept, inner_rows))
+}
+
+fn reduce_inner(
+    a: &Array,
+    what: Reduction,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+    dtype: DType,
+) -> Result<Array> {
+    let ReductionPlan {
+        lost,
+        left_shape,
+        left_strides,
+        count,
+    } = plan_reduction(a, axes, opts.keepdims)?;
+    let ndim = a.ndim();
+    let gone = lost[..ndim].iter().filter(|&&x| x).count();
+    let is_arg = matches!(what, Argmax | Argmin);
+    if is_arg && ((ndim > 1 && gone != 1) || (ndim == 1 && gone == 0)) {
+        return Err(Error::InvalidValue);
+    }
+    if opts.initial.is_some() && matches!(what, Mean | Var | Std | Norm | Argmax | Argmin) {
+        return Err(Error::InvalidValue);
+    }
+    let init_scalar = opts
+        .initial
+        .map(|s| {
+            let target = match what {
+                Sum | Prod => dtype,
+                Any | All | LogicalXor => DType::Bool,
+                _ => a.dtype(),
+            };
+            validate_scalar_for(s, target)
+        })
+        .transpose()?;
+
+    if let Some(out) = opts.out {
+        check_out(out, &left_shape, what)?;
+    }
+
+    let empty_extreme = count == 0
+        && ((opts.initial.is_none() && matches!(what, Max | Min | Fmax | Fmin))
+            || matches!(what, Argmax | Argmin));
+    if empty_extreme {
         return Err(Error::Empty);
     }
-    for (n, &d) in num.as_mut_slice().iter_mut().zip(den.as_slice()) {
-        *n /= d;
+
+    let mask_bcast = opts
+        .where_
+        .map(|m| prepare_where_mask(m, a.shape()))
+        .transpose()?;
+
+    // Special case: 0 axes reduced (e.g. `axes = Some(&[])`).
+    if gone == 0 && !is_arg {
+        let mut res = if a.dtype() == dtype {
+            a.copy(Order::C)
+        } else {
+            a.astype(dtype)?
+        };
+        if let Some(m) = &mask_bcast {
+            let m_vec = m.to_vec::<RawBool>().ok_or(Error::InvalidValue)?;
+            let mut flags = FpFlags::NONE;
+            let fill_val = if matches!(what, Max | Min | Fmax | Fmin) && opts.initial.is_none() {
+                if !m_vec.iter().all(|b| bool::from(*b)) {
+                    return Err(Error::Empty);
+                }
+                Scalar::zero(dtype)?
+            } else if matches!(what, Mean | Var | Std) {
+                Scalar::from_nan_of(dtype)?
+            } else if let Some(s) = init_scalar {
+                s
+            } else {
+                default_identity(what, dtype)?
+            };
+            let mut out_vec = Vec::with_capacity(res.len());
+            let mut idx = 0usize;
+            res.for_each_scalar(|_, v| {
+                let keep = bool::from(m_vec[idx]);
+                idx += 1;
+                if keep {
+                    out_vec.push(v);
+                } else {
+                    if matches!(what, Mean | Var | Std) {
+                        flags.insert(FpFlags::INVALID);
+                    }
+                    out_vec.push(fill_val);
+                }
+            })?;
+            report(flags, op_name(what))?;
+            res = Array::from_scalars(&out_vec, res.shape(), dtype)?;
+        }
+        return write_out_or_return(res, opts.out, what);
     }
-    Ok((num, den))
+
+    let results: usize = left_shape.iter().product();
+    let k_out = alloc_reduced_k_order(dtype, &left_shape, &left_strides, is_arg)?;
+
+    // 0-d input array.
+    if ndim == 0 {
+        let val = a.get_scalar(&[])?;
+        let active = match &mask_bcast {
+            Some(m) => m.get_scalar(&[])?.to_bool(),
+            None => true,
+        };
+        let (out_scalar, flags) = reduce_0d(what, val, active, init_scalar, opts.ddof, dtype)?;
+        report(flags, op_name(what))?;
+        let res = Array::from_scalar(out_scalar.cast_unsafe(dtype)?)?;
+        return write_out_or_return(res, opts.out, what);
+    }
+
+    let (perm_a, n_kept, inner_rows) = permute_for_reduction(a, &lost)?;
+    let mask_rows = if let Some(m) = &mask_bcast {
+        let (perm_m, _, _) = permute_for_reduction(m, &lost)?;
+        Some(perm_m.to_vec::<RawBool>().ok_or(Error::InvalidValue)?)
+    } else {
+        None
+    };
+
+    let (flat_result, flags) = dispatch_reduce(
+        &perm_a,
+        what,
+        dtype,
+        results,
+        n_kept,
+        inner_rows,
+        opts.ddof,
+        init_scalar,
+        mask_rows.as_deref(),
+    )?;
+    report(flags, op_name(what))?;
+
+    // Move flat C-order result into K-order layout (or directly into `opts.out` if safe).
+    let shaped = flat_result
+        .reshape(&left_shape)
+        .ok_or(Error::InvalidValue)?;
+    if let Some(out) = opts.out {
+        check_out(out, &left_shape, what)?;
+        assign(out, &shaped)?;
+        return Ok(out.clone());
+    }
+    if k_out.is_c_contiguous() {
+        return Ok(shaped);
+    }
+    assign(&k_out, &shaped)?;
+    Ok(k_out)
+}
+
+trait ScalarNanExt: Sized {
+    fn from_nan_of(dtype: DType) -> Result<Self>;
+}
+
+impl ScalarNanExt for Scalar {
+    fn from_nan_of(dtype: DType) -> Result<Self> {
+        Ok(match dtype {
+            DType::F32 => Scalar::F32(f32::NAN),
+            DType::F64 => Scalar::F64(f64::NAN),
+            DType::C64 => Scalar::C64(Complex::new(f32::NAN, f32::NAN)),
+            DType::C128 => Scalar::C128(Complex::new(f64::NAN, f64::NAN)),
+            _ => return Err(Error::InvalidValue),
+        })
+    }
+}
+
+trait ArrayExt {
+    fn from_scalars(vals: &[Scalar], shape: &[usize], dtype: DType) -> Result<Array>;
+}
+
+impl ArrayExt for Array {
+    fn from_scalars(vals: &[Scalar], shape: &[usize], dtype: DType) -> Result<Array> {
+        let out = Array::zeros(dtype, shape, Order::C)?;
+        if out.is_empty() {
+            return Ok(out);
+        }
+        macro_rules! fill_typed {
+            ($t:ty, $extract:expr) => {{
+                let mut vec = Vec::with_capacity(vals.len());
+                for &s in vals {
+                    vec.push($extract(s));
+                }
+                Array::from_vec(vec, shape)
+            }};
+        }
+        match dtype {
+            DType::Bool => fill_typed!(RawBool, |s: Scalar| RawBool::from(s.to_bool())),
+            DType::I8 => fill_typed!(i8, |s: Scalar| match s.cast_unsafe(DType::I8).unwrap() {
+                Scalar::I8(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::U8 => fill_typed!(u8, |s: Scalar| match s.cast_unsafe(DType::U8).unwrap() {
+                Scalar::U8(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::I16 => fill_typed!(i16, |s: Scalar| match s.cast_unsafe(DType::I16).unwrap() {
+                Scalar::I16(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::U16 => fill_typed!(u16, |s: Scalar| match s.cast_unsafe(DType::U16).unwrap() {
+                Scalar::U16(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::I32 => fill_typed!(i32, |s: Scalar| match s.cast_unsafe(DType::I32).unwrap() {
+                Scalar::I32(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::U32 => fill_typed!(u32, |s: Scalar| match s.cast_unsafe(DType::U32).unwrap() {
+                Scalar::U32(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::I64 => fill_typed!(i64, |s: Scalar| match s.cast_unsafe(DType::I64).unwrap() {
+                Scalar::I64(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::U64 => fill_typed!(u64, |s: Scalar| match s.cast_unsafe(DType::U64).unwrap() {
+                Scalar::U64(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::F16 => fill_typed!(f16, |s: Scalar| match s.cast_unsafe(DType::F16).unwrap() {
+                Scalar::F16(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::F32 => fill_typed!(f32, |s: Scalar| match s.cast_unsafe(DType::F32).unwrap() {
+                Scalar::F32(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::F64 => fill_typed!(f64, |s: Scalar| match s.cast_unsafe(DType::F64).unwrap() {
+                Scalar::F64(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::C64 => fill_typed!(Complex<f32>, |s: Scalar| match s
+                .cast_unsafe(DType::C64)
+                .unwrap()
+            {
+                Scalar::C64(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::C128 => fill_typed!(Complex<f64>, |s: Scalar| match s
+                .cast_unsafe(DType::C128)
+                .unwrap()
+            {
+                Scalar::C128(v) => v,
+                _ => unreachable!(),
+            }),
+            DType::Opaque { .. } => Err(Error::InvalidValue),
+        }
+    }
+}
+
+fn default_identity(what: Reduction, dtype: DType) -> Result<Scalar> {
+    match what {
+        Sum | LogicalXor | BitwiseOr | BitwiseXor => Scalar::zero(dtype),
+        Prod | All => Scalar::one(dtype),
+        Any => Ok(Scalar::Bool(false)),
+        BitwiseAnd => Ok(match dtype {
+            DType::Bool => Scalar::Bool(true),
+            DType::I8 => Scalar::I8(-1),
+            DType::U8 => Scalar::U8(u8::MAX),
+            DType::I16 => Scalar::I16(-1),
+            DType::U16 => Scalar::U16(u16::MAX),
+            DType::I32 => Scalar::I32(-1),
+            DType::U32 => Scalar::U32(u32::MAX),
+            DType::I64 => Scalar::I64(-1),
+            DType::U64 => Scalar::U64(u64::MAX),
+            _ => return Err(Error::InvalidValue),
+        }),
+        _ => Scalar::zero(dtype),
+    }
+}
+
+fn reduce_0d(
+    what: Reduction,
+    val: Scalar,
+    active: bool,
+    initial: Option<Scalar>,
+    ddof: i64,
+    dtype: DType,
+) -> Result<(Scalar, FpFlags)> {
+    let mut flags = FpFlags::NONE;
+    if matches!(what, Argmax | Argmin) {
+        return Ok((Scalar::I64(0).cast_unsafe(INTP)?, flags));
+    }
+    if !active {
+        return match what {
+            Max | Min | Fmax | Fmin => {
+                if let Some(s) = initial {
+                    Ok((s, flags))
+                } else {
+                    Err(Error::Empty)
+                }
+            }
+            Mean | Var | Std => {
+                flags.insert(FpFlags::INVALID);
+                Ok((Scalar::from_nan_of(dtype)?, flags))
+            }
+            _ => Ok((initial.unwrap_or(default_identity(what, dtype)?), flags)),
+        };
+    }
+    let out = match what {
+        Sum => match initial {
+            Some(init) => add_scalar(init, val, dtype)?,
+            None => val.cast_unsafe(dtype)?,
+        },
+        Prod => match initial {
+            Some(init) => mul_scalar(init, val, dtype)?,
+            None => val.cast_unsafe(dtype)?,
+        },
+        Max | Min | Fmax | Fmin => match initial {
+            Some(init) => extreme_scalar(init, val, what)?,
+            None => val,
+        },
+        Mean => val.cast_unsafe(dtype)?,
+        Var | Std => {
+            if ddof >= 1 {
+                flags.insert(FpFlags::INVALID);
+                Scalar::from_nan_of(dtype)?
+            } else {
+                Scalar::zero(dtype)?
+            }
+        }
+        Norm => norm_scalar(val, dtype)?,
+        Any => Scalar::Bool(initial.is_some_and(|s| s.to_bool()) || val.to_bool()),
+        All => Scalar::Bool(initial.is_none_or(|s| s.to_bool()) && val.to_bool()),
+        LogicalXor => Scalar::Bool(initial.is_some_and(|s| s.to_bool()) ^ val.to_bool()),
+        BitwiseAnd | BitwiseOr | BitwiseXor => {
+            let init = initial.unwrap_or(default_identity(what, dtype)?);
+            bitwise_scalar(init, val, what, dtype)?
+        }
+        Argmax | Argmin => unreachable!(),
+    };
+    Ok((out, flags))
+}
+
+fn add_scalar(a: Scalar, b: Scalar, dtype: DType) -> Result<Scalar> {
+    let a = a.cast_unsafe(dtype)?;
+    let b = b.cast_unsafe(dtype)?;
+    Ok(match (a, b) {
+        (Scalar::I64(x), Scalar::I64(y)) => Scalar::I64(x.wrapping_add(y)),
+        (Scalar::U64(x), Scalar::U64(y)) => Scalar::U64(x.wrapping_add(y)),
+        (Scalar::F32(x), Scalar::F32(y)) => Scalar::F32(x + y),
+        (Scalar::F64(x), Scalar::F64(y)) => Scalar::F64(x + y),
+        (Scalar::C64(x), Scalar::C64(y)) => Scalar::C64(x + y),
+        (Scalar::C128(x), Scalar::C128(y)) => Scalar::C128(x + y),
+        _ => return Err(Error::InvalidValue),
+    })
+}
+
+fn mul_scalar(a: Scalar, b: Scalar, dtype: DType) -> Result<Scalar> {
+    let a = a.cast_unsafe(dtype)?;
+    let b = b.cast_unsafe(dtype)?;
+    Ok(match (a, b) {
+        (Scalar::I64(x), Scalar::I64(y)) => Scalar::I64(x.wrapping_mul(y)),
+        (Scalar::U64(x), Scalar::U64(y)) => Scalar::U64(x.wrapping_mul(y)),
+        (Scalar::F32(x), Scalar::F32(y)) => Scalar::F32(x * y),
+        (Scalar::F64(x), Scalar::F64(y)) => Scalar::F64(x * y),
+        (Scalar::C64(x), Scalar::C64(y)) => Scalar::C64(x * y),
+        (Scalar::C128(x), Scalar::C128(y)) => Scalar::C128(x * y),
+        _ => return Err(Error::InvalidValue),
+    })
+}
+
+fn extreme_scalar(a: Scalar, b: Scalar, what: Reduction) -> Result<Scalar> {
+    macro_rules! cmp_prim {
+        ($x:expr, $y:expr, $wrap:expr) => {
+            Ok($wrap(match what {
+                Max => Element::maximum($x, $y),
+                Min => Element::minimum($x, $y),
+                Fmax => Element::fmax($x, $y),
+                Fmin => Element::fmin($x, $y),
+                _ => unreachable!(),
+            }))
+        };
+    }
+    match (a, b) {
+        (Scalar::Bool(x), Scalar::Bool(y)) => cmp_prim!(x, y, Scalar::Bool),
+        (Scalar::I8(x), Scalar::I8(y)) => cmp_prim!(x, y, Scalar::I8),
+        (Scalar::U8(x), Scalar::U8(y)) => cmp_prim!(x, y, Scalar::U8),
+        (Scalar::I16(x), Scalar::I16(y)) => cmp_prim!(x, y, Scalar::I16),
+        (Scalar::U16(x), Scalar::U16(y)) => cmp_prim!(x, y, Scalar::U16),
+        (Scalar::I32(x), Scalar::I32(y)) => cmp_prim!(x, y, Scalar::I32),
+        (Scalar::U32(x), Scalar::U32(y)) => cmp_prim!(x, y, Scalar::U32),
+        (Scalar::I64(x), Scalar::I64(y)) => cmp_prim!(x, y, Scalar::I64),
+        (Scalar::U64(x), Scalar::U64(y)) => cmp_prim!(x, y, Scalar::U64),
+        (Scalar::F32(x), Scalar::F32(y)) => cmp_prim!(x, y, Scalar::F32),
+        (Scalar::F64(x), Scalar::F64(y)) => cmp_prim!(x, y, Scalar::F64),
+        (Scalar::C64(x), Scalar::C64(y)) => Ok(Scalar::C64(complex_extreme(x, y, what))),
+        (Scalar::C128(x), Scalar::C128(y)) => Ok(Scalar::C128(complex_extreme(x, y, what))),
+        _ => Err(Error::InvalidValue),
+    }
+}
+
+fn norm_scalar(val: Scalar, dtype: DType) -> Result<Scalar> {
+    Ok(match (val, dtype) {
+        (Scalar::C64(z), DType::F32) => Scalar::F32(z.abs()),
+        (Scalar::C128(z), DType::F64) => Scalar::F64(z.abs()),
+        (_, DType::F32) => Scalar::F32((val.to_f64().unwrap_or(0.0) as f32).abs()),
+        (_, DType::F64) => Scalar::F64(val.to_f64().unwrap_or(0.0).abs()),
+        _ => return Err(Error::InvalidValue),
+    })
+}
+
+fn bitwise_scalar(a: Scalar, b: Scalar, what: Reduction, dtype: DType) -> Result<Scalar> {
+    let a = a.cast_unsafe(dtype)?;
+    let b = b.cast_unsafe(dtype)?;
+    let op_i = |x: i64, y: i64| match what {
+        BitwiseAnd => x & y,
+        BitwiseOr => x | y,
+        BitwiseXor => x ^ y,
+        _ => unreachable!(),
+    };
+    let op_u = |x: u64, y: u64| match what {
+        BitwiseAnd => x & y,
+        BitwiseOr => x | y,
+        BitwiseXor => x ^ y,
+        _ => unreachable!(),
+    };
+    Ok(match (a, b) {
+        (Scalar::Bool(x), Scalar::Bool(y)) => Scalar::Bool(match what {
+            BitwiseAnd => x & y,
+            BitwiseOr => x | y,
+            BitwiseXor => x ^ y,
+            _ => unreachable!(),
+        }),
+        (Scalar::I8(x), Scalar::I8(y)) => Scalar::I8(op_i(x as i64, y as i64) as i8),
+        (Scalar::U8(x), Scalar::U8(y)) => Scalar::U8(op_u(x as u64, y as u64) as u8),
+        (Scalar::I16(x), Scalar::I16(y)) => Scalar::I16(op_i(x as i64, y as i64) as i16),
+        (Scalar::U16(x), Scalar::U16(y)) => Scalar::U16(op_u(x as u64, y as u64) as u16),
+        (Scalar::I32(x), Scalar::I32(y)) => Scalar::I32(op_i(x as i64, y as i64) as i32),
+        (Scalar::U32(x), Scalar::U32(y)) => Scalar::U32(op_u(x as u64, y as u64) as u32),
+        (Scalar::I64(x), Scalar::I64(y)) => Scalar::I64(op_i(x, y)),
+        (Scalar::U64(x), Scalar::U64(y)) => Scalar::U64(op_u(x, y)),
+        _ => return Err(Error::InvalidValue),
+    })
+}
+
+fn complex_extreme<T: ComplexFloat>(a: Complex<T>, b: Complex<T>, what: Reduction) -> Complex<T> {
+    let largest = matches!(what, Max | Fmax);
+    let ignore_nan = matches!(what, Fmax | Fmin);
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => a,
+        (true, false) => {
+            if ignore_nan {
+                b
+            } else {
+                a
+            }
+        }
+        (false, true) => {
+            if ignore_nan {
+                a
+            } else {
+                b
+            }
+        }
+        (false, false) => {
+            let ord = cmp_complex(&a, &b);
+            if (largest && ord != Ordering::Less) || (!largest && ord != Ordering::Greater) {
+                a
+            } else {
+                b
+            }
+        }
+    }
+}
+
+fn op_name(what: Reduction) -> &'static str {
+    match what {
+        Sum => "sum",
+        Prod => "prod",
+        Max => "max",
+        Min => "min",
+        Mean => "mean",
+        Var => "var",
+        Std => "std",
+        Any => "any",
+        All => "all",
+        Argmax => "argmax",
+        Argmin => "argmin",
+        Norm => "norm",
+        BitwiseAnd => "bitwise_and",
+        BitwiseOr => "bitwise_or",
+        BitwiseXor => "bitwise_xor",
+        LogicalXor => "logical_xor",
+        Fmax => "fmax",
+        Fmin => "fmin",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_reduce(
+    perm_a: &Array,
+    what: Reduction,
+    out_dtype: DType,
+    results: usize,
+    n_kept: usize,
+    inner_rows: usize,
+    ddof: i64,
+    initial: Option<Scalar>,
+    mask_rows: Option<&[RawBool]>,
+) -> Result<(Array, FpFlags)> {
+    if matches!(what, BitwiseAnd | BitwiseOr | BitwiseXor) {
+        return match perm_a.dtype() {
+            DType::Bool => run_bits::<RawBool>(
+                perm_a, what, results, n_kept, inner_rows, initial, mask_rows,
+            ),
+            DType::I8 => run_bits::<i8>(
+                perm_a, what, results, n_kept, inner_rows, initial, mask_rows,
+            ),
+            DType::U8 => run_bits::<u8>(
+                perm_a, what, results, n_kept, inner_rows, initial, mask_rows,
+            ),
+            DType::I16 => run_bits::<i16>(
+                perm_a, what, results, n_kept, inner_rows, initial, mask_rows,
+            ),
+            DType::U16 => run_bits::<u16>(
+                perm_a, what, results, n_kept, inner_rows, initial, mask_rows,
+            ),
+            DType::I32 => run_bits::<i32>(
+                perm_a, what, results, n_kept, inner_rows, initial, mask_rows,
+            ),
+            DType::U32 => run_bits::<u32>(
+                perm_a, what, results, n_kept, inner_rows, initial, mask_rows,
+            ),
+            DType::I64 => run_bits::<i64>(
+                perm_a, what, results, n_kept, inner_rows, initial, mask_rows,
+            ),
+            DType::U64 => run_bits::<u64>(
+                perm_a, what, results, n_kept, inner_rows, initial, mask_rows,
+            ),
+            _ => Err(Error::InvalidValue),
+        };
+    }
+
+    macro_rules! go_real {
+        ($t:ty) => {
+            run_real::<$t>(
+                perm_a, what, out_dtype, results, n_kept, inner_rows, ddof, initial, mask_rows,
+            )
+        };
+    }
+    match perm_a.dtype() {
+        DType::Bool => go_real!(RawBool),
+        DType::I8 => go_real!(i8),
+        DType::U8 => go_real!(u8),
+        DType::I16 => go_real!(i16),
+        DType::U16 => go_real!(u16),
+        DType::I32 => go_real!(i32),
+        DType::U32 => go_real!(u32),
+        DType::I64 => go_real!(i64),
+        DType::U64 => go_real!(u64),
+        DType::F32 => go_real!(f32),
+        DType::F64 => go_real!(f64),
+        DType::C64 => run_complex::<f32>(
+            perm_a, what, out_dtype, results, n_kept, inner_rows, ddof, initial, mask_rows,
+        ),
+        DType::C128 => run_complex::<f64>(
+            perm_a, what, out_dtype, results, n_kept, inner_rows, ddof, initial, mask_rows,
+        ),
+        // float16 is reduced in float32 by `reduce_with`.
+        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
+    }
+}
+
+fn run_bits<T: Bits + Item>(
+    perm_a: &Array,
+    what: Reduction,
+    results: usize,
+    n_kept: usize,
+    inner_rows: usize,
+    initial: Option<Scalar>,
+    mask_rows: Option<&[RawBool]>,
+) -> Result<(Array, FpFlags)> {
+    let start = match initial {
+        Some(s) => extract_item::<T>(s)?,
+        None => match what {
+            BitwiseAnd => T::default().invert(),
+            BitwiseOr | BitwiseXor => T::default(),
+            _ => unreachable!(),
+        },
+    };
+    let op: fn(T, T) -> T = match what {
+        BitwiseAnd => T::bitwise_and,
+        BitwiseOr => T::bitwise_or,
+        BitwiseXor => T::bitwise_xor,
+        _ => unreachable!(),
+    };
+    let out = fold_permuted::<T, T>(
+        perm_a,
+        results,
+        n_kept,
+        inner_rows,
+        start,
+        |x| x,
+        op,
+        mask_rows,
+    )?;
+    Ok((Array::from_vec(out, &[results])?, FpFlags::NONE))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_real<T: Reduce + Item>(
+    perm_a: &Array,
+    what: Reduction,
+    _out_dtype: DType,
+    results: usize,
+    n_kept: usize,
+    inner_rows: usize,
+    ddof: i64,
+    initial: Option<Scalar>,
+    mask_rows: Option<&[RawBool]>,
+) -> Result<(Array, FpFlags)>
+where
+    T::Sum: Item + Default + Cast<f64>,
+    T::Mean: Item + Default,
+{
+    let mut flags = FpFlags::NONE;
+    match what {
+        Sum => {
+            let start = match initial {
+                Some(s) => extract_item::<T::Sum>(s)?,
+                None => T::Sum::default(),
+            };
+            let out = if T::FLOAT {
+                fold_permuted_pairwise::<T, T::Sum>(
+                    perm_a,
+                    results,
+                    n_kept,
+                    inner_rows,
+                    start,
+                    T::cast,
+                    T::Sum::add,
+                    mask_rows,
+                )?
+            } else {
+                fold_permuted::<T, T::Sum>(
+                    perm_a,
+                    results,
+                    n_kept,
+                    inner_rows,
+                    start,
+                    T::cast,
+                    T::Sum::add,
+                    mask_rows,
+                )?
+            };
+            if T::FLOAT {
+                let out_nan = out.iter().any(|&x| Cast::<f64>::cast(x).is_nan());
+                let out_inf = out.iter().any(|&x| Cast::<f64>::cast(x).is_infinite());
+                check_float_sum_flags(perm_a, out_nan, out_inf, &mut flags)?;
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Prod => {
+            let start = match initial {
+                Some(s) => extract_item::<T::Sum>(s)?,
+                None => T::ONE,
+            };
+            let out = fold_permuted::<T, T::Sum>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                start,
+                T::cast,
+                T::Sum::multiply,
+                mask_rows,
+            )?;
+            if T::FLOAT {
+                let out_nan = out.iter().any(|&x| Cast::<f64>::cast(x).is_nan());
+                let out_inf = out.iter().any(|&x| Cast::<f64>::cast(x).is_infinite());
+                check_float_prod_flags(perm_a, out_nan, out_inf, &mut flags)?;
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Max | Min | Fmax | Fmin => {
+            let ignore_nan = matches!(what, Fmax | Fmin);
+            let largest = matches!(what, Max | Fmax);
+            let start = match initial {
+                Some(s) => Some(extract_item::<T>(s)?),
+                None => None,
+            };
+            let mut out = vec![start.unwrap_or_default(); results];
+            let mut counts = vec![0usize; results];
+            let op = match (largest, ignore_nan) {
+                (true, false) => T::maximum,
+                (false, false) => T::minimum,
+                (true, true) => T::fmax,
+                (false, true) => T::fmin,
+            };
+            visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
+                for (j, &x) in row.iter().enumerate() {
+                    if mask.is_some_and(|m| !bool::from(m[j])) {
+                        continue;
+                    }
+                    if counts[slot] == 0 && start.is_none() {
+                        out[slot] = x;
+                    } else {
+                        out[slot] = op(out[slot], x);
+                    }
+                    counts[slot] += 1;
+                }
+            })?;
+            if start.is_none() && counts.contains(&0) {
+                return Err(Error::Empty);
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Mean => {
+            let (sums, counts) =
+                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, mask_rows, |_x| false)?;
+            let mut out = Vec::with_capacity(results);
+            for (&sum, &cnt) in sums.iter().zip(counts.iter()) {
+                if cnt == 0 {
+                    flags.insert(FpFlags::INVALID);
+                    out.push(T::Mean::from_f64(f64::NAN));
+                } else {
+                    out.push(T::average(sum, cnt as f64));
+                }
+            }
+            if T::FLOAT {
+                let out_nan = out.iter().any(|&x| Cast::<f64>::cast(x).is_nan());
+                let out_inf = out.iter().any(|&x| Cast::<f64>::cast(x).is_infinite());
+                check_float_sum_flags(perm_a, out_nan, out_inf, &mut flags)?;
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Var | Std => {
+            let (sums, counts) =
+                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, mask_rows, |_x| false)?;
+            let means: Vec<T::Mean> = sums
+                .iter()
+                .zip(counts.iter())
+                .map(|(&s, &c)| {
+                    if c == 0 {
+                        T::Mean::from_f64(f64::NAN)
+                    } else {
+                        T::average(s, c as f64)
+                    }
+                })
+                .collect();
+            let sq_sums = sum_sq_devs::<T>(
+                perm_a,
+                &means,
+                results,
+                n_kept,
+                inner_rows,
+                mask_rows,
+                |_x| false,
+            )?;
+            let mut out = Vec::with_capacity(results);
+            for (&sq, &cnt) in sq_sums.iter().zip(counts.iter()) {
+                let denom = cnt as i64 - ddof;
+                if cnt == 0 || denom <= 0 {
+                    flags.insert(FpFlags::INVALID);
+                    out.push(T::Mean::from_f64(f64::NAN));
+                } else {
+                    let var = T::average(sq, denom as f64);
+                    out.push(if what == Std { var.sqrt() } else { var });
+                }
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Norm => {
+            let out = fold_permuted_pairwise::<T, T::Mean>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                T::Mean::default(),
+                |x| {
+                    let m: T::Mean = x.cast();
+                    m.multiply(m)
+                },
+                T::Mean::add,
+                mask_rows,
+            )?
+            .into_iter()
+            .map(Float::sqrt)
+            .collect();
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Any => {
+            let init = initial.is_some_and(|s| s.to_bool());
+            let mut out = vec![RawBool::from(init); results];
+            if !init {
+                visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
+                    if bool::from(out[slot]) {
+                        return;
+                    }
+                    for (j, &x) in row.iter().enumerate() {
+                        if mask.is_none_or(|m| bool::from(m[j])) && x.truthy() {
+                            out[slot] = RawBool(1);
+                            break;
+                        }
+                    }
+                })?;
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        All => {
+            let init = initial.is_none_or(|s| s.to_bool());
+            let mut out = vec![RawBool::from(init); results];
+            if init {
+                visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
+                    if !bool::from(out[slot]) {
+                        return;
+                    }
+                    for (j, &x) in row.iter().enumerate() {
+                        if mask.is_none_or(|m| bool::from(m[j])) && !x.truthy() {
+                            out[slot] = RawBool(0);
+                            break;
+                        }
+                    }
+                })?;
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        LogicalXor => {
+            let init = initial.is_some_and(|s| s.to_bool());
+            let out = fold_permuted::<T, bool>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                init,
+                T::truthy,
+                |a, b| a ^ b,
+                mask_rows,
+            )?
+            .into_iter()
+            .map(RawBool::from)
+            .collect();
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Argmax | Argmin => {
+            let largest = what == Argmax;
+            let mut out = vec![0usize; results];
+            let mut best = vec![T::default(); results];
+            let mut has = vec![false; results];
+            visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
+                for (j, &x) in row.iter().enumerate() {
+                    if mask.is_some_and(|m| !bool::from(m[j])) {
+                        continue;
+                    }
+                    if !has[slot] {
+                        best[slot] = x;
+                        out[slot] = j;
+                        has[slot] = true;
+                        continue;
+                    }
+                    if T::FLOAT && best[slot].is_nan() {
+                        continue;
+                    }
+                    let better = (T::FLOAT && x.is_nan())
+                        || if largest {
+                            x > best[slot]
+                        } else {
+                            x < best[slot]
+                        };
+                    if better {
+                        best[slot] = x;
+                        out[slot] = j;
+                    }
+                }
+            })?;
+            if has.contains(&false) {
+                return Err(Error::Empty);
+            }
+            let pos: Array = if INTP == DType::I64 {
+                Array::from_vec(out.into_iter().map(|i| i as i64).collect(), &[results])?
+            } else {
+                Array::from_vec(out.into_iter().map(|i| i as i32).collect(), &[results])?
+            };
+            Ok((pos, flags))
+        }
+        BitwiseAnd | BitwiseOr | BitwiseXor => unreachable!(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_complex<T: ComplexFloat + Item + Default>(
+    perm_a: &Array,
+    what: Reduction,
+    _out_dtype: DType,
+    results: usize,
+    n_kept: usize,
+    inner_rows: usize,
+    ddof: i64,
+    initial: Option<Scalar>,
+    mask_rows: Option<&[RawBool]>,
+) -> Result<(Array, FpFlags)>
+where
+    Complex<T>: Item,
+{
+    let mut flags = FpFlags::NONE;
+    let zero_c = Complex::new(T::ZERO, T::ZERO);
+    let one_c = Complex::new(T::ONE, T::ZERO);
+    let nan_c = Complex::new(T::from_f64_val(f64::NAN), T::from_f64_val(f64::NAN));
+    let nan_r = T::from_f64_val(f64::NAN);
+
+    match what {
+        Sum => {
+            let start = match initial {
+                Some(s) => extract_complex::<T>(s),
+                None => zero_c,
+            };
+            let out = fold_permuted_pairwise::<Complex<T>, Complex<T>>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                start,
+                |z| z,
+                |a, b| a + b,
+                mask_rows,
+            )?;
+            check_complex_flags(perm_a, &out, &mut flags)?;
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Prod => {
+            let start = match initial {
+                Some(s) => extract_complex::<T>(s),
+                None => one_c,
+            };
+            let out = fold_permuted::<Complex<T>, Complex<T>>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                start,
+                |z| z,
+                |a, b| a * b,
+                mask_rows,
+            )?;
+            check_complex_flags(perm_a, &out, &mut flags)?;
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Mean => {
+            let mut sums = vec![zero_c; results];
+            let mut counts = vec![0usize; results];
+            if n_kept == 0 && mask_rows.is_none() {
+                let mut acc = BufferedAcc::new(zero_c);
+                let mut cnt = 0usize;
+                perm_a.for_each_strided::<Complex<T>>(|z| {
+                    acc.push(z, |a, b| a + b);
+                    cnt += 1;
+                })?;
+                if results > 0 {
+                    sums[0] = acc.finish(|a, b| a + b);
+                    counts[0] = cnt;
+                }
+            } else {
+                visit_permuted::<Complex<T>>(
+                    perm_a,
+                    n_kept,
+                    inner_rows,
+                    mask_rows,
+                    |slot, row, mask| {
+                        let (sum, cnt) = sum_row_complex(row, mask, |_| false);
+                        sums[slot] += sum;
+                        counts[slot] += cnt;
+                    },
+                )?;
+            }
+            let mut out = Vec::with_capacity(results);
+            for (&s, &c) in sums.iter().zip(counts.iter()) {
+                if c == 0 {
+                    flags.insert(FpFlags::INVALID);
+                    out.push(nan_c);
+                } else {
+                    let denom = T::from_f64_val(c as f64);
+                    out.push(Complex::new(s.re / denom, s.im / denom));
+                }
+            }
+            check_complex_flags(perm_a, &out, &mut flags)?;
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Var | Std => {
+            let mut sums = vec![zero_c; results];
+            let mut counts = vec![0usize; results];
+            visit_permuted::<Complex<T>>(
+                perm_a,
+                n_kept,
+                inner_rows,
+                mask_rows,
+                |slot, row, mask| {
+                    let (sum, cnt) = sum_row_complex(row, mask, |_| false);
+                    sums[slot] += sum;
+                    counts[slot] += cnt;
+                },
+            )?;
+            let means: Vec<Complex<T>> = sums
+                .iter()
+                .zip(counts.iter())
+                .map(|(&s, &c)| {
+                    if c == 0 {
+                        nan_c
+                    } else {
+                        let d = T::from_f64_val(c as f64);
+                        Complex::new(s.re / d, s.im / d)
+                    }
+                })
+                .collect();
+            let mut sq_sums = vec![T::ZERO; results];
+            visit_permuted::<Complex<T>>(
+                perm_a,
+                n_kept,
+                inner_rows,
+                mask_rows,
+                |slot, row, mask| {
+                    let m = means[slot];
+                    let mut acc = T::ZERO;
+                    for (j, &z) in row.iter().enumerate() {
+                        if mask.is_some_and(|mk| !bool::from(mk[j])) {
+                            continue;
+                        }
+                        let dr = z.re - m.re;
+                        let di = z.im - m.im;
+                        acc = acc + dr * dr + di * di;
+                    }
+                    sq_sums[slot] = sq_sums[slot] + acc;
+                },
+            )?;
+            let mut out = Vec::with_capacity(results);
+            for (&sq, &c) in sq_sums.iter().zip(counts.iter()) {
+                let denom = c as i64 - ddof;
+                if c == 0 || denom <= 0 {
+                    flags.insert(FpFlags::INVALID);
+                    out.push(nan_r);
+                } else {
+                    let var = sq / T::from_f64_val(denom as f64);
+                    out.push(if what == Std { var.sqrt() } else { var });
+                }
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Norm => {
+            let sq = fold_permuted_pairwise::<Complex<T>, T>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                T::ZERO,
+                |z| z.re * z.re + z.im * z.im,
+                |a, b| a + b,
+                mask_rows,
+            )?;
+            let out: Vec<T> = sq.into_iter().map(Float::sqrt).collect();
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Max | Min | Fmax | Fmin => {
+            let start = initial.map(extract_complex::<T>);
+            let mut out = vec![start.unwrap_or(zero_c); results];
+            let mut counts = vec![0usize; results];
+            visit_permuted::<Complex<T>>(
+                perm_a,
+                n_kept,
+                inner_rows,
+                mask_rows,
+                |slot, row, mask| {
+                    for (j, &z) in row.iter().enumerate() {
+                        if mask.is_some_and(|m| !bool::from(m[j])) {
+                            continue;
+                        }
+                        if counts[slot] == 0 && start.is_none() {
+                            out[slot] = z;
+                        } else {
+                            out[slot] = complex_extreme(out[slot], z, what);
+                        }
+                        counts[slot] += 1;
+                    }
+                },
+            )?;
+            if start.is_none() && counts.contains(&0) {
+                return Err(Error::Empty);
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Any => {
+            let init = initial.is_some_and(|s| s.to_bool());
+            let mut out = vec![RawBool::from(init); results];
+            if !init {
+                visit_permuted::<Complex<T>>(
+                    perm_a,
+                    n_kept,
+                    inner_rows,
+                    mask_rows,
+                    |slot, row, mask| {
+                        if bool::from(out[slot]) {
+                            return;
+                        }
+                        for (j, &z) in row.iter().enumerate() {
+                            if mask.is_none_or(|m| bool::from(m[j]))
+                                && (z.re != T::ZERO || z.im != T::ZERO)
+                            {
+                                out[slot] = RawBool(1);
+                                break;
+                            }
+                        }
+                    },
+                )?;
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        All => {
+            let init = initial.is_none_or(|s| s.to_bool());
+            let mut out = vec![RawBool::from(init); results];
+            if init {
+                visit_permuted::<Complex<T>>(
+                    perm_a,
+                    n_kept,
+                    inner_rows,
+                    mask_rows,
+                    |slot, row, mask| {
+                        if !bool::from(out[slot]) {
+                            return;
+                        }
+                        for (j, &z) in row.iter().enumerate() {
+                            if mask.is_none_or(|m| bool::from(m[j]))
+                                && z.re == T::ZERO
+                                && z.im == T::ZERO
+                            {
+                                out[slot] = RawBool(0);
+                                break;
+                            }
+                        }
+                    },
+                )?;
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        LogicalXor => {
+            let init = initial.is_some_and(|s| s.to_bool());
+            let out = fold_permuted::<Complex<T>, bool>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                init,
+                |z| z.re != T::ZERO || z.im != T::ZERO,
+                |a, b| a ^ b,
+                mask_rows,
+            )?
+            .into_iter()
+            .map(RawBool::from)
+            .collect();
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        Argmax | Argmin => {
+            let largest = what == Argmax;
+            let mut out = vec![0usize; results];
+            let mut best = vec![zero_c; results];
+            let mut has = vec![false; results];
+            visit_permuted::<Complex<T>>(
+                perm_a,
+                n_kept,
+                inner_rows,
+                mask_rows,
+                |slot, row, mask| {
+                    for (j, &z) in row.iter().enumerate() {
+                        if mask.is_some_and(|m| !bool::from(m[j])) {
+                            continue;
+                        }
+                        if !has[slot] {
+                            best[slot] = z;
+                            out[slot] = j;
+                            has[slot] = true;
+                            continue;
+                        }
+                        if best[slot].is_nan() {
+                            continue;
+                        }
+                        let better = z.is_nan()
+                            || if largest {
+                                cmp_complex(&z, &best[slot]) == Ordering::Greater
+                            } else {
+                                cmp_complex(&z, &best[slot]) == Ordering::Less
+                            };
+                        if better {
+                            best[slot] = z;
+                            out[slot] = j;
+                        }
+                    }
+                },
+            )?;
+            if has.contains(&false) {
+                return Err(Error::Empty);
+            }
+            let pos: Array = if INTP == DType::I64 {
+                Array::from_vec(out.into_iter().map(|i| i as i64).collect(), &[results])?
+            } else {
+                Array::from_vec(out.into_iter().map(|i| i as i32).collect(), &[results])?
+            };
+            Ok((pos, flags))
+        }
+        BitwiseAnd | BitwiseOr | BitwiseXor => unreachable!(),
+    }
+}
+
+fn sum_row_complex<T: ComplexFloat>(
+    row: &[Complex<T>],
+    mask: Option<&[RawBool]>,
+    skip: impl Fn(Complex<T>) -> bool,
+) -> (Complex<T>, usize) {
+    let mut acc = Complex::new(T::ZERO, T::ZERO);
+    let mut cnt = 0usize;
+    if let Some(m) = mask {
+        for (j, &z) in row.iter().enumerate() {
+            if bool::from(m[j]) && !skip(z) {
+                acc += z;
+                cnt += 1;
+            }
+        }
+    } else {
+        let mut buf = Vec::new();
+        for &z in row {
+            if !skip(z) {
+                buf.push(z);
+                cnt += 1;
+            }
+        }
+        if !buf.is_empty() {
+            acc = pairwise_fold(&buf, |a, b| a + b);
+        }
+    }
+    (acc, cnt)
+}
+
+fn check_float_sum_flags(
+    a: &Array,
+    out_has_nan: bool,
+    out_has_inf: bool,
+    flags: &mut FpFlags,
+) -> Result<()> {
+    if !out_has_nan && !out_has_inf {
+        return Ok(());
+    }
+    let mut in_has_nan = false;
+    let mut in_has_pos_inf = false;
+    let mut in_has_neg_inf = false;
+    if let Some(t) = match a.dtype() {
+        DType::F32 => Some(0u8),
+        DType::F64 => Some(1u8),
+        _ => None,
+    } {
+        if t == 0 {
+            a.for_each_strided::<f32>(|x| {
+                in_has_nan |= x.is_nan();
+                in_has_pos_inf |= x == f32::INFINITY;
+                in_has_neg_inf |= x == f32::NEG_INFINITY;
+            })?;
+        } else {
+            a.for_each_strided::<f64>(|x| {
+                in_has_nan |= x.is_nan();
+                in_has_pos_inf |= x == f64::INFINITY;
+                in_has_neg_inf |= x == f64::NEG_INFINITY;
+            })?;
+        }
+    }
+    if out_has_nan && !in_has_nan && in_has_pos_inf && in_has_neg_inf {
+        flags.insert(FpFlags::INVALID);
+    }
+    if out_has_inf && !in_has_pos_inf && !in_has_neg_inf {
+        flags.insert(FpFlags::OVER);
+    }
+    Ok(())
+}
+
+fn check_float_prod_flags(
+    a: &Array,
+    out_has_nan: bool,
+    out_has_inf: bool,
+    flags: &mut FpFlags,
+) -> Result<()> {
+    if !out_has_nan && !out_has_inf {
+        return Ok(());
+    }
+    let mut in_has_nan = false;
+    let mut in_has_inf = false;
+    if a.dtype() == DType::F32 {
+        a.for_each_strided::<f32>(|x| {
+            in_has_nan |= x.is_nan();
+            in_has_inf |= x.is_infinite();
+        })?;
+    } else if a.dtype() == DType::F64 {
+        a.for_each_strided::<f64>(|x| {
+            in_has_nan |= x.is_nan();
+            in_has_inf |= x.is_infinite();
+        })?;
+    }
+    if out_has_nan && !in_has_nan {
+        flags.insert(FpFlags::INVALID);
+    }
+    if out_has_inf && !in_has_inf {
+        flags.insert(FpFlags::OVER);
+    }
+    Ok(())
+}
+
+fn check_complex_flags<T: ComplexFloat>(
+    a: &Array,
+    out: &[Complex<T>],
+    flags: &mut FpFlags,
+) -> Result<()>
+where
+    Complex<T>: Item,
+{
+    let out_has_nan = out.iter().any(|z| z.is_nan());
+    let out_has_inf = out.iter().any(|z| z.re.isinf() || z.im.isinf());
+    if !out_has_nan && !out_has_inf {
+        return Ok(());
+    }
+    let mut in_has_nan = false;
+    let mut in_has_inf = false;
+    a.for_each_strided::<Complex<T>>(|z| {
+        in_has_nan |= z.is_nan();
+        in_has_inf |= z.re.isinf() || z.im.isinf();
+    })?;
+    if out_has_nan && !in_has_nan {
+        flags.insert(FpFlags::INVALID);
+    }
+    if out_has_inf && !in_has_inf {
+        flags.insert(FpFlags::OVER);
+    }
+    Ok(())
+}
+
+fn extract_item<T: Item>(s: Scalar) -> Result<T> {
+    let casted = s.cast_unsafe(T::DTYPE)?;
+    let arr = Array::from_scalar(casted)?;
+    Ok(arr.as_slice::<T>().expect("0-d slice")[0])
+}
+
+fn extract_complex<T: ComplexFloat>(s: Scalar) -> Complex<T> {
+    let c = s.to_c128();
+    Complex::new(T::from_f64_val(c.re), T::from_f64_val(c.im))
+}
+
+fn visit_permuted<T: Item>(
+    perm_a: &Array,
+    n_kept: usize,
+    inner_rows: usize,
+    mask_rows: Option<&[RawBool]>,
+    mut f: impl FnMut(usize, &[T], Option<&[RawBool]>),
+) -> Result<()> {
+    if perm_a.is_empty() {
+        return Ok(());
+    }
+    let last_ax = (perm_a.ndim() - 1) as isize;
+    let row_len = perm_a.shape()[perm_a.ndim() - 1];
+    let mut row_idx = 0usize;
+    let denom = inner_rows.max(1);
+    perm_a.for_each_row::<T>(last_ax, |_idx, row| {
+        let slot = if n_kept == 0 { 0 } else { row_idx / denom };
+        let mask_slice = mask_rows.map(|m| &m[row_idx * row_len..(row_idx + 1) * row_len]);
+        f(slot, row, mask_slice);
+        row_idx += 1;
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_permuted<T: Item, R: Copy>(
+    perm_a: &Array,
+    results: usize,
+    n_kept: usize,
+    inner_rows: usize,
+    start: R,
+    load: impl Fn(T) -> R,
+    op: impl Fn(R, R) -> R,
+    mask_rows: Option<&[RawBool]>,
+) -> Result<Vec<R>> {
+    let mut out = vec![start; results];
+    if n_kept == 0 && mask_rows.is_none() {
+        if results > 0 {
+            let mut acc = start;
+            perm_a.for_each_strided::<T>(|x| acc = op(acc, load(x)))?;
+            out[0] = acc;
+        }
+        return Ok(out);
+    }
+    visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
+        let mut acc = out[slot];
+        for (j, &x) in row.iter().enumerate() {
+            if mask.is_some_and(|m| !bool::from(m[j])) {
+                continue;
+            }
+            acc = op(acc, load(x));
+        }
+        out[slot] = acc;
+    })?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_permuted_pairwise<T: Item, R: Copy>(
+    perm_a: &Array,
+    results: usize,
+    n_kept: usize,
+    inner_rows: usize,
+    start: R,
+    load: impl Fn(T) -> R,
+    op: impl Fn(R, R) -> R,
+    mask_rows: Option<&[RawBool]>,
+) -> Result<Vec<R>> {
+    let mut out = vec![start; results];
+    if n_kept == 0 && mask_rows.is_none() {
+        if results > 0 {
+            let mut acc = BufferedAcc::new(start);
+            perm_a.for_each_strided::<T>(|x| acc.push(load(x), &op))?;
+            out[0] = acc.finish(&op);
+        }
+        return Ok(out);
+    }
+    let mut tmp = Vec::new();
+    visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
+        tmp.clear();
+        if let Some(m) = mask {
+            for (j, &x) in row.iter().enumerate() {
+                if bool::from(m[j]) {
+                    tmp.push(load(x));
+                }
+            }
+        } else {
+            tmp.extend(row.iter().copied().map(&load));
+        }
+        if !tmp.is_empty() {
+            let chunk = pairwise_fold(&tmp, &op);
+            out[slot] = op(out[slot], chunk);
+        }
+    })?;
+    Ok(out)
+}
+
+fn sum_and_counts<T: Reduce + Item>(
+    perm_a: &Array,
+    results: usize,
+    n_kept: usize,
+    inner_rows: usize,
+    mask_rows: Option<&[RawBool]>,
+    skip: impl Fn(T) -> bool,
+) -> Result<(Vec<T::Mean>, Vec<usize>)>
+where
+    T::Mean: Default,
+{
+    let mut sums = vec![T::Mean::default(); results];
+    let mut counts = vec![0usize; results];
+    if n_kept == 0 && mask_rows.is_none() {
+        if results > 0 {
+            let mut acc = BufferedAcc::new(T::Mean::default());
+            let mut cnt = 0usize;
+            perm_a.for_each_strided::<T>(|x| {
+                if !skip(x) {
+                    acc.push(x.cast(), T::Mean::add);
+                    cnt += 1;
+                }
+            })?;
+            sums[0] = acc.finish(T::Mean::add);
+            counts[0] = cnt;
+        }
+        return Ok((sums, counts));
+    }
+    let mut tmp = Vec::new();
+    visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
+        tmp.clear();
+        for (j, &x) in row.iter().enumerate() {
+            if mask.is_none_or(|m| bool::from(m[j])) && !skip(x) {
+                tmp.push(x.cast());
+                counts[slot] += 1;
+            }
+        }
+        if !tmp.is_empty() {
+            let chunk = pairwise_fold(&tmp, T::Mean::add);
+            sums[slot] = sums[slot].add(chunk);
+        }
+    })?;
+    Ok((sums, counts))
+}
+
+fn sum_sq_devs<T: Reduce + Item>(
+    perm_a: &Array,
+    means: &[T::Mean],
+    results: usize,
+    n_kept: usize,
+    inner_rows: usize,
+    mask_rows: Option<&[RawBool]>,
+    skip: impl Fn(T) -> bool,
+) -> Result<Vec<T::Mean>>
+where
+    T::Mean: Default,
+{
+    let mut sq = vec![T::Mean::default(); results];
+    if n_kept == 0 && mask_rows.is_none() {
+        if results > 0 {
+            let m = means[0];
+            let mut acc = BufferedAcc::new(T::Mean::default());
+            perm_a.for_each_strided::<T>(|x| {
+                if !skip(x) {
+                    let d = Cast::<T::Mean>::cast(x).subtract(m);
+                    acc.push(d.multiply(d), T::Mean::add);
+                }
+            })?;
+            sq[0] = acc.finish(T::Mean::add);
+        }
+        return Ok(sq);
+    }
+    let mut tmp = Vec::new();
+    visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
+        let m = means[slot];
+        tmp.clear();
+        for (j, &x) in row.iter().enumerate() {
+            if mask.is_none_or(|mk| bool::from(mk[j])) && !skip(x) {
+                let d = Cast::<T::Mean>::cast(x).subtract(m);
+                tmp.push(d.multiply(d));
+            }
+        }
+        if !tmp.is_empty() {
+            let chunk = pairwise_fold(&tmp, T::Mean::add);
+            sq[slot] = sq[slot].add(chunk);
+        }
+    })?;
+    Ok(sq)
+}
+
+/// Cumulative sum along `axis` (or flattened array when `axis` is `None`).
+pub fn cumsum(
+    a: &Array,
+    axis: Option<isize>,
+    dtype: Option<DType>,
+    out: Option<&Array>,
+) -> Result<Array> {
+    cumulate_impl(a, axis, false, false, dtype, out, false)
+}
+
+/// Cumulative product along `axis` (or flattened array when `axis` is `None`).
+pub fn cumprod(
+    a: &Array,
+    axis: Option<isize>,
+    dtype: Option<DType>,
+    out: Option<&Array>,
+) -> Result<Array> {
+    cumulate_impl(a, axis, true, false, dtype, out, false)
+}
+
+/// `numpy.cumulative_sum` / `numpy.cumulative_prod` along `axis`, optionally prepending the
+/// identity (`include_initial`).
+pub fn cumulative(
+    a: &Array,
+    axis: isize,
+    multiply: bool,
+    include_initial: bool,
+    dtype: Option<DType>,
+    out: Option<&Array>,
+) -> Result<Array> {
+    cumulate_impl(a, Some(axis), multiply, include_initial, dtype, out, false)
+}
+
+/// `numpy.nancumsum` / `numpy.nancumprod` along `axis` (or flattened array when `None`),
+/// replacing NaNs with `0` (sum) or `1` (prod).
+pub fn nan_cumulate(a: &Array, axis: Option<isize>, multiply: bool) -> Result<Array> {
+    cumulate_impl(a, axis, multiply, false, None, None, true)
+}
+
+fn cumulate_impl(
+    a: &Array,
+    axis: Option<isize>,
+    multiply: bool,
+    include_initial: bool,
+    dtype: Option<DType>,
+    out: Option<&Array>,
+    skip_nan: bool,
+) -> Result<Array> {
+    if a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let default_dt = if skip_nan {
+        match a.dtype() {
+            DType::F32 | DType::F64 | DType::C64 | DType::C128 => a.dtype(),
+            _ if !a.dtype().is_complex() => sum_dtype(a.dtype())?,
+            _ => return Err(Error::InvalidValue),
+        }
+    } else {
+        sum_dtype(a.dtype())?
+    };
+    let target_dt = dtype.unwrap_or(default_dt);
+    if target_dt.is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+
+    let (src, ax) = match axis {
+        None => {
+            let flat = a.copy(Order::C);
+            let n = flat.len();
+            let flat = flat.reshape(&[n]).ok_or(Error::InvalidValue)?;
+            (flat, 0usize)
+        }
+        Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
+    };
+
+    let mut out_shape = src.shape().to_vec();
+    if include_initial {
+        out_shape[ax] += 1;
+    }
+
+    if let Some(o) = out {
+        if o.shape() != out_shape.as_slice() {
+            return Err(Error::ShapeMismatch);
+        }
+        if !o.is_writeable() {
+            return Err(Error::ReadOnly);
+        }
+        if o.has_internal_overlap() || o.dtype().is_opaque() {
+            return Err(Error::InvalidValue);
+        }
+    }
+
+    let cast_src = if src.dtype() == target_dt {
+        src.clone()
+    } else {
+        src.astype(target_dt)?
+    };
+    let result = Array::alloc_k_order(target_dt, &out_shape, &[&cast_src])?;
+    if result.is_empty() {
+        if let Some(o) = out {
+            assign(o, &result)?;
+            return Ok(o.clone());
+        }
+        return Ok(result);
+    }
+
+    if include_initial {
+        // Compute regular cumulative into `result` shifted by 1 along `ax`, and set index 0 to identity.
+        let init_val = if multiply {
+            Scalar::one(target_dt)?
+        } else {
+            Scalar::zero(target_dt)?
+        };
+        let first_slice = result.slice(ax, 0, 1, 1)?;
+        fill_array_scalar(&first_slice, init_val)?;
+        if src.shape()[ax] > 0 {
+            let tail = result.slice(ax, 1, 1, src.shape()[ax])?;
+            run_cumulate_typed(&cast_src, &tail, ax, multiply, skip_nan)?;
+        }
+    } else {
+        run_cumulate_typed(&cast_src, &result, ax, multiply, skip_nan)?;
+    }
+
+    if let Some(o) = out {
+        assign(o, &result)?;
+        return Ok(o.clone());
+    }
+    Ok(result)
+}
+
+fn fill_array_scalar(arr: &Array, val: Scalar) -> Result<()> {
+    let v = val.cast_unsafe(arr.dtype())?;
+    macro_rules! go {
+        ($t:ty, $val:expr) => {
+            arr.for_each_strided_mut::<$t>(|slot| *slot = $val)
+        };
+    }
+    match v {
+        Scalar::Bool(b) => go!(RawBool, RawBool::from(b)),
+        Scalar::I8(x) => go!(i8, x),
+        Scalar::U8(x) => go!(u8, x),
+        Scalar::I16(x) => go!(i16, x),
+        Scalar::U16(x) => go!(u16, x),
+        Scalar::I32(x) => go!(i32, x),
+        Scalar::U32(x) => go!(u32, x),
+        Scalar::I64(x) => go!(i64, x),
+        Scalar::U64(x) => go!(u64, x),
+        Scalar::F16(x) => go!(f16, x),
+        Scalar::F32(x) => go!(f32, x),
+        Scalar::F64(x) => go!(f64, x),
+        Scalar::C64(x) => go!(Complex<f32>, x),
+        Scalar::C128(x) => go!(Complex<f64>, x),
+    }
+}
+
+fn run_cumulate_typed(
+    src: &Array,
+    dst: &Array,
+    axis: usize,
+    multiply: bool,
+    skip_nan: bool,
+) -> Result<()> {
+    let ax = axis as isize;
+    macro_rules! run_prim {
+        ($t:ty, $nan_check:expr, $zero:expr, $one:expr, $add:expr, $mul:expr) => {{
+            let mut rows = Vec::new();
+            src.for_each_row::<$t>(ax, |_, row| {
+                let mut acc = if multiply { $one } else { $zero };
+                let mut out_row = Vec::with_capacity(row.len());
+                for (i, &v) in row.iter().enumerate() {
+                    let x = if skip_nan && $nan_check(v) {
+                        if multiply { $one } else { $zero }
+                    } else {
+                        v
+                    };
+                    acc = if i == 0 {
+                        x
+                    } else if multiply {
+                        $mul(acc, x)
+                    } else {
+                        $add(acc, x)
+                    };
+                    out_row.push(acc);
+                }
+                rows.push(out_row);
+            })?;
+            let mut idx = 0usize;
+            dst.for_each_row_mut::<$t>(ax, |_, out_row| {
+                out_row.copy_from_slice(&rows[idx]);
+                idx += 1;
+            })
+        }};
+    }
+    match src.dtype() {
+        DType::Bool => run_prim!(
+            RawBool,
+            |_| false,
+            RawBool(0),
+            RawBool(1),
+            RawBool::add,
+            RawBool::multiply
+        ),
+        DType::I8 => run_prim!(i8, |_| false, 0i8, 1i8, i8::wrapping_add, i8::wrapping_mul),
+        // NumPy's float16 accumulate rounds every step.
+        DType::F16 => run_prim!(
+            f16,
+            f16::is_nan,
+            f16::from_bits(0),
+            f16::from_bits(0x3c00),
+            |a: f16, b: f16| f16::from_f32(a.to_f32() + b.to_f32()),
+            |a: f16, b: f16| f16::from_f32(a.to_f32() * b.to_f32())
+        ),
+        DType::U8 => run_prim!(u8, |_| false, 0u8, 1u8, u8::wrapping_add, u8::wrapping_mul),
+        DType::I16 => run_prim!(
+            i16,
+            |_| false,
+            0i16,
+            1i16,
+            i16::wrapping_add,
+            i16::wrapping_mul
+        ),
+        DType::U16 => run_prim!(
+            u16,
+            |_| false,
+            0u16,
+            1u16,
+            u16::wrapping_add,
+            u16::wrapping_mul
+        ),
+        DType::I32 => run_prim!(
+            i32,
+            |_| false,
+            0i32,
+            1i32,
+            i32::wrapping_add,
+            i32::wrapping_mul
+        ),
+        DType::U32 => run_prim!(
+            u32,
+            |_| false,
+            0u32,
+            1u32,
+            u32::wrapping_add,
+            u32::wrapping_mul
+        ),
+        DType::I64 => run_prim!(
+            i64,
+            |_| false,
+            0i64,
+            1i64,
+            i64::wrapping_add,
+            i64::wrapping_mul
+        ),
+        DType::U64 => run_prim!(
+            u64,
+            |_| false,
+            0u64,
+            1u64,
+            u64::wrapping_add,
+            u64::wrapping_mul
+        ),
+        DType::F32 => run_prim!(f32, f32::is_nan, 0.0f32, 1.0f32, |a, b| a + b, |a, b| a * b),
+        DType::F64 => run_prim!(f64, f64::is_nan, 0.0f64, 1.0f64, |a, b| a + b, |a, b| a * b),
+        DType::C64 => run_prim!(
+            Complex<f32>,
+            Complex::<f32>::is_nan,
+            Complex::new(0.0f32, 0.0f32),
+            Complex::new(1.0f32, 0.0f32),
+            |a, b| a + b,
+            |a, b| a * b
+        ),
+        DType::C128 => run_prim!(
+            Complex<f64>,
+            Complex::<f64>::is_nan,
+            Complex::new(0.0f64, 0.0f64),
+            Complex::new(1.0f64, 0.0f64),
+            |a, b| a + b,
+            |a, b| a * b
+        ),
+        DType::Opaque { .. } => Err(Error::InvalidValue),
+    }
+}
+
+/// Weighted or unweighted average `(average, sum_of_weights)` over `axes` (all axes if `None`).
+pub fn average(
+    a: &Array,
+    weights: Option<&Array>,
+    axes: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<(Array, Array)> {
+    if a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let Some(w) = weights else {
+        let ReductionPlan {
+            left_shape, count, ..
+        } = plan_reduction(a, axes, keepdims)?;
+        let avg = reduce(a, Mean, axes, keepdims, 0)?;
+        let w_dt = avg.dtype();
+        let w_scalar = Scalar::F64(count as f64).cast_unsafe(w_dt)?;
+        let sow = Array::full(w_dt, &left_shape, w_scalar, Order::C)?;
+        return Ok((avg, sow));
+    };
+
+    if w.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let ReductionPlan {
+        lost,
+        left_shape,
+        left_strides,
+        count,
+    } = plan_reduction(a, axes, keepdims)?;
+    if count == 0 {
+        report(FpFlags::INVALID, "average")?;
+        return Err(Error::Empty);
+    }
+    let ndim = a.ndim();
+    let promoted = promote_types(a.dtype(), w.dtype())?;
+    let dtype = match promoted {
+        DType::F32 => DType::F32,
+        DType::C64 => DType::C64,
+        DType::C128 => DType::C128,
+        _ => DType::F64,
+    };
+
+    // Align weights to `a.shape()`.
+    let w_aligned = if w.shape() == a.shape() {
+        w.clone()
+    } else if w.ndim() == 1 {
+        let lost_axes: Vec<usize> = (0..ndim).filter(|&i| lost[i]).collect();
+        if lost_axes.len() != 1 || w.len() != a.shape()[lost_axes[0]] {
+            return Err(Error::ShapeMismatch);
+        }
+        let ax = lost_axes[0];
+        let mut w_shape = vec![1usize; ndim];
+        w_shape[ax] = w.len();
+        let mut w_strides = vec![0isize; ndim];
+        w_strides[ax] = w.strides()[0];
+        w.view(0, &w_shape, &w_strides)?.broadcast_to(a.shape())?
+    } else {
+        return Err(Error::ShapeMismatch);
+    };
+
+    let x_cast = a.astype(dtype)?;
+    let w_cast = w_aligned.astype(dtype)?;
+    let prod =
+        match dtype {
+            DType::F32 => x_cast.map_binary::<f32, f32, f32>(&w_cast, |u, v| u * v)?,
+            DType::F64 => x_cast.map_binary::<f64, f64, f64>(&w_cast, |u, v| u * v)?,
+            DType::C64 => x_cast
+                .map_binary::<Complex<f32>, Complex<f32>, Complex<f32>>(&w_cast, |u, v| u * v)?,
+            DType::C128 => x_cast
+                .map_binary::<Complex<f64>, Complex<f64>, Complex<f64>>(&w_cast, |u, v| u * v)?,
+            _ => unreachable!(),
+        };
+    let num = reduce_with(
+        &prod,
+        Sum,
+        axes,
+        ReduceOptions {
+            keepdims,
+            ..Default::default()
+        },
+    )?;
+    let den = reduce_with(
+        &w_cast,
+        Sum,
+        axes,
+        ReduceOptions {
+            keepdims,
+            ..Default::default()
+        },
+    )?;
+
+    let zero_den = AtomicBool::new(false);
+    let avg = match dtype {
+        DType::F32 => num.map_binary::<f32, f32, f32>(&den, |n, d| {
+            if d == 0.0 {
+                zero_den.store(true, AtomicOrdering::Relaxed);
+            }
+            n / d
+        })?,
+        DType::F64 => num.map_binary::<f64, f64, f64>(&den, |n, d| {
+            if d == 0.0 {
+                zero_den.store(true, AtomicOrdering::Relaxed);
+            }
+            n / d
+        })?,
+        DType::C64 => {
+            num.map_binary::<Complex<f32>, Complex<f32>, Complex<f32>>(&den, |n, d| {
+                if d.re == 0.0 && d.im == 0.0 {
+                    zero_den.store(true, AtomicOrdering::Relaxed);
+                }
+                n / d
+            })?
+        }
+        DType::C128 => {
+            num.map_binary::<Complex<f64>, Complex<f64>, Complex<f64>>(&den, |n, d| {
+                if d.re == 0.0 && d.im == 0.0 {
+                    zero_den.store(true, AtomicOrdering::Relaxed);
+                }
+                n / d
+            })?
+        }
+        _ => unreachable!(),
+    };
+    if zero_den.into_inner() {
+        report(FpFlags::DIVIDE, "average")?;
+        return Err(Error::InvalidValue);
+    }
+    let _ = (left_shape, left_strides);
+    Ok((avg, den))
+}
+
+/// NaN-skipping reduction (`nansum`, `nanprod`, `nanmin`, `nanmax`, `nanmean`, `nanvar`, `nanstd`)
+/// and `ptp` over `axes` (all axes when `None`).
+pub fn nan_reduce(
+    a: &Array,
+    what: NanOp,
+    axes: Option<&[isize]>,
+    keepdims: bool,
+    ddof: i64,
+) -> Result<Array> {
+    let dtype = a.dtype();
+    if dtype.is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    if dtype == DType::F16 {
+        return match what {
+            NanOp::Mean | NanOp::Var | NanOp::Std => {
+                Err(Error::NotImplemented("nanmean/nanvar/nanstd of float16"))
+            }
+            _ => narrow(nan_reduce(&widen(a)?, what, axes, keepdims, ddof)?),
+        };
+    }
+    if what == NanOp::Ptp {
+        if dtype == DType::Bool {
+            return Err(Error::InvalidValue);
+        }
+        let hi = reduce(a, Max, axes, keepdims, 0)?;
+        let lo = reduce(a, Min, axes, keepdims, 0)?;
+        return ptp_subtract(&hi, &lo);
+    }
+
+    // Non-floating/non-complex types have no NaNs; delegate directly to `reduce`.
+    if !dtype.is_float() && !dtype.is_complex() {
+        let r_op = match what {
+            NanOp::Sum => Sum,
+            NanOp::Prod => Prod,
+            NanOp::Min => Min,
+            NanOp::Max => Max,
+            NanOp::Mean => Mean,
+            NanOp::Var => Var,
+            NanOp::Std => Std,
+            NanOp::Ptp => unreachable!(),
+        };
+        return reduce(a, r_op, axes, keepdims, ddof);
+    }
+
+    let ReductionPlan {
+        lost,
+        left_shape,
+        left_strides,
+        count,
+    } = plan_reduction(a, axes, keepdims)?;
+    let results: usize = left_shape.iter().product();
+    let out_dtype = match what {
+        NanOp::Var | NanOp::Std => real_of(dtype),
+        _ => dtype,
+    };
+
+    if matches!(what, NanOp::Min | NanOp::Max) && count == 0 {
+        return Err(Error::Empty);
+    }
+
+    if a.ndim() == 0 {
+        let s = a.get_scalar(&[])?;
+        let mut flags = FpFlags::NONE;
+        let out_s = match what {
+            NanOp::Sum => {
+                if s.is_nan() {
+                    Scalar::zero(out_dtype)?
+                } else {
+                    s
+                }
+            }
+            NanOp::Prod => {
+                if s.is_nan() {
+                    Scalar::one(out_dtype)?
+                } else {
+                    s
+                }
+            }
+            NanOp::Min | NanOp::Max => {
+                if s.is_nan() {
+                    flags.insert(FpFlags::INVALID);
+                }
+                s
+            }
+            NanOp::Mean => {
+                if s.is_nan() {
+                    flags.insert(FpFlags::INVALID);
+                }
+                s
+            }
+            NanOp::Var | NanOp::Std => {
+                if s.is_nan() || ddof >= 1 {
+                    flags.insert(FpFlags::INVALID);
+                    Scalar::from_nan_of(out_dtype)?
+                } else {
+                    Scalar::zero(out_dtype)?
+                }
+            }
+            NanOp::Ptp => unreachable!(),
+        };
+        report(flags, nan_op_name(what))?;
+        return Array::from_scalar(out_s);
+    }
+
+    let (perm_a, n_kept, inner_rows) = permute_for_reduction(a, &lost)?;
+    let (flat_res, flags) = match dtype {
+        DType::F32 => run_nan_float::<f32>(&perm_a, what, results, n_kept, inner_rows, ddof)?,
+        DType::F64 => run_nan_float::<f64>(&perm_a, what, results, n_kept, inner_rows, ddof)?,
+        DType::C64 => run_nan_complex::<f32>(&perm_a, what, results, n_kept, inner_rows, ddof)?,
+        DType::C128 => run_nan_complex::<f64>(&perm_a, what, results, n_kept, inner_rows, ddof)?,
+        _ => unreachable!(),
+    };
+    report(flags, nan_op_name(what))?;
+
+    let shaped = flat_res.reshape(&left_shape).ok_or(Error::InvalidValue)?;
+    let k_out = alloc_reduced_k_order(out_dtype, &left_shape, &left_strides, false)?;
+    if k_out.is_c_contiguous() {
+        return Ok(shaped);
+    }
+    assign(&k_out, &shaped)?;
+    Ok(k_out)
+}
+
+fn nan_op_name(what: NanOp) -> &'static str {
+    match what {
+        NanOp::Sum => "nansum",
+        NanOp::Prod => "nanprod",
+        NanOp::Min => "nanmin",
+        NanOp::Max => "nanmax",
+        NanOp::Mean => "nanmean",
+        NanOp::Var => "nanvar",
+        NanOp::Std => "nanstd",
+        NanOp::Ptp => "ptp",
+    }
+}
+
+fn ptp_subtract(hi: &Array, lo: &Array) -> Result<Array> {
+    let mut flags = FpFlags::NONE;
+    let res = match hi.dtype() {
+        DType::I8 => hi.map_binary::<i8, i8, i8>(lo, i8::wrapping_sub)?,
+        DType::U8 => hi.map_binary::<u8, u8, u8>(lo, u8::wrapping_sub)?,
+        DType::I16 => hi.map_binary::<i16, i16, i16>(lo, i16::wrapping_sub)?,
+        DType::U16 => hi.map_binary::<u16, u16, u16>(lo, u16::wrapping_sub)?,
+        DType::I32 => hi.map_binary::<i32, i32, i32>(lo, i32::wrapping_sub)?,
+        DType::U32 => hi.map_binary::<u32, u32, u32>(lo, u32::wrapping_sub)?,
+        DType::I64 => hi.map_binary::<i64, i64, i64>(lo, i64::wrapping_sub)?,
+        DType::U64 => hi.map_binary::<u64, u64, u64>(lo, u64::wrapping_sub)?,
+        DType::F32 => hi.map_binary::<f32, f32, f32>(lo, |h, l| h - l)?,
+        DType::F64 => hi.map_binary::<f64, f64, f64>(lo, |h, l| h - l)?,
+        DType::C64 => {
+            hi.map_binary::<Complex<f32>, Complex<f32>, Complex<f32>>(lo, |h, l| h - l)?
+        }
+        DType::C128 => {
+            hi.map_binary::<Complex<f64>, Complex<f64>, Complex<f64>>(lo, |h, l| h - l)?
+        }
+        _ => return Err(Error::InvalidValue),
+    };
+    if hi.dtype() == DType::F32 {
+        check_ptp_float_flags::<f32>(hi, lo, &res, &mut flags)?;
+    } else if hi.dtype() == DType::F64 {
+        check_ptp_float_flags::<f64>(hi, lo, &res, &mut flags)?;
+    }
+    report(flags, "ptp")?;
+    Ok(res)
+}
+
+fn check_ptp_float_flags<T: Float + Item>(
+    hi: &Array,
+    lo: &Array,
+    res: &Array,
+    flags: &mut FpFlags,
+) -> Result<()> {
+    let mut hs = Vec::new();
+    let mut ls = Vec::new();
+    let mut rs = Vec::new();
+    hi.for_each_strided::<T>(|v| hs.push(v))?;
+    lo.for_each_strided::<T>(|v| ls.push(v))?;
+    res.for_each_strided::<T>(|v| rs.push(v))?;
+    for ((&h, &l), &r) in hs.iter().zip(ls.iter()).zip(rs.iter()) {
+        if !h.isnan() && !l.isnan() {
+            if r.isnan() {
+                flags.insert(FpFlags::INVALID);
+            } else if r.isinf() && h.isfinite() && l.isfinite() {
+                flags.insert(FpFlags::OVER);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_nan_float<T: Float + Reduce + Item>(
+    perm_a: &Array,
+    what: NanOp,
+    results: usize,
+    n_kept: usize,
+    inner_rows: usize,
+    ddof: i64,
+) -> Result<(Array, FpFlags)>
+where
+    T::Mean: Item + Default,
+{
+    let mut flags = FpFlags::NONE;
+    let zero = T::from_f64(0.0);
+    let one = T::from_f64(1.0);
+    let nan_t = T::from_f64(f64::NAN);
+
+    match what {
+        NanOp::Sum => {
+            let out = fold_permuted_pairwise::<T, T>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                zero,
+                |x| if x.isnan() { zero } else { x },
+                T::add,
+                None,
+            )?;
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        NanOp::Prod => {
+            let out = fold_permuted::<T, T>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                one,
+                |x| if x.isnan() { one } else { x },
+                T::multiply,
+                None,
+            )?;
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        NanOp::Min | NanOp::Max => {
+            let op = if what == NanOp::Max { T::fmax } else { T::fmin };
+            let out =
+                fold_permuted::<T, T>(perm_a, results, n_kept, inner_rows, nan_t, |x| x, op, None)?;
+            if out.iter().any(|x| x.isnan()) {
+                flags.insert(FpFlags::INVALID);
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        NanOp::Mean => {
+            let (sums, counts) =
+                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, None, |x| x.isnan())?;
+            let mut out = Vec::with_capacity(results);
+            for (&s, &c) in sums.iter().zip(counts.iter()) {
+                if c == 0 {
+                    flags.insert(FpFlags::INVALID);
+                    out.push(T::Mean::from_f64(f64::NAN));
+                } else {
+                    out.push(T::average(s, c as f64));
+                }
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        NanOp::Var | NanOp::Std => {
+            let (sums, counts) =
+                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, None, |x| x.isnan())?;
+            let means: Vec<T::Mean> = sums
+                .iter()
+                .zip(counts.iter())
+                .map(|(&s, &c)| {
+                    if c == 0 {
+                        T::Mean::from_f64(f64::NAN)
+                    } else {
+                        T::average(s, c as f64)
+                    }
+                })
+                .collect();
+            let sq_sums =
+                sum_sq_devs::<T>(perm_a, &means, results, n_kept, inner_rows, None, |x| {
+                    x.isnan()
+                })?;
+            let mut out = Vec::with_capacity(results);
+            for (&sq, &c) in sq_sums.iter().zip(counts.iter()) {
+                let denom = c as i64 - ddof;
+                if c == 0 || denom <= 0 {
+                    flags.insert(FpFlags::INVALID);
+                    out.push(T::Mean::from_f64(f64::NAN));
+                } else {
+                    let var = T::average(sq, denom as f64);
+                    out.push(if what == NanOp::Std { var.sqrt() } else { var });
+                }
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        NanOp::Ptp => unreachable!(),
+    }
+}
+
+fn run_nan_complex<T: ComplexFloat + Item + Default>(
+    perm_a: &Array,
+    what: NanOp,
+    results: usize,
+    n_kept: usize,
+    inner_rows: usize,
+    ddof: i64,
+) -> Result<(Array, FpFlags)>
+where
+    Complex<T>: Item,
+{
+    let mut flags = FpFlags::NONE;
+    let zero_c = Complex::new(T::ZERO, T::ZERO);
+    let one_c = Complex::new(T::ONE, T::ZERO);
+    let nan_c = Complex::new(T::from_f64_val(f64::NAN), T::from_f64_val(f64::NAN));
+    let nan_r = T::from_f64_val(f64::NAN);
+
+    match what {
+        NanOp::Sum => {
+            let out = fold_permuted_pairwise::<Complex<T>, Complex<T>>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                zero_c,
+                |z| if z.is_nan() { zero_c } else { z },
+                |a, b| a + b,
+                None,
+            )?;
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        NanOp::Prod => {
+            let out = fold_permuted::<Complex<T>, Complex<T>>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                one_c,
+                |z| if z.is_nan() { one_c } else { z },
+                |a, b| a * b,
+                None,
+            )?;
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        NanOp::Min | NanOp::Max => {
+            let r_what = if what == NanOp::Max { Fmax } else { Fmin };
+            let out = fold_permuted::<Complex<T>, Complex<T>>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                nan_c,
+                |z| z,
+                |a, b| complex_extreme(a, b, r_what),
+                None,
+            )?;
+            if out.iter().any(|z| z.is_nan()) {
+                flags.insert(FpFlags::INVALID);
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        NanOp::Mean => {
+            let mut sums = vec![zero_c; results];
+            let mut counts = vec![0usize; results];
+            visit_permuted::<Complex<T>>(perm_a, n_kept, inner_rows, None, |slot, row, _| {
+                let (s, c) = sum_row_complex(row, None, |z| z.is_nan());
+                sums[slot] += s;
+                counts[slot] += c;
+            })?;
+            let mut out = Vec::with_capacity(results);
+            for (&s, &c) in sums.iter().zip(counts.iter()) {
+                if c == 0 {
+                    flags.insert(FpFlags::INVALID);
+                    out.push(nan_c);
+                } else {
+                    let d = T::from_f64_val(c as f64);
+                    out.push(Complex::new(s.re / d, s.im / d));
+                }
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        NanOp::Var | NanOp::Std => {
+            let mut sums = vec![zero_c; results];
+            let mut counts = vec![0usize; results];
+            visit_permuted::<Complex<T>>(perm_a, n_kept, inner_rows, None, |slot, row, _| {
+                let (s, c) = sum_row_complex(row, None, |z| z.is_nan());
+                sums[slot] += s;
+                counts[slot] += c;
+            })?;
+            let means: Vec<Complex<T>> = sums
+                .iter()
+                .zip(counts.iter())
+                .map(|(&s, &c)| {
+                    if c == 0 {
+                        nan_c
+                    } else {
+                        let d = T::from_f64_val(c as f64);
+                        Complex::new(s.re / d, s.im / d)
+                    }
+                })
+                .collect();
+            let mut sq_sums = vec![T::ZERO; results];
+            visit_permuted::<Complex<T>>(perm_a, n_kept, inner_rows, None, |slot, row, _| {
+                let m = means[slot];
+                let mut acc = T::ZERO;
+                for &z in row {
+                    if !z.is_nan() {
+                        let dr = z.re - m.re;
+                        let di = z.im - m.im;
+                        acc = acc + dr * dr + di * di;
+                    }
+                }
+                sq_sums[slot] = sq_sums[slot] + acc;
+            })?;
+            let mut out = Vec::with_capacity(results);
+            for (&sq, &c) in sq_sums.iter().zip(counts.iter()) {
+                let denom = c as i64 - ddof;
+                if c == 0 || denom <= 0 {
+                    flags.insert(FpFlags::INVALID);
+                    out.push(nan_r);
+                } else {
+                    let var = sq / T::from_f64_val(denom as f64);
+                    out.push(if what == NanOp::Std { var.sqrt() } else { var });
+                }
+            }
+            Ok((Array::from_vec(out, &[results])?, flags))
+        }
+        NanOp::Ptp => unreachable!(),
+    }
+}
+
+/// `numpy.nanargmin` (`largest == false`) or `numpy.nanargmax` (`largest == true`) along `axis`,
+/// or over the flattened array when `axis` is `None`. Returns [`Error::Empty`] on empty axes or
+/// all-NaN slices.
+pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) -> Result<Array> {
+    if a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let orig_ndim = a.ndim();
+    let (src, ax) = match axis {
+        None => {
+            let flat = a.copy(Order::C);
+            let n = flat.len();
+            if n == 0 {
+                return Err(Error::Empty);
+            }
+            (flat.reshape(&[n]).ok_or(Error::InvalidValue)?, 0usize)
+        }
+        Some(ax) => {
+            let resolved = resolve_axis(ax, orig_ndim)?;
+            if a.shape()[resolved] == 0 {
+                return Err(Error::Empty);
+            }
+            (a.clone(), resolved)
+        }
+    };
+
+    let out_shape: Vec<usize> = if axis.is_none() {
+        if keepdims {
+            vec![1; orig_ndim]
+        } else {
+            Vec::new()
+        }
+    } else {
+        src.shape()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| {
+                if i == ax {
+                    keepdims.then_some(1)
+                } else {
+                    Some(d)
+                }
+            })
+            .collect()
+    };
+
+    let mut positions = Vec::new();
+    let mut all_valid = true;
+
+    macro_rules! scan_real {
+        ($t:ty, $is_float:expr) => {
+            src.for_each_row::<$t>(ax as isize, |_, row| {
+                let mut best: Option<(usize, $t)> = None;
+                for (i, &v) in row.iter().enumerate() {
+                    if $is_float && v.is_nan() {
+                        continue;
+                    }
+                    let take = match best {
+                        None => true,
+                        Some((_, b)) => {
+                            if largest {
+                                v > b
+                            } else {
+                                v < b
+                            }
+                        }
+                    };
+                    if take {
+                        best = Some((i, v));
+                    }
+                }
+                match best {
+                    Some((idx, _)) => positions.push(idx),
+                    None => {
+                        all_valid = false;
+                        positions.push(0);
+                    }
+                }
+            })?
+        };
+    }
+
+    macro_rules! scan_complex {
+        ($t:ty) => {
+            src.for_each_row::<Complex<$t>>(ax as isize, |_, row| {
+                let mut best: Option<(usize, Complex<$t>)> = None;
+                for (i, &z) in row.iter().enumerate() {
+                    if z.is_nan() {
+                        continue;
+                    }
+                    let take = match best {
+                        None => true,
+                        Some((_, b)) => {
+                            let ord = cmp_complex(&z, &b);
+                            if largest {
+                                ord == Ordering::Greater
+                            } else {
+                                ord == Ordering::Less
+                            }
+                        }
+                    };
+                    if take {
+                        best = Some((i, z));
+                    }
+                }
+                match best {
+                    Some((idx, _)) => positions.push(idx),
+                    None => {
+                        all_valid = false;
+                        positions.push(0);
+                    }
+                }
+            })?
+        };
+    }
+
+    match src.dtype() {
+        DType::Bool => scan_real!(RawBool, false),
+        DType::I8 => scan_real!(i8, false),
+        DType::U8 => scan_real!(u8, false),
+        DType::I16 => scan_real!(i16, false),
+        DType::U16 => scan_real!(u16, false),
+        DType::I32 => scan_real!(i32, false),
+        DType::U32 => scan_real!(u32, false),
+        DType::I64 => scan_real!(i64, false),
+        DType::U64 => scan_real!(u64, false),
+        DType::F32 => scan_real!(f32, true),
+        DType::F16 => return nan_arg(&widen(a)?, axis, keepdims, largest),
+        DType::F64 => scan_real!(f64, true),
+        DType::C64 => scan_complex!(f32),
+        DType::C128 => scan_complex!(f64),
+        DType::Opaque { .. } => return Err(Error::InvalidValue),
+    }
+
+    if !all_valid {
+        return Err(Error::Empty);
+    }
+
+    if INTP == DType::I64 {
+        Array::from_vec(
+            positions.into_iter().map(|i| i as i64).collect(),
+            &out_shape,
+        )
+    } else {
+        Array::from_vec(
+            positions.into_iter().map(|i| i as i32).collect(),
+            &out_shape,
+        )
+    }
+}
+
+/// Self-contained `numpy.nanmedian(a, axis, keepdims)`.
+pub fn nan_median(a: &Array, axis: Option<isize>, keepdims: bool) -> Result<Array> {
+    nan_quantile(a, &[0.5], false, axis, keepdims)
+}
+
+/// Self-contained `numpy.nanpercentile(a, q, axis, keepdims)` with `q` in `0.0..=100.0`.
+pub fn nan_percentile(
+    a: &Array,
+    qs: &[f64],
+    many: bool,
+    axis: Option<isize>,
+    keepdims: bool,
+) -> Result<Array> {
+    if qs.is_empty() || qs.iter().any(|q| !(0.0..=100.0).contains(q)) {
+        return Err(Error::InvalidValue);
+    }
+    let scaled: Vec<f64> = qs.iter().map(|&q| q / 100.0).collect();
+    nan_quantile(a, &scaled, many, axis, keepdims)
+}
+
+/// Self-contained `numpy.nanquantile(a, qs, axis, keepdims)` (`method="linear"`),
+/// without importing `sort_dyn`.
+pub fn nan_quantile(
+    a: &Array,
+    qs: &[f64],
+    many: bool,
+    axis: Option<isize>,
+    keepdims: bool,
+) -> Result<Array> {
+    if qs.is_empty() || qs.iter().any(|q| !(0.0..=1.0).contains(q)) {
+        return Err(Error::InvalidValue);
+    }
+    if a.dtype().is_complex() || a.dtype().is_opaque() {
+        return Err(Error::InvalidValue);
+    }
+    let out_dtype = if a.dtype() == DType::F32 && !many {
+        DType::F32
+    } else {
+        DType::F64
+    };
+
+    let orig_ndim = a.ndim();
+    let (src, ax) = match axis {
+        None => {
+            let flat = a.copy(Order::C);
+            let n = flat.len();
+            if n == 0 {
+                let shape = if keepdims {
+                    let mut s = if many { vec![qs.len()] } else { Vec::new() };
+                    s.extend(std::iter::repeat_n(1, orig_ndim));
+                    s
+                } else if many {
+                    vec![qs.len()]
+                } else {
+                    Vec::new()
+                };
+                report(FpFlags::INVALID, "nanquantile")?;
+                return Array::full(out_dtype, &shape, Scalar::from_nan_of(out_dtype)?, Order::C);
+            }
+            (flat.reshape(&[n]).ok_or(Error::InvalidValue)?, 0usize)
+        }
+        Some(ax) => {
+            let resolved = resolve_axis(ax, orig_ndim)?;
+            (a.clone(), resolved)
+        }
+    };
+
+    let mut out_shape = if many { vec![qs.len()] } else { Vec::new() };
+    let mut row_shape = Vec::new();
+    if axis.is_none() {
+        if keepdims {
+            out_shape.extend(std::iter::repeat_n(1, orig_ndim));
+            row_shape.extend(std::iter::repeat_n(1, orig_ndim));
+        }
+    } else {
+        for (i, &dim) in src.shape().iter().enumerate() {
+            if i != ax {
+                out_shape.push(dim);
+                row_shape.push(dim);
+            } else if keepdims {
+                out_shape.push(1);
+                row_shape.push(1);
+            }
+        }
+    }
+    if out_shape.len() > MAX_NDIM {
+        return Err(Error::TooManyDims(out_shape.len()));
+    }
+
+    let n_rows: usize = row_shape.iter().product();
+    if src.shape()[ax] == 0 {
+        if n_rows > 0 {
+            report(FpFlags::INVALID, "nanquantile")?;
+        }
+        return Array::full(
+            out_dtype,
+            &out_shape,
+            Scalar::from_nan_of(out_dtype)?,
+            Order::C,
+        );
+    }
+
+    let mut all_nan_seen = false;
+    let mut per_q_results: Vec<Vec<f64>> = vec![Vec::with_capacity(n_rows); qs.len()];
+    let mut scratch: Vec<f64> = Vec::new();
+
+    macro_rules! collect_rows {
+        ($t:ty, $to_f64:expr, $is_nan:expr) => {
+            src.for_each_row::<$t>(ax as isize, |_, row| {
+                scratch.clear();
+                for &v in row {
+                    if !$is_nan(v) {
+                        scratch.push($to_f64(v));
+                    }
+                }
+                if scratch.is_empty() {
+                    all_nan_seen = true;
+                    for slot in &mut per_q_results {
+                        slot.push(f64::NAN);
+                    }
+                    return;
+                }
+                let m = scratch.len();
+                let mut indices = Vec::with_capacity(qs.len() * 2);
+                for &q in qs {
+                    let (lo, hi, _) = quantile_at(m, q);
+                    indices.push(lo);
+                    indices.push(hi);
+                }
+                indices.sort_unstable();
+                indices.dedup();
+                select_f64(&mut scratch, &indices);
+                for (qi, &q) in qs.iter().enumerate() {
+                    let (lo, hi, t) = quantile_at(m, q);
+                    let a_val = scratch[lo];
+                    let b_val = scratch[hi];
+                    let val = lerp_f64(a_val, b_val, t);
+                    per_q_results[qi].push(val);
+                }
+            })?
+        };
+    }
+
+    match src.dtype() {
+        DType::Bool => collect_rows!(RawBool, |b: RawBool| f64::from(bool::from(b)), |_| false),
+        DType::I8 => collect_rows!(i8, f64::from, |_| false),
+        DType::U8 => collect_rows!(u8, f64::from, |_| false),
+        DType::I16 => collect_rows!(i16, f64::from, |_| false),
+        DType::U16 => collect_rows!(u16, f64::from, |_| false),
+        DType::I32 => collect_rows!(i32, f64::from, |_| false),
+        DType::U32 => collect_rows!(u32, f64::from, |_| false),
+        DType::I64 => collect_rows!(i64, |v| v as f64, |_| false),
+        DType::U64 => collect_rows!(u64, |v| v as f64, |_| false),
+        DType::F16 => collect_rows!(f16, f16::to_f64, f16::is_nan),
+        DType::F32 => collect_rows!(f32, f64::from, f32::is_nan),
+        DType::F64 => collect_rows!(f64, |v| v, f64::is_nan),
+        DType::C64 | DType::C128 | DType::Opaque { .. } => return Err(Error::InvalidValue),
+    }
+
+    if all_nan_seen {
+        report(FpFlags::INVALID, "nanquantile")?;
+    }
+
+    let flat: Vec<f64> = per_q_results.into_iter().flatten().collect();
+    if out_dtype == DType::F32 {
+        let f32s: Vec<f32> = flat.into_iter().map(|v| v as f32).collect();
+        Array::from_vec(f32s, &out_shape)
+    } else {
+        Array::from_vec(flat, &out_shape)
+    }
+}
+
+fn quantile_at(n: usize, q: f64) -> (usize, usize, f64) {
+    let at = (n - 1) as f64 * q;
+    if at >= (n - 1) as f64 {
+        return (n - 1, n - 1, 0.0);
+    }
+    let low = at.floor();
+    (low as usize, low as usize + 1, at - low)
+}
+
+fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    if t == 0.0 {
+        return a;
+    }
+    if t == 1.0 {
+        return b;
+    }
+    let diff = b - a;
+    if t >= 0.5 {
+        b - diff * (1.0 - t)
+    } else {
+        a + diff * t
+    }
+}
+
+fn select_f64(row: &mut [f64], positions: &[usize]) {
+    if row.len() <= 16 {
+        row.sort_unstable_by(f64::total_cmp);
+        return;
+    }
+    let mut from = 0;
+    for &p in positions {
+        if p >= from && p < row.len() {
+            row[from..].select_nth_unstable_by(p - from, f64::total_cmp);
+            from = p + 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::err_state::{ErrAction, ErrState, capture_events, with_errstate};
+
+    fn arr<T: Item>(v: Vec<T>, shape: &[usize]) -> Array {
+        Array::from_vec(v, shape).unwrap()
+    }
+
+    #[test]
+    fn basic_and_axis_reductions() {
+        let a = arr(vec![1u8, 2, 3, 4, 5, 6], &[2, 3]);
+        let s = reduce(&a, Sum, Some(&[1]), false, 0).unwrap();
+        assert_eq!(
+            (s.dtype(), s.to_vec::<u64>()),
+            (DType::U64, Some(vec![6, 15]))
+        );
+
+        let neg_ax = reduce(&a, Sum, Some(&[-2]), true, 0).unwrap();
+        assert_eq!(neg_ax.shape(), &[1, 3]);
+        assert_eq!(neg_ax.to_vec::<u64>(), Some(vec![5, 7, 9]));
+
+        let v = reduce(&a, Var, None, false, 1).unwrap();
+        assert_eq!((v.ndim(), v.to_vec::<f64>()), (0, Some(vec![3.5])));
+
+        let p = reduce(&a, Argmax, Some(&[-1]), false, 0).unwrap();
+        assert_eq!(p.dtype(), INTP);
+        assert_eq!(p.to_vec::<i64>(), Some(vec![2, 2]));
+    }
+
+    #[test]
+    fn complex_reductions_and_real_var_std() {
+        let z = arr(
+            vec![
+                Complex::new(1.0_f64, 2.0),
+                Complex::new(3.0, -2.0),
+                Complex::new(5.0, 0.0),
+                Complex::new(-1.0, 4.0),
+            ],
+            &[2, 2],
+        );
+        let s = reduce(&z, Sum, None, false, 0).unwrap();
+        assert_eq!(s.dtype(), DType::C128);
+        assert_eq!(
+            s.get_scalar(&[]).unwrap(),
+            Scalar::C128(Complex::new(8.0, 4.0))
+        );
+
+        let p = reduce(&z, Prod, Some(&[0]), false, 0).unwrap();
+        assert_eq!(p.dtype(), DType::C128);
+        // (1+2j)*(5+0j) = 5+10j; (3-2j)*(-1+4j) = 5+14j
+        assert_eq!(
+            p.to_vec::<Complex<f64>>(),
+            Some(vec![Complex::new(5.0, 10.0), Complex::new(5.0, 14.0)])
+        );
+
+        let m = reduce(&z, Mean, None, false, 0).unwrap();
+        assert_eq!(m.dtype(), DType::C128);
+        assert_eq!(
+            m.get_scalar(&[]).unwrap(),
+            Scalar::C128(Complex::new(2.0, 1.0))
+        );
+
+        // var/std of complex return REAL F32 / F64!
+        let v = reduce(&z, Var, None, false, 0).unwrap();
+        assert_eq!(v.dtype(), DType::F64);
+        let sd = reduce(&z, Std, None, false, 0).unwrap();
+        assert_eq!(sd.dtype(), DType::F64);
+        // Deviations from (2+1j): (-1+1j)=2, (1-3j)=10, (3-1j)=10, (-3+3j)=18 -> mean = 40/4 = 10
+        assert!((v.to_vec::<f64>().unwrap()[0] - 10.0).abs() < 1e-12);
+        assert!((sd.to_vec::<f64>().unwrap()[0] - 10.0_f64.sqrt()).abs() < 1e-12);
+
+        let z32 = arr(
+            vec![Complex::new(1.0_f32, 0.0), Complex::new(1.0, 2.0)],
+            &[2],
+        );
+        let v32 = reduce(&z32, Var, None, false, 0).unwrap();
+        assert_eq!(v32.dtype(), DType::F32);
+        assert!((v32.to_vec::<f32>().unwrap()[0] - 1.0).abs() < 1e-6);
+
+        let cs = cumsum(&z, Some(1), None, None).unwrap();
+        assert_eq!(
+            cs.to_vec::<Complex<f64>>(),
+            Some(vec![
+                Complex::new(1.0, 2.0),
+                Complex::new(4.0, 0.0),
+                Complex::new(5.0, 0.0),
+                Complex::new(4.0, 4.0),
+            ])
+        );
+        let cp = cumprod(&z, Some(0), None, None).unwrap();
+        assert_eq!(
+            cp.to_vec::<Complex<f64>>(),
+            Some(vec![
+                Complex::new(1.0, 2.0),
+                Complex::new(3.0, -2.0),
+                Complex::new(5.0, 10.0),
+                Complex::new(5.0, 14.0),
+            ])
+        );
+
+        let z_zero = arr(
+            vec![Complex::new(0.0_f64, 0.0), Complex::new(0.0, 1.0)],
+            &[2],
+        );
+        assert_eq!(
+            reduce(&z_zero, Any, None, false, 0)
+                .unwrap()
+                .get_scalar(&[])
+                .unwrap(),
+            Scalar::Bool(true)
+        );
+        assert_eq!(
+            reduce(&z_zero, All, None, false, 0)
+                .unwrap()
+                .get_scalar(&[])
+                .unwrap(),
+            Scalar::Bool(false)
+        );
+    }
+
+    #[test]
+    fn high_dimensional_64d_and_where_initial_out() {
+        let mut s10 = [1usize; 10];
+        s10[3] = 2;
+        s10[7] = 3;
+        let a10 = Array::from_vec(vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0], &s10).unwrap();
+        let r10 = reduce(&a10, Sum, Some(&[3, -3]), false, 0).unwrap();
+        assert_eq!(r10.ndim(), 8);
+        assert_eq!(r10.to_vec::<f64>(), Some(vec![21.0]));
+
+        let s64 = [1usize; MAX_NDIM];
+        let a64 = Array::full(DType::I32, &s64, Scalar::I32(7), Order::C).unwrap();
+        let r64 = reduce(&a64, Sum, Some(&[-1, 0]), true, 0).unwrap();
+        assert_eq!(r64.ndim(), 64);
+        assert_eq!(r64.get_scalar(&[0; 64]).unwrap(), Scalar::I64(7));
+
+        // where_ + initial + out
+        let x = arr(vec![1.0_f64, 100.0, 3.0, 200.0], &[4]);
+        let mask = arr(vec![RawBool(1), RawBool(0), RawBool(1), RawBool(0)], &[4]);
+        let out = Array::zeros(DType::F64, &[], Order::C).unwrap();
+        let res = reduce_with(
+            &x,
+            Sum,
+            None,
+            ReduceOptions {
+                initial: Some(Scalar::F64(10.0)),
+                where_: Some(&mask),
+                out: Some(&out),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.get_scalar(&[]).unwrap(), Scalar::F64(14.0));
+        assert_eq!(out.get_scalar(&[]).unwrap(), Scalar::F64(14.0));
+    }
+
+    #[test]
+    fn nan_reductions_and_err_state() {
+        let a = arr(vec![1.0_f64, f64::NAN, 3.0, 4.0], &[2, 2]);
+        assert_eq!(
+            nan_reduce(&a, NanOp::Sum, Some(&[0]), false, 0)
+                .unwrap()
+                .to_vec::<f64>(),
+            Some(vec![4.0, 4.0])
+        );
+        assert_eq!(
+            nan_reduce(&a, NanOp::Mean, Some(&[0, 1]), true, 0)
+                .unwrap()
+                .to_vec::<f64>(),
+            Some(vec![8.0 / 3.0])
+        );
+        assert_eq!(
+            nan_reduce(&a, NanOp::Prod, None, false, 0)
+                .unwrap()
+                .get_scalar(&[])
+                .unwrap(),
+            Scalar::F64(12.0)
+        );
+        assert_eq!(
+            nan_reduce(&a, NanOp::Std, None, false, 0)
+                .unwrap()
+                .to_vec::<f64>()
+                .unwrap()[0]
+                .round(),
+            1.0
+        );
+
+        let all_nan = arr(vec![f64::NAN, f64::NAN], &[2]);
+        let raise_invalid = ErrState {
+            invalid: ErrAction::Raise,
+            ..Default::default()
+        };
+        let warn_invalid = ErrState {
+            invalid: ErrAction::Warn,
+            ..Default::default()
+        };
+        let ignore_invalid = ErrState {
+            invalid: ErrAction::Ignore,
+            ..Default::default()
+        };
+
+        with_errstate(raise_invalid, || {
+            assert_eq!(
+                nan_reduce(&all_nan, NanOp::Mean, None, false, 0).unwrap_err(),
+                Error::FloatingPointError(FpFlags::INVALID)
+            );
+            assert_eq!(
+                reduce(&arr(vec![1.0_f64], &[1]), Var, None, false, 1).unwrap_err(),
+                Error::FloatingPointError(FpFlags::INVALID)
+            );
+        });
+
+        let (res, events) = capture_events(|| {
+            with_errstate(warn_invalid, || {
+                nan_reduce(&all_nan, NanOp::Mean, None, false, 0).unwrap()
+            })
+        });
+        assert!(res.to_vec::<f64>().unwrap()[0].is_nan());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].flags, FpFlags::INVALID);
+
+        with_errstate(ignore_invalid, || {
+            let r = nan_reduce(&all_nan, NanOp::Mean, None, false, 0).unwrap();
+            assert!(r.to_vec::<f64>().unwrap()[0].is_nan());
+        });
+
+        // Complex NaN reductions
+        let z_nan = arr(
+            vec![
+                Complex::new(1.0_f64, 2.0),
+                Complex::new(f64::NAN, 5.0),
+                Complex::new(3.0, 4.0),
+            ],
+            &[3],
+        );
+        assert_eq!(
+            nan_reduce(&z_nan, NanOp::Sum, None, false, 0)
+                .unwrap()
+                .get_scalar(&[])
+                .unwrap(),
+            Scalar::C128(Complex::new(4.0, 6.0))
+        );
+        assert_eq!(
+            nan_reduce(&z_nan, NanOp::Mean, None, false, 0)
+                .unwrap()
+                .get_scalar(&[])
+                .unwrap(),
+            Scalar::C128(Complex::new(2.0, 3.0))
+        );
+        let z_nv = nan_reduce(&z_nan, NanOp::Var, None, false, 0).unwrap();
+        assert_eq!(z_nv.dtype(), DType::F64);
+        assert!((z_nv.to_vec::<f64>().unwrap()[0] - 2.0).abs() < 1e-12);
+
+        let ncs = nan_cumulate(&z_nan, None, false).unwrap();
+        assert_eq!(
+            ncs.to_vec::<Complex<f64>>(),
+            Some(vec![
+                Complex::new(1.0, 2.0),
+                Complex::new(1.0, 2.0),
+                Complex::new(4.0, 6.0),
+            ])
+        );
+
+        // nanmedian / nanquantile / nanpercentile
+        let q_arr = arr(vec![3.0_f64, f64::NAN, 1.0, 2.0], &[4]);
+        let med = nan_median(&q_arr, None, false).unwrap();
+        assert_eq!(med.get_scalar(&[]).unwrap(), Scalar::F64(2.0));
+        let q = nan_quantile(&q_arr, &[0.0, 0.5, 1.0], true, None, false).unwrap();
+        assert_eq!(q.to_vec::<f64>(), Some(vec![1.0, 2.0, 3.0]));
+        let p = nan_percentile(&q_arr, &[50.0], false, None, false).unwrap();
+        assert_eq!(p.get_scalar(&[]).unwrap(), Scalar::F64(2.0));
+
+        // weighted average
+        let x = arr(vec![1.0_f64, 2.0, 3.0, 4.0], &[2, 2]);
+        let w = arr(vec![1.0_f64, 3.0], &[2]);
+        let (avg, sow) = average(&x, Some(&w), Some(&[1]), false).unwrap();
+        assert_eq!(avg.to_vec::<f64>(), Some(vec![1.75, 3.75]));
+        assert_eq!(sow.to_vec::<f64>(), Some(vec![4.0, 4.0]));
+    }
 }

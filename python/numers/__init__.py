@@ -1,91 +1,93 @@
-"""NumPy, being ported to Rust. Use it as ``import numers as np``.
+"""NumPy's API on a Rust core. Use it as ``import numers as np``. Arrays are ``numers.Array``."""
 
-Functions that are not ported yet run in NumPy. Arrays are ``numers.Array``, a subclass of
-``numpy.ndarray``, so every library that takes NumPy arrays takes them too.
-"""
+import math as _math
 
-import functools as _functools
-import importlib as _importlib
-import importlib.abc as _abc
-import importlib.util as _util
-import sys as _sys
-import types as _types
+from . import _numers, exceptions, fft, linalg, polynomial, random, testing
+from ._config import (array2string, array_repr, array_str, errstate, geterr, geterrcall, get_printoptions,
+                      printoptions, seterr, seterrcall, set_printoptions)
+from ._methods import (all, amax, amin, any, argmax, argmin, argpartition, argsort, around, choose, clip, compress,
+                       copy, cumprod, cumsum, diagonal, matrix_transpose, max, mean, min, ndim, nonzero, partition,
+                       permute_dims, prod, put, ravel, repeat, reshape, round, searchsorted, shape, size, sort, squeeze,
+                       std, sum, swapaxes, take, trace, transpose, var)
+from ._shape import (append, array_split, atleast_1d, atleast_2d, atleast_3d, broadcast_arrays, broadcast_to, column_stack,
+                     concat, concatenate, delete, dsplit, dstack, expand_dims, flip, fliplr, flipud, hsplit, hstack, insert,
+                     moveaxis, resize, roll, rollaxis, rot90, split, stack, tile, trim_zeros, unstack, vsplit, vstack, where)
+from ._create import (bartlett, blackman, diag, diag_indices, diag_indices_from, diagflat, empty_like, eye, fromfunction,
+                      fromiter, full_like, geomspace, hamming, hanning, identity, indices, kaiser, linspace, logspace,
+                      meshgrid, ones_like, tri, tril, tril_indices, tril_indices_from, triu, triu_indices,
+                      triu_indices_from, vander, zeros_like)
+from ._stats import (average, count_nonzero, cumulative_prod, cumulative_sum, median, nanargmax, nanargmin, nancumprod,
+                     nancumsum, nanmax, nanmean, nanmedian, nanmin, nanpercentile, nanprod, nanquantile, nanstd, nansum,
+                     nanvar, percentile, ptp, quantile)
+from ._numeric import (allclose, angle, array_equal, array_equiv, convolve, corrcoef, correlate, cov, diff, digitize,
+                    ediff1d, fix, gradient, histogram, histogram2d, histogram_bin_edges, histogramdd, i0, imag, interp,
+                    isclose, iscomplex, iscomplexobj, isneginf, isposinf, isreal, isrealobj, nan_to_num, real,
+                    real_if_close, sinc, sort_complex, trapezoid, unwrap)
+from ._indexing import (argwhere, copyto, extract, fill_diagonal, flatnonzero, intersect1d, isin, ix_, lexsort, packbits,
+                       pad, place, put_along_axis, putmask, ravel_multi_index, select, setdiff1d, setxor1d,
+                       take_along_axis, union1d, unique, unique_all, unique_counts, unique_inverse, unique_values,
+                       unpackbits, unravel_index)
+from ._misc import (apply_along_axis, apply_over_axes, base_repr, binary_repr, can_cast, finfo, format_float_positional,
+                    format_float_scientific, frompyfunc, iinfo, isdtype, isfortran, isscalar, issubdtype, iterable, ndenumerate,
+                    ndindex, promote_types, result_type, vectorize)
+from ._poly import poly, polyadd, polyder, polydiv, polyfit, polyint, polymul, polysub, polyval, roots
+from ._products import cross, dot, einsum, einsum_path, inner, kron, matvec, outer, tensordot, vdot, vecdot, vecmat
+from ._io import (frombuffer, fromfile, fromstring, genfromtxt, load, loadtxt, save, savetxt, savez,
+                  savez_compressed)
+from ._numers import Array, arange, dtype, empty, frexp, full, ldexp, modf, ones, ufunc, zeros
+from ._scalars import (bool, complex64, complex128, complexfloating, float16, float32, float64, floating, generic, inexact,
+                       int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,
+                       unsignedinteger)
 
-import numpy as _np
+bool_ = bool
+byte, ubyte = int8, uint8
+short, ushort = int16, uint16
+intc, uintc = int32, uint32
+long, ulong = (int64, uint64) if dtype("long").itemsize == 8 else (int32, uint32)
+longlong, ulonglong = int64, uint64
+intp, uintp = int64, uint64
+half, single, double = float16, float32, float64
+csingle, cdouble = complex64, complex128
 
-from ._numers import Array, Function as _Function
+globals().update(_numers._ufuncs())
+abs, conj, bitwise_not, mod = absolute, conjugate, invert, remainder
+acos, acosh, asin, asinh, atan, atanh, atan2, pow = arccos, arccosh, arcsin, arcsinh, arctan, arctanh, arctan2, power
+bitwise_invert, bitwise_left_shift, bitwise_right_shift = invert, left_shift, right_shift
+divmod = _numers._divmod
+matmul = _numers._matmul
+_errcall = None
 
-__all__ = list(_np.__all__)
-
-_FUNCTIONS = (_types.FunctionType, _types.BuiltinFunctionType, type(_np.mean), type(_np.random.rand))
-
-
-def _export(module, name):
-    """Finds ``name`` in the NumPy twin of ``module`` and keeps it there for the next time."""
-    value = getattr(_np if module is _sys.modules[__name__] else _importlib.import_module(_twin(module.__name__)), name)
-    if name.startswith("_"):
-        return value
-    if isinstance(value, _types.ModuleType) and value.__name__ == f"{_twin(module.__name__)}.{name}":
-        return _importlib.import_module(f"{module.__name__}.{name}")
-    if isinstance(value, _FUNCTIONS):
-        doc, value = value.__doc__, _Function(value, name, value is _np.array)
-        value.__module__, value.__name__, value.__qualname__, value.__doc__ = module.__name__, name, name, doc
-        setattr(module, name, value)
-    return value
-
-
-def _twin(name):
-    return "numpy" + name[len(__name__):]
-
-
-def _attach(module):
-    module.__getattr__ = lambda name: _export(module, name)
-    module.__dir__ = lambda: sorted({*module.__dict__, *dir(_importlib.import_module(_twin(module.__name__)))})
-
-
-class _Submodules(_abc.MetaPathFinder, _abc.Loader):
-    """Makes ``numers.linalg`` and every other ``numpy.x`` importable as ``numers.x``."""
-
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname.startswith(__name__ + ".") and _util.find_spec(_twin(fullname)):
-            return _util.spec_from_loader(fullname, self, is_package=True)
-
-    def exec_module(self, module):
-        twin = _importlib.import_module(_twin(module.__name__))
-        module.__doc__ = twin.__doc__
-        if hasattr(twin, "__all__"):
-            module.__all__ = list(twin.__all__)
-        _attach(module)
-
-
-_plain_asarray = _Function(_np.asarray, "asarray")
-
-
-@_functools.wraps(_np.asarray)
-def asarray(a, *args, **kwargs):
-    if type(a) is Array:
-        return _np.asanyarray(a, *args, **kwargs)  # comes back as itself if nothing changes
-    result = _plain_asarray(a, *args, **kwargs)
-    return a.view(Array) if result is a and a.ndim else result
+newaxis = None
+nan = _math.nan
+inf = _math.inf
+pi = _math.pi
+e = _math.e
+euler_gamma = 0.5772156649015329
 
 
-asarray.__module__ = __name__
+def asarray(a, dtype=None, order=None, *, copy=None):
+    """``a`` as an array: ``a`` itself if it is one already, no copy of buffer-protocol data."""
+    return _numers._asarray(a, dtype, copy, order)
 
 
-def _reduce_ex(self, protocol):
-    # NumPy pickles the data of subclasses in band, which copies it. Let it see a plain array.
-    func, args, *state = self.view(_np.ndarray).__reduce_ex__(protocol)
-    if state:
-        return _np.ndarray.__reduce_ex__(self, protocol)
-    return _rebuild, (func, *args)
+asanyarray = asarray
 
 
-def _rebuild(func, *args):
-    return _Function(func, "")(*args)
+def array(object, dtype=None, *, copy=True, order="K", ndmin=0):
+    """A new array of ``object`` (a copy, unless ``copy`` is ``None`` or ``False``)."""
+    return _numers._asarray(object, dtype, copy, order, ndmin)
 
 
-Array.__reduce_ex__ = _reduce_ex
+def ascontiguousarray(a, dtype=None):
+    """``a`` as a C-contiguous array of at least one dimension."""
+    out = _numers._asarray(a, dtype, None, "C")
+    return out.reshape(1) if out.ndim == 0 else out
 
 
-_attach(_sys.modules[__name__])
-_sys.meta_path.append(_Submodules())
+def _reconstruct(shape, typestr, data):
+    """Unpickles an ``Array``."""
+    return _numers._frombytes(data, typestr, shape)
+
+
+def __getattr__(name):
+    raise AttributeError(f"numers.{name} is not implemented yet")

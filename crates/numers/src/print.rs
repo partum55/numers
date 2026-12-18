@@ -1,16 +1,18 @@
-//! NumPy's printing of arrays: `repr`, `str` and `array2string` of a [`DynArray`].
+//! NumPy's printing of arrays: `repr`, `str` and `array2string` of an [`Array`].
 //!
 //! A port of `numpy/_core/arrayprint.py` (NumPy 2.x, no legacy modes). Rust's shortest
 //! round-trip formatting of `f32` and `f64` stands in for Dragon4's unique digits, and its
 //! exact formatting for Dragon4's rounding to a precision.
 
+use std::cell::RefCell;
 use std::fmt::{Display, LowerExp};
 use std::ops::Div;
 use std::str::FromStr;
 
-use crate::complex::Complex;
-use crate::dyn_array::{DType, DynArray, Item};
-use crate::element::RawBool;
+use crate::array::Array;
+use crate::dtype::{DType, Item};
+use crate::kernels::complex::Complex;
+use crate::kernels::element::RawBool;
 
 /// How floats show their sign: NumPy's `sign` print option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,16 +74,43 @@ impl Default for PrintOptions {
     }
 }
 
+thread_local! {
+    static PRINT_OPTIONS: RefCell<PrintOptions> = RefCell::new(PrintOptions::default());
+}
+
+/// Returns the current thread's [`PrintOptions`].
+pub fn get_printoptions() -> PrintOptions {
+    PRINT_OPTIONS.with(|o| o.borrow().clone())
+}
+
+/// Sets the current thread's [`PrintOptions`], returning the previous options.
+pub fn set_printoptions(options: PrintOptions) -> PrintOptions {
+    PRINT_OPTIONS.with(|o| std::mem::replace(&mut *o.borrow_mut(), options))
+}
+
+/// Runs `f` with `options` active on the current thread, restoring previous options even on panic.
+pub fn with_printoptions<R>(options: PrintOptions, f: impl FnOnce() -> R) -> R {
+    struct Guard(PrintOptions);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let prev = std::mem::take(&mut self.0);
+            set_printoptions(prev);
+        }
+    }
+    let _guard = Guard(set_printoptions(options));
+    f()
+}
+
 /// The elements in brackets, as `numpy.array2string(a, separator=separator, prefix=prefix)`.
 /// `prefix` is not printed; its length indents the lines after the first.
 ///
 /// Elements of an opaque dtype print as their bytes, `b'\x00\x01'`, as NumPy prints void.
-pub fn array2string(a: &DynArray, o: &PrintOptions, separator: &str, prefix: &str) -> String {
+pub fn array2string(a: &Array, o: &PrintOptions, separator: &str, prefix: &str) -> String {
     format_array(a, o, separator, prefix, o.linewidth as isize)
 }
 
 /// `repr(a)`: `array([1, 2])`, with the shape and dtype when NumPy adds them.
-pub fn array_repr(a: &DynArray, o: &PrintOptions) -> String {
+pub fn array_repr(a: &Array, o: &PrintOptions) -> String {
     let prefix = "array(";
     let body = format_array(a, o, ", ", prefix, o.linewidth as isize - 1);
     let mut extras = Vec::new();
@@ -118,7 +147,7 @@ pub fn array_repr(a: &DynArray, o: &PrintOptions) -> String {
 }
 
 /// `str(a)`: the elements in brackets; a 0-d array prints as its scalar, as `str(a[()])`.
-pub fn array_str(a: &DynArray, o: &PrintOptions) -> String {
+pub fn array_str(a: &Array, o: &PrintOptions) -> String {
     if a.ndim() > 0 {
         return array2string(a, o, " ", "");
     }
@@ -129,6 +158,7 @@ pub fn array_str(a: &DynArray, o: &PrintOptions) -> String {
             "False"
         }
         .into(),
+        DType::F16 => float_str(gather::<crate::half::f16>(a, &[])[0], Trim::Zero, false),
         DType::F32 => float_str(gather::<f32>(a, &[])[0], Trim::Zero, false),
         DType::F64 => float_str(gather::<f64>(a, &[])[0], Trim::Zero, false),
         DType::C64 => complex_str(gather::<Complex<f32>>(a, &[])[0]),
@@ -138,7 +168,7 @@ pub fn array_str(a: &DynArray, o: &PrintOptions) -> String {
     }
 }
 
-fn format_array(a: &DynArray, o: &PrintOptions, sep: &str, prefix: &str, width: isize) -> String {
+fn format_array(a: &Array, o: &PrintOptions, sep: &str, prefix: &str, width: isize) -> String {
     assert!(!o.legacy, "NumPy's legacy printing modes are not ported");
     if a.is_empty() {
         return "[]".into();
@@ -174,7 +204,7 @@ fn format_array(a: &DynArray, o: &PrintOptions, sep: &str, prefix: &str, width: 
 }
 
 /// The shown elements, formatted, in row-major order: `shown` lists the indices on each axis.
-fn words(a: &DynArray, shown: &[Vec<usize>], o: &PrintOptions) -> Vec<String> {
+fn words(a: &Array, shown: &[Vec<usize>], o: &PrintOptions) -> Vec<String> {
     let ints = |v: Vec<i128>| int_words(&v, o.sign);
     match a.dtype() {
         DType::Bool => {
@@ -222,6 +252,7 @@ fn words(a: &DynArray, shown: &[Vec<usize>], o: &PrintOptions) -> Vec<String> {
                 .map(i128::from)
                 .collect(),
         ),
+        DType::F16 => float_words(&gather::<crate::half::f16>(a, shown), o),
         DType::F32 => float_words(&gather::<f32>(a, shown), o),
         DType::F64 => float_words(&gather::<f64>(a, shown), o),
         DType::C64 => complex_words(&gather::<Complex<f32>>(a, shown), o),
@@ -229,7 +260,7 @@ fn words(a: &DynArray, shown: &[Vec<usize>], o: &PrintOptions) -> Vec<String> {
         DType::Opaque { size, .. } => offsets(a, shown)
             .into_iter()
             .map(|off| {
-                // SAFETY: DynArray::new checked that every element, all `size` bytes, is inside.
+                // SAFETY: Array::new checked that every element, all `size` bytes, is inside.
                 let bytes = unsafe { std::slice::from_raw_parts(a.as_ptr().offset(off), size) };
                 let hex: String = bytes.iter().map(|b| format!("\\x{b:02X}")).collect();
                 format!("b'{hex}'")
@@ -239,7 +270,7 @@ fn words(a: &DynArray, shown: &[Vec<usize>], o: &PrintOptions) -> Vec<String> {
 }
 
 /// Byte offsets of the shown elements in row-major order.
-fn offsets(a: &DynArray, shown: &[Vec<usize>]) -> Vec<isize> {
+fn offsets(a: &Array, shown: &[Vec<usize>]) -> Vec<isize> {
     let mut out = vec![0isize];
     for (list, &stride) in shown.iter().zip(a.strides()) {
         out = out
@@ -250,10 +281,10 @@ fn offsets(a: &DynArray, shown: &[Vec<usize>]) -> Vec<isize> {
     out
 }
 
-fn gather<T: Item>(a: &DynArray, shown: &[Vec<usize>]) -> Vec<T> {
+fn gather<T: Item>(a: &Array, shown: &[Vec<usize>]) -> Vec<T> {
     assert_eq!(a.dtype(), T::DTYPE);
     let p = a.as_ptr();
-    // SAFETY: the dtype is T's, and DynArray::new checked that every element is inside its
+    // SAFETY: the dtype is T's, and Array::new checked that every element is inside its
     // storage and aligned for T.
     offsets(a, shown)
         .into_iter()
@@ -379,7 +410,7 @@ fn longest(v: impl Iterator<Item = usize>) -> usize {
 
 /// Dragon4's trim modes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Trim {
+pub(crate) enum Trim {
     /// `'k'`: keep trailing zeros.
     Keep,
     /// `'.'`: trim them, keep the point: `1.`.
@@ -391,7 +422,9 @@ enum Trim {
 }
 
 /// `f32` or `f64`.
-trait Real: Copy + PartialOrd + Display + LowerExp + FromStr + Div<Output = Self> + Into<f64> {
+pub(crate) trait Real:
+    Copy + PartialOrd + Display + LowerExp + FromStr + Div<Output = Self> + Into<f64>
+{
     /// From this on arrays print in scientific notation: `10**min(8, finfo.precision)`.
     const SCI_ARRAY: f64;
     /// From this on scalars print in scientific notation.
@@ -408,6 +441,17 @@ impl Real for f32 {
     }
     fn abs(self) -> Self {
         f32::abs(self)
+    }
+}
+
+impl Real for crate::half::f16 {
+    const SCI_ARRAY: f64 = 1e3;
+    const SCI_SCALAR: f64 = 1e3;
+    fn of(x: f64) -> Self {
+        crate::half::f16::from_f64(x)
+    }
+    fn abs(self) -> Self {
+        crate::half::f16::from_bits(self.to_bits() & 0x7fff)
     }
 }
 
@@ -545,7 +589,7 @@ impl<'a> FloatFormat<'a> {
 }
 
 /// The digits of a finite float, as Dragon4 makes them.
-struct Digits {
+pub(crate) struct Digits {
     negative: bool,
     int: String,
     frac: String,
@@ -557,7 +601,7 @@ impl Digits {
     /// Unique: the shortest digits that round-trip, rounded to `precision` fractional digits if
     /// longer, or more exact digits if shorter than `min_digits`. Otherwise exactly `precision`
     /// fractional digits.
-    fn new<F: Real>(
+    pub(crate) fn new<F: Real>(
         x: F,
         sci: bool,
         precision: Option<usize>,
@@ -615,7 +659,7 @@ impl Digits {
     }
 
     /// The same digits without an exponent.
-    fn positional(self) -> Self {
+    pub(crate) fn positional(self) -> Self {
         let e = self.exp.unwrap();
         let digits = self.int + &self.frac;
         let (int, frac) = if e < 0 {
@@ -642,7 +686,7 @@ impl Digits {
         }
     }
 
-    fn render(
+    pub(crate) fn render(
         mut self,
         trim: Trim,
         plus: bool,
@@ -685,7 +729,7 @@ impl Digits {
 }
 
 /// `str` of a float scalar.
-fn float_str<F: Real>(x: F, trim: Trim, plus: bool) -> String {
+pub(crate) fn float_str<F: Real>(x: F, trim: Trim, plus: bool) -> String {
     let v: f64 = x.into();
     if v.is_nan() {
         return "nan".into();
@@ -699,7 +743,7 @@ fn float_str<F: Real>(x: F, trim: Trim, plus: bool) -> String {
 }
 
 /// `str` of a complex scalar: `(1+2j)`, or `2j` if the real part is `+0`.
-fn complex_str<F: Real>(z: Complex<F>) -> String {
+pub(crate) fn complex_str<F: Real>(z: Complex<F>) -> String {
     let (re, im): (f64, f64) = (z.re.into(), z.im.into());
     if re == 0.0 && !re.is_sign_negative() {
         return float_str(z.im, Trim::DotZeros, false) + "j";

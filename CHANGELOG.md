@@ -6,6 +6,40 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2026-12-18
+
+numers is now a complete array library of its own: one Rust core with its own array type, used from both
+Rust and Python.
+
+### Changed
+
+- **Breaking:** arrays are `numers.Array`, numers' own type, where 0.1 had a subclass of `numpy.ndarray`.
+  `numpy.asarray(x)` gives a NumPy view of the same memory, and `numers.asarray(x)` takes a NumPy array
+  without a copy.
+- **Breaking:** scalars and dtypes are numers' own (`numers.float64`, `numers.dtype`). NumPy accepts them as dtypes.
+- **Breaking:** a function numers does not have raises `AttributeError`; 0.1 called NumPy for it.
+  [COMPATIBILITY.md](COMPATIBILITY.md) lists what is missing.
+- **Breaking, Rust:** the crate has one dynamic `Array` with a runtime `DType`, which replaces the generic
+  `Array<T>`. The [Rust guide](docs/rust-guide.md) maps NumPy names to the new API.
+- NumPy is an optional dependency of the Python package.
+
+### Added
+
+- `float16`, with `numers::f16` in Rust.
+- Arrays of up to 64 dimensions.
+- Ufunc objects with `reduce`, `accumulate`, `outer` and `at`; `errstate` and print options.
+- The legacy `numpy.random` API with NumPy's streams: `RandomState`, `MT19937`, `seed`, `rand`, `randn`, `randint`
+  and the distributions; `Generator` runs on `PCG64` or `MT19937`.
+- `finfo`, `iinfo` and `dtype(metadata=)`.
+- `.npy`, `.npz` and text files, `numers.polynomial` functions and `numers.testing` in the Rust core.
+- DLPack 1.0 export and `__array_namespace__`.
+- A [Rust guide](docs/rust-guide.md) and eight runnable examples.
+
+### Fixed
+
+- `Array::new` refuses layouts larger than `isize::MAX` bytes; some of them reached outside the buffer.
+- `float16` mixed with a wider dtype in a ufunc is no longer read as 0.
+
 ## [0.1.7] - 2026-12-16
 
 ### Added
@@ -55,7 +89,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.1...HEAD
+[1.0.0-rc.1]: https://github.com/partum55/numers/compare/v0.1.7...v1.0.0-rc.1
 [0.1.7]: https://github.com/partum55/numers/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/partum55/numers/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/partum55/numers/compare/v0.1.0...v0.1.5

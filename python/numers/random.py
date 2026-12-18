@@ -1,110 +1,61 @@
-"""``numpy.random``, whose generators run ``PCG64`` / ``Generator`` in Rust and give ``numers.Array``."""
+"""``numpy.random`` on the core's NumPy-exact streams: the same seed gives the same numbers as NumPy.
 
-import functools as _functools
-import sys as _sys
+- ``default_rng`` and ``Generator``, on ``PCG64`` or ``MT19937``, with ``SeedSequence``.
+- The legacy API: ``RandomState``, and ``seed``, ``rand``, ``randn``, ``randint``, ``normal``, ... as
+  functions on one global ``RandomState`` that threads can share.
 
-import numpy as _np
+``PCG64DXSM``, ``Philox`` and ``SFC64`` are not ported: they raise ``AttributeError``.
+"""
 
-from ._numers import Generator as _RustGenerator
-from . import Array as _Array, _Function, _attach
+from ._numers import MT19937, PCG64, BitGenerator, Generator, RandomState, SeedSequence
 
+_rand = RandomState()
 
-def _sync_to_bg(self):
-    rust = getattr(self, "_rust", None)
-    if rust is not None:
-        _np.random.Generator.bit_generator.__get__(self).state = rust.bit_generator.state
+_METHODS = [
+    "beta", "binomial", "bytes", "chisquare", "choice", "dirichlet", "exponential", "f", "gamma", "geometric",
+    "get_state", "gumbel", "hypergeometric", "laplace", "logistic", "lognormal", "logseries", "multinomial",
+    "multivariate_normal", "negative_binomial", "noncentral_chisquare", "noncentral_f", "normal", "pareto",
+    "permutation", "poisson", "power", "rand", "randint", "randn", "random", "random_integers", "random_sample",
+    "rayleigh", "set_state", "shuffle", "standard_cauchy", "standard_exponential", "standard_gamma",
+    "standard_normal", "standard_t", "triangular", "uniform", "vonmises", "wald", "weibull", "zipf",
+]
+globals().update({name: getattr(_rand, name) for name in _METHODS})
+ranf = sample = _rand.random_sample
 
-
-def _sync_from_bg(self):
-    rust = getattr(self, "_rust", None)
-    if rust is not None:
-        st = _np.random.Generator.bit_generator.__get__(self).state
-        inner = st["state"]
-        rust._set_pcg64_state(inner["state"], inner["inc"], bool(st["has_uint32"]), int(st["uinteger"]))
-
-
-def _rebuild_generator(bg):
-    gen = Generator(bg)
-    if type(bg) is _np.random.PCG64:
-        st = bg.state
-        inner = st["state"]
-        gen._rust = _RustGenerator._from_pcg64_state(
-            inner["state"], inner["inc"], bool(st["has_uint32"]), int(st["uinteger"])
-        )
-    return gen
+__all__ = ["BitGenerator", "Generator", "MT19937", "PCG64", "RandomState", "SeedSequence", "default_rng",
+           "get_bit_generator", "ranf", "sample", "seed", "set_bit_generator", *_METHODS]
 
 
-def _arrays(cls):
-    """A subclass of the NumPy generator ``cls`` whose methods run in Rust when available."""
-
-    def wrap(method):
-        name = method.__name__
-
-        @_functools.wraps(method)
-        def call(self, *args, **kwargs):
-            rust = getattr(self, "_rust", None)
-            if rust is not None and hasattr(rust, name):
-                try:
-                    result = getattr(rust, name)(*args, **kwargs)
-                    if name == "spawn":
-                        return [type(self)._from_rust(c) for c in result]
-                    return result
-                except TypeError:
-                    _sync_to_bg(self)
-                    result = method(self, *args, **kwargs)
-                    _sync_from_bg(self)
-                    return result.view(_Array) if type(result) is _np.ndarray and result.ndim else result
-            result = method(self, *args, **kwargs)
-            return result.view(_Array) if type(result) is _np.ndarray and result.ndim else result
-
-        return call
-
-    methods = {name: wrap(getattr(cls, name)) for name in dir(cls) if not name.startswith("_") and callable(getattr(cls, name))}
-    extra = {"__module__": __name__, "__doc__": cls.__doc__}
-    if cls is _np.random.Generator:
-
-        @classmethod
-        def _from_rust(subcls, rust_gen):
-            bg = _np.random.PCG64()
-            bg.state = rust_gen.bit_generator.state
-            obj = subcls(bg)
-            obj._rust = rust_gen
-            return obj
-
-        @property
-        def bit_generator(self):
-            _sync_to_bg(self)
-            return _np.random.Generator.bit_generator.__get__(self)
-
-        def __reduce_ex__(self, protocol):
-            _sync_to_bg(self)
-            return _rebuild_generator, (self.bit_generator,)
-
-        extra.update({"_from_rust": _from_rust, "bit_generator": bit_generator, "__reduce_ex__": __reduce_ex__})
-
-    return type(cls.__name__, (cls,), {**methods, **extra})
-
-
-Generator = _arrays(_np.random.Generator)
-RandomState = _arrays(_np.random.RandomState)
-_rust_default_rng = _Function(_np.random.default_rng, "default_rng")
-
-
-@_functools.wraps(_np.random.default_rng)
 def default_rng(seed=None):
+    """A ``Generator`` on ``PCG64(seed)``. A ``Generator`` passes through; a bit generator, or that of a
+    ``RandomState``, is wrapped."""
     if isinstance(seed, Generator):
         return seed
-    if isinstance(seed, _np.random.Generator):
-        return Generator(seed.bit_generator)
-    if isinstance(seed, _np.random.BitGenerator):
+    if isinstance(seed, RandomState):
+        seed = seed._bit_generator
+    if isinstance(seed, BitGenerator):
         return Generator(seed)
-    res = _rust_default_rng(seed)
-    if isinstance(res, _RustGenerator):
-        return Generator._from_rust(res)
-    return Generator(res.bit_generator) if isinstance(res, _np.random.Generator) else res
+    return Generator(PCG64(seed))
 
 
-default_rng.__module__ = __name__
-default_rng._in_rust = _rust_default_rng._in_rust
+def seed(seed=None):
+    """Reseeds the global ``RandomState`` behind the functions of this module."""
+    bits = _rand._bit_generator
+    if isinstance(bits, MT19937):
+        _rand.seed(seed)
+    else:
+        _rand.set_state(type(bits)(seed).state)
 
-_attach(_sys.modules[__name__])
+
+def get_bit_generator():
+    """The bit generator of the global ``RandomState``."""
+    return _rand._bit_generator
+
+
+def set_bit_generator(bitgen):
+    """Makes the global ``RandomState`` draw from ``bitgen``."""
+    _rand._set_bit_generator(bitgen)
+
+
+def __getattr__(name):
+    raise AttributeError(f"numers.random.{name} is not implemented yet")

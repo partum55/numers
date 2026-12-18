@@ -185,6 +185,39 @@ pub(crate) fn chunks<T: Send>(
     raise(mine | errors.into_inner());
 }
 
+/// `f(i, part)` for the consecutive parts of `data` that `sizes` give, which add up to its
+/// length, each on a thread of its own when there are several.
+pub(crate) fn parts<T: Send>(data: &mut [T], sizes: &[usize], f: impl Fn(usize, &mut [T]) + Sync) {
+    let pool = match pool() {
+        Some(pool) if sizes.len() > 1 => pool,
+        _ => {
+            let mut rest = data;
+            for (i, &n) in sizes.iter().enumerate() {
+                let (part, tail) = std::mem::take(&mut rest).split_at_mut(n);
+                rest = tail;
+                f(i, part);
+            }
+            return;
+        }
+    };
+    let mine = take_errors();
+    let errors = AtomicU32::new(0);
+    pool.scope(|s| {
+        let mut rest = data;
+        for (i, &n) in sizes.iter().enumerate() {
+            let (part, tail) = std::mem::take(&mut rest).split_at_mut(n);
+            rest = tail;
+            let (f, errors) = (&f, &errors);
+            s.spawn(move |_| {
+                take_errors();
+                f(i, part);
+                errors.fetch_or(take_errors(), Ordering::Relaxed);
+            });
+        }
+    });
+    raise(mine | errors.into_inner());
+}
+
 /// Multiplications in a matrix product from which threads pay off: 1024 x 1024 x 1024. Below,
 /// waking every thread of the pool (see `faer`) can cost a time slice of the system's scheduler
 /// on a busy machine, more than the work saves, the more so with NumPy's BLAS threads beside.

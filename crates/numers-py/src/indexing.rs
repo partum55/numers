@@ -162,6 +162,14 @@ pub fn argwhere(py: Python<'_>, a: &Obj<'_>) -> PyResult<Py<PyAny>> {
     new(py, guard(py, "argwhere", || manip::argwhere(&x))?)
 }
 
+/// How many elements of `a` are non-zero.
+#[pyfunction]
+pub fn _count_nonzero(py: Python<'_>, a: &Obj<'_>) -> PyResult<Py<PyAny>> {
+    let x = arr(a)?;
+    let n = guard(py, "count_nonzero", || x.count_nonzero())?;
+    crate::scalar::to_py(py, numers::Scalar::I64(n as i64))
+}
+
 /// Counts of each value in `x`, or sums of `weights`.
 #[pyfunction]
 pub fn _bincount(

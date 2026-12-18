@@ -9,6 +9,7 @@ pub(crate) mod fft;
 pub(crate) mod gather;
 pub(crate) mod linalg_extra;
 pub(crate) mod manip;
+pub(crate) mod mask;
 pub(crate) mod math;
 pub(crate) mod par;
 pub(crate) mod reduce;

@@ -5,6 +5,8 @@
 //! `put_along_axis`, `ravel_multi_index`, `unravel_index`, `ix`, `packbits`, `unpackbits`,
 //! and `all_finite`.
 
+use std::borrow::Cow;
+
 use crate::Array;
 use crate::create::{
     Space, cast_checked_array, cast_into_array, copy_same_dtype, empty_like, fill_scalar_in_place,
@@ -19,6 +21,7 @@ use crate::kernels::manip::{
     BitOrder, IndexMode, PadMode, pad_coord, ravel_multi_index_raw, resolve_index,
     unravel_index_raw,
 };
+use crate::kernels::mask;
 use crate::layout::{
     CopyOrder, MAX_NDIM, Order, broadcast_many, checked_count, resolve_axis, shape_text,
 };
@@ -140,6 +143,108 @@ fn true_positions_1d(cond: &Array) -> Result<Vec<usize>> {
         i += 1;
     })?;
     Ok(pos)
+}
+
+/// `m` as truth values in C order.
+fn truths(m: &Array) -> Result<Array> {
+    let b = cast_checked_array(m, DType::Bool)?;
+    Ok(if b.is_c_contiguous() {
+        b
+    } else {
+        b.copy(Order::C)
+    })
+}
+
+/// The truth values of a C-ordered bool array.
+fn bools(t: &Array) -> &[RawBool] {
+    t.as_slice::<RawBool>().expect("a bool array in C order")
+}
+
+/// `a` in C order, without a copy where it already is.
+fn c_order(a: &Array) -> Array {
+    if a.is_c_contiguous() {
+        a.clone()
+    } else {
+        a.copy(Order::C)
+    }
+}
+
+/// The flat C-order positions where `a` is non-zero; `None` for dtypes without numbers.
+pub(crate) fn true_positions(a: &Array) -> Result<Option<Vec<usize>>> {
+    if a.dtype().is_opaque() {
+        return Ok(None);
+    }
+    Ok(Some(mask::positions(bools(&truths(a)?))))
+}
+
+/// The coordinates of the flat C-order `positions` in `shape`, one column per axis.
+pub(crate) fn unravel_positions(positions: &[usize], shape: &[usize]) -> Vec<Vec<usize>> {
+    let mut steps = vec![1usize; shape.len()];
+    for d in (0..shape.len().saturating_sub(1)).rev() {
+        steps[d] = steps[d + 1] * shape[d + 1];
+    }
+    (0..shape.len())
+        .map(|d| {
+            let (step, len) = (steps[d], shape[d]);
+            if d == 0 {
+                positions.iter().map(|&p| p / step).collect()
+            } else {
+                positions.iter().map(|&p| p / step % len).collect()
+            }
+        })
+        .collect()
+}
+
+/// `src[m]` for a bool `m` whose shape is that of the leading axes of `src`: the blocks of the
+/// other axes where `m` is true, in order. `None` for dtypes without numbers.
+pub(crate) fn mask_select(src: &Array, m: &Array) -> Result<Option<Array>> {
+    if src.dtype().is_opaque() || m.dtype() != DType::Bool {
+        return Ok(None);
+    }
+    let t = truths(m)?;
+    let mb = bools(&t);
+    let tail = &src.shape()[m.ndim()..];
+    let block: usize = tail.iter().product();
+    let mut shape = vec![mask::count(mb)];
+    shape.extend_from_slice(tail);
+    let src = c_order(src);
+    let mut out = Array::empty(src.dtype(), &shape, Order::C)?;
+    with_item!(src.dtype(), T => {
+        let s = src.as_slice::<T>().expect("C order");
+        let o = out.as_mut_slice::<T>().expect("a new array");
+        mask::select(s, mb, block, o);
+    });
+    Ok(Some(out))
+}
+
+/// How many elements of the bool `m` are true, where it is in C order.
+pub(crate) fn mask_count(m: &Array) -> Option<usize> {
+    m.as_slice::<RawBool>().map(mask::count)
+}
+
+/// `dst[m] = value` for a bool `m` whose shape is that of the leading axes of `dst`, where
+/// `value` is one value or holds one block per true element of `m` (already cast to the dtype of
+/// `dst`). False where `dst` is not in C order or has no numbers, and nothing was done.
+pub(crate) fn mask_assign(dst: &Array, m: &Array, value: &Array) -> Result<bool> {
+    if !dst.is_c_contiguous() || dst.dtype().is_opaque() || m.dtype() != DType::Bool {
+        return Ok(false);
+    }
+    if !dst.is_writeable() {
+        return Err(Error::ReadOnly);
+    }
+    let t = truths(&detach_if_shares(dst, m))?;
+    let mb = bools(&t);
+    let block: usize = dst.shape()[m.ndim()..].iter().product();
+    let value = c_order(&detach_if_shares(dst, value));
+    let flat = reshape(dst, &[dst.len()], Order::C, Some(false))?;
+    with_item!(dst.dtype(), T => {
+        let v = value.as_slice::<T>().ok_or(Error::ShapeMismatch)?;
+        flat.for_each_row_mut::<T>(0, |_, d| match v {
+            [one] => mask::fill(d, mb, block, *one),
+            _ => mask::place(d, mb, block, v),
+        })?;
+    });
+    Ok(true)
 }
 
 fn flat_to_coord(mut flat: usize, shape: &[usize], coord: &mut [usize]) {
@@ -973,6 +1078,18 @@ pub fn argwhere(a: &Array) -> Result<Array> {
         return Err(Error::InvalidValue);
     }
     let ndim = a.ndim();
+    if let Some(pos) = true_positions(a)? {
+        let count = pos.len();
+        if ndim == 1 {
+            return intp_from_isize(pos.into_iter().map(|p| p as isize).collect(), &[count, 1]);
+        }
+        let cols = unravel_positions(&pos, a.shape());
+        let mut coords = Vec::with_capacity(count * ndim);
+        for i in 0..count {
+            coords.extend(cols.iter().map(|c| c[i] as isize));
+        }
+        return intp_from_isize(coords, &[count, ndim]);
+    }
     let mut coords = Vec::new();
     let mut count = 0usize;
     a.for_each_scalar(|coord, s| {
@@ -1000,6 +1117,9 @@ pub fn compress(cond: &Array, a: &Array, axis: Option<isize>) -> Result<Array> {
         None => (ravel_c(a), 0),
         Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
     };
+    if !src.dtype().is_opaque() && !cond.dtype().is_opaque() {
+        return compress_mask(cond, &src, ax);
+    }
     let at = true_positions_1d(cond)?;
     let len = src.shape()[ax];
     if let Some(&i) = at.iter().find(|&&i| i >= len) {
@@ -1010,6 +1130,41 @@ pub fn compress(cond: &Array, a: &Array, axis: Option<isize>) -> Result<Array> {
         });
     }
     take_axis_indices(&src, &at, ax, Order::C)
+}
+
+/// [`compress`] of plain numbers: the slices of `src` along `axis` where `cond` is true.
+fn compress_mask(cond: &Array, src: &Array, axis: usize) -> Result<Array> {
+    let t = truths(cond)?;
+    let mb = bools(&t);
+    let len = src.shape()[axis];
+    if mb.len() > len
+        && let Some(i) = mb[len..].iter().position(|b| b.0 != 0)
+    {
+        return Err(Error::IndexOutOfRange {
+            index: (len + i) as isize,
+            axis,
+            len,
+        });
+    }
+    let mb = &mb[..mb.len().min(len)];
+    let block: usize = src.shape()[axis + 1..].iter().product();
+    let count = mask::count(mb);
+    let mut shape = src.shape().to_vec();
+    shape[axis] = count;
+    let src = c_order(src);
+    let mut out = Array::empty(src.dtype(), &shape, Order::C)?;
+    if out.is_empty() {
+        return Ok(out);
+    }
+    with_item!(src.dtype(), T => {
+        let s = src.as_slice::<T>().expect("C order");
+        let o = out.as_mut_slice::<T>().expect("a new array");
+        for (row, part) in o.chunks_exact_mut(count * block).enumerate() {
+            let from = row * len * block;
+            mask::select(&s[from..from + mb.len() * block], mb, block, part);
+        }
+    });
+    Ok(out)
 }
 
 /// Constructs an array from an index array and a sequence of choice arrays (`numpy.choose`).
@@ -1135,6 +1290,12 @@ pub fn select_with(conds: &[Array], choices: &[Array], default: &Array) -> Resul
     vec_from_scalars(out_scalars, dtype, &out_shape)
 }
 
+/// `vals` cast to the dtype of `a`, flat in C order, apart from any memory of `a`.
+fn flat_values(a: &Array, vals: &Array) -> Result<Array> {
+    let safe = detach_if_shares(a, vals);
+    Ok(c_order(&ravel_c(&cast_checked_array(&safe, a.dtype())?)))
+}
+
 fn values_for(a: &Array, vals: &Array) -> Result<Vec<Scalar>> {
     let safe = detach_if_shares(a, vals);
     let casted = cast_checked_array(&safe, a.dtype())?;
@@ -1200,6 +1361,33 @@ pub fn place(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
     }
     let safe_mask = detach_if_shares(a, mask);
     let bool_mask = cast_checked_array(&safe_mask, DType::Bool)?;
+    if a.is_c_contiguous() {
+        let t = truths(&bool_mask)?;
+        let mb = bools(&t);
+        let count = mask::count(mb);
+        if count == 0 {
+            return Ok(());
+        }
+        let v = flat_values(a, vals)?;
+        if v.is_empty() {
+            return Err(Error::value("Cannot insert from an empty array!"));
+        }
+        let flat = reshape(a, &[a.len()], Order::C, Some(false))?;
+        with_item!(a.dtype(), T => {
+            let vs = v.as_slice::<T>().expect("C order");
+            if let [one] = vs {
+                flat.for_each_row_mut::<T>(0, |_, d| mask::fill(d, mb, 1, *one))?;
+                return Ok(());
+            }
+            let src: Cow<[T]> = if vs.len() >= count {
+                Cow::Borrowed(&vs[..count])
+            } else {
+                Cow::Owned(vs.iter().cycle().take(count).copied().collect())
+            };
+            flat.for_each_row_mut::<T>(0, |_, d| mask::place(d, mb, 1, &src))?;
+        });
+        return Ok(());
+    }
     let v = values_for(a, vals)?;
     let mut k = 0usize;
     let mut err: Option<Error> = None;
@@ -1240,6 +1428,20 @@ pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
     };
     let safe_mask = detach_if_shares(a, &b_mask);
     let bool_mask = cast_checked_array(&safe_mask, DType::Bool)?;
+    if a.is_c_contiguous() {
+        let v = flat_values(a, vals)?;
+        if v.is_empty() {
+            return Ok(());
+        }
+        let t = truths(&bool_mask)?;
+        let mb = bools(&t);
+        let flat = reshape(a, &[a.len()], Order::C, Some(false))?;
+        with_item!(a.dtype(), T => {
+            let vs = v.as_slice::<T>().expect("C order");
+            flat.for_each_row_mut::<T>(0, |_, d| mask::blend(d, mb, vs))?;
+        });
+        return Ok(());
+    }
     let v = values_for(a, vals)?;
     if v.is_empty() {
         return Ok(());

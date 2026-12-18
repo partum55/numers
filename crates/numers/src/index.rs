@@ -13,6 +13,7 @@ use crate::kernels::gather::{Coords, gather, scatter};
 use crate::kernels::manip::{IndexMode, resolve_index};
 use crate::kernels::shape::copy_into;
 use crate::layout::{MAX_NDIM, Order, broadcast_many, checked_count, resolve_axis, shape_text};
+use crate::manip::{mask_assign, mask_count, mask_select, true_positions, unravel_positions};
 use crate::scalar::Scalar;
 use crate::shape::cast_array;
 
@@ -546,6 +547,22 @@ fn broadcast_value(src: &Array, shape: &[usize]) -> Result<Array> {
     src.broadcast_to(shape)
 }
 
+/// The mask of a key that is one bool array covering the leading axes of `a`, the common
+/// `a[m]`, which skips the general plan.
+fn lone_mask<'a>(a: &Array, key: &'a [IndexItem]) -> Option<&'a Array> {
+    match key {
+        [IndexItem::BoolMask(m)]
+            if m.dtype() == DType::Bool
+                && m.ndim() >= 1
+                && m.ndim() <= a.ndim()
+                && m.shape() == &a.shape()[..m.ndim()] =>
+        {
+            Some(m)
+        }
+        _ => None,
+    }
+}
+
 impl Array {
     /// Generalized NumPy indexing `self[key]`.
     ///
@@ -564,6 +581,11 @@ impl Array {
             return Ok(IndexOutput::Array(view));
         }
 
+        if let Some(m) = lone_mask(self, key)
+            && let Some(out) = mask_select(self, m)?
+        {
+            return Ok(IndexOutput::Array(out));
+        }
         let plan = prepare_advanced(self, &expanded)?;
         let out = Array::zeros(self.dtype(), &plan.final_out_shape, Order::C)?;
         if plan.final_out_shape.contains(&0) {
@@ -636,6 +658,31 @@ impl Array {
             };
         }
 
+        if let Some(m) = lone_mask(self, key)
+            && self.is_c_contiguous()
+            && !self.dtype().is_opaque()
+            && let Some(count) = mask_count(m)
+        {
+            let mut shape = vec![count];
+            shape.extend_from_slice(&self.shape()[m.ndim()..]);
+            let value = match value {
+                IndexValue::Scalar(s) => Some(Array::from_scalar(s.cast_checked(self.dtype())?)?),
+                IndexValue::Array(src) => self.assigned(key, src, &shape)?,
+            };
+            if let Some(value) = value {
+                let one = value.len() == 1;
+                let value = if one {
+                    value.view(0, &[1], &[0])?
+                } else {
+                    value
+                };
+                if mask_assign(self, m, &value)? {
+                    return Ok(());
+                }
+            } else {
+                return Ok(());
+            }
+        }
         let plan = prepare_advanced(self, &expanded)?;
         if plan.sub_perm.has_internal_overlap() {
             return Err(Error::InvalidValue);
@@ -656,43 +703,9 @@ impl Array {
                 )
             }
             IndexValue::Array(src) => {
-                if let [IndexItem::BoolMask(m)] = key
-                    && m.ndim() == self.ndim()
-                    && src.ndim() > 1
-                {
-                    return Err(Error::Type(format!(
-                        "NumPy boolean array indexing assignment requires a 0 or 1-dimensional \
-                         input, input has {} dimensions",
-                        src.ndim()
-                    )));
-                }
-                let b_src = broadcast_value(src, &plan.final_out_shape).map_err(|_| {
-                    let (from, to) = (src.shape(), &plan.final_out_shape[..]);
-                    Error::Value(match key {
-                        [IndexItem::BoolMask(m)] if m.ndim() == self.ndim() && from.len() == 1 => {
-                            format!(
-                                "NumPy boolean array indexing assignment cannot assign {} input \
-                                 values to the {} output values where the mask is true",
-                                from[0], to[0]
-                            )
-                        }
-                        _ => format!(
-                            "shape mismatch: value array of shape {} could not be broadcast to \
-                             indexing result of shape {}",
-                            shape_text(from),
-                            shape_text(to)
-                        ),
-                    })
-                })?;
-                if plan.final_out_shape.contains(&0) {
+                let Some(casted) = self.assigned(key, src, &plan.final_out_shape)? else {
                     return Ok(());
-                }
-                let safe_src = if self.may_overlap(&b_src) {
-                    Cow::Owned(b_src.copy(Order::C))
-                } else {
-                    Cow::Borrowed(&b_src)
                 };
-                let casted = cast_array(&safe_src, self.dtype())?;
                 scatter(
                     &casted,
                     &plan.bcast_shape,
@@ -702,6 +715,48 @@ impl Array {
                 )
             }
         }
+    }
+
+    /// The array `src` that `self[key] = src` assigns to an indexing result of `shape`,
+    /// broadcast to it and cast to the dtype of `self`; `None` when the result is empty.
+    fn assigned(&self, key: &[IndexItem], src: &Array, shape: &[usize]) -> Result<Option<Array>> {
+        if let [IndexItem::BoolMask(m)] = key
+            && m.ndim() == self.ndim()
+            && src.ndim() > 1
+        {
+            return Err(Error::Type(format!(
+                "NumPy boolean array indexing assignment requires a 0 or 1-dimensional \
+                 input, input has {} dimensions",
+                src.ndim()
+            )));
+        }
+        let b_src = broadcast_value(src, shape).map_err(|_| {
+            let (from, to) = (src.shape(), shape);
+            Error::Value(match key {
+                [IndexItem::BoolMask(m)] if m.ndim() == self.ndim() && from.len() == 1 => {
+                    format!(
+                        "NumPy boolean array indexing assignment cannot assign {} input \
+                         values to the {} output values where the mask is true",
+                        from[0], to[0]
+                    )
+                }
+                _ => format!(
+                    "shape mismatch: value array of shape {} could not be broadcast to \
+                     indexing result of shape {}",
+                    shape_text(from),
+                    shape_text(to)
+                ),
+            })
+        })?;
+        if shape.contains(&0) {
+            return Ok(None);
+        }
+        let safe_src = if self.may_overlap(&b_src) {
+            Cow::Owned(b_src.copy(Order::C))
+        } else {
+            Cow::Borrowed(&b_src)
+        };
+        cast_array(&safe_src, self.dtype()).map(Some)
     }
 
     /// Takes elements at `indices` along `axis` (or the flattened array when `axis` is `None`).
@@ -887,6 +942,9 @@ pub fn count_nonzero(a: &Array) -> Result<usize> {
     if a.is_empty() {
         return Ok(0);
     }
+    if let Some(count) = mask_count(a) {
+        return Ok(count);
+    }
     let mut count = 0usize;
     match a.dtype() {
         DType::Bool => a.for_each_strided::<RawBool>(|x| count += usize::from(bool::from(x)))?,
@@ -936,6 +994,16 @@ pub fn nonzero(a: &Array) -> Result<Vec<Array>> {
         return Err(Error::InvalidValue);
     }
     let ndim = a.ndim();
+    if let Some(pos) = true_positions(a)? {
+        let count = pos.len();
+        if ndim == 1 {
+            return Ok(vec![intp_vec_to_array(pos, &[count])?]);
+        }
+        return unravel_positions(&pos, a.shape())
+            .into_iter()
+            .map(|c| intp_vec_to_array(c, &[count]))
+            .collect();
+    }
     let mut cols = vec![Vec::<usize>::new(); ndim];
     a.for_each_scalar(|coord, val| {
         if val.to_bool() {

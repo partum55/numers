@@ -55,9 +55,6 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scalar::_scalar_str, m)?)?;
     m.add_class::<ufunc::PyUfunc>()?;
     m.add_function(wrap_pyfunction!(ufunc::_ufuncs, m)?)?;
-    m.add_function(wrap_pyfunction!(ufunc::frexp, m)?)?;
-    m.add_function(wrap_pyfunction!(ufunc::modf, m)?)?;
-    m.add_function(wrap_pyfunction!(ufunc::ldexp, m)?)?;
     m.add_function(wrap_pyfunction!(options::_geterr, m)?)?;
     m.add_function(wrap_pyfunction!(options::_seterr, m)?)?;
     m.add_function(wrap_pyfunction!(options::_get_printoptions, m)?)?;

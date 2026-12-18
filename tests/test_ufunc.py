@@ -46,8 +46,9 @@ def test_reduce_accumulate_outer_at():
     assert nr.multiply.reduce([1, 2, 3], initial=10) == 60
     assert nr.maximum.reduce([3, 1, 7]) == 7 and nr.logical_or.reduce([False, True]) == True  # noqa: E712
     assert nr.add.reduce(a, axis=(0, 1)) == 15
-    with pytest.raises(NotImplementedError):
-        nr.subtract.reduce(a)
+    assert nr.subtract.reduce(a).tolist() == [-3, -3, -3]
+    with pytest.raises(ValueError, match="not reorderable"):
+        nr.subtract.reduce(a, axis=(0, 1))
     with pytest.raises(ValueError, match="binary"):
         nr.sin.reduce(a)
     assert nr.multiply.accumulate(nr.array([1, 2, 3, 4])).tolist() == [1, 2, 6, 24]

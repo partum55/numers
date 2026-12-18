@@ -320,11 +320,8 @@ fn check_ufunc(op: Ufunc, dts: [DType; 2], seed: u64, case: &Case) {
     let s = &broadcast(&[arrays[0].shape(), arrays[1].shape()])[..];
     let dt = result_type(&[Operand::Array(dts[0]), Operand::Array(dts[1])]).unwrap();
     let got = call(op, &[Arg::Array(&arrays[0]), Arg::Array(&arrays[1])], None);
-    if op == Ufunc::Less && dt.is_float() && !dts[0].is_float() && !dts[1].is_float() {
-        // Known gap: NumPy compares int64 with uint64 exactly; numers refuses, not rounds.
-        assert!(got.is_err(), "{dts:?} comparison");
-        return;
-    }
+    // int64 and uint64 are compared exactly, not in their common float64.
+    let exact = op == Ufunc::Less && dt.is_float() && !dts[0].is_float() && !dts[1].is_float();
     let got = got.unwrap().array;
     let out_dt = if op == Ufunc::Less { DType::Bool } else { dt };
     assert_eq!((got.dtype(), got.shape()), (out_dt, s));
@@ -332,10 +329,16 @@ fn check_ufunc(op: Ufunc, dts: [DType; 2], seed: u64, case: &Case) {
         let x: Vec<Scalar> = (0..2)
             .map(|k| {
                 let v = tables[k][models[k].pos(&bcast_coord(&c, &models[k].shape))];
+                if exact {
+                    return v;
+                }
                 v.cast_checked(dt).unwrap()
             })
             .collect();
-        let want = reference(op, dt, x[0], x[1]);
+        let want = match exact {
+            true => Scalar::Bool(int(x[0]) < int(x[1])),
+            false => reference(op, dt, x[0], x[1]),
+        };
         let have = got.get_scalar(&c).unwrap();
         assert!(
             have == want || (have.is_nan() && want.is_nan()),

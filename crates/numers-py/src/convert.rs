@@ -59,7 +59,7 @@ pub fn to_array(
 }
 
 /// A zero-copy array on the PEP 3118 buffer or the `__array_interface__` of `obj`.
-fn foreign(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
+pub fn foreign(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
     if let Some(a) = crate::ffi::from_buffer(obj)? {
         return Ok(Some(a));
     }

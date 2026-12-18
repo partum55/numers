@@ -147,7 +147,7 @@ fn real_of(dtype: DType) -> DType {
 }
 
 /// Pairwise 8-lane reduction over a contiguous slice, matching NumPy's `NUMPY_BUFFER` accuracy.
-fn pairwise_fold<T: Copy>(slice: &[T], mut op: impl FnMut(T, T) -> T) -> T {
+pub(crate) fn pairwise_fold<T: Copy>(slice: &[T], mut op: impl FnMut(T, T) -> T) -> T {
     fn rec<T: Copy>(s: &[T], op: &mut impl FnMut(T, T) -> T) -> T {
         if s.len() <= 128 {
             if s.len() < 8 {
@@ -268,40 +268,29 @@ fn reduce_f16(
     let r = match what {
         Norm => return Err(Error::NotImplemented("norm of float16")),
         Var | Std => {
-            if opts.where_.is_some() || opts.initial.is_some() {
-                return Err(Error::NotImplemented(
-                    "var/std of float16 with where or initial",
-                ));
+            if opts.initial.is_some() {
+                return Err(Error::InvalidValue);
             }
-            let plan = plan_reduction(a, axes, true)?;
-            let n = plan.count as i64;
             let keep = ReduceOptions {
                 keepdims: true,
-                out: None,
+                where_: opts.where_,
                 ..Default::default()
             };
-            let mean = ufunc(
-                Ufunc::Divide,
-                &[
-                    Input::Array(&reduce_with(a, Sum, axes, keep)?),
-                    Input::Int(n),
-                ],
-            )?;
+            let shape = plan_reduction(a, axes, opts.keepdims)?.left_shape;
+            let count = count_included(a, axes, keep)?;
+            let mean = divide_f16(&reduce_with(a, Sum, axes, keep)?, &count)?;
             let dev = ufunc(Ufunc::Subtract, &[Input::Array(a), Input::Array(&mean)])?;
             let sq = ufunc(Ufunc::Multiply, &[Input::Array(&dev), Input::Array(&dev)])?;
-            let total = reduce_with(
-                &sq,
-                Sum,
-                axes,
-                ReduceOptions {
-                    keepdims: opts.keepdims,
-                    ..keep
-                },
+            let total = reduce_with(&sq, Sum, axes, keep)?;
+            let free = ufunc(
+                Ufunc::Subtract,
+                &[Input::Array(&count), Input::Int(opts.ddof)],
             )?;
-            let var = ufunc(
-                Ufunc::Divide,
-                &[Input::Array(&total), Input::Int((n - opts.ddof).max(0))],
-            )?;
+            let free = ufunc(Ufunc::Maximum, &[Input::Array(&free), Input::Int(0)])?;
+            let var = divide_f16(&total, &free)?
+                .copy(Order::C)
+                .reshape(&shape)
+                .ok_or(Error::InvalidValue)?;
             if what == Var {
                 var
             } else {
@@ -335,6 +324,19 @@ fn reduce_f16(
         }
     };
     write_out_or_return(r, opts.out, what)
+}
+
+/// The number of elements of `a` that each result of a reduction with `opts` includes.
+fn count_included(a: &Array, axes: Option<&[isize]>, opts: ReduceOptions<'_>) -> Result<Array> {
+    let ones = Array::from_scalar(Scalar::I64(1))?.broadcast_to(a.shape())?;
+    reduce_with(&ones, Sum, axes, opts)
+}
+
+/// float16 `sums` divided by int64 `counts`: in float64, as NumPy promotes the two.
+fn divide_f16(sums: &Array, counts: &Array) -> Result<Array> {
+    use crate::ufunc::{Arg, Ufunc, call};
+    let args = [Arg::Array(sums), Arg::Array(counts)];
+    call(Ufunc::Divide, &args, None)?.array.astype(DType::F16)
 }
 
 fn reduce_cast_dtype(
@@ -817,6 +819,7 @@ trait ScalarNanExt: Sized {
 impl ScalarNanExt for Scalar {
     fn from_nan_of(dtype: DType) -> Result<Self> {
         Ok(match dtype {
+            DType::F16 => Scalar::F16(f16::from_f32(f32::NAN)),
             DType::F32 => Scalar::F32(f32::NAN),
             DType::F64 => Scalar::F64(f64::NAN),
             DType::C64 => Scalar::C64(Complex::new(f32::NAN, f32::NAN)),
@@ -2225,6 +2228,29 @@ pub fn nan_cumulate(a: &Array, axis: Option<isize>, multiply: bool) -> Result<Ar
     cumulate_impl(a, axis, multiply, false, None, None, true)
 }
 
+/// [`nan_cumulate`] in `dtype`, into `out` if given.
+pub fn nan_cumulate_with(
+    a: &Array,
+    axis: Option<isize>,
+    multiply: bool,
+    dtype: Option<DType>,
+    out: Option<&Array>,
+) -> Result<Array> {
+    // NaN is replaced before the cast: integers have none.
+    let a = nan_replaced(a, Scalar::I64(i64::from(multiply)))?;
+    cumulate_impl(&a, axis, multiply, false, dtype, out, false)
+}
+
+/// `a` with `value` in place of every NaN.
+fn nan_replaced(a: &Array, value: Scalar) -> Result<Array> {
+    use crate::ufunc::{Arg, Ufunc, call};
+    if !a.dtype().is_float() && !a.dtype().is_complex() {
+        return Ok(a.clone());
+    }
+    let isnan = call(Ufunc::Isnan, &[Arg::Array(a)], None)?.array;
+    isnan.where_select(value.cast_unsafe(a.dtype())?, a)
+}
+
 fn cumulate_impl(
     a: &Array,
     axis: Option<isize>,
@@ -2616,9 +2642,7 @@ pub fn nan_reduce(
     }
     if dtype == DType::F16 {
         return match what {
-            NanOp::Mean | NanOp::Var | NanOp::Std => {
-                Err(Error::NotImplemented("nanmean/nanvar/nanstd of float16"))
-            }
+            NanOp::Mean | NanOp::Var | NanOp::Std => nan_moment_f16(a, what, axes, keepdims, ddof),
             _ => narrow(nan_reduce(&widen(a)?, what, axes, keepdims, ddof)?),
         };
     }
@@ -2723,6 +2747,137 @@ pub fn nan_reduce(
     }
     assign(&k_out, &shaped)?;
     Ok(k_out)
+}
+
+/// [`nan_reduce`] with all options of a reduction. `ptp` takes only `out` and `keepdims`, and only
+/// `Sum`, `Prod`, `Min` and `Max` take `initial`.
+///
+/// ```
+/// use numers::reduce::{NanOp, ReduceOptions, nan_reduce_with};
+/// use numers::{Array, DType, RawBool, Scalar};
+///
+/// let a = Array::from_vec(vec![1.0f64, f64::NAN, 3.0, 8.0], &[4])?;
+/// let mask = Array::from_vec([true, true, true, false].map(RawBool::from).to_vec(), &[4])?;
+/// let opts = ReduceOptions { where_: Some(&mask), dtype: Some(DType::F32), ..Default::default() };
+/// let mean = nan_reduce_with(&a, NanOp::Mean, None, opts)?;
+/// assert_eq!(mean.get_scalar(&[])?, Scalar::F32(2.0));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn nan_reduce_with(
+    a: &Array,
+    what: NanOp,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+) -> Result<Array> {
+    use crate::ufunc::Ufunc;
+    let plain = opts.dtype.is_none() && opts.initial.is_none() && opts.where_.is_none();
+    let has_nan = a.dtype().is_float() || a.dtype().is_complex();
+    let r = match what {
+        _ if plain => nan_reduce(a, what, axes, opts.keepdims, opts.ddof)?,
+        NanOp::Ptp => return Err(Error::InvalidValue),
+        NanOp::Sum => return reduce_with(&nan_replaced(a, Scalar::I64(0))?, Sum, axes, opts),
+        NanOp::Prod => return reduce_with(&nan_replaced(a, Scalar::I64(1))?, Prod, axes, opts),
+        NanOp::Min | NanOp::Max => {
+            let op = if what == NanOp::Min {
+                Ufunc::Fmin
+            } else {
+                Ufunc::Fmax
+            };
+            let r = op.reduce(a, axes, opts)?;
+            let mut all_nan = false;
+            r.for_each_scalar(|_, s| all_nan |= s.is_nan())?;
+            if all_nan {
+                report(FpFlags::INVALID, nan_op_name(what))?;
+            }
+            return Ok(r);
+        }
+        _ if opts.initial.is_some() => return Err(Error::InvalidValue),
+        NanOp::Mean if !has_nan => return reduce_with(a, Mean, axes, opts),
+        NanOp::Var if !has_nan => return reduce_with(a, Var, axes, opts),
+        NanOp::Std if !has_nan => return reduce_with(a, Std, axes, opts),
+        NanOp::Mean | NanOp::Var | NanOp::Std => {
+            // Excluded elements are skipped as NaN.
+            let mut x = a.clone();
+            if let Some(m) = opts.where_ {
+                let m = prepare_where_mask(m, a.shape())?;
+                x = m.where_select(a, Scalar::from_nan_of(a.dtype())?)?;
+            }
+            if let Some(d) = opts.dtype {
+                if !d.is_float() && !d.is_complex() {
+                    return Err(Error::UnsupportedDType {
+                        op: nan_op_name(what),
+                        dtype: d,
+                    });
+                }
+                x = x.astype(d)?;
+            }
+            let r = nan_reduce(&x, what, axes, opts.keepdims, opts.ddof)?;
+            match opts.dtype {
+                Some(d) => r.astype(d)?, // NumPy's variance in a complex dtype is complex too.
+                None => r,
+            }
+        }
+    };
+    let Some(out) = opts.out else {
+        return Ok(r);
+    };
+    assign(out, &r)?;
+    Ok(out.clone())
+}
+
+/// `nanmean`, `nanvar` and `nanstd` of float16, rounding after the same steps as NumPy.
+fn nan_moment_f16(
+    a: &Array,
+    what: NanOp,
+    axes: Option<&[isize]>,
+    keepdims: bool,
+    ddof: i64,
+) -> Result<Array> {
+    use crate::ufunc::{Arg, Ufunc, call};
+    let name = nan_op_name(what);
+    let binary = |op, x: &Array, y: Arg| Ok(call(op, &[Arg::Array(x), y], None)?.array);
+    let included = binary(Ufunc::Equal, a, Arg::Array(a))?;
+    let keep = ReduceOptions {
+        keepdims: true,
+        ..Default::default()
+    };
+    let shape = plan_reduction(a, axes, keepdims)?.left_shape;
+    let mut count = count_included(
+        a,
+        axes,
+        ReduceOptions {
+            where_: Some(&included),
+            ..keep
+        },
+    )?;
+    let x = nan_replaced(a, Scalar::I64(0))?;
+    // Division by a count of 0 is reported once, as an invalid value.
+    let quiet = crate::ErrState {
+        divide: crate::ErrAction::Ignore,
+        invalid: crate::ErrAction::Ignore,
+        ..crate::get_err()
+    };
+    let divide = |x: &Array, n: &Array| crate::with_errstate(quiet, || divide_f16(x, n));
+    let mut r = divide(&reduce_with(&x, Sum, axes, keep)?, &count)?;
+    if what != NanOp::Mean {
+        let dev = binary(Ufunc::Subtract, &x, Arg::Array(&r))?;
+        let dev = included.where_select(&dev, Scalar::zero(DType::F16)?)?;
+        let sq = binary(Ufunc::Multiply, &dev, Arg::Array(&dev))?;
+        count = binary(Ufunc::Subtract, &count, Arg::Int(ddof))?;
+        r = divide(&reduce_with(&sq, Sum, axes, keep)?, &count)?;
+    }
+    let bad = binary(Ufunc::LessEqual, &count, Arg::Int(0))?;
+    if bad
+        .to_vec::<RawBool>()
+        .is_some_and(|b| b.contains(&RawBool::from(true)))
+    {
+        report(FpFlags::INVALID, name)?;
+        r = bad.where_select(Scalar::from_nan_of(DType::F16)?, &r)?;
+    }
+    if what == NanOp::Std {
+        r = call(Ufunc::Sqrt, &[Arg::Array(&r)], None)?.array;
+    }
+    r.copy(Order::C).reshape(&shape).ok_or(Error::InvalidValue)
 }
 
 fn nan_op_name(what: NanOp) -> &'static str {

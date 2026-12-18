@@ -212,7 +212,9 @@ fn clip_bound(b: Option<&Obj<'_>>, a: &Array, upper: bool) -> PyResult<Option<Op
         return Ok(None);
     };
     if b.is_exact_instance_of::<PyInt>() {
-        if let Ok(info) = a.dtype().iinfo() {
+        if a.dtype().is_integer()
+            && let Ok(info) = a.dtype().iinfo()
+        {
             if if upper {
                 b.ge(info.max)?
             } else {

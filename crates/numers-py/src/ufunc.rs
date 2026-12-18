@@ -744,9 +744,18 @@ impl PyUfunc {
         dtype: Option<Obj<'py>>,
         kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        let mut args: Vec<Obj<'py>> = args.iter().collect();
+        // The usual call, with operands only.
+        if let (Kind::Plain(op), OutArg::Missing, None, None, None) =
+            (self.0, &out, &r#where, &dtype, kwargs)
+            && args.len() == op.inputs()
+        {
+            let refs: Vec<&Obj<'py>> = args.iter().collect();
+            let done = ufunc_with(py, op, &refs, None, None, casting_of(casting)?, None)?;
+            return done.ok_or_else(|| no_loop(op, &[]));
+        }
         let name = self.__name__();
         let (nin, nargs) = (self.nin(), self.nargs());
-        let mut args: Vec<Obj<'py>> = args.iter().collect();
         let mut out = out;
         if args.len() < nin || args.len() > nargs {
             let were = if args.len() == 1 { "was" } else { "were" };

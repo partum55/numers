@@ -172,15 +172,19 @@ def shape(a):
 
 
 def size(a, axis=None):
-    a, total = _a(a), 1
+    a = _a(a)
     if axis is None:
         return a.size
-    for ax in axis if isinstance(axis, tuple) else (axis,):
-        if not -a.ndim <= ax < a.ndim:
-            from . import exceptions
-            raise exceptions.AxisError(f"axis {ax} is out of bounds for array of dimension {a.ndim}")
-        total *= a.shape[ax]
-    return total
+    if isinstance(axis, tuple):
+        total = 1
+        for ax in axis:
+            total *= size(a, ax)
+        return total
+    try:
+        return a.shape[axis]
+    except IndexError:
+        from . import exceptions
+        raise exceptions.AxisError(f"axis {axis} is out of bounds for array of dimension {a.ndim}") from None
 
 
 def copy(a, order="K"):

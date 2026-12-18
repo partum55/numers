@@ -15,7 +15,7 @@ np = pytest.importorskip("numpy")
 
 def test_tables():
     chars = set(nr.typecodes["All"])
-    assert chars == {c for c in np.typecodes["All"] if c not in "gGSUVOMm"}
+    assert chars == {c for c in np.typecodes["All"] if c not in "gGO"}
     for key, codes in nr.typecodes.items():
         assert codes == "".join(c for c in np.typecodes[key] if c in chars), key
         assert all(nr.dtype(c).name == np.dtype(c).name for c in codes)

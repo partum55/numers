@@ -1200,7 +1200,7 @@ impl PyArray {
                 a.view_with_dtype(DType::opaque(size, 1)?, 0, shape, strides)
             })?;
             let raw = Bound::new(slf.py(), PyArray::derived(slf, raw))?;
-            let raw = np.call_method1("asarray", (PyMemoryView::from(raw.as_any())?,))?;
+            let raw = np.call_method1("asarray", (raw,))?; // through the array interface
             raw.call_method1("view", (crate::dtype::to_numpy(np.as_any(), a.dtype())?,))?
         };
         if let Some(d) = dtype.filter(|d| !d.is_none()) {

@@ -50,10 +50,11 @@ impl PyArray {
         if has(ffi::PyBUF_ANY_CONTIGUOUS) && !c && !f {
             return Err(PyBufferError::new_err("ndarray is not contiguous"));
         }
-        let format = array
-            .dtype()
-            .pep3118()
-            .ok()
+        // NumPy reads `3x` as a record without fields; without a buffer it asks for the array
+        // interface, which says `|V3`.
+        let format = Some(array.dtype())
+            .filter(|d| !holds_void(*d))
+            .and_then(|d| d.pep3118().ok())
             .and_then(|f| CString::new(f).ok())
             .ok_or_else(|| {
                 let d = array.dtype();
@@ -209,6 +210,13 @@ impl PyArray {
     fn __dlpack_device__(&self) -> (i32, i32) {
         (KDL_CPU, 0)
     }
+}
+
+/// Whether elements are raw bytes or records with such a field.
+fn holds_void(d: DType) -> bool {
+    d.is_opaque()
+        || d.fields()
+            .is_some_and(|l| l.fields().iter().any(|f| holds_void(f.dtype)))
 }
 
 const KDL_CPU: i32 = 1;

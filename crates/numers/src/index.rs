@@ -600,6 +600,26 @@ impl Array {
         Ok(IndexOutput::Array(out))
     }
 
+    /// NumPy's check of `self[key] = value` where `value` is nested sequences (lists or tuples)
+    /// with `value_ndim` levels, not an array: when `key` is basic, so that `self[key]` is a
+    /// view, the sequences may not have more axes than the view. `a[0] = [[1, 2]]` on a 2-d `a`
+    /// is an error although an array of that shape broadcasts. Fancy and boolean keys have no
+    /// such limit.
+    pub fn check_sequence_assignment(&self, key: &[IndexItem], value_ndim: usize) -> Result<()> {
+        let (expanded, is_advanced) = expand_ellipsis(self.ndim(), key)?;
+        if is_advanced {
+            return Ok(());
+        }
+        let n = basic_view(self, &expanded)?.0.ndim();
+        if value_ndim > n {
+            return Err(Error::Value(format!(
+                "setting an array element with a sequence. The requested array would exceed the \
+                 maximum number of dimension of {n}."
+            )));
+        }
+        Ok(())
+    }
+
     /// Generalized NumPy indexed assignment `self[key] = value`.
     ///
     /// Guards against read-only destinations, internal write overlap, and source/destination
@@ -666,6 +686,15 @@ impl Array {
                 Ok(())
             }
             IndexValue::Array(src) => {
+                if let [IndexItem::BoolMask(m)] = key {
+                    if m.ndim() == self.ndim() && src.ndim() > 1 {
+                        return Err(Error::Type(format!(
+                            "NumPy boolean array indexing assignment requires a 0 or \
+                             1-dimensional input, input has {} dimensions",
+                            src.ndim()
+                        )));
+                    }
+                }
                 let b_src = broadcast_value(src, &plan.final_out_shape).map_err(|_| {
                     let (from, to) = (src.shape(), &plan.final_out_shape[..]);
                     Error::Value(match key {

@@ -1,4 +1,4 @@
-"""genfromtxt(dtype=None) against NumPy."""
+"""genfromtxt(dtype=None) and assignment of nested sequences, against NumPy."""
 
 import io
 import warnings
@@ -51,3 +51,30 @@ def test_genfromtxt_empty():
         assert np.genfromtxt(io.StringIO("# c\n"), dtype=None).dtype.names == ()
     with pytest.raises(NotImplementedError, match="structured"):
         nr.genfromtxt(io.StringIO("# c\n"), dtype=None)
+
+
+@pytest.mark.parametrize("key, value", [
+    ("0", "[[1, 2]]"), ("0", "[[1]]"), ("0", "[[[1, 2]]]"), ("0", "((1, 2),)"), ("0", "[(1, 2)]"), ("0", "[[]]"),
+    ("0", "[1, [2]]"), ("0", "[[1], [2]]"), ("0", "[[1, 2], [3, 4]]"), ("0", "[xp.array([1, 2])]"),
+    ("0", "[1]"), ("0", "[1, 2]"), ("0", "xp.array([[1, 2]])"), ("0", "xp.array([[[1]]])"),
+    ("xp.int64(0)", "[[1, 2]]"), ("slice(None)", "[[[1, 2]]]"), ("slice(None)", "[[[1, 2], [3, 4]]]"),
+    ("slice(None)", "[[1, 2]]"), ("...", "[[[1, 2]]]"), ("(..., 0)", "[[1, 2]]"), ("(slice(1, None), 0)", "[[1]]"),
+    ("(slice(None), 0)", "[[1], [2]]"), ("(0, None)", "[[1, 2]]"), ("(0, None)", "[[[1, 2]]]"),
+    ("slice(0, 1)", "[[[1, 2]]]"), ("(0, 0)", "[1]"), ("(0, 0)", "[[1]]"), ("(0, 0)", "xp.array([1])"),
+    ("[0]", "[[[1, 2]]]"), ("[0]", "[[[[1, 2]]]]"), ("[0, 1]", "[[[1, 2]]]"), ("(0, [0, 1])", "[[[1, 2]]]"),
+    ("xp.ones((2, 2), bool)", "[[1, 2, 3, 4]]"), ("xp.ones((2, 2), bool)", "xp.array([[1]])"),
+    ("xp.zeros((2, 2), bool)", "[[1]]"), ("(xp.ones((2, 2), bool),)", "[[1]]"),
+    ("(xp.ones((2, 2), bool), ...)", "[[1]]"), ("xp.array([True, False])", "[[1, 2]]"),
+    ("[[True, True], [True, True]]", "xp.array([[1]])"), ("True", "[[[1]]]"),
+])
+def test_setitem_nested(key, value):
+    check(f"a = xp.zeros((2, 2)); a[{key}] = {value}")
+
+
+@pytest.mark.parametrize("code", [
+    "a = xp.zeros(3); a[:] = [[1, 2, 3]]", "a = xp.zeros(3); a[0] = [1]", "a = xp.zeros(()); a[...] = [[1]]",
+    "a = xp.zeros(()); a[()] = [1]", "a = xp.zeros(()); a[True] = [[1]]", "a = xp.zeros(3); a[xp.ones(3, bool)] = [[1, 2, 3]]",
+    "a = xp.zeros((2, 2), int); a[0] = [[1, 2]]",
+])
+def test_setitem_nested_other_shapes(code):
+    check(code)

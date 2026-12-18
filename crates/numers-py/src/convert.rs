@@ -472,13 +472,43 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
         let s = coerce(value, a.dtype())?;
         return guard(py, "setitem", || a.set(key, IndexValue::Scalar(s)));
     }
-    let v = to_array(value, Some(a.dtype()))?.0;
-    if v.ndim() > 0 && key.len() == a.ndim() && key.iter().all(|k| matches!(k, IndexItem::Int(_))) {
+    let element = key.len() == a.ndim() && key.iter().all(|k| matches!(k, IndexItem::Int(_)));
+    let nested = !element && (value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>());
+    let check = |depth| guard(py, "setitem", || a.check_sequence_assignment(key, depth));
+    let v = match to_array(value, Some(a.dtype())) {
+        Ok(v) => v.0,
+        Err(e) => {
+            if nested {
+                check(nesting(value)?)?;
+            }
+            return Err(e);
+        }
+    };
+    if v.ndim() > 0 && element {
         return Err(PyValueError::new_err(
             "setting an array element with a sequence.",
         ));
     }
+    if nested {
+        check(v.ndim())?;
+    }
     guard(py, "setitem", || a.set(key, IndexValue::Array(&v)))
+}
+
+/// How many axes nested lists and tuples reach, counting those of arrays inside them: deeper
+/// than the shape NumPy would find where they are ragged.
+fn nesting(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
+    if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+        let mut deepest = 0;
+        for item in obj.try_iter()? {
+            deepest = deepest.max(nesting(&item?)?);
+        }
+        return Ok(deepest + 1);
+    }
+    match obj.getattr("ndim").and_then(|n| n.extract::<usize>()) {
+        Ok(n) if !obj.is_instance_of::<PyString>() => Ok(n),
+        _ => Ok(0),
+    }
 }
 
 /// `axis` of an array with `ndim` axes, counted from the first.

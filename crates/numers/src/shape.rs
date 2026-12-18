@@ -898,10 +898,12 @@ fn inspect_block(b: &Block<'_>, depth: usize) -> Result<(usize, usize, DType)> {
             if items.is_empty() {
                 return Err(Error::Empty);
             }
-            let (mut max_depth, mut max_ndim, mut common) = inspect_block(&items[0], depth + 1)?;
+            let (max_depth, mut max_ndim, mut common) = inspect_block(&items[0], depth + 1)?;
             for item in &items[1..] {
                 let (d, nd, dt) = inspect_block(item, depth + 1)?;
-                max_depth = max_depth.max(d);
+                if d != max_depth {
+                    return Err(Error::ShapeMismatch);
+                }
                 max_ndim = max_ndim.max(nd);
                 if dt != common {
                     common = promote_types(common, dt)?;
@@ -950,20 +952,34 @@ fn eval_block(
     }
 }
 
-/// Assembles an array from nested lists of blocks, matching NumPy's `numpy.block`.
+/// Whether every array of `b` satisfies `f`.
+fn all_blocks(b: &Block<'_>, f: fn(&Array) -> bool) -> bool {
+    match b {
+        Block::Array(a) => f(a),
+        Block::List(items) => items.iter().all(|i| all_blocks(i, f)),
+    }
+}
+
+/// Assembles an array from nested lists of blocks, matching NumPy's `numpy.block`: every list
+/// must be equally deep ([`Error::ShapeMismatch`]) and not empty. The result is in Fortran order
+/// when all the blocks are and some are not in C order.
 pub fn block(blocks: &Block<'_>) -> Result<Array> {
     let (max_depth, max_ndim, common) = inspect_block(blocks, 0)?;
     let final_ndim = max_depth.max(max_ndim);
     if final_ndim > MAX_NDIM {
         return Err(Error::TooManyDims(final_ndim));
     }
-    if max_depth == 0 {
-        return match blocks {
-            Block::Array(a) => Ok(a.copy(Order::C)),
-            Block::List(_) => unreachable!(),
-        };
-    }
-    eval_block(blocks, 0, max_depth, final_ndim, common)
+    let fortran =
+        all_blocks(blocks, Array::is_f_contiguous) && !all_blocks(blocks, Array::is_c_contiguous);
+    let order = if fortran { Order::F } else { Order::C };
+    let out = eval_block(blocks, 0, max_depth, final_ndim, common)?;
+    // A single block comes back as a view of the input.
+    let ours = out.storage().exports() == 0 && std::sync::Arc::strong_count(out.storage()) == 1;
+    Ok(if ours && !fortran {
+        out
+    } else {
+        out.copy(order)
+    })
 }
 
 /// Splits `a` into `sections` equal views along `axis`.

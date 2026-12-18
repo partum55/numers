@@ -56,6 +56,61 @@ class errstate(_contextlib.ContextDecorator):
             seterrcall(self._oldcall)
 
 
+_bufsize = 8192
+
+
+def getbufsize():
+    """The buffer size of ufuncs, for compatibility: numers' loops do not use one."""
+    return _bufsize
+
+
+def setbufsize(size):
+    """Sets what ``getbufsize`` returns (nothing else changes); gives the old value."""
+    import operator
+    global _bufsize
+    size = operator.index(size)
+    if size < 0:
+        raise ValueError("buffer size must be non-negative")
+    if size > 10e6:
+        raise ValueError(f"Buffer size, {size}, is too big")
+    if size < 5:
+        raise ValueError(f"Buffer size, {size}, is too small")
+    if size % 16 != 0:
+        raise ValueError(f"Buffer size, {size}, is not a multiple of 16")
+    old, _bufsize = _bufsize, size
+    return old
+
+
+def show_config(mode="stdout"):
+    """Prints how numers was built, or returns it as a dict with ``mode='dicts'``."""
+    import platform
+    import sys
+    from importlib import metadata
+    if mode not in ("stdout", "dicts"):
+        raise AttributeError(f"Invalid `mode`, use one of: stdout, dicts (got {mode!r})")
+    try:
+        version = metadata.version("numers")
+    except metadata.PackageNotFoundError:
+        version = "unknown"
+    config = {"numers": {"version": version, "language": "rust", "blas": "none (Rust kernels)"},
+              "Machine Information": {"cpu": platform.machine(), "system": platform.system().lower(),
+                                      "endian": sys.byteorder},
+              "Python Information": {"path": sys.executable, "version": platform.python_version()}}
+    if mode == "dicts":
+        return config
+    for title, items in config.items():
+        print(f"{title}:")
+        for name, value in items.items():
+            print(f"  {name}: {value}")
+
+
+def show_runtime():
+    """Prints the numers, Python and system versions in use."""
+    import platform
+    import sys
+    print(f"numers {show_config('dicts')['numers']['version']}\nPython {sys.version}\n{platform.platform()}")
+
+
 def get_printoptions():
     """The current print options, as a dict."""
     return _n._get_printoptions()

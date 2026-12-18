@@ -1,7 +1,7 @@
 """Joining, splitting and rearranging arrays."""
 
 from . import _numers as _n
-from ._numers import (append, broadcast_arrays, broadcast_to, delete, expand_dims, flip, insert, moveaxis, resize,
+from ._numers import (append, block, broadcast_arrays, broadcast_shapes, broadcast_to, delete, expand_dims, flip, insert, moveaxis, resize,
                       roll, rollaxis, rot90, tile, trim_zeros, unstack)
 
 

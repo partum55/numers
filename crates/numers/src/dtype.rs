@@ -556,6 +556,34 @@ pub fn min_scalar_type(value: Operand) -> Option<DType> {
     }
 }
 
+/// Smallest type holding the value of a typed scalar (`numpy.min_scalar_type(numpy.float64(3))`).
+///
+/// ```
+/// use numers::{DType, Scalar, dtype::min_scalar_type_of};
+///
+/// assert_eq!(min_scalar_type_of(Scalar::I64(-260)), DType::I16);
+/// assert_eq!(min_scalar_type_of(Scalar::F64(1e10)), DType::F32);
+/// assert_eq!(min_scalar_type_of(Scalar::I8(3)), DType::U8);
+/// ```
+pub fn min_scalar_type_of(value: crate::Scalar) -> DType {
+    let dtype = value.dtype();
+    let operand = match value {
+        crate::Scalar::U64(v) => Operand::Int(v.into()),
+        _ if dtype.is_bool() => Operand::Bool,
+        _ if dtype.is_complex() => {
+            let z = value.to_c128();
+            let fits = z.re.abs() < 3.4e38 && z.im.abs() < 3.4e38;
+            return if fits { DType::C64 } else { DType::C128 };
+        }
+        _ => match (dtype.is_integer(), value.to_i64(), value.to_f64()) {
+            (true, Some(v), _) => Operand::Int(v.into()),
+            (false, _, Some(v)) => Operand::Float(v),
+            _ => return dtype,
+        },
+    };
+    min_scalar_type(operand).unwrap_or(dtype)
+}
+
 /// Float or complex type holding values of `dtypes` (`numpy.common_type`; float16 for none).
 pub fn common_type(dtypes: &[DType]) -> Result<DType> {
     let mut out: Option<DType> = None;

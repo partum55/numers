@@ -39,6 +39,9 @@ pub fn to_array(
     if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
         return Err(unsupported("str and bytes (Wave C6)"));
     }
+    if let Ok(it) = obj.cast::<crate::flat::FlatIter>() {
+        return it.borrow().ravel(py);
+    }
     if let Some(a) = foreign(obj)? {
         return Ok((a, Some(obj.clone().unbind())));
     }
@@ -291,7 +294,7 @@ pub fn index_key(key: &Bound<'_, PyAny>) -> PyResult<Vec<IndexItem>> {
     }
 }
 
-fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
+pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
     let py = k.py();
     if k.is_none() {
         return Ok(IndexItem::NewAxis);

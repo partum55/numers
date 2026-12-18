@@ -2,16 +2,16 @@
 //! converts its arguments and calls one core function.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
 use numers::Array;
-use numers::shape::JoinMode;
+use numers::shape::{Block, JoinMode};
 
 use crate::array::{PyArray, axes_of, result};
 use crate::convert::to_array;
-use crate::error::guard;
+use crate::error::{broadcast_error, guard};
 use crate::scalar::Operand;
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -176,12 +176,102 @@ pub fn broadcast_to(array: &Obj<'_>, shape: &Obj<'_>) -> PyResult<Py<PyAny>> {
     view(&p, r)
 }
 
+/// The shape that `shapes` (ints or sequences of ints) broadcast to.
+#[pyfunction]
+#[pyo3(signature = (*args))]
+pub fn broadcast_shapes<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyTuple>> {
+    let shapes = args
+        .iter()
+        .map(|s| sizes(&s))
+        .collect::<PyResult<Vec<_>>>()?;
+    let refs: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
+    if let Some(e) = broadcast_error(&refs) {
+        return Err(e);
+    }
+    let out = guard(args.py(), "broadcast_shapes", || {
+        numers::broadcast_many(&refs)
+    })?;
+    PyTuple::new(args.py(), out.as_slice())
+}
+
+/// The arrays and empty lists in nested lists, checked as `numpy.block` does: lists only, all
+/// equally deep. Gives the position of the first innermost item (`None`: an empty list).
+fn block_leaves(
+    obj: &Obj<'_>,
+    at: &mut Vec<Option<usize>>,
+    leaves: &mut Vec<Array>,
+) -> PyResult<Vec<Option<usize>>> {
+    if obj.is_instance_of::<PyTuple>() {
+        return Err(PyTypeError::new_err(format!(
+            "{} is a tuple. Only lists can be used to arrange blocks, and np.block does not allow \
+             implicit conversion from tuple to ndarray.",
+            block_name(at)
+        )));
+    }
+    let Ok(list) = obj.cast::<PyList>() else {
+        leaves.push(to_array(obj, None)?.0);
+        return Ok(at.clone());
+    };
+    let mut first: Option<Vec<Option<usize>>> = None;
+    for (i, item) in list.iter().enumerate() {
+        at.push(Some(i));
+        let found = block_leaves(&item, at, leaves)?;
+        at.pop();
+        match &first {
+            Some(f) if f.len() != found.len() => {
+                return Err(PyValueError::new_err(format!(
+                    "List depths are mismatched. First element was at depth {}, but there is an \
+                     element at depth {} ({})",
+                    f.len(),
+                    found.len(),
+                    block_name(&found)
+                )));
+            }
+            Some(_) if !matches!(found.last(), Some(None)) => {}
+            _ => first = Some(found),
+        }
+    }
+    Ok(first.unwrap_or_else(|| at.iter().copied().chain([None]).collect()))
+}
+
+fn block_name(at: &[Option<usize>]) -> String {
+    let index: String = at.iter().flatten().map(|i| format!("[{i}]")).collect();
+    format!("arrays{index}")
+}
+
+fn block_tree<'a>(obj: &Obj<'_>, leaves: &mut std::slice::Iter<'a, Array>) -> Block<'a> {
+    match obj.cast::<PyList>() {
+        Ok(list) => Block::List(list.iter().map(|x| block_tree(&x, leaves)).collect()),
+        Err(_) => Block::Array(leaves.next().expect("one array per leaf")),
+    }
+}
+
+/// An array put together from nested lists of blocks.
+#[pyfunction]
+pub fn block(arrays: &Obj<'_>) -> PyResult<Py<PyArray>> {
+    let mut leaves = Vec::new();
+    let first = block_leaves(arrays, &mut Vec::new(), &mut leaves)?;
+    if let Some(None) = first.last() {
+        return Err(PyValueError::new_err(format!(
+            "List at {} cannot be empty",
+            block_name(&first)
+        )));
+    }
+    let tree = block_tree(arrays, &mut leaves.iter());
+    let r = guard(arrays.py(), "block", || numers::shape::block(&tree))?;
+    Py::new(arrays.py(), PyArray::new(r))
+}
+
 #[pyfunction]
 #[pyo3(signature = (*args))]
 pub fn broadcast_arrays<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyTuple>> {
     let py = args.py();
     let parents = args.iter().map(|a| arr(&a)).collect::<PyResult<Vec<_>>>()?;
     let all: Vec<Array> = parents.iter().map(|p| p.borrow().inner.clone()).collect();
+    let shapes: Vec<&[usize]> = all.iter().map(Array::shape).collect();
+    if let Some(e) = broadcast_error(&shapes) {
+        return Err(e);
+    }
     let refs: Vec<&Array> = all.iter().collect();
     let out = guard(py, "broadcast_arrays", || {
         numers::shape::broadcast_arrays(&refs)

@@ -94,6 +94,37 @@ fn numers_error(py: Python<'_>, module: &str, class: &str, msg: String) -> PyErr
     }
 }
 
+/// The `TypeError` for an array cast that `rule` (`'same_kind'`) does not allow.
+pub fn cast_error(from: numers::DType, to: numers::DType, rule: &str) -> PyErr {
+    PyTypeError::new_err(format!(
+        "Cannot cast array data from dtype('{}') to dtype('{}') according to the rule '{rule}'",
+        from.name(),
+        to.name()
+    ))
+}
+
+/// The `ValueError` for shapes that cannot be broadcast together, naming the first two.
+pub fn broadcast_error(shapes: &[&[usize]]) -> Option<PyErr> {
+    let (i, j) = numers::layout::broadcast_conflict(shapes)?;
+    Some(PyValueError::new_err(format!(
+        "shape mismatch: objects cannot be broadcast to a single shape.  Mismatch is between arg \
+         {i} with shape {} and arg {j} with shape {}.",
+        shape_text(shapes[i]),
+        shape_text(shapes[j])
+    )))
+}
+
+/// A shape as Python writes it: `(2, 3)`, `(2,)`.
+pub fn shape_text(shape: &[usize]) -> String {
+    match shape {
+        [n] => format!("({n},)"),
+        _ => {
+            let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
+            format!("({})", dims.join(", "))
+        }
+    }
+}
+
 /// The `TypeError` for a dtype that numers does not have (yet).
 pub fn unsupported(what: impl std::fmt::Display) -> PyErr {
     PyTypeError::new_err(format!("unsupported dtype: {what}"))

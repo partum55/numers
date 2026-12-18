@@ -222,6 +222,77 @@ impl Array {
         (low as usize, end as usize)
     }
 
+    /// The addresses that the elements of a non-empty array start at, in order, with neighbours
+    /// joined into runs of the returned number of bytes.
+    fn byte_runs(&self) -> (Vec<usize>, usize) {
+        let (low, _) = self.byte_bounds();
+        let base = self.storage.as_ptr() as usize + low;
+        let mut axes: Vec<(usize, usize)> = self
+            .shape()
+            .iter()
+            .zip(self.strides())
+            .filter(|&(&n, &s)| n > 1 && s != 0)
+            .map(|(&n, &s)| (s.unsigned_abs(), n))
+            .collect();
+        axes.sort_unstable();
+        let mut run = self.dtype.size();
+        let joined = axes
+            .iter()
+            .take_while(|&&(stride, n)| {
+                let next = stride == run;
+                run *= if next { n } else { 1 };
+                next
+            })
+            .count();
+        let mut starts = vec![base];
+        for &(stride, n) in axes[joined..].iter().rev() {
+            starts = starts
+                .iter()
+                .flat_map(|&s| (0..n).map(move |i| s + i * stride))
+                .collect();
+        }
+        starts.sort_unstable();
+        (starts, run)
+    }
+
+    /// Whether the memory that `self` and `other` span overlaps (`numpy.may_share_memory`), also
+    /// when they were made apart on the same foreign memory.
+    pub fn may_share_memory(&self, other: &Array) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        let range = |a: &Array| {
+            let (low, high) = a.byte_bounds();
+            let base = a.storage.as_ptr() as usize;
+            (base + low, base + high)
+        };
+        let ((a_low, a_high), (b_low, b_high)) = (range(self), range(other));
+        a_low < b_high && b_low < a_high
+    }
+
+    /// Whether any element of `self` overlaps one of `other` in memory (`numpy.shares_memory`).
+    ///
+    /// ```
+    /// use numers::Array;
+    ///
+    /// let a = Array::from_vec(vec![1, 2, 3, 4], &[4])?;
+    /// let (even, odd) = (a.slice(0, 0, 2, 2)?, a.slice(0, 1, 2, 2)?);
+    /// assert!(even.may_share_memory(&odd) && !even.shares_memory(&odd));
+    /// assert!(even.shares_memory(&a));
+    /// # Ok::<(), numers::Error>(())
+    /// ```
+    pub fn shares_memory(&self, other: &Array) -> bool {
+        // ponytail: lists every run of both arrays; NumPy solves for the strides instead, which
+        // matters only for large arrays with gaps.
+        self.may_share_memory(other) && {
+            let ((a, a_len), (b, b_len)) = (self.byte_runs(), other.byte_runs());
+            b.iter().any(|&start| {
+                let first = a.partition_point(|&s| s + a_len <= start);
+                a.get(first).is_some_and(|&s| s < start + b_len)
+            })
+        }
+    }
+
     /// Conservative check for whether writing `self` could affect reads from `other`.
     pub fn may_overlap(&self, other: &Array) -> bool {
         if !self.shares_storage(other) || self.is_empty() || other.is_empty() {

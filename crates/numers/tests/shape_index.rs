@@ -229,3 +229,78 @@ fn error_variants() {
     let mask = Array::from_vec(vec![RawBool(1)], &[1]).unwrap();
     assert!(b.get(&[IndexItem::BoolMask(mask)]).is_err());
 }
+
+#[test]
+fn block_checks_depths_and_keeps_fortran_order() {
+    use numers::shape::{Block, block};
+    let a = arange(4, &[2, 2]);
+    let leaf = || Block::Array(&a);
+    let row = || Block::List(vec![leaf(), leaf()]);
+    let out = block(&Block::List(vec![row(), row()])).unwrap();
+    assert_eq!(out.shape(), &[4, 4]);
+    assert_eq!(v::<i64>(&out)[..4], [0, 1, 0, 1]);
+    let uneven = Block::List(vec![row(), leaf()]);
+    assert_eq!(block(&uneven).unwrap_err(), Error::ShapeMismatch);
+    let empty = Block::List(vec![]);
+    assert_eq!(block(&empty).unwrap_err(), Error::Empty);
+
+    let f = a.t();
+    let one = block(&Block::List(vec![Block::Array(&f)])).unwrap();
+    assert!(one.is_f_contiguous() && !one.shares_storage(&f));
+    assert_eq!(v::<i64>(&one), [0, 2, 1, 3]);
+}
+
+#[test]
+fn flat_reads_and_writes_in_c_order() {
+    use numers::index::{flat_get, flat_set};
+    let base = arange(12, &[3, 4]);
+    let t = base.t();
+    let get = |k: IndexItem| flat_get(&t, &k);
+    assert_eq!(
+        v::<i64>(&arr(get(sl(Some(1), Some(4), None)).unwrap())),
+        [4, 8, 1]
+    );
+    let idx = IndexItem::IntArray(i64s(&[-1, 1], &[1, 2]));
+    let picked = arr(get(idx.clone()).unwrap());
+    assert_eq!(
+        (picked.shape(), v::<i64>(&picked)),
+        (&[1, 2][..], vec![11, 4])
+    );
+    assert_eq!(
+        get(IndexItem::Int(12)).unwrap_err(),
+        Error::IndexOutOfRange { index: 12, len: 12 }
+    );
+    // A contiguous array gives a copy too.
+    assert!(!arr(flat_get(&base, &IndexItem::Ellipsis).unwrap()).shares_storage(&base));
+
+    flat_set(&t, &idx, &i64s(&[50], &[1])).unwrap();
+    assert_eq!((v::<i64>(&base)[4], v::<i64>(&base)[11]), (50, 50));
+    let two = i64s(&[1, 2], &[2]);
+    assert_eq!(
+        flat_set(&t, &IndexItem::Int(0), &two),
+        Err(Error::InvalidValue)
+    );
+    flat_set(&t, &IndexItem::Ellipsis, &t.clone()).unwrap();
+    assert_eq!(v::<i64>(&base)[..4], [0, 1, 2, 3]);
+}
+
+#[test]
+fn resize_in_place_keeps_memory_order() {
+    use numers::manip::resize_in_place;
+    let mut f = arange(4, &[2, 2]).copy(Order::F);
+    resize_in_place(&mut f, &[3, 3], true).unwrap();
+    assert!(f.is_f_contiguous());
+    assert_eq!(v::<i64>(&f), [0, 3, 0, 2, 0, 0, 1, 0, 0]);
+
+    let mut a = arange(6, &[6]);
+    let view = a.slice(0, 0, 2, 3).unwrap();
+    let mut gaps = view.clone();
+    assert_eq!(
+        resize_in_place(&mut gaps, &[2], false),
+        Err(Error::InvalidValue)
+    );
+    assert_eq!(resize_in_place(&mut a, &[2], true), Err(Error::Shared));
+    resize_in_place(&mut a, &[2, 3], true).unwrap(); // the same number of elements: only the shape
+    resize_in_place(&mut a, &[2], false).unwrap();
+    assert_eq!((v::<i64>(&a), v::<i64>(&view)), (vec![0, 1], vec![0, 2, 4]));
+}

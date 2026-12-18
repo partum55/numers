@@ -90,6 +90,10 @@ class generic:
     def __reduce__(self):
         return type(self), (self._v,)
 
+    def view(self, dtype=None):
+        """The same bytes as a scalar of another dtype of this size."""
+        return _n._asarray(self).view(dtype)[()]
+
     __add__, __radd__ = _binary("add")
     __sub__, __rsub__ = _binary("subtract")
     __mul__, __rmul__ = _binary("multiply")
@@ -132,8 +136,14 @@ class number(generic):
     __slots__ = ()
 
 
+def _round(self, ndigits=None):
+    """``round(x)`` is a Python int; ``round(x, n)`` keeps the type."""
+    return round(self._v) if ndigits is None else _n._asarray(self).round(ndigits)
+
+
 class integer(number):
     __slots__ = ()
+    __round__ = _round
 
     def __index__(self):
         return self._v
@@ -153,6 +163,7 @@ class inexact(number):
 
 class floating(inexact):
     __slots__ = ()
+    __round__ = _round
 
 
 class complexfloating(inexact):
@@ -181,6 +192,10 @@ float32 = _concrete("float32", floating)
 float64 = _concrete("float64", floating, float)
 complex64 = _concrete("complex64", complexfloating)
 complex128 = _concrete("complex128", complexfloating, complex)
+
+# One object each, so that ``x is numers.True_`` works, as in NumPy.
+_TRUE, _FALSE = generic.__new__(bool, True), generic.__new__(bool, False)
+bool.__new__ = staticmethod(lambda cls, value=False: _TRUE if _n._scalar_value(cls.dtype, value) else _FALSE)
 
 for _cls in (generic, number, integer, signedinteger, unsignedinteger, inexact, floating, complexfloating):
     _cls.__module__ = "numers"

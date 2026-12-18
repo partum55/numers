@@ -877,11 +877,7 @@ impl PyArray {
         })?;
         let a = slf.borrow().inner.clone();
         if !numers::can_cast(a.dtype(), to, rule) {
-            return Err(PyTypeError::new_err(format!(
-                "Cannot cast array data from dtype('{}') to dtype('{}') according to the rule '{casting}'",
-                a.dtype().name(),
-                to.name()
-            )));
+            return Err(crate::error::cast_error(a.dtype(), to, casting));
         }
         let fits = match order {
             CopyOrder::C => a.is_c_contiguous(),
@@ -950,6 +946,20 @@ impl PyArray {
     fn view(slf: &Bound<'_, Self>, dtype: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyArray>> {
         let a = slf.borrow().inner.clone();
         let to = dtype.map(to_dtype).transpose()?.unwrap_or(a.dtype());
+        if to.size() != a.itemsize() {
+            let refused = match (a.shape().last(), a.strides().last()) {
+                (Some(&n), Some(&s)) if n != 1 && !a.is_empty() && s != a.itemsize() as isize => {
+                    "To change to a dtype of a different size, the last axis must be contiguous"
+                }
+                (None, _) => {
+                    "Changing the dtype of a 0d array is only supported if the itemsize is unchanged"
+                }
+                _ => "",
+            };
+            if !refused.is_empty() {
+                return Err(PyValueError::new_err(refused));
+            }
+        }
         Self::wrap_view(slf, guard(slf.py(), "view", || a.view_as(to))?)
     }
 

@@ -614,6 +614,49 @@ impl PyArray {
         into_out(slf.py(), r, out)
     }
 
+    /// The array with the bytes of every number reversed; `inplace` changes the array itself.
+    #[pyo3(signature = (inplace=false))]
+    fn byteswap(slf: &Bound<'_, Self>, inplace: bool) -> PyResult<Py<PyAny>> {
+        let (py, a) = (slf.py(), inner(slf));
+        if !inplace {
+            let r = guard(py, "byteswap", || numers::manip::byteswap(&a))?;
+            return Ok(Py::new(py, PyArray::new(r))?.into_any());
+        }
+        if !a.is_writeable() {
+            return Err(PyValueError::new_err(
+                "array to be byte-swapped is read-only",
+            ));
+        }
+        guard(py, "byteswap", || numers::manip::byteswap_in_place(&a))?;
+        Ok(slf.clone().into_any().unbind())
+    }
+
+    /// Always `'cpu'` (array API).
+    #[getter]
+    fn device(&self) -> &'static str {
+        "cpu"
+    }
+
+    /// The array itself: `'cpu'` is the only device (array API).
+    #[pyo3(signature = (device, /, *, stream=None))]
+    fn to_device<'py>(
+        slf: &Bound<'py, Self>,
+        device: &str,
+        stream: Option<&Obj<'py>>,
+    ) -> PyResult<Bound<'py, Self>> {
+        if stream.is_some_and(|s| !s.is_none()) {
+            return Err(PyValueError::new_err(
+                "The stream argument in to_device() is not supported",
+            ));
+        }
+        if device != "cpu" {
+            return Err(PyValueError::new_err(format!(
+                "Unsupported device: {device}. Only 'cpu' is accepted."
+            )));
+        }
+        Ok(slf.clone())
+    }
+
     fn nonzero<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
         let a = inner(slf);
         let parts = guard(slf.py(), "nonzero", || a.nonzero())?;

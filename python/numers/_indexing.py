@@ -1,7 +1,7 @@
 """Set routines, searching and indexing helpers."""
 
 from . import _numers as _n
-from ._numers import (argwhere, copyto, fill_diagonal, intersect1d, isin, ix_, lexsort, packbits, ravel_multi_index,
+from ._numers import (argwhere, bincount, copyto, fill_diagonal, intersect1d, isin, ix_, lexsort, packbits, ravel_multi_index,
                       select, unpackbits, unravel_index)
 
 

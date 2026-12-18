@@ -216,9 +216,9 @@ fn no_matching_loop(name: &str) -> PyErr {
 
 pub fn cast_error(name: &str, operand: &str, from: DType, to: DType, casting: Casting) -> PyErr {
     PyTypeError::new_err(format!(
-        "Cannot cast ufunc '{name}' {operand} from dtype('{}') to dtype('{}') with casting rule '{}'",
-        from.name(),
-        to.name(),
+        "Cannot cast ufunc '{name}' {operand} from dtype({}) to dtype({}) with casting rule '{}'",
+        from.repr_text(),
+        to.repr_text(),
         casting_name(casting)
     ))
 }

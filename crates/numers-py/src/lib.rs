@@ -53,6 +53,9 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scalar::_register_scalars, m)?)?;
     m.add_function(wrap_pyfunction!(scalar::_scalar_value, m)?)?;
     m.add_function(wrap_pyfunction!(scalar::_scalar_str, m)?)?;
+    m.add_function(wrap_pyfunction!(scalar::_time_scalar, m)?)?;
+    m.add_function(wrap_pyfunction!(scalar::_same_element, m)?)?;
+    m.add_function(wrap_pyfunction!(scalar::_time_hash, m)?)?;
     m.add_class::<ufunc::PyUfunc>()?;
     m.add_function(wrap_pyfunction!(ufunc::_ufuncs, m)?)?;
     m.add_function(wrap_pyfunction!(options::_geterr, m)?)?;

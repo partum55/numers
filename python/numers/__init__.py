@@ -40,9 +40,9 @@ from ._io import (frombuffer, fromfile, fromstring, genfromtxt, load, loadtxt, s
                   savez_compressed)
 from ._numers import (Array, __version__, arange, dtype, empty, from_dlpack, full, may_share_memory, min_scalar_type,
                       ones, shares_memory, ufunc, zeros)
-from ._scalars import (bool, complex64, complex128, complexfloating, float16, float32, float64, floating, generic, inexact,
-                       int8, int16, int32, int64, integer, number, signedinteger, uint8, uint16, uint32, uint64,
-                       unsignedinteger)
+from ._scalars import (bool, bytes_, character, complex64, complex128, complexfloating, datetime64, flexible, float16,
+                       float32, float64, floating, generic, inexact, int8, int16, int32, int64, integer, number,
+                       signedinteger, str_, timedelta64, uint8, uint16, uint32, uint64, unsignedinteger, void)
 
 bool_ = bool
 True_, False_ = bool(True), bool(False)

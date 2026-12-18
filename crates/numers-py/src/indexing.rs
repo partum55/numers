@@ -404,7 +404,7 @@ pub fn fill_diagonal(
     wrap: bool,
 ) -> PyResult<()> {
     let x = target(a);
-    if infer(val)?.is_some() {
+    if x.dtype().is_numeric() && infer(val)?.is_some() {
         let s = coerce(val, x.dtype())?;
         return guard(py, "fill_diagonal", || {
             manip::fill_diagonal_scalar(&x, s, wrap)

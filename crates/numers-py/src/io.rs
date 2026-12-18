@@ -392,6 +392,9 @@ pub fn frombuffer(
         ));
     }
     let size = d.size();
+    if size == 0 {
+        return Err(PyValueError::new_err("itemsize cannot be zero in type"));
+    }
     let n = match self::count(count) {
         Some(n) => n,
         None if !(nbytes - offset).is_multiple_of(size) => {

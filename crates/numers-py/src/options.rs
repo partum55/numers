@@ -81,6 +81,18 @@ thread_local! {
     static RAISED: Cell<Option<PyErr>> = const { Cell::new(None) };
 }
 
+/// `str(a)`.
+pub fn array_text(a: &numers::Array) -> PyResult<String> {
+    printable(a)?;
+    printed(numers::array_str(a, &numers::get_printoptions()))
+}
+
+/// An error for the few arrays that cannot be printed, as in NumPy.
+pub fn printable(a: &numers::Array) -> PyResult<()> {
+    numers::element::printable(a)
+        .map_err(|e| Python::attach(|py| crate::error::to_py(py, e, "repr")))
+}
+
 /// The text the core printed, or the exception that a Python formatter raised meanwhile.
 pub fn printed(text: String) -> PyResult<String> {
     RAISED.take().map_or(Ok(text), Err)
@@ -201,6 +213,7 @@ pub fn _set_printoptions(
 #[pyfunction]
 pub fn _array2string(a: &Bound<'_, PyAny>, separator: &str, prefix: &str) -> PyResult<String> {
     let a = to_array(a, None)?.0;
+    printable(&a)?;
     printed(numers::array2string(
         &a,
         &numers::get_printoptions(),

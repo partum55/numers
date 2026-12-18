@@ -5,12 +5,16 @@
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyComplex, PyComplexMethods, PyDict, PyFloat, PyInt, PyString, PyType};
+use pyo3::types::{
+    PyBool, PyBytes, PyComplex, PyComplexMethods, PyDict, PyFloat, PyInt, PyString, PyTuple, PyType,
+};
 
-use numers::{Array, Complex, DType, Scalar};
+use numers::datetime::NAT;
+use numers::{Array, Complex, DType, Element, Error, Scalar, TimeBase, TimeUnit};
 
-use crate::convert::to_array;
-use crate::dtype::{PyDType, check_numeric};
+use crate::array::PyArray;
+use crate::convert::{to_array, write_value};
+use crate::dtype::PyDType;
 
 /// `numers.generic` and the concrete scalar types by dtype name, given by `_scalars.py`.
 static SCALARS: PyOnceLock<(Py<PyType>, Py<PyDict>)> = PyOnceLock::new();
@@ -38,7 +42,8 @@ pub fn class_of(py: Python<'_>, dtype: DType) -> PyResult<Bound<'_, PyAny>> {
         .ok_or_else(|| crate::error::unsupported(dtype.name()))
 }
 
-/// `s` as the Python object `item()` and `tolist()` give: `bool`, `int`, `float` or `complex`.
+/// `s` as the Python object `item()` and `tolist()` give: `bool`, `int`, `float`, `complex`, or a
+/// `datetime` object where Python has one that holds the time (else its count, `None` for NaT).
 pub fn builtin(py: Python<'_>, s: Scalar) -> PyResult<Bound<'_, PyAny>> {
     Ok(match s {
         Scalar::Bool(v) => PyBool::new(py, v).to_owned().into_any(),
@@ -47,9 +52,11 @@ pub fn builtin(py: Python<'_>, s: Scalar) -> PyResult<Bound<'_, PyAny>> {
         Scalar::F16(v) => PyFloat::new(py, v.to_f64()).into_any(),
         Scalar::F64(v) => PyFloat::new(py, v).into_any(),
         Scalar::C64(_) | Scalar::C128(_) => {
-            let c = s.to_c128();
+            let c = s.to_c128().expect("a complex number");
             PyComplex::from_doubles(py, c.re, c.im).into_any()
         }
+        Scalar::Datetime(v, unit) => datetime_object(py, v, unit)?,
+        Scalar::Timedelta(v, unit) => timedelta_object(py, v, unit)?,
         s => match s.to_i64() {
             Some(v) if s.dtype().is_integer() => v.into_pyobject(py)?.into_any(),
             _ => return Err(crate::error::unsupported(s.dtype().name())),
@@ -57,19 +64,153 @@ pub fn builtin(py: Python<'_>, s: Scalar) -> PyResult<Bound<'_, PyAny>> {
     })
 }
 
+fn datetime_object(py: Python<'_>, v: i64, unit: TimeUnit) -> PyResult<Bound<'_, PyAny>> {
+    if v == NAT {
+        return Ok(py.None().into_bound(py));
+    }
+    let count = || Ok(v.into_pyobject(py)?.into_any());
+    let Some(c) = numers::datetime::civil(v, unit).filter(|c| (1..=9999).contains(&c.year)) else {
+        return count();
+    };
+    let module = py.import("datetime")?;
+    if unit.base() <= TimeBase::Day {
+        return module.getattr("date")?.call1((c.year, c.month, c.day));
+    }
+    if unit.base() > TimeBase::Micro {
+        return count();
+    }
+    module.getattr("datetime")?.call1((
+        c.year,
+        c.month,
+        c.day,
+        c.hour,
+        c.minute,
+        c.second,
+        c.microsecond,
+    ))
+}
+
+fn timedelta_object(py: Python<'_>, v: i64, unit: TimeUnit) -> PyResult<Bound<'_, PyAny>> {
+    if v == NAT {
+        return Ok(py.None().into_bound(py));
+    }
+    const DAY: i64 = 86_400_000_000;
+    let fixed = (TimeBase::Week..=TimeBase::Micro).contains(&unit.base());
+    let micro = TimeUnit::new(TimeBase::Micro, 1).expect("a valid unit");
+    match numers::datetime::convert_timedelta(v, unit, micro) {
+        // Python's limit of 999999999 days.
+        Ok(us) if fixed && (us.div_euclid(DAY)).abs() <= 999_999_999 => {
+            let parts = (us.div_euclid(DAY), 0, us.rem_euclid(DAY));
+            py.import("datetime")?.getattr("timedelta")?.call1(parts)
+        }
+        _ => Ok(v.into_pyobject(py)?.into_any()),
+    }
+}
+
 /// `s` as a numers scalar (`numers.int8(3)`): what indexing and full reductions give.
 pub fn to_py(py: Python<'_>, s: Scalar) -> PyResult<Py<PyAny>> {
-    Ok(class_of(py, s.dtype())?.call1((builtin(py, s)?,))?.unbind())
+    let class = class_of(py, s.dtype())?;
+    Ok(match s {
+        Scalar::Datetime(v, _) | Scalar::Timedelta(v, _) => {
+            class.call_method1("_of", (v, PyDType::from(s.dtype())))?
+        }
+        _ => class.call1((builtin(py, s)?,))?,
+    }
+    .unbind())
+}
+
+/// The element of the 0-d `a` as a numers scalar. A record keeps the memory of `a`, as in NumPy;
+/// `parent` is the array that `a` is a view of.
+pub fn element_to_py(
+    py: Python<'_>,
+    a: Array,
+    parent: Option<&Bound<'_, PyArray>>,
+) -> PyResult<Py<PyAny>> {
+    let class = class_of(py, a.dtype())?;
+    let e = match a.dtype() {
+        DType::Struct(_) | DType::Opaque { .. } => {
+            let held = match parent {
+                Some(p) => PyArray::derived(p, a),
+                None => PyArray::new(a),
+            };
+            return Ok(class.call_method1("_of", (held,))?.unbind());
+        }
+        _ => a
+            .element(&[])
+            .map_err(|e| crate::error::to_py(py, e, "item"))?,
+    };
+    match e {
+        Element::Scalar(s) => to_py(py, s),
+        Element::Str(s) => Ok(class.call1((s,))?.unbind()),
+        Element::Bytes(b) => Ok(class.call1((PyBytes::new(py, &b),))?.unbind()),
+        Element::Record(_) => Err(crate::error::unsupported("record")),
+    }
+}
+
+/// `e` as the Python object `item()` and `tolist()` give: `str`, `bytes`, or a tuple for a record.
+pub fn element_builtin(py: Python<'_>, e: Element) -> PyResult<Bound<'_, PyAny>> {
+    Ok(match e {
+        Element::Scalar(s) => builtin(py, s)?,
+        Element::Str(s) => PyString::new(py, &s).into_any(),
+        Element::Bytes(b) => PyBytes::new(py, &b).into_any(),
+        Element::Record(r) if r.dtype().fields().is_none() => {
+            PyBytes::new(py, &r.element_bytes().concat()).into_any()
+        }
+        Element::Record(r) => {
+            let fields = numers::structured::field_values(&r)
+                .map_err(|e| crate::error::to_py(py, e, "item"))?;
+            let items = fields
+                .into_iter()
+                .map(|v| {
+                    if v.ndim() > 0 {
+                        return Ok(Bound::new(py, PyArray::new(v))?.into_any());
+                    }
+                    let e = v
+                        .element(&[])
+                        .map_err(|e| crate::error::to_py(py, e, "item"))?;
+                    element_builtin(py, e)
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            PyTuple::new(py, items)?.into_any()
+        }
+    })
 }
 
 pub fn is_scalar(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
     obj.is_instance(scalars(obj.py())?.0.bind(obj.py()))
 }
 
-/// The value of a numers scalar.
-pub fn scalar_of(obj: &Bound<'_, PyAny>) -> PyResult<Scalar> {
+/// The value of a numers scalar that the core holds as a [`Scalar`]; `None` for strings and records.
+fn scalar_of(obj: &Bound<'_, PyAny>) -> PyResult<Option<Scalar>> {
     let dtype = obj.getattr("dtype")?.cast_into::<PyDType>()?.get().0;
-    coerce(&obj.getattr("_v")?, dtype)
+    Ok(match dtype {
+        DType::Datetime(unit) => Some(Scalar::Datetime(obj.getattr("_i")?.extract()?, unit)),
+        DType::Timedelta(unit) => Some(Scalar::Timedelta(obj.getattr("_i")?.extract()?, unit)),
+        d if d.is_numeric() => Some(coerce(&obj.getattr("_v")?, d)?),
+        _ => None,
+    })
+}
+
+/// The value of a Python or numers scalar of any dtype: a number, `str`, `bytes`, a numers record.
+/// `None` for anything else, sequences and foreign arrays included.
+pub fn element_of(obj: &Bound<'_, PyAny>) -> PyResult<Option<Element>> {
+    if let Some(s) = infer(obj)? {
+        return Ok(Some(Element::Scalar(s)));
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(Some(Element::Str(s.to_str()?.into())));
+    }
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        // NumPy cannot tell trailing NULs from padding.
+        let b = b.as_bytes();
+        let len = b.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        return Ok(Some(Element::Bytes(b[..len].to_vec())));
+    }
+    if is_scalar(obj)? {
+        let a = obj.getattr("_a")?.cast_into::<PyArray>()?;
+        return Ok(Some(Element::Record(a.borrow().inner.clone())));
+    }
+    Ok(None)
 }
 
 fn big_int(v: &Bound<'_, PyAny>) -> PyErr {
@@ -88,11 +229,12 @@ fn int_scalar(obj: &Bound<'_, PyAny>) -> PyResult<(i128, Scalar)> {
 }
 
 /// The scalar a Python number or numers scalar stands for, with NumPy's default dtype (`int` is
-/// `int64`, or `uint64` above it); `None` for anything else.
+/// `int64`, or `uint64` above it); `None` for anything else, strings and records included.
 pub fn infer(obj: &Bound<'_, PyAny>) -> PyResult<Option<Scalar>> {
-    Ok(Some(if is_scalar(obj)? {
-        scalar_of(obj)?
-    } else if let Ok(b) = obj.cast::<PyBool>() {
+    if is_scalar(obj)? {
+        return scalar_of(obj);
+    }
+    Ok(Some(if let Ok(b) = obj.cast::<PyBool>() {
         Scalar::Bool(b.is_true())
     } else if obj.is_instance_of::<PyInt>() {
         int_scalar(obj)?.1
@@ -108,7 +250,22 @@ pub fn infer(obj: &Bound<'_, PyAny>) -> PyResult<Option<Scalar>> {
 /// `obj` as an element of `dtype`, by NumPy's rules for `a[i] = obj`, `fill` and scalar
 /// constructors: Python integers must fit, floats are truncated, NaN is no integer.
 pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
-    let dtype = check_numeric(dtype)?;
+    if let DType::Datetime(unit) | DType::Timedelta(unit) = dtype {
+        let mut bytes = Vec::with_capacity(8);
+        write_value(obj, dtype, &mut bytes)?;
+        let v = i64::from_ne_bytes(bytes.try_into().expect("one i64"));
+        return Ok(match dtype {
+            DType::Datetime(_) => Scalar::Datetime(v, unit),
+            _ => Scalar::Timedelta(v, unit),
+        });
+    }
+    if !dtype.is_numeric() {
+        let e = Error::NotYet {
+            op: "this function",
+            dtype,
+        };
+        return Err(crate::error::to_py(obj.py(), e, "setitem"));
+    }
     let s = if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() && !is_scalar(obj)?
     {
         let (v, s) = int_scalar(obj)?;
@@ -178,7 +335,10 @@ impl Operand {
             return Ok(Some(Operand::Array(a.borrow().inner.clone())));
         }
         if is_scalar(obj)? || obj.is_instance_of::<PyBool>() {
-            return Ok(Some(Operand::Scalar(scalar_of_any(obj)?)));
+            if let Some(s) = infer(obj)? {
+                return Ok(Some(Operand::Scalar(s)));
+            }
+            return Ok(Some(Operand::Array(to_array(obj, None)?.0)));
         }
         if obj.is_instance_of::<PyInt>() {
             return Ok(Some(Operand::Int(int_scalar(obj)?.0)));
@@ -249,10 +409,6 @@ impl Operand {
     }
 }
 
-fn scalar_of_any(obj: &Bound<'_, PyAny>) -> PyResult<Scalar> {
-    infer(obj)?.ok_or_else(|| PyTypeError::new_err("not a scalar"))
-}
-
 /// `numers.int8(value)` and friends: the Python value of `value` as an element of `dtype`.
 #[pyfunction]
 pub fn _scalar_value<'py>(
@@ -266,7 +422,48 @@ pub fn _scalar_value<'py>(
 /// `str()` of a numers scalar, as NumPy prints it (`1.0`, `0.1` for float32, `(1+2j)`).
 #[pyfunction]
 pub fn _scalar_str(obj: &Bound<'_, PyAny>) -> PyResult<String> {
-    let a =
-        Array::from_scalar(scalar_of(obj)?).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(numers::array_str(&a, &numers::get_printoptions()))
+    crate::options::array_text(&to_array(obj, None)?.0)
+}
+
+/// What `numers.datetime64(value, unit)` (`kind` `'M'`) and `timedelta64` (`'m'`) hold: the count
+/// and the dtype. Without a unit, the value decides.
+#[pyfunction]
+#[pyo3(signature = (kind, value, unit=None))]
+pub fn _time_scalar(
+    kind: &str,
+    value: &Bound<'_, PyAny>,
+    unit: Option<&str>,
+) -> PyResult<(i64, PyDType)> {
+    let core = |e| crate::error::to_py(value.py(), e, "datetime");
+    let code = match unit {
+        Some(u) => format!("{kind}8[{u}]"),
+        None => format!("{kind}8"),
+    };
+    let dtype = crate::convert::resolve(
+        DType::parse(&code).map_err(core)?,
+        std::slice::from_ref(value),
+    )?;
+    match coerce(value, dtype)? {
+        Scalar::Datetime(v, _) | Scalar::Timedelta(v, _) => Ok((v, dtype.into())),
+        _ => Err(PyTypeError::new_err("not a time")),
+    }
+}
+
+/// `==` of two numers scalars that are times or records; `None` where NumPy refuses to compare.
+#[pyfunction]
+pub fn _same_element(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
+    let (Some(x), Some(y)) = (element_of(a)?, element_of(b)?) else {
+        return Ok(None);
+    };
+    Ok(match (&x, &y) {
+        (Element::Record(r), Element::Record(s)) => (r.dtype() == s.dtype()).then_some(x == y),
+        (Element::Record(_), _) | (_, Element::Record(_)) => None,
+        _ => Some(x == y),
+    })
+}
+
+/// A hash that equal times share.
+#[pyfunction]
+pub fn _time_hash(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
+    Ok(infer(obj)?.map_or(0, Scalar::hash_bits))
 }

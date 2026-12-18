@@ -40,14 +40,8 @@ def isdtype(dtype, kind):
 
 
 def issubdtype(arg1, arg2):
-    if isinstance(arg1, type) and issubclass(arg1, _s.generic) and "dtype" not in vars(arg1):
-        return isinstance(arg2, type) and issubclass(arg1, arg2)
-    if isinstance(arg2, type) and issubclass(arg2, _s.generic) and arg2 not in _KINDS and "dtype" not in vars(arg2):
-        if arg2 is _s.generic:
-            return True
-        kinds = ["real floating", "complex floating"]  # inexact
-        return _n._isdtype(arg1, kinds)
-    return _n._isdtype(arg1, [_KINDS.get(arg2, arg2)])
+    a, b = (t if isinstance(t, type) and issubclass(t, _s.generic) else _n.dtype(t).type for t in (arg1, arg2))
+    return issubclass(a, b)
 
 
 def _limits_dtype(x):

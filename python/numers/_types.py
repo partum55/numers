@@ -5,11 +5,12 @@ import builtins as _b
 from . import _numers as _n
 from . import _scalars as _s
 
-typecodes = {"Character": "", "Integer": "bhilqnp", "UnsignedInteger": "BHILQNP", "Float": "efd", "Complex": "FD",
-             "AllInteger": "bBhHiIlLqQnNpP", "AllFloat": "efdFD", "Datetime": "", "All": "?bhilqnpBHILQNPefdFD"}
+typecodes = {"Character": "c", "Integer": "bhilqnp", "UnsignedInteger": "BHILQNP", "Float": "efd", "Complex": "FD",
+             "AllInteger": "bBhHiIlLqQnNpP", "AllFloat": "efdFD", "Datetime": "Mm", "All": "?bhilqnpBHILQNPefdFDSUVMm"}
 
 _concrete = [_s.bool, _s.complex64, _s.complex128, _s.float16, _s.float32, _s.float64, _s.int8, _s.int16, _s.int32,
-             _s.int64, _s.uint8, _s.uint16, _s.uint32, _s.uint64]
+             _s.int64, _s.uint8, _s.uint16, _s.uint32, _s.uint64, _s.str_, _s.bytes_, _s.void, _s.datetime64,
+             _s.timedelta64]
 
 ScalarType = (int, float, complex, _b.bool, bytes, str, memoryview, *_concrete)
 
@@ -17,7 +18,7 @@ sctypeDict = {name: _n.dtype(name).type for name in (
     "bool", "float16", "float32", "float64", "complex64", "complex128", "int8", "byte", "uint8", "ubyte", "int16",
     "short", "uint16", "ushort", "int32", "intc", "uint32", "uintc", "int64", "long", "uint64", "ulong", "longlong",
     "ulonglong", "intp", "uintp", "double", "cdouble", "single", "csingle", "half", "bool_", "int_", "uint", "float",
-    "complex", "int")}
+    "complex", "int", "str", "str_", "bytes", "bytes_", "void", "datetime64", "timedelta64")}
 
 
 def common_type(*arrays):

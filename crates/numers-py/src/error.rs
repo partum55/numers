@@ -61,6 +61,7 @@ pub fn to_py(py: Python<'_>, e: Error, op: &str) -> PyErr {
     match e {
         Error::IndexOutOfRange { .. } | Error::Index(_) => PyIndexError::new_err(msg),
         Error::Type(_) | Error::UnsupportedDType { .. } => PyTypeError::new_err(msg),
+        Error::Promotion(_) => numers_error(py, "exceptions", "DTypePromotionError", msg),
         Error::LinAlg(_) => numers_error(py, "linalg", "LinAlgError", msg),
         Error::AxisOutOfRange { axis, ndim } => numers_error(
             py,
@@ -86,7 +87,7 @@ pub fn to_py(py: Python<'_>, e: Error, op: &str) -> PyErr {
         Error::FloatingPointError(flags) => {
             PyFloatingPointError::new_err(format!("{} encountered in {op}", flags.label()))
         }
-        Error::NotImplemented(_) => PyNotImplementedError::new_err(msg),
+        Error::NotImplemented(_) | Error::NotYet { .. } => PyNotImplementedError::new_err(msg),
         Error::Io(_) => PyOSError::new_err(msg),
         _ => PyValueError::new_err(msg),
     }
@@ -106,9 +107,9 @@ pub fn numers_error(py: Python<'_>, module: &str, class: &str, msg: String) -> P
 /// The `TypeError` for an array cast that `rule` (`'same_kind'`) does not allow.
 pub fn cast_error(from: numers::DType, to: numers::DType, rule: &str) -> PyErr {
     PyTypeError::new_err(format!(
-        "Cannot cast array data from dtype('{}') to dtype('{}') according to the rule '{rule}'",
-        from.name(),
-        to.name()
+        "Cannot cast array data from dtype({}) to dtype({}) according to the rule '{rule}'",
+        from.repr_text(),
+        to.repr_text()
     ))
 }
 

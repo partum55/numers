@@ -855,7 +855,7 @@ impl PyArray {
                 .extract();
         }
         if spec.is_empty() {
-            return Ok(self.__str__());
+            return self.__str__();
         }
         Err(PyTypeError::new_err(
             "unsupported format string passed to numers.Array.__format__",

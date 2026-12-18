@@ -69,9 +69,7 @@ impl Formatter {
                 .flat_map(|p| list.iter().map(move |&i| [&p[..], &[i]].concat()))
                 .collect();
         }
-        at.iter()
-            .map(|i| (self.0)(a.get_scalar(i).ok()?))
-            .collect()
+        at.iter().map(|i| (self.0)(a.get_scalar(i).ok()?)).collect()
     }
 }
 

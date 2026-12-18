@@ -2,9 +2,9 @@
 //! (`result_type`, `can_cast`, `promote_types`, `isdtype`).
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt};
+use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt, PyType};
 
 use numers::misc::{self, FloatPos, FloatSci, Kind, Trim};
 use numers::{Array, Casting, DType, testing};
@@ -12,6 +12,7 @@ use numers::{Array, Casting, DType, testing};
 use crate::array::PyArray;
 use crate::convert::to_array;
 use crate::dtype::{PyDType, to_dtype};
+use crate::error::guard;
 use crate::scalar::{infer, to_py};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -156,6 +157,10 @@ fn dtype_arg(o: &Obj<'_>) -> PyResult<DType> {
     {
         return Ok(s.dtype());
     }
+    // Arrays of other libraries: what counts is their dtype.
+    if !o.is_instance_of::<PyType>() && o.hasattr("__array_interface__")? {
+        return to_dtype(&o.getattr("dtype")?);
+    }
     to_dtype(o)
 }
 
@@ -196,6 +201,80 @@ pub fn promote_types<'py>(type1: &Obj<'py>, type2: &Obj<'py>) -> PyResult<Bound<
         ))
     })?;
     Bound::new(type1.py(), PyDType::from(out))
+}
+
+/// The smallest dtype that holds the value of a number or 0-d array; the dtype of other arrays.
+#[pyfunction]
+#[pyo3(signature = (a, /))]
+pub fn min_scalar_type(a: &Obj<'_>) -> PyResult<PyDType> {
+    let py = a.py();
+    let x = to_array(a, None)?.0;
+    if x.ndim() > 0 {
+        return Ok(x.dtype().into());
+    }
+    let s = guard(py, "min_scalar_type", || x.get_scalar(&[]))?;
+    Ok(numers::dtype::min_scalar_type_of(s).into())
+}
+
+#[pyfunction]
+pub fn _common_type(dtypes: Vec<Obj<'_>>) -> PyResult<PyDType> {
+    let dtypes = dtypes.iter().map(to_dtype).collect::<PyResult<Vec<_>>>()?;
+    let d = numers::common_type(&dtypes)
+        .map_err(|_| PyTypeError::new_err("can't get common type for non-numeric array"))?;
+    Ok(d.into())
+}
+
+/// Whether two arrays have an element in common.
+#[pyfunction]
+#[pyo3(signature = (a, b, /, max_work=-1))]
+pub fn shares_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: isize) -> PyResult<bool> {
+    let (x, y) = (to_array(a, None)?.0, to_array(b, None)?.0);
+    let _ = max_work; // the exact answer never takes long enough to give up
+    Ok(a.py().detach(|| x.shares_memory(&y)))
+}
+
+/// Whether two arrays might have an element in common: whether the memory they span overlaps.
+#[pyfunction]
+#[pyo3(signature = (a, b, /, max_work=0))]
+pub fn may_share_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: isize) -> PyResult<bool> {
+    if max_work != 0 {
+        return shares_memory(a, b, max_work);
+    }
+    Ok(to_array(a, None)?.0.may_share_memory(&to_array(b, None)?.0))
+}
+
+/// An array on the memory of any object with `__dlpack__`.
+#[pyfunction]
+#[pyo3(signature = (x, /, *, device=None, copy=None))]
+pub fn from_dlpack<'py>(
+    x: &Obj<'py>,
+    device: Option<&Obj<'py>>,
+    copy: Option<bool>,
+) -> PyResult<PyArray> {
+    let py = x.py();
+    if let Some(d) = device.filter(|d| !d.is_none())
+        && !d.eq("cpu")?
+    {
+        return Err(PyValueError::new_err(format!(
+            "Device not understood. Only \"cpu\" is allowed, but received: {d}"
+        )));
+    }
+    let export = x.getattr("__dlpack__")?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dl_device", device.filter(|d| !d.is_none()).map(|_| (1, 0)))?;
+    kwargs.set_item("copy", copy)?;
+    kwargs.set_item("max_version", (1, 0))?;
+    let capsule = match export.call((), Some(&kwargs)) {
+        // A producer from before DLPack 1.0 takes no arguments.
+        Err(e) if e.is_instance_of::<PyTypeError>(py) && device.is_none() && copy.is_none() => {
+            export.call0()?
+        }
+        r => r?,
+    };
+    Ok(PyArray {
+        inner: crate::ffi::from_dlpack_capsule(&capsule)?,
+        base: Some(capsule.unbind()),
+    })
 }
 
 /// The attributes of `numers.finfo` (and its `str`), `None` if `dtype` is no float or complex.

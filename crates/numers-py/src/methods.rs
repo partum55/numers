@@ -31,7 +31,7 @@ fn out_inner(out: &Option<Bound<'_, PyArray>>) -> Option<Array> {
 }
 
 /// `r` copied into `out` when one is given (for core functions without an `out`).
-fn into_out(py: Python<'_>, r: Array, out: Option<Bound<'_, PyArray>>) -> PyResult<Py<PyAny>> {
+pub fn into_out(py: Python<'_>, r: Array, out: Option<Bound<'_, PyArray>>) -> PyResult<Py<PyAny>> {
     if let Some(o) = &out {
         let dst = o.borrow().inner.clone();
         guard(py, "out", || numers::ufunc::assign(&dst, &r))?;
@@ -92,18 +92,76 @@ fn no_identity(py: Python<'_>, e: PyErr, op: &str) -> PyErr {
     e
 }
 
+/// Writes `r`, the result of `op`, to `out` as a ufunc does: repeated along new or length-1 axes,
+/// and cast if that is a `same_kind` cast. `which` tells several outputs apart (`" 1"`).
+pub fn write_out(
+    py: Python<'_>,
+    r: &Array,
+    out: &Bound<'_, PyArray>,
+    op: &str,
+    which: &str,
+) -> PyResult<()> {
+    let dst = out.borrow().inner.clone();
+    if !numers::can_cast(r.dtype(), dst.dtype(), numers::Casting::SameKind) {
+        return Err(PyTypeError::new_err(format!(
+            "Cannot cast ufunc '{op}' output{which} from dtype('{}') to dtype('{}') with casting \
+             rule 'same_kind'",
+            r.dtype().name(),
+            dst.dtype().name()
+        )));
+    }
+    let Ok(r) = r.broadcast_to(dst.shape()) else {
+        return Err(PyValueError::new_err(format!(
+            "non-broadcastable output operand with shape {} doesn't match the broadcast shape {}",
+            crate::error::shape_text(dst.shape()),
+            crate::error::shape_text(r.shape())
+        )));
+    };
+    guard(py, op, || numers::ufunc::assign(&dst, &r))
+}
+
+fn truthy(o: Option<&Obj<'_>>) -> PyResult<Option<bool>> {
+    o.filter(|o| !o.is_none())
+        .map(|o| o.is_truthy())
+        .transpose()
+}
+
+/// The sort that `kind=`, `stable=` and `descending=` ask for, and whether it is descending.
+fn sort_args(
+    kind: Option<&str>,
+    order: Option<&Obj<'_>>,
+    stable: Option<&Obj<'_>>,
+    descending: Option<&Obj<'_>>,
+) -> PyResult<(SortKind, bool)> {
+    let parsed = sort_kind(kind, order)?;
+    let (stable, descending) = (truthy(stable)?, truthy(descending)?);
+    if kind.is_some() && (stable.is_some() || descending.is_some()) {
+        return Err(PyValueError::new_err(
+            "`kind` and keyword parameters can't be provided at the same time. Use only one of them.",
+        ));
+    }
+    let kind = if stable == Some(true) {
+        SortKind::Stable
+    } else {
+        parsed
+    };
+    Ok((kind, descending == Some(true)))
+}
+
 fn sort_kind(kind: Option<&str>, order: Option<&Obj<'_>>) -> PyResult<SortKind> {
     if order.is_some_and(|o| !o.is_none()) {
         return Err(PyValueError::new_err(
             "Cannot specify order when the array has no fields.",
         ));
     }
-    Ok(match kind.unwrap_or("quicksort") {
-        "quicksort" | "q" => SortKind::Quicksort,
-        "mergesort" | "m" => SortKind::Mergesort,
-        "heapsort" | "h" => SortKind::Heapsort,
-        "stable" | "s" => SortKind::Stable,
-        k => {
+    // NumPy reads the first letter only: 'quick', 'quicksort' and 'Q' are the same.
+    let k = kind.unwrap_or("quicksort");
+    Ok(match k.as_bytes().first().map(u8::to_ascii_lowercase) {
+        Some(b'q') => SortKind::Quicksort,
+        Some(b'm') => SortKind::Mergesort,
+        Some(b'h') => SortKind::Heapsort,
+        Some(b's') => SortKind::Stable,
+        _ => {
             return Err(PyValueError::new_err(format!(
                 "sort kind must be one of 'quick', 'heap', or 'stable' (got '{k}')"
             )));
@@ -329,26 +387,38 @@ impl PyArray {
         )
     }
 
-    #[pyo3(signature = (axis=-1, kind=None, order=None))]
+    #[pyo3(signature = (axis=-1, kind=None, order=None, *, stable=None, descending=None))]
     fn sort(
         slf: &Bound<'_, Self>,
         axis: isize,
         kind: Option<&str>,
         order: Option<&Obj<'_>>,
+        stable: Option<&Obj<'_>>,
+        descending: Option<&Obj<'_>>,
     ) -> PyResult<()> {
-        let (a, kind) = (inner(slf), sort_kind(kind, order)?);
-        guard(slf.py(), "sort", || a.sort_in_place(axis, kind))
+        let a = inner(slf);
+        let (kind, descending) = sort_args(kind, order, stable, descending)?;
+        guard(slf.py(), "sort", || match descending {
+            true => numers::sort::sort_descending_in_place(&a, axis, kind),
+            false => a.sort_in_place(axis, kind),
+        })
     }
 
-    #[pyo3(signature = (axis=Some(-1), kind=None, order=None))]
+    #[pyo3(signature = (axis=Some(-1), kind=None, order=None, *, stable=None, descending=None))]
     fn argsort(
         slf: &Bound<'_, Self>,
         axis: Option<isize>,
         kind: Option<&str>,
         order: Option<&Obj<'_>>,
+        stable: Option<&Obj<'_>>,
+        descending: Option<&Obj<'_>>,
     ) -> PyResult<Py<PyAny>> {
-        let (a, kind) = (inner(slf), sort_kind(kind, order)?);
-        let r = guard(slf.py(), "argsort", || a.argsort(axis, kind))?;
+        let a = inner(slf);
+        let (kind, descending) = sort_args(kind, order, stable, descending)?;
+        let r = guard(slf.py(), "argsort", || match descending {
+            true => numers::sort::argsort_descending(&a, axis, kind),
+            false => a.argsort(axis, kind),
+        })?;
         result(slf.py(), r, None)
     }
 
@@ -612,6 +682,49 @@ impl PyArray {
             numers::manip::compress(&cond, &a, axis)
         })?;
         into_out(slf.py(), r, out)
+    }
+
+    /// The array with the bytes of every number reversed; `inplace` changes the array itself.
+    #[pyo3(signature = (inplace=false))]
+    fn byteswap(slf: &Bound<'_, Self>, inplace: bool) -> PyResult<Py<PyAny>> {
+        let (py, a) = (slf.py(), inner(slf));
+        if !inplace {
+            let r = guard(py, "byteswap", || numers::manip::byteswap(&a))?;
+            return Ok(Py::new(py, PyArray::new(r))?.into_any());
+        }
+        if !a.is_writeable() {
+            return Err(PyValueError::new_err(
+                "array to be byte-swapped is read-only",
+            ));
+        }
+        guard(py, "byteswap", || numers::manip::byteswap_in_place(&a))?;
+        Ok(slf.clone().into_any().unbind())
+    }
+
+    /// Always `'cpu'` (array API).
+    #[getter]
+    fn device(&self) -> &'static str {
+        "cpu"
+    }
+
+    /// The array itself: `'cpu'` is the only device (array API).
+    #[pyo3(signature = (device, /, *, stream=None))]
+    fn to_device<'py>(
+        slf: &Bound<'py, Self>,
+        device: &str,
+        stream: Option<&Obj<'py>>,
+    ) -> PyResult<Bound<'py, Self>> {
+        if stream.is_some_and(|s| !s.is_none()) {
+            return Err(PyValueError::new_err(
+                "The stream argument in to_device() is not supported",
+            ));
+        }
+        if device != "cpu" {
+            return Err(PyValueError::new_err(format!(
+                "Unsupported device: {device}. Only 'cpu' is accepted."
+            )));
+        }
+        Ok(slf.clone())
     }
 
     fn nonzero<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {

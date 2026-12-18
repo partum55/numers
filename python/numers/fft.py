@@ -4,86 +4,59 @@ from . import _numers as _n
 
 
 def fft(a, n=None, axis=-1, norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fft1("fft", a, n, axis, norm)
+    return _n._fft1("fft", a, n, axis, norm, out)
 
 
 def ifft(a, n=None, axis=-1, norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fft1("ifft", a, n, axis, norm)
+    return _n._fft1("ifft", a, n, axis, norm, out)
 
 
 def rfft(a, n=None, axis=-1, norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fft1("rfft", a, n, axis, norm)
+    return _n._fft1("rfft", a, n, axis, norm, out)
 
 
 def irfft(a, n=None, axis=-1, norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fft1("irfft", a, n, axis, norm)
+    return _n._fft1("irfft", a, n, axis, norm, out)
 
 
 def hfft(a, n=None, axis=-1, norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fft1("hfft", a, n, axis, norm)
+    return _n._fft1("hfft", a, n, axis, norm, out)
 
 
 def ihfft(a, n=None, axis=-1, norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fft1("ihfft", a, n, axis, norm)
+    return _n._fft1("ihfft", a, n, axis, norm, out)
+
 
 def fft2(a, s=None, axes=(-2, -1), norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fftn("fft2", a, s, axes, norm)
+    return _n._fftn("fft2", a, s, axes, norm, out)
 
 
 def ifft2(a, s=None, axes=(-2, -1), norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fftn("ifft2", a, s, axes, norm)
+    return _n._fftn("ifft2", a, s, axes, norm, out)
 
 
 def rfft2(a, s=None, axes=(-2, -1), norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fftn("rfft2", a, s, axes, norm)
+    return _n._fftn("rfft2", a, s, axes, norm, out)
 
 
 def irfft2(a, s=None, axes=(-2, -1), norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fftn("irfft2", a, s, axes, norm)
+    return _n._fftn("irfft2", a, s, axes, norm, out)
 
 
 def fftn(a, s=None, axes=None, norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fftn("fftn", a, s, axes, norm)
+    return _n._fftn("fftn", a, s, axes, norm, out)
 
 
 def ifftn(a, s=None, axes=None, norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fftn("ifftn", a, s, axes, norm)
+    return _n._fftn("ifftn", a, s, axes, norm, out)
 
 
 def rfftn(a, s=None, axes=None, norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fftn("rfftn", a, s, axes, norm)
+    return _n._fftn("rfftn", a, s, axes, norm, out)
 
 
 def irfftn(a, s=None, axes=None, norm=None, out=None):
-    if out is not None:
-        raise NotImplementedError("numers: fft functions take no out=")
-    return _n._fftn("irfftn", a, s, axes, norm)
+    return _n._fftn("irfftn", a, s, axes, norm, out)
 
 
 def fftfreq(n, d=1.0, device=None):

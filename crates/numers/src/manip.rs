@@ -18,8 +18,9 @@ use crate::kernels::manip::{
     BitOrder, IndexMode, PadMode, pad_coord, ravel_multi_index_raw, resolve_index,
     unravel_index_raw,
 };
-use crate::layout::{CopyOrder, MAX_NDIM, Order, broadcast_many, resolve_axis};
+use crate::layout::{CopyOrder, MAX_NDIM, Order, broadcast_many, checked_count, resolve_axis};
 use crate::scalar::Scalar;
+use crate::shape::reshape;
 
 /// Dispatches over all 13 non-opaque numeric/boolean `Item` types.
 macro_rules! with_item {
@@ -518,6 +519,88 @@ pub fn resize(a: &Array, shape: &[usize]) -> Result<Array> {
         }
         Array::from_vec(data, shape)
     })
+}
+
+/// The bytes of `a` with two new last axes: the numbers in an element (2 for complex) and the
+/// bytes of each.
+fn number_bytes(a: &Array) -> Result<Array> {
+    let parts = if a.dtype().is_complex() { 2 } else { 1 };
+    let size = a.itemsize() / parts;
+    let shape: Vec<usize> = a.shape().iter().copied().chain([parts, size]).collect();
+    let strides: Vec<isize> = a
+        .strides()
+        .iter()
+        .copied()
+        .chain([size as isize, 1])
+        .collect();
+    a.view_with_dtype(DType::U8, 0, &shape, &strides)
+}
+
+/// `a` with the bytes of every number in reverse order (`ndarray.byteswap`); the parts of a
+/// complex number are swapped separately.
+///
+/// ```
+/// use numers::{Array, manip::byteswap};
+///
+/// let a = Array::from_vec(vec![1i16, 256], &[2])?;
+/// assert_eq!(byteswap(&a)?.to_vec::<i16>(), Some(vec![256, 1]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn byteswap(a: &Array) -> Result<Array> {
+    let out = Array::alloc_k_order(a.dtype(), a.shape(), &[a])?;
+    copy_same_dtype(&number_bytes(&out)?, &number_bytes(a)?.flip(Some(&[-1]))?)?;
+    Ok(out)
+}
+
+/// [`byteswap`] in place.
+pub fn byteswap_in_place(a: &Array) -> Result<()> {
+    check_writable(a)?;
+    copy_same_dtype(a, &byteswap(a)?)
+}
+
+/// Gives `a` another shape in place (`ndarray.resize`): its elements in memory order, cut off or
+/// followed by zeros. Unlike [`resize`], nothing is repeated.
+///
+/// Fails if `a` is not contiguous ([`Error::InvalidValue`]) and, when the number of elements
+/// changes and `refcheck` is set, if its memory is used by another array or exported
+/// ([`Error::Shared`]). Without `refcheck` the other users keep the old memory.
+///
+/// ```
+/// use numers::{Array, Error, manip::resize_in_place};
+///
+/// let mut a = Array::from_vec(vec![1i64, 2, 3, 4], &[2, 2])?;
+/// resize_in_place(&mut a, &[2, 3], true)?;
+/// assert_eq!(a.to_vec::<i64>(), Some(vec![1, 2, 3, 4, 0, 0]));
+/// let view = a.t();
+/// assert_eq!(resize_in_place(&mut a, &[2], true), Err(Error::Shared));
+/// # drop(view);
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn resize_in_place(a: &mut Array, shape: &[usize], refcheck: bool) -> Result<()> {
+    let order = match (a.is_c_contiguous(), a.is_f_contiguous()) {
+        (true, _) => Order::C,
+        (false, true) => Order::F,
+        _ => return Err(Error::InvalidValue),
+    };
+    let len = checked_count(shape).ok_or(Error::Overflow)?;
+    if len == a.len() {
+        *a = reshape(a, shape, order, Some(false))?;
+        return Ok(());
+    }
+    if refcheck && (std::sync::Arc::strong_count(a.storage()) > 1 || a.storage().exports() > 0) {
+        return Err(Error::Shared);
+    }
+    let mut out = Array::zeros(a.dtype(), shape, order)?;
+    let keep = len.min(a.len());
+    if keep > 0 {
+        let flat = |x: &Array, n| reshape(x, &[n], order, Some(false))?.slice(0, 0, 1, keep);
+        copy_same_dtype(&flat(&out, len)?, &flat(a, a.len())?)?;
+    }
+    if !a.is_writeable() {
+        out.set_read_only();
+    }
+    *a = out;
+    Ok(())
 }
 
 fn any_truthy(a: &Array) -> Result<bool> {

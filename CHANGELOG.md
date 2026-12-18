@@ -6,6 +6,26 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [1.0.0-rc.2] - 2026-12-18
+
+### Added
+
+- Names NumPy code uses often: `int_`, `uint`, `True_`, `False_`, `s_`, `index_exp`, `r_`, `c_`, `mgrid`, `ogrid`,
+  `bincount`, `block`, `piecewise`, `broadcast`, `broadcast_shapes`, `astype`, `asfortranarray`, `require`, `poly1d`,
+  `mask_indices`, `asarray_chkfinite`, `typecodes`, `common_type`, `min_scalar_type`, `shares_memory`,
+  `may_share_memory`, `show_config` and `show_runtime`.
+- `from_dlpack`, which takes arrays from other libraries without a copy.
+- `Array.flat`, `Array.resize`, `Array.byteswap`, `Array.device` and `Array.to_device`; `view` and `round` on scalars.
+- `sort(stable=)`, `argsort(stable=, descending=)`, `concatenate` and `stack` with `out=`, `dtype=` and `casting=`,
+  `trim_zeros(axis=)`, `array(ndmax=)`, and `out=` for `fft`, `frexp`, `ldexp`, `modf` and `median`.
+- All 13 methods of `quantile` and `percentile`, with `weights=` and `out=`.
+
+### Fixed
+
+- `can_cast` takes NumPy arrays.
+
+## [1.0.0-rc.1] - 2026-12-18
+
 numers is now a complete array library of its own: one Rust core with its own array type, used from both
 Rust and Python.
 
@@ -87,7 +107,9 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.2...HEAD
+[1.0.0-rc.2]: https://github.com/partum55/numers/compare/v1.0.0-rc.1...v1.0.0-rc.2
+[1.0.0-rc.1]: https://github.com/partum55/numers/compare/v0.1.7...v1.0.0-rc.1
 [0.1.7]: https://github.com/partum55/numers/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/partum55/numers/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/partum55/numers/compare/v0.1.0...v0.1.5

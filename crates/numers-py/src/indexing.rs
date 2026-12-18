@@ -2,7 +2,7 @@
 //! `argwhere`, `take_along_axis`, `ravel_multi_index`, `ix_`, `fill_diagonal`, `pad`, `copyto`, bits.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
@@ -10,7 +10,7 @@ use numers::{Array, BitOrder, Casting, PadMode, manip, math_fn};
 
 use crate::array::{PyArray, result};
 use crate::convert::to_array;
-use crate::error::guard;
+use crate::error::{cast_error, guard};
 use crate::methods::index_mode;
 use crate::scalar::{coerce, infer};
 
@@ -149,6 +149,63 @@ pub fn _setop(
 pub fn argwhere(py: Python<'_>, a: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let x = arr(a)?;
     new(py, guard(py, "argwhere", || manip::argwhere(&x))?)
+}
+
+/// Counts of each value in `x`, or sums of `weights`.
+#[pyfunction]
+pub fn _bincount(
+    py: Python<'_>,
+    x: &Obj<'_>,
+    weights: Option<&Obj<'_>>,
+    minlength: &Obj<'_>,
+) -> PyResult<Py<PyAny>> {
+    if minlength.is_none() {
+        return Err(PyTypeError::new_err("use 0 instead of None for minlength"));
+    }
+    let minlength = usize::try_from(minlength.extract::<isize>()?)
+        .map_err(|_| PyValueError::new_err("'minlength' must not be negative"))?;
+    let mut a = arr(x)?;
+    if a.is_empty() && !x.is_instance_of::<PyArray>() {
+        a = guard(py, "bincount", || a.astype(numers::INTP))?; // `[]` is no float array here
+    }
+    let w = weights
+        .filter(|w| !w.is_none())
+        .map(|w| to_array(w, Some(numers::DType::F64)).map(|w| w.0))
+        .transpose()?;
+    for v in [Some(&a), w.as_ref()].into_iter().flatten() {
+        match v.ndim() {
+            0 => {
+                return Err(PyValueError::new_err(
+                    "object of too small depth for desired array",
+                ));
+            }
+            1 => {}
+            _ => {
+                return Err(PyValueError::new_err("object too deep for desired array"));
+            }
+        }
+    }
+    if !(a.dtype().is_integer() || a.dtype().is_bool()) {
+        return Err(cast_error(a.dtype(), numers::INTP, "safe"));
+    }
+    if let Some(w) = &w {
+        if w.dtype().is_complex() {
+            return Err(cast_error(w.dtype(), numers::DType::F64, "safe"));
+        }
+        if w.len() != a.len() {
+            return Err(PyValueError::new_err(
+                "The weights and list don't have the same length.",
+            ));
+        }
+    }
+    let r = guard(py, "bincount", || {
+        numers::index::bincount(&a, w.as_ref(), minlength)
+    })
+    .map_err(|e| match e.value(py).to_string() == "invalid value" {
+        true => PyValueError::new_err("'list' argument must have no negative elements"),
+        false => e,
+    })?;
+    new(py, r)
 }
 
 #[pyfunction]

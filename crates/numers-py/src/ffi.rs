@@ -1,5 +1,5 @@
 //! The only module with `unsafe`: PEP 3118 buffers both ways, `__array_interface__` import and
-//! DLPack export. Every export counts itself on the storage it pins.
+//! DLPack both ways. Every export counts itself on the storage it pins.
 
 use std::any::Any;
 use std::ffi::{c_int, c_void};
@@ -361,6 +361,160 @@ unsafe extern "C" fn dlv_capsule_destructor(capsule: *mut ffi::PyObject) {
             dlv_delete(managed.cast());
         }
     }
+}
+
+/// How many references `obj` has.
+pub fn refcount(obj: &Bound<'_, PyAny>) -> isize {
+    // SAFETY: `obj` is a live object and the thread is attached to the interpreter.
+    unsafe { ffi::Py_REFCNT(obj.as_ptr()) as isize }
+}
+
+/// A tensor taken over from a DLPack capsule; dropping it calls the producer's deleter, once.
+enum Imported {
+    Legacy(NonNull<DLManagedTensor>),
+    Versioned(NonNull<DLManagedTensorVersioned>),
+}
+
+// SAFETY: the tensor is only read here, and its deleter only runs in `drop`, attached to the
+// interpreter as DLPack's Python protocol asks.
+unsafe impl Send for Imported {}
+unsafe impl Sync for Imported {}
+
+impl Drop for Imported {
+    fn drop(&mut self) {
+        // Deleters may free Python objects. While the interpreter shuts down, leaking is safer.
+        Python::try_attach(|_| {
+            // SAFETY: the tensor is ours since the capsule was renamed, and this is the only call.
+            unsafe {
+                match *self {
+                    Imported::Legacy(t) => {
+                        if let Some(delete) = (*t.as_ptr()).deleter {
+                            delete(t.as_ptr());
+                        }
+                    }
+                    Imported::Versioned(t) => {
+                        if let Some(delete) = (*t.as_ptr()).deleter {
+                            delete(t.as_ptr());
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// The dtype, shape and strides (in bytes) of an imported tensor, if numers can hold it.
+fn tensor_layout(t: &DLTensor) -> PyResult<(DType, Vec<usize>, Vec<isize>)> {
+    let bad = |what: &str| PyBufferError::new_err(format!("{what} in DLTensor."));
+    if t.device.device_type != KDL_CPU {
+        return Err(bad("Unsupported device"));
+    }
+    if t.dtype.lanes != 1 {
+        return Err(bad("Unsupported lanes"));
+    }
+    let kind = match t.dtype.code {
+        0 => 'i',
+        1 => 'u',
+        2 => 'f',
+        5 => 'c',
+        6 => 'b',
+        _ => return Err(bad("Unsupported dtype")),
+    };
+    let dtype = DType::parse(&format!("{kind}{}", t.dtype.bits / 8))
+        .ok()
+        .filter(|_| t.dtype.bits.is_multiple_of(8))
+        .ok_or_else(|| bad("Unsupported dtype"))?;
+    let ndim = usize::try_from(t.ndim)
+        .ok()
+        .filter(|&n| n <= numers::MAX_NDIM && (n == 0 || !t.shape.is_null()))
+        .ok_or_else(|| bad("Unsupported number of dimensions"))?;
+    let read = |p: *const i64| -> Vec<i64> {
+        // SAFETY: DLPack promises `ndim` items at `shape`, and at `strides` unless that is null;
+        // neither is null here unless `ndim` is 0.
+        (0..ndim).map(|i| unsafe { *p.add(i) }).collect()
+    };
+    let shape = read(t.shape)
+        .into_iter()
+        .map(usize::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| bad("Negative dimension"))?;
+    let strides = if t.strides.is_null() {
+        numers::contiguous_strides(&shape, dtype.size(), Order::C)
+            .map_err(|_| bad("Too large shape"))?
+            .to_vec()
+    } else {
+        read(t.strides)
+            .into_iter()
+            .map(|s| isize::try_from(s).ok()?.checked_mul(dtype.size() as isize))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("Too large strides"))?
+    };
+    // `on_memory` adds these up without checks.
+    let reach = shape
+        .iter()
+        .zip(&strides)
+        .try_fold(dtype.size(), |sum, (&n, s)| {
+            sum.checked_add(n.saturating_sub(1).checked_mul(s.unsigned_abs())?)
+        });
+    if !shape.contains(&0) && reach.is_none_or(|r| isize::try_from(r).is_err()) {
+        return Err(bad("Too large shape"));
+    }
+    Ok((dtype, shape, strides))
+}
+
+/// A zero-copy array on the tensor of a DLPack capsule, which is used up. Read-only if the
+/// producer says so, or cannot say (a legacy capsule), as in NumPy.
+pub fn from_dlpack_capsule(capsule: &Bound<'_, PyAny>) -> PyResult<Array> {
+    let py = capsule.py();
+    let tensor = |name: &std::ffi::CStr| -> Option<NonNull<c_void>> {
+        // SAFETY: both calls take any object; the pointer is asked for under its own name.
+        unsafe {
+            if ffi::PyCapsule_IsValid(capsule.as_ptr(), name.as_ptr()) != 1 {
+                return None;
+            }
+            NonNull::new(ffi::PyCapsule_GetPointer(capsule.as_ptr(), name.as_ptr()))
+        }
+    };
+    let (owner, used) = if let Some(t) = tensor(c"dltensor_versioned") {
+        (
+            Ok(t.cast::<DLManagedTensorVersioned>()),
+            c"used_dltensor_versioned",
+        )
+    } else if let Some(t) = tensor(c"dltensor") {
+        (Err(t.cast::<DLManagedTensor>()), c"used_dltensor")
+    } else {
+        return Err(PyValueError::new_err(
+            "__dlpack__() must return an unused capsule named 'dltensor' or 'dltensor_versioned'",
+        ));
+    };
+    // SAFETY: an unused capsule holds a live tensor of the type its name says. The version comes
+    // first in every version; the rest is read only if this is a version with our layout.
+    let (dl, readonly) = unsafe {
+        match owner {
+            Ok(t) if (*t.as_ptr()).version.major != 1 => {
+                return Err(PyBufferError::new_err(
+                    "from_dlpack(): the exported DLPack major version is not supported",
+                ));
+            }
+            Ok(t) => {
+                let t = &*t.as_ptr();
+                (&t.dl_tensor, t.flags & DLPACK_FLAG_READ_ONLY != 0)
+            }
+            Err(t) => (&(*t.as_ptr()).dl_tensor, true),
+        }
+    };
+    // Until the capsule is renamed, its own destructor deletes the tensor if this fails.
+    let (dtype, shape, strides) = tensor_layout(dl)?;
+    let ptr = dl.data.cast::<u8>().wrapping_add(dl.byte_offset as usize);
+    // SAFETY: `capsule` is a capsule, and the new name is static.
+    if unsafe { ffi::PyCapsule_SetName(capsule.as_ptr(), used.as_ptr()) } != 0 {
+        return Err(PyErr::fetch(py));
+    }
+    let owner = match owner {
+        Ok(t) => Imported::Versioned(t),
+        Err(t) => Imported::Legacy(t),
+    };
+    on_memory(py, ptr, dtype, &shape, &strides, !readonly, Box::new(owner))
 }
 
 /// A zero-copy array on the PEP 3118 buffer of `obj`; `None` if it has none.

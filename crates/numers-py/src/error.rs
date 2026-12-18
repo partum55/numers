@@ -12,12 +12,21 @@ use numers::{ErrAction, Error, capture_events};
 
 /// Runs a core call for the operation `op` (`"divide"`, `"scalar divide"`, `"sum"`) without the
 /// GIL, then reports its floating-point events per the thread's `ErrState` and maps its error.
-/// Every call into the core goes through here, exactly once.
+/// Every call into the core goes through here or [`run`], exactly once.
 pub fn guard<T: Send>(
     py: Python<'_>,
     op: &str,
     f: impl FnOnce() -> numers::Result<T> + Send,
 ) -> PyResult<T> {
+    run(py, op, f)?.map_err(|e| to_py(py, e, op))
+}
+
+/// [`guard`] for callers that turn core errors into exceptions themselves.
+pub fn run<T: Send>(
+    py: Python<'_>,
+    op: &str,
+    f: impl FnOnce() -> numers::Result<T> + Send,
+) -> PyResult<numers::Result<T>> {
     let (out, events) = py.detach(|| capture_events(f));
     // A failed call raises its error alone, as NumPy stops at the first problem.
     for e in events.into_iter().filter(|_| out.is_ok()) {
@@ -38,7 +47,7 @@ pub fn guard<T: Send>(
             _ => warn(py, &msg)?,
         }
     }
-    out.map_err(|e| to_py(py, e, op))
+    Ok(out)
 }
 
 fn warn(py: Python<'_>, msg: &str) -> PyResult<()> {
@@ -91,6 +100,37 @@ fn numers_error(py: Python<'_>, module: &str, class: &str, msg: String) -> PyErr
     {
         Ok(cls) => PyErr::from_type(cls.cast_into().expect("an exception class"), msg),
         Err(e) => e,
+    }
+}
+
+/// The `TypeError` for an array cast that `rule` (`'same_kind'`) does not allow.
+pub fn cast_error(from: numers::DType, to: numers::DType, rule: &str) -> PyErr {
+    PyTypeError::new_err(format!(
+        "Cannot cast array data from dtype('{}') to dtype('{}') according to the rule '{rule}'",
+        from.name(),
+        to.name()
+    ))
+}
+
+/// The `ValueError` for shapes that cannot be broadcast together, naming the first two.
+pub fn broadcast_error(shapes: &[&[usize]]) -> Option<PyErr> {
+    let (i, j) = numers::layout::broadcast_conflict(shapes)?;
+    Some(PyValueError::new_err(format!(
+        "shape mismatch: objects cannot be broadcast to a single shape.  Mismatch is between arg \
+         {i} with shape {} and arg {j} with shape {}.",
+        shape_text(shapes[i]),
+        shape_text(shapes[j])
+    )))
+}
+
+/// A shape as Python writes it: `(2, 3)`, `(2,)`.
+pub fn shape_text(shape: &[usize]) -> String {
+    match shape {
+        [n] => format!("({n},)"),
+        _ => {
+            let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
+            format!("({})", dims.join(", "))
+        }
     }
 }
 

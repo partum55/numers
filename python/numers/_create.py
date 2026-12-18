@@ -71,6 +71,49 @@ def kaiser(M, beta):
     return _n._window("kaiser", M, beta)
 
 
+def asfortranarray(a, dtype=None):
+    """``a`` as an array in Fortran (column-major) order."""
+    return _n._asarray(a, dtype, None, "F", 1)
+
+
+_REQUIRE = {"C": "C", "C_CONTIGUOUS": "C", "CONTIGUOUS": "C", "F": "F", "F_CONTIGUOUS": "F", "FORTRAN": "F", "A": "A",
+            "ALIGNED": "A", "W": "W", "WRITEABLE": "W", "O": "O", "OWNDATA": "O", "E": "E", "ENSUREARRAY": "E"}
+
+
+def require(a, dtype=None, requirements=None):
+    """``a`` as an array with the given flags (``'C'``, ``'F'``, ``'A'``, ``'W'``, ``'O'``), copied if it lacks one."""
+    need = {_REQUIRE[r.upper()] for r in requirements or ()} - {"E"}
+    if need >= {"C", "F"}:
+        raise ValueError('Cannot specify both "C" and "F" order')
+    order = "F" if "F" in need else "C" if "C" in need else "A"
+    out = _n._asarray(a, dtype, None, order)
+    return out if all(out.flags[r] for r in need) else out.copy(order)
+
+
+def astype(x, dtype, /, *, copy=True, device=None):
+    """``x`` (an array or a numers scalar) cast to ``dtype``."""
+    from . import isscalar
+    if not (isinstance(x, _n.Array) or isscalar(x)):
+        raise TypeError(f"Input should be a NumPy array or scalar. It is a {type(x)} instead.")
+    if device is not None and device != "cpu":
+        raise ValueError(f'Device not understood. Only "cpu" is allowed, but received: {device}')
+    return x.astype(dtype, copy=copy) if isinstance(x, _n.Array) else _n._asarray(x).astype(dtype)[()]
+
+
+def asarray_chkfinite(a, dtype=None, order=None):
+    """``asarray(a)``, or a ``ValueError`` if it has an infinity or a NaN."""
+    from . import isfinite
+    a = _n._asarray(a, dtype, None, order)
+    if not isfinite(a).all():
+        raise ValueError("array must not contain infs or NaNs")
+    return a
+
+
+def mask_indices(n, mask_func, k=0):
+    """The indices of an ``n`` by ``n`` array that ``mask_func`` (``triu``, ``tril``) keeps."""
+    return (mask_func(_n.ones((n, n), int), k) != 0).nonzero()
+
+
 def fromfunction(function, shape, *, dtype=float, **kwargs):
     """``function(*indices)`` over a grid of ``shape``."""
     return function(*indices(shape, dtype=dtype), **kwargs)

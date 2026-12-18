@@ -66,14 +66,14 @@ def cumprod(a, axis=None, dtype=None, out=None):
     return _a(a).cumprod(axis, dtype, out)
 
 
-def sort(a, axis=-1, kind=None, order=None):
+def sort(a, axis=-1, kind=None, order=None, *, stable=None, descending=None):
     a = _a(a).flatten() if axis is None else _a(a).copy()
-    a.sort(-1 if axis is None else axis, kind, order)
+    a.sort(-1 if axis is None else axis, kind, order, stable=stable, descending=descending)
     return a
 
 
-def argsort(a, axis=-1, kind=None, order=None, *, stable=None):
-    return _a(a).argsort(axis, "stable" if stable else kind, order)
+def argsort(a, axis=-1, kind=None, order=None, *, stable=None, descending=None):
+    return _a(a).argsort(axis, kind, order, stable=stable, descending=descending)
 
 
 def partition(a, kth, axis=-1, kind="introselect", order=None):

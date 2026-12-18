@@ -831,7 +831,7 @@ pub fn quantile_with(
 ) -> Result<Array> {
     let dtype = a.dtype();
     // Whole quantiles (the minimum and the maximum) need no interpolation either.
-    let whole = q.dtype().is_integer() && !opts.percent;
+    let whole = (q.dtype().is_integer() || q.dtype().is_bool()) && !opts.percent;
     let discrete = opts.method.is_discrete() || (opts.method == QuantileMethod::Linear && whole);
     if dtype.is_complex()
         || dtype.is_opaque()

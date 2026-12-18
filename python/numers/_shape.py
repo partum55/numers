@@ -2,7 +2,7 @@
 
 from . import _numers as _n
 from ._numers import (append, block, broadcast_arrays, broadcast_shapes, broadcast_to, delete, expand_dims, flip, insert, moveaxis, resize,
-                      roll, rollaxis, rot90, tile, trim_zeros, unstack)
+                      roll, rollaxis, rot90, tile, unstack)
 
 
 def concatenate(arrays, /, axis=0, out=None, *, dtype=None, casting="same_kind"):
@@ -91,6 +91,18 @@ def flipud(m):
     if _n._asarray(m, None, None, None).ndim < 1:
         raise ValueError("Input must be >= 1-d.")
     return flip(m, 0)
+
+
+def trim_zeros(filt, trim="fb", axis=None):
+    """``filt`` without its leading and trailing zeros, along ``axis`` or every axis; a 1-d list gives a list."""
+    out = _n.trim_zeros(filt, trim, axis)
+    if not isinstance(filt, (list, tuple)) or out.ndim != 1:
+        return out
+    size = len(out)
+    if size == 0 or "f" not in trim.lower():
+        return filt[:size]
+    start = int((_n._asarray(filt, None, None, None) != 0).argmax())
+    return filt[start:start + size]
 
 
 def where(condition, x=None, y=None):

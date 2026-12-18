@@ -52,7 +52,7 @@ How these are checked:
 - **`r_`/`c_` make no matrices:** the `'r'`/`'c'` directives and matrix strings raise `NotImplementedError`.
 - **`shares_memory` is always exact:** `max_work` never makes it give up with `TooHardError`.
 - **`typecodes`, `sctypeDict` and `ScalarType` list only the dtypes numers has.** `setbufsize` is accepted and changes nothing but `getbufsize()`.
-- **`trim_zeros` always returns an array**, also for a list or tuple.
+- **`trim_zeros` of nested lists returns an array**; a 1-d list or tuple gives a list or tuple.
 - **`unique` has no `axis=`; `pad` supports the `constant`, `edge`, `reflect`, `symmetric` and `wrap` modes with one constant value.**
 - **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `vectorize` has no `signature=`, and `frompyfunc` is `vectorize` (no object dtype).
 - **`linalg`:** `eigvals`/`eig` of a real matrix with real eigenvalues give real arrays (NumPy 2.5 gives complex); `qr` has no `mode='raw'`; `svd(hermitian=True)` is the plain SVD; `cross` takes `axis=` only; `matrix_rank` has no `rtol=`.

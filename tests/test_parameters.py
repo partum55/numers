@@ -29,7 +29,7 @@ def test_descending_sorts(dtype, axis):
 
 
 @pytest.mark.parametrize("args", [
-    "kind='stable', stable=True", "kind='quicksort', stable=False", "kind='stable', descending=False", "kind='x', stable=True",
+    "kind='stable', stable=True", "kind='quicksort', stable=False", "kind='stable', descending=False", "kind='x', stable=True", "kind='quick'", "kind='MERGE'", "kind=''",
     "order='x', stable=True", "stable=None, kind='heapsort'", "stable='x'", "descending=1", "descending=None"])
 def test_sort_arguments(args):
     for call in (f"xp.sort([3, 1], {args})", f"xp.argsort([3, 1], {args})", f"a = xp.array([3, 1]); a.sort({args})",
@@ -135,7 +135,7 @@ def test_quantile_axes_and_weights():
     "xp.quantile([1, 2, 3], .5, weights=[0, 0, 0], method='inverted_cdf')", "xp.quantile([1, 2, 3], .5, weights=[1, -1, 0], method='inverted_cdf')",
     "xp.quantile([1, 2, 3], .5, weights=[1, 1], method='inverted_cdf')", "xp.quantile([1, 2, 3], .5, weights=[1, 1], axis=0, method='inverted_cdf')",
     "xp.quantile([1, 2, 3], .5, weights=[1, xp.nan, 1], method='inverted_cdf')", "xp.quantile([], .5)", "xp.quantile(xp.ones((0, 3)), .5, axis=1)",
-    "xp.quantile([1, 2], [])", "xp.quantile([True, False], .5)", "xp.quantile([True, False], .5, method='inverted_cdf')", "xp.quantile([1j], .5)",
+    "xp.quantile([1, 2], [])", "xp.quantile([False, True, True], xp.array([False, True]))", "xp.quantile([1, 2, 4], [0, 1])", "xp.quantile([True, False], .5)", "xp.quantile([True, False], .5, method='inverted_cdf')", "xp.quantile([1j], .5)",
     "xp.quantile([1, 2], 1.5)", "xp.percentile([1, 2], 150)", "xp.quantile([1, 2], xp.nan)", "xp.quantile([1, 2], .5, method='x')",
     "xp.quantile([1, 2], [[[.5]]])", "xp.quantile([1, 2], [[.5, .2]])", "xp.quantile([1, 2], .5, interpolation='lower')",
     "xp.quantile(xp.ones(3), .5, axis=1)", "xp.quantile(xp.ones((3, 3)), .5, axis=(0, 0))", "xp.quantile([1, 2], .5, out=xp.zeros(()))",
@@ -199,6 +199,11 @@ def test_float_parts(code):
 def test_trim_zeros(args):
     check(f"xp.trim_zeros(a, {args})", a=lambda xp: xp.array([[0, 0, 0, 0], [0, 1, 0, 0], [0, 0, 2, 0], [0, 0, 0, 0]]))
     check(f"xp.trim_zeros(xp.zeros((2, 2)), {args})")
+
+
+@pytest.mark.parametrize("args", ["[0, 1, 2, 0, 0]", "(0, 0, 3), 'f'", "[0, 1, 0], 'B'", "[0, 0]", "(0, 0), 'f'", "[]", "[0, 1], axis=()", "[5]"])
+def test_trim_zeros_keeps_lists(args):
+    check(f"xp.trim_zeros({args})")
 
 
 def test_trim_zeros_is_a_view():

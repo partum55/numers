@@ -157,6 +157,10 @@ fn dtype_arg(o: &Obj<'_>) -> PyResult<DType> {
     {
         return Ok(s.dtype());
     }
+    // Arrays of other libraries: what counts is their dtype.
+    if o.hasattr("__array_interface__")? {
+        return to_dtype(&o.getattr("dtype")?);
+    }
     to_dtype(o)
 }
 

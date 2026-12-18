@@ -40,7 +40,7 @@ fn into_out(py: Python<'_>, r: Array, out: Option<Bound<'_, PyArray>>) -> PyResu
     result(py, r, out)
 }
 
-/// Two-operand products: `dot`, `vdot`, `inner`, `outer`, `kron`, `matvec`, `vecmat`, `solve`.
+/// Two-operand products: `dot`, `vdot`, `inner`, `outer`, `kron`, `matmul`, `solve`.
 #[pyfunction]
 #[pyo3(signature = (kind, a, b, out=None))]
 pub fn _product(
@@ -57,8 +57,6 @@ pub fn _product(
         "inner" => la::inner(&x, &y),
         "outer" => la::outer(&x, &y),
         "kron" => la::kron(&x, &y),
-        "matvec" => la::matvec(&x, &y),
-        "vecmat" => la::vecmat(&x, &y),
         "matmul" => la::matmul(&x, &y),
         _ => la::solve(&x, &y),
     })?;

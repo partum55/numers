@@ -6,6 +6,7 @@ every call that NumPy can do still works. numers never imports NumPy here: NumPy
 
 import sys as _sys
 
+from ._config import errstate, geterr
 from ._numers import Array
 from ._scalars import generic
 
@@ -48,6 +49,16 @@ def _in_numpy(func, args, kwargs):
     return tuple(map(back, r)) if type(r) is tuple else back(r)
 
 
+def _in_numers(func, args, kwargs):
+    """The call under NumPy's error handling, which ``numpy.errstate`` sets for NumPy's functions."""
+    numpy = _sys.modules["numpy"]
+    err = numpy.geterr()
+    if err == geterr() and "call" not in err.values():
+        return func(*args, **kwargs)
+    with errstate(call=numpy.geterrcall(), **err):
+        return func(*args, **kwargs)
+
+
 def _array_ufunc(self, ufunc, method, *inputs, **kwargs):
     ndarray = _sys.modules["numpy"].ndarray
     out = kwargs.get("out") or ()
@@ -61,7 +72,7 @@ def _array_ufunc(self, ufunc, method, *inputs, **kwargs):
     # A subclass (``numpy.matrix``) keeps its type and a NumPy ``out`` its memory only in NumPy.
     if ours is not None and not subclass and all(o is None or isinstance(o, Array) for o in out):
         try:
-            return getattr(ours, method)(*inputs, **kwargs)
+            return _in_numers(getattr(ours, method), inputs, kwargs)
         except _RETRY:
             pass
     return _in_numpy(getattr(ufunc, method), inputs, kwargs)
@@ -78,7 +89,7 @@ def _array_function(self, func, types, args, kwargs):
     ours = _ours(func)
     if ours is not None and not subclass:
         try:
-            return ours(*args, **kwargs)
+            return _in_numers(ours, args, kwargs)
         except _RETRY:
             pass
     return _in_numpy(getattr(func, "_implementation", func), args, kwargs)

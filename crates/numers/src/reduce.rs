@@ -2810,7 +2810,11 @@ pub fn nan_reduce_with(
                 }
                 x = x.astype(d)?;
             }
-            nan_reduce(&x, what, axes, opts.keepdims, opts.ddof)?
+            let r = nan_reduce(&x, what, axes, opts.keepdims, opts.ddof)?;
+            match opts.dtype {
+                Some(d) => r.astype(d)?, // NumPy's variance in a complex dtype is complex too.
+                None => r,
+            }
         }
     };
     let Some(out) = opts.out else {

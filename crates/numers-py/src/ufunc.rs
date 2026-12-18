@@ -214,7 +214,7 @@ fn no_matching_loop(name: &str) -> PyErr {
     ))
 }
 
-fn cast_error(name: &str, operand: &str, from: DType, to: DType, casting: Casting) -> PyErr {
+pub fn cast_error(name: &str, operand: &str, from: DType, to: DType, casting: Casting) -> PyErr {
     PyTypeError::new_err(format!(
         "Cannot cast ufunc '{name}' {operand} from dtype('{}') to dtype('{}') with casting rule '{}'",
         from.name(),
@@ -448,14 +448,28 @@ impl PyUfunc {
                     Some(_) => "output".to_string(),
                     None => {
                         let input = held.iter().position(|a| a.dtype() == from);
-                        format!("input {}", input.unwrap_or(0))
+                        match op.inputs() {
+                            1 => "input".to_string(),
+                            _ => format!("input {}", input.unwrap_or(0)),
+                        }
                     }
                 };
                 cast_error(name, &which, from, to, casting)
             }
             Error::ShapeMismatch => {
                 let given = held.iter().chain(refs.iter().copied().flatten());
-                shape_error(&given.map(Array::shape).collect::<Vec<_>>())
+                let shapes: Vec<&[usize]> = given.map(Array::shape).collect();
+                let Ok(all) = numers::layout::broadcast_many(&shapes) else {
+                    return shape_error(&shapes);
+                };
+                let out = shapes[held.len()..].iter().find(|s| ***s != *all);
+                let text = |s: &[usize]| shape_text(s).replace(", ", ",");
+                PyValueError::new_err(format!(
+                    "non-broadcastable output operand with shape {} doesn't match the broadcast \
+                     shape {}",
+                    text(out.unwrap_or(&shapes[0])),
+                    text(&all)
+                ))
             }
             e => to_py(py, e, name),
         })?;
@@ -481,9 +495,13 @@ impl PyUfunc {
             operand(name, &args[1])?.to_array()?,
         );
         if extra.keepdims && op != Gufunc::Vecdot {
-            let core = op.core_dims(2, 2)[2];
+            let [first, second, res] = op.core_dims(2, 2);
+            let (what, core) = match second == first {
+                true => ("output 0", res),
+                false => ("input 1", second),
+            };
             return Err(PyTypeError::new_err(format!(
-                "{name} does not support keepdims: its signature {signature} requires output 0 to \
+                "{name} does not support keepdims: its signature {signature} requires {what} to \
                  have {core} core dimensions, but keepdims can only be used when all inputs have \
                  the same number of core dimensions and all outputs have no core dimensions."
             )));
@@ -602,6 +620,13 @@ fn reduction_error(py: Python<'_>, op: Ufunc, e: Error, method: &str, chosen: bo
         Error::UnsupportedDType { .. } => no_loop(op, &[]),
         Error::IndexOutOfRange { index, len } => PyIndexError::new_err(format!(
             "index {index} out-of-bounds in {}.{method} [0, {len})",
+            name(op)
+        )),
+        Error::ShapeMismatch if method == "accumulate" => {
+            PyValueError::new_err("provided out is the wrong size for the accumulation.")
+        }
+        Error::ShapeMismatch => PyValueError::new_err(format!(
+            "output parameter for {}.{method} has the wrong shape",
             name(op)
         )),
         e => to_py(py, e, method),
@@ -966,8 +991,12 @@ impl PyUfunc {
         if let (Kind::Plain(op), None) = (this.0, kwargs) {
             let ([out], keep) = out.one()?;
             let o = out.as_ref().map(|o| o.borrow().inner.clone());
-            let r = guard(py, name, || {
+            let r = run(py, name, || {
                 op.outer_inputs(x.input(None), y.input(None), o.as_ref())
+            })?
+            .map_err(|e| match e {
+                Error::InvalidValue => no_loop(op, &[x, y]),
+                e => to_py(py, e, name),
             })?;
             return keep_array(py, result(py, r, out)?, keep);
         }
@@ -1061,12 +1090,9 @@ impl PyUfunc {
         };
         let nin = op.inputs();
         if dtypes.len() != nin + 1 {
-            return Err(PyValueError::new_err(format!(
-                "resolve_dtypes: The number of dtypes must match the number of ufunc inputs and \
-                 outputs: {} were given but {} are needed.",
-                dtypes.len(),
-                nin + 1
-            )));
+            return Err(PyTypeError::new_err(
+                "resolve_dtypes: The dtypes must be a tuple of `ufunc.nargs` length.",
+            ));
         }
         let casting = casting_of(casting.unwrap_or("same_kind"))?;
         let chosen = signature

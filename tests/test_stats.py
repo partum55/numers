@@ -27,8 +27,7 @@ def test_nan_reductions():
         nr.nanargmin([NAN])
     assert nr.nancumsum(n()).tolist() == [1.0, 1.0, 4.0, 8.0, 13.0, 13.0]
     assert nr.nancumprod(n(), axis=1).tolist() == [[1.0, 1.0, 3.0], [4.0, 20.0, 20.0]]
-    with pytest.raises(NotImplementedError):
-        nr.nansum(n(), dtype="float32")
+    assert nr.nansum(n(), dtype="float32").dtype == nr.float32
 
 
 def test_cumulative_and_counts():

@@ -20,6 +20,7 @@ pub use crate::kernels::linalg_extra::{
 };
 use crate::kernels::manip::diagonal_layout;
 use crate::kernels::par;
+use crate::ufunc::{Arg, Ufunc, call};
 use crate::{
     Array, Casting, CopyOrder, DType, Dims, Error, INTP, Item, MAX_NDIM, Order, Result, Scalar,
     axis_order, broadcast_shapes, can_cast, normalize_axes, promote_types, resolve_axis,
@@ -780,7 +781,8 @@ pub fn matvec(a: &Array, b: &Array) -> Result<Array> {
     reshape_c(&res, &squeezed)
 }
 
-/// `numpy.linalg.vecmat`: vector-matrix product `(..., n) @ (..., n, m) -> (..., m)`.
+/// `numpy.vecmat`: vector-matrix product `(..., n) @ (..., n, m) -> (..., m)`, conjugating `a`
+/// when complex.
 pub fn vecmat(a: &Array, b: &Array) -> Result<Array> {
     if a.ndim() < 1 || b.ndim() < 2 {
         return Err(Error::ShapeMismatch);
@@ -791,6 +793,10 @@ pub fn vecmat(a: &Array, b: &Array) -> Result<Array> {
     a_shape.insert(pos, 1);
     a_strides.insert(pos, 0);
     let a_mat = a.view(0, &a_shape, &a_strides)?;
+    let a_mat = match a.dtype().is_complex() {
+        true => call(Ufunc::Conjugate, &[Arg::Array(&a_mat)], None)?.array,
+        false => a_mat,
+    };
     let res = matmul(&a_mat, b)?;
     let nd = res.ndim();
     let mut squeezed = res.shape()[..nd - 2].to_vec();

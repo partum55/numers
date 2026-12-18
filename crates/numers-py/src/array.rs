@@ -31,7 +31,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyTuple};
 
 use numers::index::{IndexItem, IndexOutput};
 use numers::reduce::Reduction;
-use numers::ufunc::{Input, Ufunc};
+use numers::ufunc::{Gufunc, Input, Ufunc};
 use numers::{Array, Casting, CopyOrder, DType, Order};
 
 use crate::convert::{index_key, parse_order, tolist};
@@ -168,9 +168,29 @@ pub fn ufunc_with(
     }
     let name = ufunc_name(op);
     let probe: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
-    let Some((run, res)) = op.types_inputs(&probe) else {
-        return Err(no_loop(op, &ops));
+    let (run, res) = match (op.types_inputs(&probe), dtype) {
+        (Some(types), _) => types,
+        (None, Some(d)) => (d, d),
+        // int64 with uint64: the core compares them exactly.
+        (None, None) if op.compares() => (DType::I64, DType::Bool),
+        (None, None) => return Err(no_loop(op, &ops)),
     };
+    if let Some(d) = dtype {
+        for (i, o) in ops.iter().enumerate() {
+            let from = match o {
+                Operand::Array(a) => a.dtype(),
+                Operand::Scalar(s) => s.dtype(),
+                _ => continue,
+            };
+            if !numers::can_cast(from, d, casting) {
+                let which = match ops.len() {
+                    1 => "input".to_string(),
+                    _ => format!("input {i}"),
+                };
+                return Err(crate::ufunc::cast_error(name, &which, from, d, casting));
+            }
+        }
+    }
     let mut run = dtype.unwrap_or(run);
     let mut dtype = dtype;
     for o in &ops {
@@ -193,12 +213,14 @@ pub fn ufunc_with(
     if let Some(o) = &out_arr
         && !numers::can_cast(out_dtype(op, dtype, res), o.dtype(), casting)
     {
-        return Err(PyTypeError::new_err(format!(
-            "Cannot cast ufunc '{name}' output from dtype('{}') to dtype('{}') with casting rule '{}'",
-            out_dtype(op, dtype, res).name(),
-            o.dtype().name(),
-            casting_name(casting)
-        )));
+        let from = out_dtype(op, dtype, res);
+        return Err(crate::ufunc::cast_error(
+            name,
+            "output",
+            from,
+            o.dtype(),
+            casting,
+        ));
     }
     let inputs: Vec<Input<'_>> = ops.iter().map(|o| o.input(Some(run))).collect();
     let what = if ops.iter().all(Operand::is_scalar) {
@@ -254,6 +276,12 @@ pub fn no_loop(op: Ufunc, ops: &[Operand]) -> PyErr {
         return PyTypeError::new_err(
             "The numpy boolean negative, the `-` operator, is not supported, use the `~` operator \
              or the logical_not function instead.",
+        );
+    }
+    if op == Ufunc::Subtract && ops.iter().all(is_bool) {
+        return PyTypeError::new_err(
+            "numpy boolean subtract, the `-` operator, is not supported, use the bitwise_xor, the \
+             `^` operator, or the logical_xor function instead.",
         );
     }
     PyTypeError::new_err(format!(
@@ -314,7 +342,13 @@ pub fn _matmul(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>
             )));
         }
     }
-    let r = guard(py, "matmul", || numers::linalg::matmul(&x, &y))?;
+    let r = guard(py, "matmul", || {
+        numers::linalg::matmul(&x, &y).or_else(|e| match e {
+            // The ufunc's error names the dimensions that differ.
+            numers::Error::ShapeMismatch => Gufunc::Matmul.call(&x, &y, Default::default()),
+            e => Err(e),
+        })
+    })?;
     result(py, r, None)
 }
 

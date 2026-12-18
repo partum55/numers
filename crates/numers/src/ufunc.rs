@@ -553,7 +553,7 @@ ufuncs! {
         Floor = c"floor" one Same: T::floor;
         Ceil = c"ceil" one Same: T::ceil;
         Trunc = c"trunc" one Same: T::trunc;
-        Rint = c"rint" one Same: T::rint;
+        Rint = c"rint" one Same, float: T::rint;
         Isnan = c"isnan" one Bool: |x| RawBool::from(x.isnan());
         Isinf = c"isinf" one Bool: |x| RawBool::from(x.isinf());
         Isfinite = c"isfinite" one Bool: |x| RawBool::from(x.isfinite());
@@ -676,13 +676,16 @@ fn c64_pow(xr: f64, xi: f64, yr: f64, yi: f64) -> (f64, f64) {
         return (1.0, 0.0);
     }
     if xr == 0.0 && xi == 0.0 {
-        if yi == 0.0 && yr > 0.0 {
-            return (0.0, 0.0);
-        }
-        if yi == 0.0 && yr < 0.0 {
-            return (f64::INFINITY, 0.0);
-        }
-        return (f64::NAN, f64::NAN);
+        return match yr > 0.0 {
+            true => (0.0, 0.0),
+            false => (f64::NAN, f64::NAN),
+        };
+    }
+    if yi == 0.0 && yr == 1.0 {
+        return (xr, xi);
+    }
+    if yi == 0.0 && yr == 2.0 {
+        return (xr * xr - xi * xi, xr * xi + xi * xr);
     }
     // Exact small integer exponent fast path.
     if yi == 0.0 && yr.fract() == 0.0 && yr.abs() <= 32.0 && xr.is_finite() && xi.is_finite() {
@@ -941,6 +944,8 @@ where
         Positive => c1_raw!(Same, Complex<T>, |z| z),
         Conjugate => c1_raw!(Same, Complex<T>, Complex::conj),
         Absolute => c1_raw!(Real, T, Complex::abs),
+        Sign => c1_raw!(Same, Complex<T>, c_sign),
+        Rint => c1_raw!(Same, Complex<T>, |z| Complex::new(z.re.rint(), z.im.rint())),
         Square => c1_fp!(Square, |z| z * z),
         Reciprocal => c1_fp!(Reciprocal, |z| c_div(Complex::new(T::ONE, T::ZERO), z)),
         Equal => c2_raw!(Bool, RawBool, |a, b| c_cmp_ord(a, b, Ufunc::Equal)),
@@ -1020,6 +1025,60 @@ where
     })
 }
 
+/// Rounding and float tests of `bool` and integers, which are finite whole numbers.
+fn whole<T: Item>(op: Ufunc) -> Option<(Loop, Out)> {
+    Some(match op {
+        Ufunc::Floor | Ufunc::Ceil | Ufunc::Trunc => (|c| one(c, |x: T| x), Out::Same),
+        Ufunc::Isnan | Ufunc::Isinf => (|c| one(c, |_: T| RawBool::from(false)), Out::Bool),
+        Ufunc::Isfinite => (|c| one(c, |_: T| RawBool::from(true)), Out::Bool),
+        _ => return None,
+    })
+}
+
+/// `1 / x` of integers, truncated. `1 / 0` is the infinity cast to `T`, as in NumPy: the smallest
+/// `int32` and `int64`, 0 for the other dtypes.
+fn int_reciprocal<T: Number + Item>(op: Ufunc) -> Option<(Loop, Out)>
+where
+    f64: Cast<T>,
+{
+    (op == Ufunc::Reciprocal).then_some((
+        |c| {
+            let zero = match T::DTYPE {
+                DType::I32 | DType::I64 => Cast::<T>::cast(f64::NEG_INFINITY),
+                _ => T::default(),
+            };
+            let inverse = move |x: T| match x == T::default() {
+                true => zero,
+                false if x.sign() == x => x,
+                false => T::default(),
+            };
+            let flag = |x: T, _: T| match x == T::default() {
+                true => FpFlags::DIVIDE.bits(),
+                false => 0,
+            };
+            one_fp(c, inverse, flag)
+        },
+        Out::Same,
+    ))
+}
+
+/// `z / |z|`, the direction of `z`.
+fn c_sign<T: ComplexFloat>(z: Complex<T>) -> Complex<T> {
+    let unit = |x: T| if x > T::ZERO { T::ONE } else { -T::ONE };
+    let size = z.abs();
+    if size.isnan() || (z.re.isinf() && z.im.isinf()) {
+        Complex::new(T::from_f64_val(f64::NAN), T::from_f64_val(f64::NAN))
+    } else if z.re.isinf() {
+        Complex::new(unit(z.re), T::ZERO)
+    } else if z.im.isinf() {
+        Complex::new(T::ZERO, unit(z.im))
+    } else if size == T::ZERO {
+        Complex::new(T::ZERO, T::ZERO)
+    } else {
+        Complex::new(z.re / size, z.im / size)
+    }
+}
+
 impl Ufunc {
     /// Whether this ufunc compares its inputs.
     pub fn compares(self) -> bool {
@@ -1035,15 +1094,16 @@ impl Ufunc {
             ($t:ty: $($f:ident)*) => { None$(.or_else(|| $f::<$t>(self)))* };
         }
         match dtype {
-            DType::Bool => any!(RawBool: element bits),
-            DType::I8 => any!(i8: element number bits integer),
-            DType::U8 => any!(u8: element number bits integer),
-            DType::I16 => any!(i16: element number bits integer),
-            DType::U16 => any!(u16: element number bits integer),
-            DType::I32 => any!(i32: element number bits integer),
-            DType::U32 => any!(u32: element number bits integer),
-            DType::I64 => any!(i64: element number bits integer),
-            DType::U64 => any!(u64: element number bits integer),
+            DType::Bool if self == Ufunc::Absolute => Some((|c| one(c, |x: RawBool| x), Out::Same)),
+            DType::Bool => any!(RawBool: element bits whole),
+            DType::I8 => any!(i8: element number bits integer whole int_reciprocal),
+            DType::U8 => any!(u8: element number bits integer whole int_reciprocal),
+            DType::I16 => any!(i16: element number bits integer whole int_reciprocal),
+            DType::U16 => any!(u16: element number bits integer whole int_reciprocal),
+            DType::I32 => any!(i32: element number bits integer whole int_reciprocal),
+            DType::U32 => any!(u32: element number bits integer whole int_reciprocal),
+            DType::I64 => any!(i64: element number bits integer whole int_reciprocal),
+            DType::U64 => any!(u64: element number bits integer whole int_reciprocal),
             // Only the result kind is read for float16: `call_inputs` runs it in float32.
             DType::F16 => self.find(DType::F32),
             DType::F32 => any!(f32: element number float),
@@ -1086,7 +1146,10 @@ impl Ufunc {
         match self.find(run) {
             Some((_, out)) => Some((run, out.dtype(run))),
             // NumPy has no bool loop for these and takes the next one, int8.
-            None if run == DType::Bool && self.bool_as_int8() => Some((DType::I8, DType::I8)),
+            None if run == DType::Bool && self.bool_as_int8() => {
+                let (_, out) = self.find(DType::I8)?;
+                Some((DType::I8, out.dtype(DType::I8)))
+            }
             None => None,
         }
     }
@@ -1104,6 +1167,7 @@ impl Ufunc {
                 | Square
                 | Conjugate
                 | Reciprocal
+                | BitwiseCount
         )
     }
 
@@ -1211,7 +1275,9 @@ impl Ufunc {
             matches!(self, Add | Multiply) && (a.is_bool() || a.is_integer()) && a.size() < 8;
         let d = match (dtype, out) {
             (Some(d), _) => d,
-            (None, Some(o)) if !matches!(self, LogicalAnd | LogicalOr | LogicalXor) => {
+            (None, Some(o))
+                if !self.compares() && !matches!(self, LogicalAnd | LogicalOr | LogicalXor) =>
+            {
                 promote_types(a, o)?
             }
             _ if wide && a.is_unsigned() => DType::U64,
@@ -1267,6 +1333,7 @@ impl Ufunc {
                 })?
                 .to_vec(),
         };
+        let dtype = self.reduction_dtype(a.dtype(), opts.dtype, opts.out.map(Array::dtype))?;
         if axes.len() > 1 && !self.reorderable() {
             return Err(Error::Value(format!(
                 "reduction operation '{name}' is not reorderable, so at most one axis may be specified"
@@ -1279,7 +1346,6 @@ impl Ufunc {
                  has to specify 'initial'"
             )));
         }
-        let dtype = self.reduction_dtype(a.dtype(), opts.dtype, opts.out.map(Array::dtype))?;
         if axes.is_empty() {
             // Nothing to combine but `initial`: an axis of length 1 is reduced instead.
             let widen = |x: &Array| {
@@ -1316,6 +1382,12 @@ impl Ufunc {
                 dtype: (!logical && (opts.dtype.is_some() || cast)).then_some(dtype),
                 ..opts
             };
+            if matches!(
+                self,
+                Ufunc::BitwiseAnd | Ufunc::BitwiseOr | Ufunc::BitwiseXor
+            ) {
+                return reduce_with(&cast_to(a, dtype)?, what, Some(&signed), opts);
+            }
             return reduce_with(a, what, Some(&signed), opts);
         }
 
@@ -1334,7 +1406,18 @@ impl Ufunc {
                 .reshape(&lane_shape)
                 .ok_or(Error::InvalidValue)
         };
-        let src = lanes(&cast_to(a, dtype)?)?;
+        let mut src = lanes(&cast_to(a, dtype)?)?;
+        if let Some(o) = opts.out
+            && o.dtype() != dtype
+            && start.is_none()
+        {
+            // NumPy puts the first element in `out` and goes on with what that holds.
+            src = src.copy(Order::C);
+            let mut one = out_shape.clone();
+            one.push(1);
+            let first = src.view(0, &one, src.strides())?;
+            assign(&first, &first.astype(o.dtype())?.astype(dtype)?)?;
+        }
         let r = if let Some(m) = opts.where_ {
             let mask = lanes(&m.broadcast_to(a.shape())?)?;
             let first = start.expect("checked above").cast_unsafe(dtype)?;
@@ -1356,7 +1439,6 @@ impl Ufunc {
             let mut one = out_shape.clone();
             one.push(1);
             let dst = Array::zeros(dtype, &one, Order::C)?;
-            let start = opts.initial.or(if count == 0 { start } else { None });
             self.run_lanes(&src, &dst, kept.len(), Lanes::Fold(start))?;
             dst.reshape(&out_shape).ok_or(Error::InvalidValue)?
         };
@@ -1400,18 +1482,6 @@ impl Ufunc {
                 "object of too {wrong} depth for desired array"
             )));
         }
-        let dtype = self.reduction_dtype(a.dtype(), dtype, out.map(Array::dtype))?;
-        if self == Ufunc::Add && dtype == DType::F16 {
-            // NumPy's float16 sums accumulate in float32 and round once.
-            let wide = self.reduceat(
-                &cast_to(&cast_to(a, dtype)?, DType::F32)?,
-                indices,
-                axis,
-                None,
-                None,
-            )?;
-            return store(narrow_report(wide, "reduceat")?, out);
-        }
         let len = a.shape()[ax];
         let at = indices
             .astype(INTP)?
@@ -1426,6 +1496,18 @@ impl Ufunc {
                 }),
             })
             .collect::<Result<Vec<usize>>>()?;
+        let dtype = self.reduction_dtype(a.dtype(), dtype, out.map(Array::dtype))?;
+        if self == Ufunc::Add && dtype == DType::F16 {
+            // NumPy's float16 sums accumulate in float32 and round once.
+            let wide = self.reduceat(
+                &cast_to(&cast_to(a, dtype)?, DType::F32)?,
+                indices,
+                axis,
+                None,
+                None,
+            )?;
+            return store(narrow_report(wide, "reduceat")?, out);
+        }
         let parts: Vec<(usize, usize)> = at
             .iter()
             .zip(at.iter().skip(1).chain([&len]))
@@ -1604,6 +1686,9 @@ impl Ufunc {
             y.as_ref().map_or(b, Input::Array),
         );
         let done = call_inputs(self, &[a_arg, b_arg], out, None, Casting::SameKind)?;
+        if done.failed && self == Ufunc::Power {
+            return Err(negative_power());
+        }
         Ok(done.array)
     }
 
@@ -3010,7 +3095,8 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
     let exp_dtype = match args[1] {
         Arg::Array(b) => {
             let d = b.dtype();
-            if d.is_complex() || d.is_opaque() || is_float(d) {
+            // No signed integer holds every uint64.
+            if d.is_complex() || d.is_opaque() || is_float(d) || d == DType::U64 {
                 return Err(Error::InvalidValue);
             }
             d
@@ -3406,18 +3492,31 @@ impl MixedUfunc {
         }
         let mut held: Vec<Option<Array>> = vec![None; args.len()];
         if let Some(d) = dtype {
-            // `dtype=` names all results, and no loop has an int32 result or operand for it.
+            // `dtype=` names all results. The exponents of `ldexp` keep their dtype.
             if !self
                 .loops()
-                .contains(&vec![d; self.inputs() + self.outputs()])
+                .iter()
+                .any(|l| l[0] == d && l[self.inputs()..].iter().all(|r| *r == d))
             {
                 return Err(Error::UnsupportedDType {
                     op: self.name(),
                     dtype: d,
                 });
             }
-            for (h, a) in held.iter_mut().zip(args) {
+            let typed = if self == MixedUfunc::Ldexp {
+                1
+            } else {
+                args.len()
+            };
+            for (h, a) in held.iter_mut().zip(&args[..typed]) {
                 if let Arg::Array(x) = a {
+                    // With an exponent of another dtype, NumPy looks for a loop by safe casts.
+                    if self == MixedUfunc::Ldexp && !can_cast(x.dtype(), d, Casting::Safe) {
+                        return Err(Error::UnsupportedDType {
+                            op: self.name(),
+                            dtype: d,
+                        });
+                    }
                     if !can_cast(x.dtype(), d, casting) {
                         return Err(Error::CastError {
                             from: x.dtype(),

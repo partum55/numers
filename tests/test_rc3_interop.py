@@ -119,6 +119,22 @@ def test_numpy_testing_and_zero_copy():
     assert np.asarray(nr.float32(2)).dtype == np.float32 and np.array(nr.int8(3), dtype="f8") == 3
 
 
+@pytest.mark.filterwarnings("error")
+def test_numpy_error_handling_applies():
+    zero, seen = nr.array([1.0, 0.0]), []
+    before = nr.geterr()
+    with np.errstate(divide="ignore"):
+        assert np.divide(1, zero).tolist() == [1, np.inf]
+        assert type(np.ones(2) / zero) is nr.Array
+    with np.errstate(divide="raise"), pytest.raises(FloatingPointError):
+        np.divide(1, zero)
+    with np.errstate(divide="call", call=lambda kind, flag: seen.append(kind)):
+        np.divide(1, zero)
+    assert seen == ["divide by zero"] and nr.geterr() == before
+    with pytest.raises(RuntimeWarning, match="divide by zero encountered in divide"):
+        np.divide(1, zero)
+
+
 def test_numers_does_not_import_numpy():
     code = "import sys, numers; numers.ones(3) + 1; assert 'numpy' not in sys.modules"
     subprocess.run([sys.executable, "-c", code], check=True)

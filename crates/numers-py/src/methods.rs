@@ -10,7 +10,7 @@ use numers::reduce::{ReduceOptions, Reduction};
 use numers::sort::{SearchSide, SortKind};
 use numers::{Array, DType, IndexMode, Order};
 
-use crate::array::{PyArray, axes_of, result};
+use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::{parse_order, to_array};
 use crate::dtype::to_dtype;
 use crate::error::guard;
@@ -58,7 +58,8 @@ fn reduce(
 ) -> PyResult<Py<PyAny>> {
     let py = slf.py();
     let a = inner(slf);
-    let axes = axes_of(axis)?;
+    let strict = matches!(what, Reduction::Mean | Reduction::Var | Reduction::Std);
+    let axes = reduction_axes(py, axis, a.ndim(), strict)?;
     let initial = match initial.filter(|i| !i.is_none()) {
         Some(i) => Some(infer(i)?.ok_or_else(|| PyTypeError::new_err("initial must be a number"))?),
         None => None,

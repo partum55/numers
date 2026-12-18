@@ -10,7 +10,7 @@ use numers::Error;
 use numers::reduce::{NanOp, ReduceOptions};
 use numers::sort::{QuantileMethod, QuantileOptions};
 
-use crate::array::{PyArray, axes_of, result};
+use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::to_array;
 use crate::error::{guard, run};
 use crate::methods::{dtype_opt, into_out, write_out};
@@ -44,7 +44,8 @@ pub fn _nan(
         "nanstd" => NanOp::Std,
         _ => NanOp::Ptp,
     };
-    let (x, axes) = (to_array(a, None)?.0, axes_of(axis)?);
+    let x = to_array(a, None)?.0;
+    let axes = reduction_axes(py, axis, x.ndim(), false)?;
     let initial = initial
         .filter(|i| !i.is_none())
         .map(|i| infer(i)?.ok_or_else(|| PyTypeError::new_err("initial must be a number")))

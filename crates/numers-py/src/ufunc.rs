@@ -868,10 +868,15 @@ impl PyUfunc {
     ) -> PyResult<Py<PyAny>> {
         let op = self.reducible("reduce")?;
         let a = to_array(array, None)?.0;
-        let axes = axis.map(|a| match a {
-            AxisArg::One(i) => vec![i],
-            AxisArg::Many(v) => v,
-        });
+        let axes = match axis {
+            Some(AxisArg::Many(v)) if a.ndim() == 0 && !v.is_empty() => {
+                numers::resolve_axis(v[0], 0).map_err(|e| to_py(py, e, "reduce"))?;
+                Some(v)
+            }
+            Some(AxisArg::One(i)) => Some(vec![i]),
+            Some(AxisArg::Many(v)) => Some(v),
+            None => None,
+        };
         let dtype = dtype_of(dtype.as_ref())?;
         let ([out], keep) = out.one()?;
         let mask = mask_of(r#where.as_ref())?;

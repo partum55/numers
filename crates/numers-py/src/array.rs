@@ -397,6 +397,24 @@ pub fn axes_of(axis: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<isize>>> 
     }
 }
 
+/// [`axes_of`] for a reduction of an array with `ndim` axes. A 0-d array takes the integer axes 0 and -1,
+/// but no tuple with an axis in it; with `strict` it takes no axis at all.
+pub fn reduction_axes(
+    py: Python<'_>,
+    axis: Option<&Bound<'_, PyAny>>,
+    ndim: usize,
+    strict: bool,
+) -> PyResult<Option<Vec<isize>>> {
+    let axes = axes_of(axis)?;
+    if ndim == 0
+        && let Some(&[first, ..]) = axes.as_deref()
+        && (strict || axis.is_some_and(|a| a.extract::<isize>().is_err()))
+    {
+        numers::resolve_axis(first, ndim).map_err(|e| crate::error::to_py(py, e, "axis"))?;
+    }
+    Ok(axes)
+}
+
 /// Shape arguments given as `f(2, 3)` or `f((2, 3))`.
 fn dims_of(args: &Bound<'_, PyTuple>) -> PyResult<Vec<i64>> {
     match args.len() {

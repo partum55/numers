@@ -98,4 +98,4 @@ def _array_function(self, func, types, args, kwargs):
 for _cls in _OURS:
     _cls.__array_ufunc__ = _array_ufunc
     _cls.__array_function__ = _array_function
-    _cls.__array_priority__ = 1.0
+Array.__array_priority__ = 1.0  # scalars have NumPy's own, the lowest

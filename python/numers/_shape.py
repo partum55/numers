@@ -99,7 +99,7 @@ def trim_zeros(filt, trim="fb", axis=None):
     if not isinstance(filt, (list, tuple)) or out.ndim != 1:
         return out
     size = len(out)
-    if size == 0 or "f" not in trim.lower():
+    if size in (0, len(filt)) or "f" not in trim.lower():
         return filt[:size]
     start = int((_n._asarray(filt, None, None, None) != 0).argmax())
     return filt[start:start + size]

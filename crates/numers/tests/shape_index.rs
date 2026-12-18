@@ -304,3 +304,48 @@ fn resize_in_place_keeps_memory_order() {
     resize_in_place(&mut a, &[2], false).unwrap();
     assert_eq!((v::<i64>(&a), v::<i64>(&view)), (vec![0, 1], vec![0, 2, 4]));
 }
+
+#[test]
+fn join_into_out_casts_each_input_once() {
+    use numers::Casting;
+    use numers::shape::{JoinMode, join_with};
+    let a = arange(6, &[6]);
+    let (head, tail) = (a.slice(0, 0, 1, 3).unwrap(), a.slice(0, 3, 1, 3).unwrap());
+    let mode = JoinMode::Concatenate(Some(0));
+    join_with(&[&tail, &head], mode, None, Some(&a), Casting::No).unwrap();
+    assert_eq!(v::<i64>(&a), [3, 4, 5, 0, 1, 2]);
+    let stacked = join_with(
+        &[&head, &tail],
+        JoinMode::Stack(1),
+        Some(DType::F32),
+        None,
+        Casting::SameKind,
+    );
+    assert_eq!(v::<f32>(&stacked.unwrap()), [3.0, 0.0, 4.0, 1.0, 5.0, 2.0]);
+    let small = arange(5, &[5]);
+    assert!(join_with(&[&head, &tail], mode, None, Some(&small), Casting::No).is_err());
+    assert_eq!(
+        join_with(&[&head], mode, Some(DType::I8), None, Casting::Safe).unwrap_err(),
+        Error::CastError {
+            from: DType::I64,
+            to: DType::I8
+        }
+    );
+}
+
+#[test]
+fn byteswap_and_shared_memory() {
+    use numers::manip::{byteswap, byteswap_in_place};
+    let z = Array::from_vec(vec![Complex::new(1.0f32, 2.0)], &[1]).unwrap();
+    let s = v::<Complex<f32>>(&byteswap(&z).unwrap())[0];
+    assert_eq!(s.re.to_bits(), 1.0f32.to_bits().swap_bytes());
+    assert_eq!(s.im.to_bits(), 2.0f32.to_bits().swap_bytes());
+
+    let a = arange(12, &[3, 4]);
+    let (evens, odds) = (a.slice(1, 0, 2, 2).unwrap(), a.slice(1, 1, 2, 2).unwrap());
+    byteswap_in_place(&odds).unwrap();
+    assert_eq!(v::<i64>(&a)[..2], [0, 1i64.swap_bytes()]);
+    assert!(evens.may_share_memory(&odds) && !evens.shares_memory(&odds));
+    assert!(evens.t().shares_memory(&a.slice(0, 1, 1, 1).unwrap()));
+    assert!(!a.shares_memory(&a.copy(Order::C)));
+}

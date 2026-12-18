@@ -204,12 +204,6 @@ pub fn _quantile(
     if qa.ndim() > 2 {
         return Err(PyValueError::new_err("q must be a scalar or 1d"));
     }
-    if x.dtype().is_bool() && !method.is_discrete() {
-        return Err(PyTypeError::new_err(
-            "numpy boolean subtract, the `-` operator, is not supported, use the bitwise_xor, the \
-             `^` operator, or the logical_xor function instead.",
-        ));
-    }
     let opts = QuantileOptions {
         method,
         percent,
@@ -223,6 +217,10 @@ pub fn _quantile(
     });
     let r = r.map_err(|e| match e {
         Error::Empty => PyIndexError::new_err("index -1 is out of bounds for axis 0 with size 0"),
+        Error::UnsupportedDType { .. } => PyTypeError::new_err(
+            "numpy boolean subtract, the `-` operator, is not supported, use the bitwise_xor, the \
+             `^` operator, or the logical_xor function instead.",
+        ),
         Error::ShapeMismatch => PyValueError::new_err(
             "Shape of weights must be consistent with shape of a along specified axis.",
         ),

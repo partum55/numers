@@ -301,6 +301,8 @@ fn no_types(py: Python<'_>, e: PyErr, name: &str) -> PyErr {
     }
 }
 
+type TwoOutputs = fn(&Array, Option<(&Array, &Array)>) -> numers::Result<(Array, Array)>;
+
 /// A function of one array with two results, each into its `out` if one is given: by position, or
 /// together as the tuple `out`.
 fn two_outputs(
@@ -308,7 +310,7 @@ fn two_outputs(
     x: &Obj<'_>,
     by_position: [Option<Obj<'_>>; 2],
     out: Option<Obj<'_>>,
-    f: fn(&Array, Option<(&Array, &Array)>) -> numers::Result<(Array, Array)>,
+    f: TwoOutputs,
 ) -> PyResult<Py<PyAny>> {
     let py = x.py();
     let outs = match out.filter(|o| !o.is_none()) {

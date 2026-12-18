@@ -835,13 +835,19 @@ pub fn quantile_with(
     let discrete = opts.method.is_discrete() || (opts.method == QuantileMethod::Linear && whole);
     if dtype.is_complex()
         || dtype.is_opaque()
-        || (dtype.is_bool() && !discrete)
         || q.dtype().is_complex()
         || q.dtype().is_opaque()
         || q.ndim() > 2
         || (opts.weights.is_some() && opts.method != QuantileMethod::InvertedCdf)
     {
         return Err(Error::InvalidValue);
+    }
+    if dtype.is_bool() && !discrete {
+        // There is no difference of two booleans to interpolate with.
+        return Err(Error::UnsupportedDType {
+            op: "quantile",
+            dtype,
+        });
     }
     let mut precision = match q.dtype() {
         d if d.is_float() => d,

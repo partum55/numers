@@ -9,6 +9,7 @@ use crate::dtype::{DType, INTP};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
+use crate::kernels::gather::{Coords, gather, scatter};
 use crate::kernels::manip::{IndexMode, resolve_index};
 use crate::kernels::shape::copy_into;
 use crate::layout::{MAX_NDIM, Order, broadcast_many, checked_count, resolve_axis, shape_text};
@@ -277,7 +278,26 @@ fn fill_scalar(dst: &Array, val: Scalar) -> Result<()> {
     }
 }
 
-fn read_checked_indices(idx_arr: &Array, axis: usize, dim_len: usize) -> Result<Vec<usize>> {
+pub(crate) fn read_checked_indices(idx_arr: &Array, axis: usize, dim_len: usize) -> Result<Coords> {
+    let bad = |at: usize| {
+        let index = idx_arr
+            .item_flat(at)
+            .ok()
+            .and_then(|s| s.to_i64())
+            .unwrap_or(0);
+        Error::IndexOutOfRange {
+            index: index as isize,
+            axis,
+            len: dim_len,
+        }
+    };
+    // Contiguous int64 and int32 indices, the usual kinds, in a loop that the compiler vectorizes.
+    if let Some(v) = idx_arr.as_slice::<i64>() {
+        return Coords::from_ints(v, dim_len).map_err(bad);
+    }
+    if let Some(v) = idx_arr.as_slice::<i32>() {
+        return Coords::from_ints(v, dim_len).map_err(bad);
+    }
     let n = idx_arr.len();
     let mut out = Vec::with_capacity(n);
     let mut err: Option<Error> = None;
@@ -340,17 +360,16 @@ fn read_checked_indices(idx_arr: &Array, axis: usize, dim_len: usize) -> Result<
     if let Some(e) = err {
         return Err(e);
     }
-    Ok(out)
+    Coords::new(out, dim_len).map_err(bad)
 }
 
 struct AdvancedPlan {
     sub_perm: Array,
-    fancy_count: usize,
     bcast_shape: Vec<usize>,
-    bcast_len: usize,
     final_out_shape: Vec<usize>,
-    out_perm_axes: Vec<usize>,
-    coords: Vec<Vec<usize>>,
+    /// How many of the tail axes come before the broadcast index axes in the result.
+    insert_pos: usize,
+    coords: Vec<Coords>,
 }
 
 fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<AdvancedPlan> {
@@ -494,17 +513,6 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
     final_out_shape.extend_from_slice(&bcast_shape);
     final_out_shape.extend_from_slice(&tail_shape[insert_pos..]);
 
-    let mut out_perm_axes = Vec::with_capacity(final_ndim);
-    for i in 0..bcast_ndim {
-        out_perm_axes.push(insert_pos + i);
-    }
-    for i in 0..insert_pos {
-        out_perm_axes.push(i);
-    }
-    for i in insert_pos..tail_shape.len() {
-        out_perm_axes.push(bcast_ndim + i);
-    }
-
     let mut coords = Vec::with_capacity(fancy_count);
     if bcast_len > 0 {
         for (j, arr) in fancy_arrays.iter().enumerate() {
@@ -519,23 +527,11 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
 
     Ok(AdvancedPlan {
         sub_perm,
-        fancy_count,
         bcast_shape,
-        bcast_len,
         final_out_shape,
-        out_perm_axes,
+        insert_pos,
         coords,
     })
-}
-
-fn advance_coord(coord: &mut [usize], shape: &[usize]) {
-    for i in (0..shape.len()).rev() {
-        coord[i] += 1;
-        if coord[i] < shape[i] {
-            break;
-        }
-        coord[i] = 0;
-    }
 }
 
 /// `src` as a value assigned to a target of `shape`: leading axes of length 1 that the target does
@@ -573,30 +569,13 @@ impl Array {
         if plan.final_out_shape.contains(&0) {
             return Ok(IndexOutput::Array(out));
         }
-        let out_perm = out.permute(&plan.out_perm_axes)?;
-        let bcast_ndim = plan.bcast_shape.len();
-        let tail_shape = &plan.sub_perm.shape()[plan.fancy_count..];
-        let src_tail_strides = &plan.sub_perm.strides()[plan.fancy_count..];
-        let dst_tail_strides = &out_perm.strides()[bcast_ndim..];
-
-        let mut bcast_coord = vec![0usize; bcast_ndim];
-        for m in 0..plan.bcast_len {
-            let mut src_delta = 0isize;
-            for j in 0..plan.fancy_count {
-                src_delta += plan.coords[j][m] as isize * plan.sub_perm.strides()[j];
-            }
-            let dst_delta: isize = bcast_coord
-                .iter()
-                .zip(out_perm.strides())
-                .map(|(&c, &s)| c as isize * s)
-                .sum();
-            let src_tile = plan
-                .sub_perm
-                .view(src_delta, tail_shape, src_tail_strides)?;
-            let dst_tile = out_perm.view(dst_delta, tail_shape, dst_tail_strides)?;
-            copy_into(&src_tile, &dst_tile)?;
-            advance_coord(&mut bcast_coord, &plan.bcast_shape);
-        }
+        gather(
+            &plan.sub_perm,
+            &plan.coords,
+            &out,
+            &plan.bcast_shape,
+            plan.insert_pos,
+        )?;
         Ok(IndexOutput::Array(out))
     }
 
@@ -661,39 +640,31 @@ impl Array {
         if plan.sub_perm.has_internal_overlap() {
             return Err(Error::InvalidValue);
         }
-        let bcast_ndim = plan.bcast_shape.len();
-        let tail_shape = &plan.sub_perm.shape()[plan.fancy_count..];
-        let dst_tail_strides = &plan.sub_perm.strides()[plan.fancy_count..];
-
         match value {
             IndexValue::Scalar(s) => {
                 let val = s.cast_checked(self.dtype())?;
                 if plan.final_out_shape.contains(&0) {
                     return Ok(());
                 }
-                let scalar_arr = Array::from_scalar(val)?;
-                let src_tile = scalar_arr.broadcast_to(tail_shape)?;
-                for m in 0..plan.bcast_len {
-                    let mut dst_delta = 0isize;
-                    for j in 0..plan.fancy_count {
-                        dst_delta += plan.coords[j][m] as isize * plan.sub_perm.strides()[j];
-                    }
-                    let dst_tile = plan
-                        .sub_perm
-                        .view(dst_delta, tail_shape, dst_tail_strides)?;
-                    copy_into(&src_tile, &dst_tile)?;
-                }
-                Ok(())
+                let src = Array::from_scalar(val)?.broadcast_to(&plan.final_out_shape)?;
+                scatter(
+                    &src,
+                    &plan.bcast_shape,
+                    plan.insert_pos,
+                    &plan.sub_perm,
+                    &plan.coords,
+                )
             }
             IndexValue::Array(src) => {
-                if let [IndexItem::BoolMask(m)] = key {
-                    if m.ndim() == self.ndim() && src.ndim() > 1 {
-                        return Err(Error::Type(format!(
-                            "NumPy boolean array indexing assignment requires a 0 or \
-                             1-dimensional input, input has {} dimensions",
-                            src.ndim()
-                        )));
-                    }
+                if let [IndexItem::BoolMask(m)] = key
+                    && m.ndim() == self.ndim()
+                    && src.ndim() > 1
+                {
+                    return Err(Error::Type(format!(
+                        "NumPy boolean array indexing assignment requires a 0 or 1-dimensional \
+                         input, input has {} dimensions",
+                        src.ndim()
+                    )));
                 }
                 let b_src = broadcast_value(src, &plan.final_out_shape).map_err(|_| {
                     let (from, to) = (src.shape(), &plan.final_out_shape[..]);
@@ -722,28 +693,13 @@ impl Array {
                     Cow::Borrowed(&b_src)
                 };
                 let casted = cast_array(&safe_src, self.dtype())?;
-                let src_perm = casted.permute(&plan.out_perm_axes)?;
-                let src_tail_strides = &src_perm.strides()[bcast_ndim..];
-
-                let mut bcast_coord = vec![0usize; bcast_ndim];
-                for m in 0..plan.bcast_len {
-                    let src_delta: isize = bcast_coord
-                        .iter()
-                        .zip(src_perm.strides())
-                        .map(|(&c, &s)| c as isize * s)
-                        .sum();
-                    let mut dst_delta = 0isize;
-                    for j in 0..plan.fancy_count {
-                        dst_delta += plan.coords[j][m] as isize * plan.sub_perm.strides()[j];
-                    }
-                    let src_tile = src_perm.view(src_delta, tail_shape, src_tail_strides)?;
-                    let dst_tile = plan
-                        .sub_perm
-                        .view(dst_delta, tail_shape, dst_tail_strides)?;
-                    copy_into(&src_tile, &dst_tile)?;
-                    advance_coord(&mut bcast_coord, &plan.bcast_shape);
-                }
-                Ok(())
+                scatter(
+                    &casted,
+                    &plan.bcast_shape,
+                    plan.insert_pos,
+                    &plan.sub_perm,
+                    &plan.coords,
+                )
             }
         }
     }

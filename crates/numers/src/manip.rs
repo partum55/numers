@@ -14,6 +14,7 @@ use crate::dtype::{Casting, DType, INTP, Operand, can_cast, promote_types, resul
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
+use crate::kernels::gather::{Coords, gather, scatter};
 use crate::kernels::manip::{
     BitOrder, IndexMode, PadMode, pad_coord, ravel_multi_index_raw, resolve_index,
     unravel_index_raw,
@@ -1311,44 +1312,34 @@ pub fn take_along_axis(a: &Array, idx: &Array, axis: Option<isize>) -> Result<Ar
     let mut idx_bshape = out_shape.clone();
     idx_bshape[ax] = ih[ax];
     let b_idx = idx.broadcast_to(&idx_bshape)?;
-    let axis_len = sh[ax];
-    let mut out_scalars = Vec::with_capacity(out_shape.iter().product());
-    let mut src_coord = vec![0usize; ndim];
-    let mut err: Option<Error> = None;
-    b_idx.for_each_scalar(|coord, s| {
-        if err.is_some() {
-            return;
-        }
-        let mut i = s.to_i64().expect("integer index");
-        if i < 0 {
-            i += axis_len as i64;
-        }
-        if i < 0 || i as usize >= axis_len {
-            err = Some(Error::IndexOutOfRange {
-                index: i as isize,
-                axis: ax,
-                len: axis_len,
-            });
-            return;
-        }
-        for d in 0..ndim {
-            src_coord[d] = if d == ax {
-                i as usize
-            } else if sh[d] == 1 {
-                0
+    let coords = along_coords(&b_idx, ax, sh, &out_shape)?;
+    let out = Array::zeros(src.dtype(), &out_shape, Order::C)?;
+    gather(&src, &coords, &out, &out_shape, 0)?;
+    Ok(out)
+}
+
+/// The coordinates in an array of shape `sh` that `*_along_axis` visits, in C order over `shape`:
+/// the indices of `b_idx` (of that shape) along `ax`, and the position elsewhere (0 where `sh` has
+/// length 1).
+fn along_coords(b_idx: &Array, ax: usize, sh: &[usize], shape: &[usize]) -> Result<Vec<Coords>> {
+    let count: usize = shape.iter().product();
+    let mut inner = count;
+    let mut coords = Vec::with_capacity(shape.len());
+    for (d, &n) in shape.iter().enumerate() {
+        inner /= n;
+        coords.push(if d == ax {
+            crate::index::read_checked_indices(b_idx, ax, sh[ax])?
+        } else {
+            let pos = if sh[d] == 1 {
+                vec![0; count]
             } else {
-                coord[d]
+                let run: Vec<usize> = (0..n).flat_map(|i| std::iter::repeat_n(i, inner)).collect();
+                run.iter().copied().cycle().take(count).collect()
             };
-        }
-        match src.get_scalar(&src_coord) {
-            Ok(v) => out_scalars.push(v),
-            Err(e) => err = Some(e),
-        }
-    })?;
-    if let Some(e) = err {
-        return Err(e);
+            Coords::new(pos, sh[d]).map_err(|_| Error::ShapeMismatch)?
+        });
     }
-    vec_from_scalars(out_scalars, src.dtype(), &out_shape)
+    Ok(coords)
 }
 
 /// Puts values into `a` along `axis` at 1-D slices specified by `idx` (`numpy.put_along_axis`).
@@ -1382,42 +1373,8 @@ pub fn put_along_axis(a: &Array, idx: &Array, vals: &Array, axis: isize) -> Resu
     let b_idx = safe_idx.broadcast_to(&iter_shape)?;
     let b_vals = casted_vals.broadcast_to(&iter_shape)?;
 
-    let axis_len = sh[ax];
-    let mut dst_coord = vec![0usize; ndim];
-    let mut err: Option<Error> = None;
-    b_idx.for_each_scalar(|coord, s| {
-        if err.is_some() {
-            return;
-        }
-        let mut i = s.to_i64().expect("integer index");
-        if i < 0 {
-            i += axis_len as i64;
-        }
-        if i < 0 || i as usize >= axis_len {
-            err = Some(Error::IndexOutOfRange {
-                index: i as isize,
-                axis: ax,
-                len: axis_len,
-            });
-            return;
-        }
-        for (d, at) in dst_coord.iter_mut().enumerate() {
-            *at = coord[d].min(sh[d] - 1);
-        }
-        dst_coord[ax] = i as usize;
-        match b_vals.get_scalar(coord) {
-            Ok(v) => {
-                if let Err(e) = a.set_scalar(&dst_coord, v) {
-                    err = Some(e);
-                }
-            }
-            Err(e) => err = Some(e),
-        }
-    })?;
-    if let Some(e) = err {
-        return Err(e);
-    }
-    Ok(())
+    let coords = along_coords(&b_idx, ax, sh, &iter_shape)?;
+    scatter(&b_vals, &iter_shape, 0, a, &coords)
 }
 
 /// Converts a tuple of index arrays into an array of flat indices (`numpy.ravel_multi_index`).

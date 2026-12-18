@@ -5,6 +5,7 @@ pub(crate) mod create;
 pub(crate) mod element;
 pub(crate) mod extra;
 pub(crate) mod fft;
+pub(crate) mod gather;
 pub(crate) mod linalg_extra;
 pub(crate) mod manip;
 pub(crate) mod math;

@@ -20,6 +20,7 @@ mod misc;
 mod options;
 mod poly;
 mod random;
+mod random_legacy;
 mod scalar;
 mod shape;
 mod stats;

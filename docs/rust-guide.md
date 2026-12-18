@@ -318,7 +318,8 @@ under `numers::`.
 | `np.fft.fftn`, `fftfreq`, `fftshift` | `fft::fftn`, `fftfreq`, `fftshift` |
 | `np.random.default_rng(42)` | `Generator::from_u64(42)` |
 | `rng.random`, `normal`, `integers`, `choice` | `rng.random`, `rng.normal`, `rng.integers`, `rng.choice` |
-| `np.random.PCG64`, `SeedSequence` | `Pcg64`, `SeedSequence` |
+| `np.random.PCG64`, `MT19937`, `SeedSequence` | `Pcg64`, `random::Mt19937`, `SeedSequence` |
+| `np.random.seed(42)`; `np.random.randn(3)` | `let mut rs = RandomState::new(42)`; `rs.standard_normal(Some(&[3]))` |
 | `np.polyfit`, `polyval`, `roots` | `poly::polyfit`, `polyval`, `roots` |
 | `np.polynomial.chebyshev.chebval` | `poly::val(Basis::Chebyshev, ..)` |
 | `np.testing.assert_allclose` | `testing::assert_allclose` |

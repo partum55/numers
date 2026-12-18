@@ -6,8 +6,8 @@
 </p>
 
 <p align="center">
-  <b>NumPy 2.x, rewritten in Rust, for Rust and Python.</b><br>
-  One array type of its own, <code>numers.Array</code>. No NumPy at run time.
+  <b>NumPy for Python and Rust, written in Rust.</b><br>
+  Arrays, ufuncs, linear algebra, FFT and random numbers behind the NumPy API you know.
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/python-3.12%E2%80%933.15-3776ab" alt="Python 3.12 to 3.15">
   <img src="https://img.shields.io/badge/numpy-2.x-013243" alt="NumPy 2">
   <img src="https://img.shields.io/badge/rust-1.89%2B-b7410e" alt="Rust 1.89+">
-  <img src="https://img.shields.io/badge/status-alpha-orange" alt="Early alpha">
+  <img src="https://img.shields.io/badge/status-release%20candidate-blue" alt="Release candidate">
   <a href="https://github.com/partum55/numers/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
@@ -33,42 +33,41 @@ import numers as np
 
 a = np.arange(6.0).reshape(2, 3)
 b = np.arange(3.0)
-c = a * 2 + b   # shapes broadcast as in NumPy
-c.sum()         # 36.0
+c = a * 2 + b                  # broadcasting
+c.sum()                        # 36.0
+np.linalg.norm(c, axis=1)      # linear algebra
+np.random.default_rng(42).normal(size=3)
 ```
 
-- **A NumPy replacement, not a wrapper.** The core is the Rust crate `numers`: arrays, dtypes,
-  NEP 50 promotion, ufuncs with `out=`, `where=` and `errstate`, reductions, indexing, sorting,
-  `linalg`, `fft`, `random`, `.npy`, `.npz` and text files. Results, warnings and errors follow
-  NumPy 2.x; the differences are listed in [COMPATIBILITY.md](https://github.com/partum55/numers/blob/main/COMPATIBILITY.md).
-- **For Rust,** the crate works on its own, with no Python and no NumPy. Start with the
-  [Rust guide](https://github.com/partum55/numers/blob/main/docs/rust-guide.md) and the
-  [examples](https://github.com/partum55/numers/tree/main/crates/numers/examples).
-- **For Python,** `import numers as np` gives you `numers.Array`, which does not import NumPy.
-  What is not ported to Python yet raises `AttributeError`; nothing falls back to NumPy.
-- **Works with NumPy and the rest.** `np.asarray` takes NumPy arrays and anything with the buffer
-  protocol or `__array_interface__` without copying, and numers arrays go the other way through
-  the same protocols and DLPack.
-- Python 3.12 to 3.15, one wheel for all of them.
+- **The NumPy API.** For numeric code, change the import and keep the rest: broadcasting, type promotion, `out=`, `where=`,
+  `errstate`, `linalg`, `fft`, `random`, `.npy`, `.npz` and text files.
+- **The same results.** Values, dtypes, warnings and errors follow NumPy 2.x, and the same seed gives the same
+  random numbers. [COMPATIBILITY.md](https://github.com/partum55/numers/blob/main/COMPATIBILITY.md) lists the differences.
+- **One library, two languages.** Python and Rust call the same core, so they get the same results.
+- **Tuned to your processor.** On x86-64 the AVX-512 or AVX2 loops are picked at start, and large arrays are split between threads.
+- **Shares memory with your other libraries.** Arrays move between numers, NumPy, PyTorch and others without
+  a copy, through the buffer protocol, `__array_interface__` and DLPack.
 
 ## Install
+
+1.0.0 is a release candidate, so ask for it by name.
 
 **Python**
 
 ```bash
-pip install numers
+pip install --pre numers
 ```
 
 **Python** (uv)
 
 ```bash
-uv add numers
+uv add --prerelease allow numers
 ```
 
 **Rust**
 
 ```bash
-cargo add numers
+cargo add numers@1.0.0-rc.1
 ```
 
 Wheels are built for Linux (x86_64, aarch64), Windows (x64) and macOS (Intel, Apple silicon). Elsewhere
@@ -76,8 +75,8 @@ pip builds from source, which needs Rust 1.89+.
 
 ## Benchmarks
 
-These numbers are from release 0.1.5. Measured, not estimated: every bar is NumPy's median time divided by numers' on the same array,
-with each result checked against NumPy before it is timed.
+Each bar is NumPy's median time divided by numers' on the same array, and each result is checked against NumPy
+before it is timed. These charts were measured on numers 0.1.5.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-dark.svg">
@@ -89,30 +88,27 @@ with each result checked against NumPy before it is timed.
   <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-light.svg" alt="Speedup of numers over NumPy from 100 to 10 million elements for std, cumsum, add and sort">
 </picture>
 
-- **Faster:** `where`, boolean masks, `cumsum`, `median`, `std` and `histogram`, reductions on
-  small arrays, where numers spends less time per call before the loop starts, and elementwise math
-  from 128K elements, where numers splits the work between threads: at 1M elements `a + b` is 2.2×,
-  `exp` 1.34× and `log` 1.86×.
-- **Slower, and the current work:** `exp`, `log` and `tanh` below 128K elements, where numers runs
-  them on one thread and NumPy's loops are faster per core (0.5× to 0.6×), and `sort` and `unique`
-  (about 0.4×, a radix sort is planned). numers puts a matrix product on threads only from
-  1024×1024, while NumPy's `a @ b` uses every core through OpenBLAS: at 512×512 that is 0.43×, and
-  1.09× with NumPy on one thread too.
-
-All numbers, including the matrix functions, are in [`bench/results.md`](https://github.com/partum55/numers/blob/main/bench/results.md).
-They come from a 4-thread Intel Xeon at 2.3 GHz with AVX-512 in a cloud VM, so yours will differ. To measure
-on your machine and redraw the charts, see [Development](#development).
+All numbers are in [`bench/results.md`](https://github.com/partum55/numers/blob/main/bench/results.md). To measure on your machine,
+see [Development](#development).
 
 ## Usage
 
 ### Python
 
-numers has NumPy's API: import it where you imported NumPy, as in the example at the top. The
-Python layer is being rebuilt on the v2 core, so for now it covers less than the Rust crate.
+Import numers where you imported NumPy. Arrays go both ways without a copy:
+
+```python
+import numpy
+import numers as np
+
+x = np.asarray(numpy.ones((2, 3)))   # NumPy to numers
+y = numpy.asarray(x)                 # and back
+numpy.zeros(3, dtype=np.float32)     # numers dtypes work in NumPy
+```
 
 ### Rust
 
-The crate `numers` is the same library without Python or NumPy:
+The crate `numers` is the same library as a Rust API:
 
 ```rust
 use numers::Array;
@@ -221,10 +217,11 @@ python bench/readme.py
 python bench/charts.py
 ```
 
-## Status
+## Roadmap
 
-Early alpha. Next up is speed where numers is still behind: faster `power`, `sin` and the
-other transcendental functions, threads for more reductions, and a radix sort.
+- **1.0:** more of NumPy's smaller functions and options.
+- **1.1:** strings, dates, `object` and structured arrays, masked arrays.
+- **Speed:** a faster `sort`, faster `exp`, `log` and `sin` on small arrays, threads for more reductions.
 
 ## License
 

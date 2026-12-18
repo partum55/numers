@@ -1,8 +1,4 @@
-"""A NumPy 2.x replacement in Rust. Use it as ``import numers as np``.
-
-Arrays are ``numers.Array``; nothing here imports NumPy. What is not ported yet raises
-``AttributeError``: there is no fallback to NumPy.
-"""
+"""NumPy's API on a Rust core. Use it as ``import numers as np``. Arrays are ``numers.Array``."""
 
 import math as _math
 import sys as _sys

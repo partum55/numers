@@ -4,15 +4,15 @@ build-backend = "maturin"
 
 [project]
 name = "numers"
-version = "0.1.7"
-description = "A NumPy 2.x replacement in Rust"
+version = "1.0.0rc1"
+description = "NumPy for Python, written in Rust"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = []
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",

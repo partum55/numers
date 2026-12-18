@@ -1365,7 +1365,7 @@ pub fn int(
             let k = k.get(step).map_or(like(&v, 0.0), |&k| of(k));
             let zero = columns.iter().all(|c| c.len() == 1 && c[0] == like(c, 0.0));
             for c in &mut columns {
-                c.iter_mut().for_each(|v| *v = *v * of(scl));
+                *c = c.iter().map(|&v| v * of(scl)).collect();
                 if zero {
                     c[0] += k;
                 } else {

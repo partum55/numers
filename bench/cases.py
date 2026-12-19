@@ -97,6 +97,7 @@ def two(gen):
 INT_UFUNCS = {"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_count", "invert", "gcd", "lcm", "left_shift",
               "right_shift"}
 BOOL_UFUNCS = {"logical_and", "logical_or", "logical_xor", "logical_not"}
+OWN_INPUTS = {"ldexp", "matvec", "vecmat"}  # ufuncs that take no two float arrays alike: timed with their own cases
 
 
 def ufunc_inputs(name, nin):
@@ -708,5 +709,7 @@ def register_ufuncs(numers):
         u = getattr(numers, n)
         if isinstance(u, numers.ufunc) and id(u) not in seen:
             seen.add(id(u))
-            names.append(u.__name__ if hasattr(numpy, u.__name__) else n)
+            name = u.__name__ if hasattr(numpy, u.__name__) else n
+            if name not in OWN_INPUTS:
+                names.append(name)
     add_ufuncs(names, {n: getattr(numers, n).nin for n in names})

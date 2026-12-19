@@ -705,6 +705,9 @@ pub fn inner(a: &Array, b: &Array) -> Result<Array> {
         return multiply_broadcast(a, b, run);
     }
     aligned(a, b, b.ndim() - 1)?;
+    if a.ndim() == 1 && b.ndim() == 1 {
+        return flat_dot_sum(a, b, run, false);
+    }
     tensordot(a, b, &[a.ndim() - 1], &[b.ndim() - 1])
 }
 

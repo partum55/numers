@@ -241,3 +241,17 @@ def test_float_dot_close(n):
         assert np.asarray(ours).dtype == theirs.dtype
         np.testing.assert_allclose(np.asarray(ours), theirs, rtol=1e-12 if v.dtype == np.float64 else 2e-5)
         np.testing.assert_allclose(float(nr.linalg.norm(nr.asarray(v))), np.linalg.norm(v), rtol=1e-6)
+        np.testing.assert_allclose(float(nr.inner(nr.asarray(v), nr.asarray(v))), np.inner(v, v), rtol=1e-6)
+
+
+@pytest.mark.parametrize("code", [
+    "xp.insert(u, xp.arange(0, 3001, 10), 0.0)", "xp.insert(u, 5, [1.0, 2.0])", "xp.insert(u, [0, 3001], 7)",
+    "xp.insert(u, [5, 2, 5], [1, 2, 3])", "xp.insert(i, xp.asarray([3, -1]), 9)", "xp.insert(U2, 1, 5.0)",
+    "xp.insert(U2, [1, 4], 5.0, axis=1)", "xp.insert(u, slice(0, 30, 7), -1.0)", "xp.insert(u, xp.asarray(m[:3001]), 0.0)",
+    "xp.delete(u, xp.arange(0, 3001, 10))", "xp.delete(u, [-1, 0])", "xp.delete(U2, [0, 5], axis=0)",
+    "xp.delete(u, slice(None, None, 3))", "xp.delete(i, xp.asarray([1, 1, 2], dtype=xp.uint8))",
+    "xp.insert(u, xp.asarray([3001], dtype=xp.uint64), 1.0)", "xp.delete(u, [3001])",
+    "xp.inner(i, i)", "xp.inner(m, m)",
+])
+def test_insert_delete_inner(code):
+    check(code, **data(u=U, i=I, m=M, U2=A))

@@ -716,6 +716,17 @@ fn concat_axis(arrays: &[&Array], axis: usize) -> Result<Array> {
 fn take_axis_indices(src: &Array, indices: &[usize], axis: usize, order: Order) -> Result<Array> {
     let mut out_shape = src.shape().to_vec();
     out_shape[axis] = indices.len();
+    if order == Order::C && !src.dtype().is_opaque() {
+        // The gather kernel of `take`, not a copy per sub-array.
+        let at: Vec<i64> = indices.iter().map(|&i| i as i64).collect();
+        let at = Array::from_vec(at, &[indices.len()])?;
+        let out = src.take(&at, Some(axis as isize))?;
+        return Ok(if out.is_c_contiguous() {
+            out
+        } else {
+            out.copy(Order::C)
+        });
+    }
     let out = Array::zeros(src.dtype(), &out_shape, order)?;
     if out.is_empty() {
         return Ok(out);
@@ -753,6 +764,27 @@ pub fn delete(a: &Array, drop: &[usize], axis: Option<isize>) -> Result<Array> {
             axis: ax,
             len: dim,
         })? = false;
+    }
+    if src.ndim() == 1 && !src.dtype().is_opaque() {
+        // The kept runs copied as slices.
+        let src = c_order(&src);
+        let n = keep.iter().filter(|&&k| k).count();
+        with_item!(src.dtype(), T => {
+            let s = src.as_slice::<T>().expect("C order");
+            let mut out: Vec<T> = Vec::with_capacity(n);
+            let mut i = 0;
+            while i < dim {
+                let start = i;
+                while i < dim && keep[i] {
+                    i += 1;
+                }
+                out.extend_from_slice(&s[start..i]);
+                while i < dim && !keep[i] {
+                    i += 1;
+                }
+            }
+            return Array::from_vec(out, &[n]);
+        });
     }
     let at: Vec<usize> = (0..dim).filter(|&i| keep[i]).collect();
     let order = if src.is_f_contiguous() && !src.is_c_contiguous() {
@@ -825,31 +857,54 @@ pub fn insert(
     } else {
         Order::C
     };
+    // Where each position of the output comes from: the array, or the values. Positions in
+    // `at` are taken in order, ties in the order given.
+    let order_of_values: Vec<usize> = if block {
+        Vec::new()
+    } else {
+        let mut sorted: Vec<usize> = (0..at.len()).collect();
+        sorted.sort_by_key(|&k| at[k]);
+        sorted
+    };
+    // Runs of the array (`true`, start, length) and single values (`false`, index, 1).
+    let mut runs: Vec<(bool, usize, usize)> = Vec::new();
+    if block {
+        runs.push((true, 0, at[0]));
+        runs.extend((0..count).map(|j| (false, j, 1)));
+        runs.push((true, at[0], dim - at[0]));
+    } else {
+        let mut prev = 0;
+        for &k in &order_of_values {
+            runs.push((true, prev, at[k] - prev));
+            runs.push((false, k, 1));
+            prev = at[k];
+        }
+        runs.push((true, prev, dim - prev));
+    }
+    runs.retain(|&(_, _, len)| len > 0);
+    let n = out_shape[ax];
+
+    if ndim == 1 && !src.dtype().is_opaque() && n > 0 {
+        // The runs copied as slices, with the values between them.
+        let (src, v) = (c_order(&src), v.copy(Order::C));
+        with_item!(src.dtype(), T => {
+            let s = src.as_slice::<T>().expect("C order");
+            let vals = v.as_slice::<T>().expect("C order");
+            let mut out: Vec<T> = Vec::with_capacity(n);
+            for &(from_src, i, len) in &runs {
+                out.extend_from_slice(if from_src { &s[i..i + len] } else { &vals[i..i + 1] });
+            }
+            return Array::from_vec(out, &[n]);
+        });
+    }
     let out = Array::zeros(src.dtype(), &out_shape, order)?;
     if out.is_empty() {
         return Ok(out);
     }
-
-    let mut from = Vec::with_capacity(out_shape[ax]);
-    if block {
-        from.extend((0..at[0]).map(|i| (true, i)));
-        from.extend((0..count).map(|j| (false, j)));
-        from.extend((at[0]..dim).map(|i| (true, i)));
-    } else {
-        let mut sorted: Vec<usize> = (0..at.len()).collect();
-        sorted.sort_by_key(|&k| at[k]);
-        let mut next = sorted.into_iter().peekable();
-        for i in 0..=dim {
-            while let Some(k) = next.next_if(|&k| at[k] == i) {
-                from.push((false, k));
-            }
-            if i < dim {
-                from.push((true, i));
-            }
-        }
-    }
-
-    for (k, (from_src, i)) in from.into_iter().enumerate() {
+    let from = runs
+        .into_iter()
+        .flat_map(|(from_src, i, len)| (i..i + len).map(move |i| (from_src, i)));
+    for (k, (from_src, i)) in from.enumerate() {
         let part = if from_src { &src } else { &v };
         let dst_slab = out.slice(ax, k, 1, 1)?;
         let src_slab = part.slice(ax, i, 1, 1)?;

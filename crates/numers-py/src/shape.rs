@@ -543,11 +543,18 @@ fn index_list(
             ));
         }
         one = at.ndim() == 0;
-        let mut raw = Vec::with_capacity(at.len());
-        guard(py, what, || {
-            at.for_each_scalar(|_, s| raw.push(s.to_i64().map_or(isize::MAX, |v| v as isize)))
-        })?;
-        raw
+        if at.dtype() == numers::DType::U64 {
+            // Past int64 a position is out of bounds, whatever a cast would wrap it to.
+            let mut raw = Vec::with_capacity(at.len());
+            guard(py, what, || {
+                at.for_each_scalar(|_, s| raw.push(s.to_i64().map_or(isize::MAX, |v| v as isize)))
+            })?;
+            raw
+        } else {
+            let at = guard(py, what, || at.astype(numers::DType::I64))?.copy(numers::Order::C);
+            let ints = at.as_slice::<i64>().unwrap_or(&[]);
+            ints.iter().map(|&v| v as isize).collect()
+        }
     };
     let last = if what == "insert" { len } else { len - 1 };
     let at = raw.into_iter().map(|i| {

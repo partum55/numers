@@ -17,7 +17,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   plans, cached); `percentile`, `quantile`, `median` and their `nan*` forms (selection instead of sorting); boolean masks,
   `putmask`, `place`, `compress`; `histogram`, `histogram_bin_edges`, `frexp`, `ldexp`, `pad`, `clip`, `full`, `copy`;
   `sum`, `mean`, `var`, `std` and their `nan*` forms; the float ufuncs, whose error checks no longer stop vectorization;
-  `any`, `all`, integer `arange`, and the 1-D `dot`, `vdot`, `inner`, `linalg.norm` and `linalg.vector_norm`.
+  `any`, `all`, integer `arange`, `insert`, `delete`, and the 1-D `dot`, `vdot`, `inner`, `linalg.norm` and
+  `linalg.vector_norm`.
 - New ufunc results are not cleared before the loop writes them, and long loops keep each piece on the same thread.
 - `a ** 2`, `a ** -1` and `a ** 0.5` on float and complex arrays call `square`, `reciprocal` and `sqrt`, as NumPy does,
   so their warnings name the same ufunc.

@@ -4,7 +4,7 @@ NaNs, signed zeros, infinities, ties, both directions, axes and lengths on each 
 import pytest
 
 import numers as nr
-from test_tricks import check
+from test_tricks import check, same
 
 np = pytest.importorskip("numpy")
 
@@ -47,7 +47,13 @@ DTYPES = ["float64", "float32", "float16", "int64", "int32", "int16", "int8", "u
     "tuple(xp.unique_inverse(xp.where(a == a, a, 0)))", "xp.sort(xp.unique_values(a))", "xp.unique(a, equal_nan=False)",
 ])
 def test_sorts(code, dtype, n):
-    check(code, **data(a=values(dtype, n)))
+    x = values(dtype, n)
+    if code == "xp.sort(a)" and dtype == "float16":
+        # NumPy 2.5's float16 quicksort for AVX512_ICL processors can leave a number among the -infs
+        # (on GitHub's runners, or with NPY_DISABLE_CPU_FEATURES=AVX512_SPR); its stable sort is right.
+        same(nr.sort(nr.asarray(x)), np.sort(x, kind="stable"))
+        return
+    check(code, **data(a=x))
 
 
 @pytest.mark.parametrize("code", [

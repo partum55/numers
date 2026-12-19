@@ -128,14 +128,53 @@ Arrays from 128K elements are split between threads, one per logical processor. 
 
 ## Benchmarks
 
-Benchmarks for 1.0.0 are being measured and will be published here. Each result is checked against NumPy before
-it is timed; the method and all timings will be in
-[`bench/results.md`](https://github.com/partum55/numers/blob/main/bench/results.md).
+Each bar is NumPy's median time divided by numers' on the same array, so above 1x numers is faster. Each result is
+checked against NumPy before it is timed. The bar chart shows 22 of the most used operations, chosen before timing,
+not by the result.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-dark.svg">
+  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-light.svg" alt="Speedup of numers over NumPy for 22 common operations on 1,000,000 float64 elements and 1000 by 1000 matrices: from 5.7 times faster for a boolean mask to 0.28 times for a matrix product; 16 faster, 6 slower">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-dark.svg">
+  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-light.svg" alt="Speedup of numers over NumPy from 100 to 10 million elements for a + b, sum, sort and exp">
+</picture>
+
+Measured on 1.0.0-rc.4 as on `main` at commit `3e22bd8`, built with plain `maturin develop --release`, against
+NumPy 2.5.5 with its OpenBLAS. The machine is a cloud virtual machine, not a quiet desktop: 4 logical cores of an
+Intel Xeon at 2.1 GHz with AVX-512, 16 GiB RAM, Ubuntu 24.04, Python 3.13. The benchmark covers every public function,
+method, operator and ufunc that numers shares with NumPy (559 cases, 3,261 timings from 100 to 10 million elements).
+Three full runs gave geometric-mean speedups of 0.941, 0.940 and 0.944; the median run is kept.
+
+numers is faster on 1,420 of the 3,261 timings. By size, the geometric mean is 1.07x at 100 elements, 0.82x at
+10,000, 0.97x at 1,000,000 and 1.11x at 10 million. Where numers is slower:
+
+- **Small and medium arrays:** from about 1,000 to 100,000 elements many functions run at 0.4x to 0.9x, because the
+  fixed cost of a call from Python is higher than NumPy's and threads start only at 128K elements.
+- **Transcendental functions below 1M elements:** `exp`, `log` and `tan` run at 0.2x to 0.5x, `cbrt`, `arctanh`,
+  `sinh` and `cosh` at 0.1x to 0.35x, where NumPy uses vectorized math libraries. From 1M elements most are faster.
+- **Float sorting below 1M elements:** `sort` and `unique` of floats run at 0.3x to 0.6x from 1,000 to 100,000
+  elements; NumPy sorts with AVX-512 kernels. `argsort` from 100,000 elements and integer `unique` are 1.1x to 5.7x faster.
+- **Matrices and BLAS:** `a @ b`, `solve`, `inv` and `svd` of 1000 by 1000 matrices run at 0.3x to 0.6x (faer against
+  OpenBLAS); 1-D `dot` and `norm` from 100,000 elements at 0.17x to 0.4x.
+- **Strings:** sorting, comparing and searching `str_` arrays run at 0.06x to 0.3x, `unique` and `+` at
+  about 0.3x to 0.5x; casts to and from numbers are 1.5x to 2.4x faster.
+- **Others:** `isin` of integers (0.02x to 0.07x from 10,000 elements), `unpackbits`, `argpartition`, `add.at`, `cov`,
+  `corrcoef`, `cumsum` at 10 million elements, and arrays made from Python lists (about 0.1x).
+- **`empty`:** numers zeroes new memory on purpose, so `empty` of 100,000 to 1,000,000 elements is 0.01x to 0.03x.
+
+Three results differ from NumPy and are not timed: `frompyfunc` (numers has no object dtype), `lstsq` (its rank is
+int64, NumPy's int32) and the legacy `multivariate_normal` (another SVD sign). Every timing is in
+[`bench/results.md`](https://github.com/partum55/numers/blob/main/bench/results.md); to measure on your machine, see
+[CONTRIBUTING.md](https://github.com/partum55/numers/blob/main/CONTRIBUTING.md#development).
 
 ## Roadmap
 
 - **Data types:** computing with dates and structured arrays, more on strings, masked arrays.
-- **Speed:** sorting, short arrays, matrix products and decompositions.
+- **Speed:** short arrays, float sorts and string operations, transcendental functions below 1M elements, matrix
+  products and decompositions.
 
 ## Contributing
 

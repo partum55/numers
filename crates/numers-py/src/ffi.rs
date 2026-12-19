@@ -2,7 +2,7 @@
 //! DLPack both ways. Every export counts itself on the storage it pins.
 
 use std::any::Any;
-use std::ffi::{c_int, c_void};
+use std::ffi::{CString, c_int, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyBufferError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict};
+use pyo3::types::{PyCapsule, PyDict, PyList};
 
 use numers::{Array, DType, Order, Storage};
 
@@ -25,6 +25,7 @@ struct Exported {
     array: Array,
     shape: Vec<ffi::Py_ssize_t>,
     strides: Vec<ffi::Py_ssize_t>,
+    format: CString,
 }
 
 #[pymethods]
@@ -49,10 +50,16 @@ impl PyArray {
         if has(ffi::PyBUF_ANY_CONTIGUOUS) && !c && !f {
             return Err(PyBufferError::new_err("ndarray is not contiguous"));
         }
-        let format = array
-            .dtype()
-            .buffer_format()
-            .ok_or_else(|| PyBufferError::new_err("no buffer format for this dtype"))?;
+        // NumPy reads `3x` as a record without fields; without a buffer it asks for the array
+        // interface, which says `|V3`.
+        let format = Some(array.dtype())
+            .filter(|d| !holds_void(*d))
+            .and_then(|d| d.pep3118().ok())
+            .and_then(|f| CString::new(f).ok())
+            .ok_or_else(|| {
+                let d = array.dtype();
+                PyBufferError::new_err(format!("cannot include dtype '{d}' in a buffer"))
+            })?;
         array.storage().retain_export();
         let exported = Box::new(Exported {
             shape: array
@@ -61,12 +68,13 @@ impl PyArray {
                 .map(|&n| n as ffi::Py_ssize_t)
                 .collect(),
             strides: array.strides().to_vec(),
+            format,
             array,
         });
         let a = &exported.array;
         // SAFETY: CPython gives a Py_buffer to fill. Every pointer stored in it stays valid until
         // __releasebuffer__ frees `exported`: the bytes (its array holds the storage), the shape
-        // and strides (its vectors) and the format (static). `obj` takes a new reference.
+        // and strides (its vectors) and the format (its string). `obj` takes a new reference.
         unsafe {
             let v = &mut *view;
             v.buf = a.as_ptr().cast();
@@ -75,7 +83,7 @@ impl PyArray {
             v.readonly = c_int::from(!a.is_writeable());
             v.ndim = a.ndim() as c_int;
             v.format = if has(ffi::PyBUF_FORMAT) {
-                format.as_ptr().cast_mut()
+                exported.format.as_ptr().cast_mut()
             } else {
                 ptr::null_mut()
             };
@@ -140,7 +148,11 @@ impl PyArray {
             d if d.is_unsigned() => (1, d.size() * 8),
             d if d.is_float() => (2, d.size() * 8),
             d if d.is_complex() => (5, d.size() * 8),
-            d => return Err(unsupported(d.name())),
+            d => {
+                return Err(PyBufferError::new_err(format!(
+                    "DLPack only supports numbers, not dtype '{d}'"
+                )));
+            }
         };
         let item = array.itemsize() as isize;
         if array.strides().iter().any(|s| s % item != 0) {
@@ -198,6 +210,13 @@ impl PyArray {
     fn __dlpack_device__(&self) -> (i32, i32) {
         (KDL_CPU, 0)
     }
+}
+
+/// Whether elements are raw bytes or records with such a field.
+fn holds_void(d: DType) -> bool {
+    d.is_opaque()
+        || d.fields()
+            .is_some_and(|l| l.fields().iter().any(|f| holds_void(f.dtype)))
 }
 
 const KDL_CPU: i32 = 1;
@@ -555,7 +574,20 @@ pub fn from_interface(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
             .ok_or_else(|| PyValueError::new_err(format!("__array_interface__ has no '{key}'")))
     };
     let typestr: String = get("typestr")?.extract()?;
-    let dtype = DType::parse(&typestr).map_err(|_| unsupported(&typestr))?;
+    let descr = match iface.get_item("descr")? {
+        Some(d) if typestr.contains('V') => d.cast_into::<PyList>().ok(),
+        _ => None,
+    };
+    let dtype = match obj.getattr("dtype") {
+        // NumPy's own dtype says more than its `descr`.
+        Ok(d) if typestr.contains('V') && d.getattr("names").is_ok_and(|n| !n.is_none()) => {
+            crate::dtype::to_dtype(&d)?
+        }
+        _ => match descr {
+            Some(descr) => crate::dtype::from_descr(&descr)?,
+            None => DType::parse(&typestr).map_err(|_| unsupported(&typestr))?,
+        },
+    };
     let shape: Vec<usize> = get("shape")?.extract()?;
     let strides: Vec<isize> = match iface.get_item("strides")?.filter(|s| !s.is_none()) {
         Some(s) => s.extract()?,
@@ -599,7 +631,10 @@ fn on_memory(
     let storage = Arc::new(unsafe { Storage::foreign(start, len, owner) });
     let offset = (-lo) as usize;
     if (ptr as usize).is_multiple_of(dtype.align())
-        && strides.iter().all(|s| s % dtype.align() as isize == 0)
+        && shape
+            .iter()
+            .zip(strides)
+            .all(|(&n, s)| n == 1 || s % dtype.stride_unit() as isize == 0)
     {
         return Array::new(storage, offset, dtype, shape, strides, writeable).map_err(err);
     }

@@ -22,7 +22,7 @@ pub fn real_dtype(d: DType) -> Option<DType> {
 /// Returns the complex dtype corresponding to `d` (`F32`/`C64 -> C64`, other numeric -> `C128`).
 pub fn complex_dtype(d: DType) -> Option<DType> {
     match d {
-        DType::Opaque { .. } => None,
+        crate::dtype::not_numeric!() => None,
         DType::F32 | DType::C64 => Some(DType::C64),
         _ => Some(DType::C128),
     }
@@ -64,7 +64,7 @@ where
     f64: Cast<F>,
     crate::half::f16: Cast<F>,
 {
-    if a.dtype().is_complex() || a.dtype().is_opaque() {
+    if a.dtype().is_complex() || !a.dtype().is_numeric() {
         return Err(Error::CastError {
             from: a.dtype(),
             to: F::DTYPE,
@@ -86,7 +86,7 @@ where
         DType::F16 => a.map_unary(|x: crate::half::f16| Cast::<F>::cast(x)),
         DType::F32 => a.map_unary(|x: f32| Cast::<F>::cast(x)),
         DType::F64 => a.map_unary(|x: f64| Cast::<F>::cast(x)),
-        DType::C64 | DType::C128 | DType::Opaque { .. } => unreachable!(),
+        DType::C64 | DType::C128 | crate::dtype::not_numeric!() => unreachable!(),
     }
 }
 
@@ -104,9 +104,7 @@ fn complex_part(a: &Array, at: usize) -> Result<Array> {
 
 /// `numpy.real`: returns a zero-copy view of the real part for complex arrays, or a view/clone for real arrays.
 pub fn real(a: &Array) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("real")?;
     match real_dtype(a.dtype()) {
         Some(_) => complex_part(a, 0),
         None => Ok(a.clone()),
@@ -115,9 +113,7 @@ pub fn real(a: &Array) -> Result<Array> {
 
 /// `numpy.imag`: returns a zero-copy view of the imaginary part for complex arrays, or read-only zeros for real arrays.
 pub fn imag(a: &Array) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("imag")?;
     match real_dtype(a.dtype()) {
         Some(_) => complex_part(a, 1),
         None => {
@@ -132,9 +128,7 @@ pub fn imag(a: &Array) -> Result<Array> {
 /// within `tol` (in units of machine epsilon when `tol > 1`), or `None` otherwise.
 pub fn real_if_close(a: &Array, tol: f64) -> Result<Option<Array>> {
     let d = a.dtype();
-    if d.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    d.numeric("real_if_close")?;
     if real_dtype(d).is_none() {
         return Ok(None);
     }
@@ -179,9 +173,7 @@ pub fn real_if_close(a: &Array, tol: f64) -> Result<Option<Array>> {
 /// `numpy.conjugate`: complex conjugate for complex arrays, or value copy for real numeric arrays.
 pub fn conj(a: &Array, out: Option<&Array>) -> Result<Array> {
     let d = a.dtype();
-    if d.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    d.numeric("conj")?;
     let target = match out {
         Some(o) => {
             if !o.is_writeable() {
@@ -229,7 +221,7 @@ pub fn conj(a: &Array, out: Option<&Array>) -> Result<Array> {
         DType::F16 => map_id!(crate::half::f16),
         DType::F32 => map_id!(f32),
         DType::F64 => map_id!(f64),
-        DType::Opaque { .. } => unreachable!(),
+        crate::dtype::not_numeric!() => unreachable!(),
     }
     Ok(target)
 }
@@ -237,9 +229,7 @@ pub fn conj(a: &Array, out: Option<&Array>) -> Result<Array> {
 /// `numpy.angle(a, deg)`: counterclockwise phase angle in `(-pi, pi]` (or degrees when `deg = true`).
 pub fn angle(a: &Array, deg: bool) -> Result<Array> {
     let d = a.dtype();
-    if d.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    d.numeric("angle")?;
     match d {
         // atan2 in float32 rounded to float16, then NumPy's `a *= 180/pi` in float16.
         DType::F16 => {
@@ -297,15 +287,13 @@ pub fn angle(a: &Array, deg: bool) -> Result<Array> {
                 _ => unreachable!(),
             }
         }
-        DType::Opaque { .. } => unreachable!(),
+        crate::dtype::not_numeric!() => unreachable!(),
     }
 }
 
 fn is_complex_or_real(a: &Array, want_real: bool) -> Result<Array> {
     let d = a.dtype();
-    if d.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    d.numeric("iscomplex and isreal")?;
     match d {
         DType::C64 => a.map_unary(|z: Complex<f32>| RawBool::from((z.im == 0.0) == want_real)),
         DType::C128 => a.map_unary(|z: Complex<f64>| RawBool::from((z.im == 0.0) == want_real)),
@@ -348,9 +336,7 @@ pub fn isrealobj(a: &Array) -> bool {
 /// `uint16`; `complex128` for all other numeric types (`bool`, 32/64-bit ints, floats, `complex128`).
 pub fn sort_complex(a: &Array) -> Result<Array> {
     let d = a.dtype();
-    if d.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    d.numeric("sort_complex")?;
     if a.ndim() == 0 {
         return Err(Error::AxisOutOfRange { axis: 0, ndim: 0 });
     }
@@ -369,7 +355,7 @@ pub fn sort_complex(a: &Array) -> Result<Array> {
         DType::F32 => a.map_unary(|x: f32| Complex::new(Cast::<f64>::cast(x), 0.0))?,
         DType::F64 => a.map_unary(|x: f64| Complex::new(x, 0.0))?,
         DType::F16 => a.map_unary(|x: crate::half::f16| Complex::new(x.to_f64(), 0.0))?,
-        DType::Opaque { .. } => unreachable!(),
+        crate::dtype::not_numeric!() => unreachable!(),
     };
     if out.is_empty() {
         return Ok(out);
@@ -609,7 +595,7 @@ mod tests {
         let z0 = Array::from_scalar(Scalar::F64(1.0)).unwrap();
         assert!(sort_complex(&z0).is_err());
         let op = Array::zeros(DType::opaque(8, 8).unwrap(), &[2], Order::C).unwrap();
-        assert_eq!(real(&op).unwrap_err(), Error::InvalidValue);
-        assert_eq!(conj(&op, None).unwrap_err(), Error::InvalidValue);
+        assert!(matches!(real(&op).unwrap_err(), Error::NotYet { .. }));
+        assert!(matches!(conj(&op, None).unwrap_err(), Error::NotYet { .. }));
     }
 }

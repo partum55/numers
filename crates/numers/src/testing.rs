@@ -164,7 +164,7 @@ fn value(x: Scalar, mode: Mode) -> V {
             other => i128::from(other.to_i64().expect("integer")),
         }),
         Mode::Float => V::F(x.to_f64().expect("real")),
-        Mode::Complex => V::C(x.to_c128()),
+        Mode::Complex => V::C(x.to_c128().expect("a number")),
     }
 }
 
@@ -265,7 +265,7 @@ impl Check<'_> {
                 Reason::Shapes(x.shape().to_vec(), y.shape().to_vec())
             }));
         }
-        if x.dtype().is_opaque() || y.dtype().is_opaque() {
+        if !x.dtype().is_numeric() || !y.dtype().is_numeric() {
             return Err(self.fail(Reason::Invalid(Error::NotImplemented(
                 "comparing opaque elements",
             ))));

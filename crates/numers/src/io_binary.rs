@@ -35,11 +35,11 @@ fn split<const N: usize, const H: usize>(b: [u8; N]) -> ([u8; H], [u8; H]) {
 
 /// A 1-d array of the elements in `bytes`, whose length must be a multiple of the item size.
 pub(crate) fn decode(bytes: &[u8], dtype: DType) -> Result<Array> {
-    if dtype.is_opaque() {
-        return Err(Error::NotImplemented("opaque elements from bytes"));
-    }
     if !bytes.len().is_multiple_of(dtype.size()) {
         return Err(Error::InvalidValue);
+    }
+    if !dtype.is_numeric() {
+        return Array::from_bytes(dtype, &[bytes.len() / dtype.size()], bytes);
     }
     match dtype {
         DType::Bool => decode_as(bytes, |[b]: [u8; 1]| RawBool(b)),
@@ -64,7 +64,7 @@ pub(crate) fn decode(bytes: &[u8], dtype: DType) -> Result<Array> {
             let (re, im) = split::<16, 8>(b);
             Complex::new(f64::from_ne_bytes(re), f64::from_ne_bytes(im))
         }),
-        DType::Opaque { .. } => unreachable!("rejected above"),
+        crate::dtype::not_numeric!() => unreachable!("rejected above"),
     }
 }
 
@@ -101,7 +101,7 @@ pub(crate) fn encode(a: &Array) -> Result<Vec<u8>> {
         DType::C128 => encode_as(a, |z: Complex<f64>| {
             join::<16, 8>(z.re.to_ne_bytes(), z.im.to_ne_bytes())
         }),
-        DType::Opaque { .. } => return Err(Error::NotImplemented("opaque elements to bytes")),
+        crate::dtype::not_numeric!() => a.element_bytes().concat(),
     })
 }
 
@@ -143,7 +143,7 @@ pub fn frombuffer_owned(
 ) -> Result<Array> {
     let range = span(buf.len(), dtype, count, offset)?;
     let aligned = (buf.as_ptr() as usize + offset).is_multiple_of(dtype.align());
-    if !aligned || range.is_empty() || dtype.is_opaque() {
+    if !aligned || range.is_empty() {
         return decode(&buf[range], dtype);
     }
     let n = range.len() / dtype.size();
@@ -198,6 +198,9 @@ pub fn fromfile(
 pub fn tofile(mut w: impl Write, a: &Array, sep: &str, format: &str) -> Result<()> {
     if sep.is_empty() {
         return w.write_all(&encode(a)?).map_err(io_err);
+    }
+    if !a.dtype().is_time() {
+        a.dtype().numeric("writing as text")?;
     }
     let flat = a.copy(crate::layout::Order::C);
     let mut out = String::new();

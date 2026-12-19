@@ -13,6 +13,7 @@ use crate::create::{
     intp_from_isize, linspace_arrays, vec_from_scalars,
 };
 use crate::dtype::{Casting, DType, INTP, Operand, can_cast, promote_types, result_type};
+use crate::element::put_at;
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
@@ -90,7 +91,12 @@ macro_rules! with_item {
                 type $t = Complex<f64>;
                 $body
             }
-            DType::Opaque { .. } => return Err(Error::InvalidValue),
+            d @ crate::dtype::not_numeric!() => {
+                return Err(Error::NotYet {
+                    op: "this operation",
+                    dtype: d,
+                })
+            }
         }
     };
 }
@@ -133,18 +139,6 @@ fn read_indices_i64(a: &Array) -> Result<Vec<i64>> {
     Ok(out)
 }
 
-fn true_positions_1d(cond: &Array) -> Result<Vec<usize>> {
-    let mut pos = Vec::new();
-    let mut i = 0usize;
-    cond.for_each_scalar(|_, s| {
-        if s.to_bool() {
-            pos.push(i);
-        }
-        i += 1;
-    })?;
-    Ok(pos)
-}
-
 /// `m` as truth values in C order.
 fn truths(m: &Array) -> Result<Array> {
     let b = cast_checked_array(m, DType::Bool)?;
@@ -169,12 +163,9 @@ fn c_order(a: &Array) -> Array {
     }
 }
 
-/// The flat C-order positions where `a` is non-zero; `None` for dtypes without numbers.
-pub(crate) fn true_positions(a: &Array) -> Result<Option<Vec<usize>>> {
-    if a.dtype().is_opaque() {
-        return Ok(None);
-    }
-    Ok(Some(mask::positions(bools(&truths(a)?))))
+/// The flat C-order positions where `a` is true.
+pub(crate) fn true_positions(a: &Array) -> Result<Vec<usize>> {
+    Ok(mask::positions(bools(&truths(a)?)))
 }
 
 /// The coordinates of the flat C-order `positions` in `shape`, one column per axis.
@@ -198,7 +189,7 @@ pub(crate) fn unravel_positions(positions: &[usize], shape: &[usize]) -> Vec<Vec
 /// `src[m]` for a bool `m` whose shape is that of the leading axes of `src`: the blocks of the
 /// other axes where `m` is true, in order. `None` for dtypes without numbers.
 pub(crate) fn mask_select(src: &Array, m: &Array) -> Result<Option<Array>> {
-    if src.dtype().is_opaque() || m.dtype() != DType::Bool {
+    if !src.dtype().is_numeric() || m.dtype() != DType::Bool {
         return Ok(None);
     }
     let t = truths(m)?;
@@ -226,7 +217,7 @@ pub(crate) fn mask_count(m: &Array) -> Option<usize> {
 /// `value` is one value or holds one block per true element of `m` (already cast to the dtype of
 /// `dst`). False where `dst` is not in C order or has no numbers, and nothing was done.
 pub(crate) fn mask_assign(dst: &Array, m: &Array, value: &Array) -> Result<bool> {
-    if !dst.is_c_contiguous() || dst.dtype().is_opaque() || m.dtype() != DType::Bool {
+    if !dst.is_c_contiguous() || !dst.dtype().is_numeric() || m.dtype() != DType::Bool {
         return Ok(false);
     }
     if !dst.is_writeable() {
@@ -273,9 +264,6 @@ pub fn copyto(dst: &Array, src: &Array, casting: Casting, where_: Option<&Array>
             to: dst.dtype(),
         });
     }
-    if dst.dtype().is_opaque() {
-        return Err(Error::NotImplemented("copyto for opaque dtype"));
-    }
 
     let b_src = src.broadcast_to(dst.shape())?;
     let Some(mask) = where_ else {
@@ -302,6 +290,10 @@ pub fn copyto(dst: &Array, src: &Array, casting: Casting, where_: Option<&Array>
         tmp
     };
 
+    if !dst.dtype().is_numeric() {
+        let at = true_positions(&safe_mask)?;
+        return put_at(dst, &at, &safe_src, at.clone());
+    }
     with_item!(dst.dtype(), T => {
         safe_mask.map_ternary_into::<RawBool, T, T, T>(
             &safe_src,
@@ -424,12 +416,9 @@ pub fn pad_with(
     opts: PadOptions<'_>,
 ) -> Result<Array> {
     let (ndim, dt) = (a.ndim(), a.dtype());
+    dt.numeric("pad")?;
     let fits = |len: usize| len == ndim || len == 0;
-    if pad_width.len() != ndim
-        || !fits(opts.values.len())
-        || !fits(opts.stat_length.len())
-        || dt.is_opaque()
-    {
+    if pad_width.len() != ndim || !fits(opts.values.len()) || !fits(opts.stat_length.len()) {
         return Err(Error::InvalidValue);
     }
     if mode == PadMode::Constant && dt.is_integer() {
@@ -866,6 +855,11 @@ pub fn resize(a: &Array, shape: &[usize]) -> Result<Array> {
     if out_len == 0 || src_len == 0 {
         return Ok(out);
     }
+    if !a.dtype().is_numeric() {
+        let at: Vec<usize> = (0..out_len).collect();
+        put_at(&out, &at, a, at.iter().map(|i| i % src_len).collect())?;
+        return Ok(out);
+    }
     with_item!(a.dtype(), T => {
         let flat = ravel_c(a);
         let src = flat.as_slice::<T>().ok_or(Error::InvalidValue)?;
@@ -881,8 +875,18 @@ pub fn resize(a: &Array, shape: &[usize]) -> Result<Array> {
 /// The bytes of `a` with two new last axes: the numbers in an element (2 for complex) and the
 /// bytes of each.
 fn number_bytes(a: &Array) -> Result<Array> {
-    let parts = if a.dtype().is_complex() { 2 } else { 1 };
-    let size = a.itemsize() / parts;
+    let parts = match a.dtype() {
+        DType::Str(n) => n as usize,
+        d @ DType::Struct(_) => {
+            return Err(Error::NotYet {
+                op: "byteswap",
+                dtype: d,
+            });
+        }
+        d if d.is_complex() => 2,
+        _ => 1,
+    };
+    let size = a.itemsize() / parts.max(1);
     let shape: Vec<usize> = a.shape().iter().copied().chain([parts, size]).collect();
     let strides: Vec<isize> = a
         .strides()
@@ -904,6 +908,9 @@ fn number_bytes(a: &Array) -> Result<Array> {
 /// # Ok::<(), numers::Error>(())
 /// ```
 pub fn byteswap(a: &Array) -> Result<Array> {
+    if matches!(a.dtype(), DType::Bytes(_) | DType::Opaque { .. }) {
+        return Ok(a.copy_with(CopyOrder::K)); // single bytes have no order
+    }
     let out = Array::alloc_k_order(a.dtype(), a.shape(), &[a])?;
     copy_same_dtype(&number_bytes(&out)?, &number_bytes(a)?.flip(Some(&[-1]))?)?;
     Ok(out)
@@ -984,7 +991,12 @@ fn any_truthy(a: &Array) -> Result<bool> {
         DType::C128 => {
             a.for_each_strided::<Complex<f64>>(|v| found |= v.re != 0.0 || v.im != 0.0)?
         }
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => {
+            return Err(Error::NotYet {
+                op: "trim_zeros",
+                dtype: d,
+            });
+        }
     }
     Ok(found)
 }
@@ -996,9 +1008,7 @@ pub fn trim_zeros(a: &Array, axes: &[usize], front: bool, back: bool) -> Result<
     if ndim == 0 || axes.iter().any(|&ax| ax >= ndim) {
         return Err(Error::InvalidValue);
     }
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("trim_zeros")?;
     let mut cur = a.view(0, a.shape(), a.strides())?;
     if cur.is_empty() {
         return Ok(cur);
@@ -1036,8 +1046,20 @@ pub fn fill_diagonal(a: &Array, val: &Array, wrap: bool) -> Result<()> {
         ));
     }
     check_writable(a)?;
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
+    if !a.dtype().is_numeric() {
+        let step = a.shape().iter().rev().scan(1, |n, &d| {
+            let s = *n;
+            *n *= d;
+            Some(s)
+        });
+        let step: usize = step.sum();
+        let end = if ndim == 2 && !wrap {
+            (shape[1] * shape[1]).min(a.len())
+        } else {
+            a.len()
+        };
+        let at: Vec<usize> = (0..end).step_by(step.max(1)).collect();
+        return put_cyclic(a, &at, val, |k, _| k);
     }
     let safe_val = detach_if_shares(a, val);
     let casted = cast_checked_array(&safe_val, a.dtype())?;
@@ -1083,32 +1105,17 @@ pub fn fill_diagonal_scalar(a: &Array, val: Scalar, wrap: bool) -> Result<()> {
 
 /// Indices of non-zero elements, one row per non-zero coordinate (`numpy.argwhere`).
 pub fn argwhere(a: &Array) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
     let ndim = a.ndim();
-    if let Some(pos) = true_positions(a)? {
-        let count = pos.len();
-        if ndim == 1 {
-            return intp_from_isize(pos.into_iter().map(|p| p as isize).collect(), &[count, 1]);
-        }
-        let cols = unravel_positions(&pos, a.shape());
-        let mut coords = Vec::with_capacity(count * ndim);
-        for i in 0..count {
-            coords.extend(cols.iter().map(|c| c[i] as isize));
-        }
-        return intp_from_isize(coords, &[count, ndim]);
+    let pos = true_positions(a)?;
+    let count = pos.len();
+    if ndim == 1 {
+        return intp_from_isize(pos.into_iter().map(|p| p as isize).collect(), &[count, 1]);
     }
-    let mut coords = Vec::new();
-    let mut count = 0usize;
-    a.for_each_scalar(|coord, s| {
-        if s.to_bool() {
-            for &c in coord {
-                coords.push(c as isize);
-            }
-            count += 1;
-        }
-    })?;
+    let cols = unravel_positions(&pos, a.shape());
+    let mut coords = Vec::with_capacity(count * ndim);
+    for i in 0..count {
+        coords.extend(cols.iter().map(|c| c[i] as isize));
+    }
     intp_from_isize(coords, &[count, ndim])
 }
 
@@ -1126,10 +1133,10 @@ pub fn compress(cond: &Array, a: &Array, axis: Option<isize>) -> Result<Array> {
         None => (ravel_c(a), 0),
         Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
     };
-    if !src.dtype().is_opaque() && !cond.dtype().is_opaque() {
+    if src.dtype().is_numeric() {
         return compress_mask(cond, &src, ax);
     }
-    let at = true_positions_1d(cond)?;
+    let at = true_positions(cond)?;
     let len = src.shape()[ax];
     if let Some(&i) = at.iter().find(|&&i| i >= len) {
         return Err(Error::IndexOutOfRange {
@@ -1207,6 +1214,15 @@ pub fn choose(idx: &Array, choices: &[Array], mode: IndexMode) -> Result<Array> 
         .map(|c| c.broadcast_to(&out_shape))
         .collect::<Result<_>>()?;
 
+    if !dtype.is_numeric() {
+        let mut picks = vec![Vec::new(); b_choices.len()];
+        for (at, &raw) in read_indices_i64(&b_idx)?.iter().enumerate() {
+            let c = resolve_index(raw, b_choices.len(), mode)
+                .map_err(|_| Error::value("invalid entry in choice array"))?;
+            picks[c].push(at);
+        }
+        return pick(dtype, &out_shape, b_choices.iter().zip(picks));
+    }
     let mut out_scalars = Vec::with_capacity(b_idx.len());
     let mut err: Option<Error> = None;
     b_idx.for_each_scalar(|coord, s| {
@@ -1285,18 +1301,58 @@ pub fn select_with(conds: &[Array], choices: &[Array], default: &Array) -> Resul
     for c in &b_conds {
         cond_flags.push(c.to_vec::<RawBool>().ok_or(Error::InvalidValue)?);
     }
+    let hit = |flat: usize| cond_flags.iter().position(|c| bool::from(c[flat]));
+    if !dtype.is_numeric() {
+        let mut picks = vec![Vec::new(); b_choices.len() + 1];
+        for at in 0..total {
+            picks[hit(at).unwrap_or(b_choices.len())].push(at);
+        }
+        return pick(
+            dtype,
+            &out_shape,
+            b_choices.iter().chain([&b_default]).zip(picks),
+        );
+    }
     let mut coord = vec![0usize; out_shape.len()];
     #[allow(clippy::needless_range_loop)]
     for flat in 0..total {
         flat_to_coord(flat, &out_shape, &mut coord);
-        let hit = (0..b_conds.len()).find(|&k| bool::from(cond_flags[k][flat]));
-        let val = match hit {
+        let val = match hit(flat) {
             Some(k) => b_choices[k].get_scalar(&coord)?,
             None => b_default.get_scalar(&coord)?,
         };
         out_scalars.push(val);
     }
     vec_from_scalars(out_scalars, dtype, &out_shape)
+}
+
+/// An array of `shape` with the elements of each choice at the positions picked for it.
+fn pick<'a>(
+    dtype: DType,
+    shape: &[usize],
+    picks: impl Iterator<Item = (&'a Array, Vec<usize>)>,
+) -> Result<Array> {
+    let out = Array::zeros(dtype, shape, Order::C)?;
+    for (choice, at) in picks {
+        put_at(&out, &at, choice, at.clone())?;
+    }
+    Ok(out)
+}
+
+/// Writes `vals` to the flat positions `at` of `a`, of any dtype: to the `k`-th position `p` the
+/// value `which(k, p)`, counted around.
+fn put_cyclic(
+    a: &Array,
+    at: &[usize],
+    vals: &Array,
+    which: impl Fn(usize, usize) -> usize,
+) -> Result<()> {
+    let v = flat_values(a, vals)?;
+    if v.is_empty() || at.is_empty() {
+        return Ok(());
+    }
+    let from = at.iter().enumerate().map(|(k, &p)| which(k, p) % v.len());
+    put_at(a, at, &v, from.collect())
 }
 
 /// `vals` cast to the dtype of `a`, flat in C order, apart from any memory of `a`.
@@ -1317,12 +1373,13 @@ fn values_for(a: &Array, vals: &Array) -> Result<Vec<Scalar>> {
 /// nothing changes.
 pub fn put(a: &Array, ind: &Array, vals: &Array, mode: IndexMode) -> Result<()> {
     check_writable(a)?;
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
     let flat_ind = read_indices_i64(ind)?;
-    let v = values_for(a, vals)?;
-    if flat_ind.is_empty() || v.is_empty() {
+    let v = if a.dtype().is_numeric() {
+        values_for(a, vals)?
+    } else {
+        Vec::new()
+    };
+    if flat_ind.is_empty() || vals.is_empty() {
         return Ok(());
     }
     let total = a.len();
@@ -1344,6 +1401,9 @@ pub fn put(a: &Array, ind: &Array, vals: &Array, mode: IndexMode) -> Result<()> 
             })
         })
         .collect::<Result<_>>()?;
+    if !a.dtype().is_numeric() {
+        return put_cyclic(a, &resolved, vals, |k, _| k);
+    }
     let mut coord = vec![0usize; a.ndim()];
     for (k, &pos) in resolved.iter().enumerate() {
         flat_to_coord(pos, a.shape(), &mut coord);
@@ -1365,11 +1425,15 @@ pub fn place(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
         return Err(Error::value("place: mask and data must be the same size"));
     }
     let mask = &reshape(mask, a.shape(), Order::C, None)?;
-    if a.dtype().is_opaque() || mask.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
     let safe_mask = detach_if_shares(a, mask);
     let bool_mask = cast_checked_array(&safe_mask, DType::Bool)?;
+    if !a.dtype().is_numeric() {
+        let at = true_positions(&bool_mask)?;
+        if vals.is_empty() && !at.is_empty() {
+            return Err(Error::value("Cannot insert from an empty array!"));
+        }
+        return put_cyclic(a, &at, vals, |k, _| k);
+    }
     if a.is_c_contiguous() {
         let t = truths(&bool_mask)?;
         let mb = bools(&t);
@@ -1425,9 +1489,6 @@ pub fn place(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
 /// (`numpy.putmask`).
 pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
     check_writable(a)?;
-    if a.dtype().is_opaque() || mask.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
     let b_mask = if mask.ndim() == 0 {
         mask.broadcast_to(a.shape())?
     } else if mask.len() == a.len() {
@@ -1437,6 +1498,9 @@ pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
     };
     let safe_mask = detach_if_shares(a, &b_mask);
     let bool_mask = cast_checked_array(&safe_mask, DType::Bool)?;
+    if !a.dtype().is_numeric() {
+        return put_cyclic(a, &true_positions(&bool_mask)?, vals, |_, p| p);
+    }
     if a.is_c_contiguous() {
         let v = flat_values(a, vals)?;
         if v.is_empty() {
@@ -1474,12 +1538,9 @@ pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
     Ok(())
 }
 
-fn check_along_axis(a: &Array, idx: &Array) -> Result<()> {
+fn check_along_axis(idx: &Array) -> Result<()> {
     if !is_index_dtype(idx.dtype()) {
         return Err(Error::index("`indices` must be an integer array"));
-    }
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
     }
     Ok(())
 }
@@ -1490,7 +1551,7 @@ fn along_axis_ndim() -> Error {
 
 /// Gathers values from `a` along `axis` at 1-D slices specified by `idx` (`numpy.take_along_axis`).
 pub fn take_along_axis(a: &Array, idx: &Array, axis: Option<isize>) -> Result<Array> {
-    check_along_axis(a, idx)?;
+    check_along_axis(idx)?;
     let (src, ax) = match axis {
         None if idx.ndim() == 1 => (ravel_c(a), 0),
         None => {
@@ -1556,7 +1617,7 @@ fn along_coords(b_idx: &Array, ax: usize, sh: &[usize], shape: &[usize]) -> Resu
 /// Puts values into `a` along `axis` at 1-D slices specified by `idx` (`numpy.put_along_axis`).
 pub fn put_along_axis(a: &Array, idx: &Array, vals: &Array, axis: isize) -> Result<()> {
     check_writable(a)?;
-    check_along_axis(a, idx)?;
+    check_along_axis(idx)?;
     let ndim = a.ndim();
     let ax = resolve_axis(axis, ndim)?;
     if idx.ndim() != ndim {
@@ -1679,7 +1740,7 @@ pub fn ix(arrays: &[Array]) -> Result<Vec<Array>> {
                 return Err(Error::value("Cross index must be 1 dimensional"));
             }
             let col = if a.dtype() == DType::Bool {
-                let pos = true_positions_1d(a)?;
+                let pos = true_positions(a)?;
                 let len = pos.len();
                 intp_from_isize(pos.into_iter().map(|p| p as isize).collect(), &[len])?
             } else {

@@ -53,6 +53,10 @@ pub enum Error {
     NotImplemented(&'static str),
     /// NumPy has no such operation for this dtype either (its `TypeError`).
     UnsupportedDType { op: &'static str, dtype: DType },
+    /// NumPy has this operation for the dtype, numers does not yet.
+    NotYet { op: &'static str, dtype: DType },
+    /// Two dtypes have no common dtype (NumPy's `DTypePromotionError`), with a message saying which.
+    Promotion(String),
     /// Input/output or file format error.
     Io(String),
     /// An argument value is outside the valid domain.
@@ -124,10 +128,10 @@ impl fmt::Display for Error {
             Error::ReadOnly => write!(f, "assignment destination is read-only"),
             Error::Shared => write!(f, "the memory is shared with another array or exported"),
             Error::IncompatibleDType { expected, got } => {
-                write!(f, "expected dtype {}, got {}", expected.name(), got.name())
+                write!(f, "expected dtype {expected}, got {got}")
             }
             Error::CastError { from, to } => {
-                write!(f, "cannot cast {} to {}", from.name(), to.name())
+                write!(f, "cannot cast {from} to {to}")
             }
             Error::Overflow => write!(f, "integer or size overflow"),
             Error::FloatingPointError(flags) => {
@@ -135,13 +139,18 @@ impl fmt::Display for Error {
             }
             Error::NotImplemented(op) => write!(f, "not implemented: {op}"),
             Error::UnsupportedDType { op, dtype } => {
-                write!(f, "{op} does not support dtype {}", dtype.name())
+                write!(f, "{op} does not support dtype {dtype}")
+            }
+            Error::NotYet { op, dtype } => {
+                write!(f, "numers does not support {op} for dtype {dtype} yet")
             }
             Error::Io(msg) => write!(f, "I/O error: {msg}"),
             Error::InvalidValue => write!(f, "invalid value"),
-            Error::Value(msg) | Error::Index(msg) | Error::Type(msg) | Error::LinAlg(msg) => {
-                f.write_str(msg)
-            }
+            Error::Value(msg)
+            | Error::Index(msg)
+            | Error::Type(msg)
+            | Error::Promotion(msg)
+            | Error::LinAlg(msg) => f.write_str(msg),
         }
     }
 }

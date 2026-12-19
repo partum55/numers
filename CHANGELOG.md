@@ -6,6 +6,36 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [1.0.0-rc.4] - 2026-12-19
+
+### Added
+
+- The dtypes `str_`, `bytes_`, `datetime64`, `timedelta64`, `void` and structured dtypes: arrays of them can be
+  created, copied, indexed, joined, reshaped, printed, pickled and exchanged with NumPy. Computing with them (casts to
+  numbers, comparisons, ufuncs, sorting, fields) is not there yet and raises `NotImplementedError`.
+- `exceptions.DTypePromotionError`.
+
+### Changed
+
+- Much faster: element-wise float functions, `a ** 2`, sums, `mean`, `var`, `max`, `min`, `any`, `all`, `arange`, `dot`,
+  `norm`, `take`, boolean masks, quantiles, `fft` and `histogram`.
+- `sum`, `mean`, `var` and `std` of contiguous arrays add in NumPy's order, so long arrays give NumPy's result to the bit.
+  A float `dot` adds in another order than before and can differ from NumPy in the last bits.
+- `a ** 2`, `a ** -1` and `a ** 0.5` of float and complex arrays call `square`, `reciprocal` and `sqrt`, as in NumPy, and
+  warnings name those. Underflow is reported where NumPy reports it.
+- **Breaking, Rust:** `DType`, `Scalar`, `Error` and `IndexOutput` have new variants, `DType::is_numeric` is true for
+  numbers and booleans only, and `Scalar::to_c128` returns an `Option`.
+
+### Fixed
+
+- `genfromtxt(dtype=None)` infers the type of each column as NumPy does.
+- Assigning a sequence nested deeper than the target raises.
+- `arange` of a small integer dtype wraps around past its range, as in NumPy.
+- `histogramdd` with too many bins raises.
+- `resize` gives NumPy's errors on Python 3.14.
+- `view` to a smaller dtype whose size does not divide the old one raises.
+- Complex fields of NumPy records whose size is no multiple of the field's are copied, not misread.
+
 ## [1.0.0-rc.3] - 2026-12-18
 
 ### Added
@@ -145,7 +175,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.3...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.4...HEAD
+[1.0.0-rc.4]: https://github.com/partum55/numers/compare/v1.0.0-rc.3...v1.0.0-rc.4
 [1.0.0-rc.3]: https://github.com/partum55/numers/compare/v1.0.0-rc.2...v1.0.0-rc.3
 [1.0.0-rc.2]: https://github.com/partum55/numers/compare/v1.0.0-rc.1...v1.0.0-rc.2
 [1.0.0-rc.1]: https://github.com/partum55/numers/compare/v0.1.7...v1.0.0-rc.1

@@ -171,18 +171,17 @@ impl FlatIter {
         if self.index >= a.len() {
             return Ok(None);
         }
-        let s = guard(py, "flat", || a.item_flat(self.index))?;
+        let at = IndexItem::Int(self.index as isize);
+        let item = guard(py, "flat", || flat_get(&a, &at))?;
         self.index += 1;
-        crate::scalar::to_py(py, s).map(Some)
+        self.wrap(py, item).map(Some)
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &Obj<'_>) -> PyResult<Py<PyAny>> {
         let a = self.inner(py);
         let key = flat_key(key, a.len())?;
-        match guard(py, "flat", || flat_get(&a, &key)).map_err(|e| self.bounds(py, e))? {
-            IndexOutput::Scalar(s) => crate::scalar::to_py(py, s),
-            IndexOutput::Array(r) => Ok(Py::new(py, PyArray::new(r))?.into_any()),
-        }
+        let item = guard(py, "flat", || flat_get(&a, &key)).map_err(|e| self.bounds(py, e))?;
+        self.wrap(py, item)
     }
 
     fn __setitem__(&self, py: Python<'_>, key: &Obj<'_>, value: &Obj<'_>) -> PyResult<()> {
@@ -239,6 +238,16 @@ impl FlatIter {
 }
 
 impl FlatIter {
+    fn wrap(&self, py: Python<'_>, item: IndexOutput) -> PyResult<Py<PyAny>> {
+        match item {
+            IndexOutput::Scalar(s) => crate::scalar::to_py(py, s),
+            IndexOutput::Element(e) => {
+                crate::scalar::element_to_py(py, e, Some(self.array.bind(py)))
+            }
+            IndexOutput::Array(r) => Ok(Py::new(py, PyArray::new(r))?.into_any()),
+        }
+    }
+
     /// NumPy's text for a position outside the iterator.
     fn bounds(&self, py: Python<'_>, e: PyErr) -> PyErr {
         let text = e.value(py).to_string();

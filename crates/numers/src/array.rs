@@ -47,13 +47,14 @@ impl Array {
     }
 
     fn alloc(dtype: DType, shape: &[usize], order: Order, uninit: bool) -> Result<Self> {
+        let dtype = dtype.allocated();
         let layout = Layout::contiguous(shape, dtype.size(), order)?;
         let count = checked_count(shape).ok_or(Error::InvalidValue)?;
         let bytes = count
             .checked_mul(dtype.size())
             .filter(|&b| b <= isize::MAX as usize)
             .ok_or(Error::InvalidValue)?;
-        let storage = Arc::new(if uninit && !dtype.is_opaque() {
+        let storage = Arc::new(if uninit && dtype.is_numeric() {
             // SAFETY: only for `alloc_k_order_uninit`, whose caller writes every element first.
             unsafe { Storage::uninit(bytes) }
         } else {
@@ -75,6 +76,12 @@ impl Array {
 
     /// One-initialized array of `dtype` and `shape` laid out in `order`.
     pub fn ones(dtype: DType, shape: &[usize], order: Order) -> Result<Self> {
+        if matches!(dtype, DType::Opaque { .. }) {
+            return Err(Error::UnsupportedDType { op: "ones", dtype });
+        }
+        if !dtype.is_numeric() {
+            return Self::filled(dtype, shape, &Scalar::I64(1).into(), order);
+        }
         Self::full(dtype, shape, Scalar::one(dtype)?, order)
     }
 
@@ -151,7 +158,8 @@ impl Array {
         self.layout.strides()
     }
 
-    /// Element strides per axis. Exact because [`Array::new`] checks stride alignment.
+    /// Element strides per axis. Exact for numbers, as [`Array::new`] checks their strides;
+    /// elements of other dtypes may lie in records of another size, so use [`Self::strides`].
     pub fn element_strides(&self) -> Strides {
         self.layout.element_strides(self.dtype.size())
     }
@@ -332,8 +340,9 @@ impl Array {
 
     /// True if any axis of length > 1 has a zero stride (so multiple indices alias one slot).
     pub fn has_internal_overlap(&self) -> bool {
-        // An empty array has no elements to alias, whatever its strides.
+        // An empty array has no elements to alias, whatever its strides, nor have empty elements.
         !self.is_empty()
+            && self.dtype.size() > 0
             && self
                 .shape()
                 .iter()
@@ -447,6 +456,11 @@ impl Array {
     /// The same bytes seen as `dtype` (`ndarray.view(dtype)`). With another item size the last
     /// axis must be contiguous; its length is rescaled, as in NumPy.
     pub fn view_as(&self, dtype: DType) -> Result<Self> {
+        // `V` is as wide as the elements.
+        let dtype = match dtype {
+            DType::Opaque { size: 0, .. } => DType::opaque(self.dtype.size(), 1)?,
+            d => d,
+        };
         let (old, new) = (self.dtype.size(), dtype.size());
         if old == new {
             return self.view_with_dtype(dtype, 0, self.shape(), self.strides());
@@ -454,11 +468,20 @@ impl Array {
         let n = self.ndim();
         let last = n.checked_sub(1).ok_or(Error::InvalidValue)?;
         let bytes = self.shape()[last] * old;
-        if (self.shape()[last] > 1 && self.strides()[last] != old as isize)
-            || new == 0
-            || !bytes.is_multiple_of(new)
-        {
+        if (self.shape()[last] > 1 && self.strides()[last] != old as isize) || old == 0 {
             return Err(Error::InvalidValue);
+        }
+        if new < old && (new == 0 || !old.is_multiple_of(new)) {
+            return Err(Error::value(
+                "When changing to a smaller dtype, its size must be a divisor of the size of \
+                 original dtype",
+            ));
+        }
+        if !bytes.is_multiple_of(new) {
+            return Err(Error::value(
+                "When changing to a larger dtype, its size must be a divisor of the total size in \
+                 bytes of the last axis of the array.",
+            ));
         }
         let mut shape = self.shape().to_vec();
         let mut strides = self.strides().to_vec();
@@ -620,7 +643,6 @@ impl Array {
             return out;
         }
         let out = Self::zeros(self.dtype, self.shape(), order).expect("same shape as self");
-        let strides = self.element_strides();
         let copy_fn = match order {
             Order::C => crate::kernels::shape::copy_strided_c,
             Order::F => crate::kernels::shape::copy_strided_f,
@@ -630,7 +652,7 @@ impl Array {
             copy_fn(
                 self.shape(),
                 self.as_ptr(),
-                &strides,
+                self.strides(),
                 out.as_ptr(),
                 self.dtype.size(),
             )
@@ -658,8 +680,7 @@ impl Array {
                 if self.is_f_contiguous() {
                     return self.copy(Order::F);
                 }
-                let es = self.element_strides();
-                let axes = crate::layout::axis_order(n, &[&es]).expect("same ndim");
+                let axes = crate::layout::axis_order(n, &[self.strides()]).expect("same ndim");
                 let src = self.permute(&axes).expect("axes is a permutation");
                 let out = src.copy(Order::C);
                 let mut back = vec![0; n];
@@ -669,6 +690,60 @@ impl Array {
                 out.permute(&back).expect("inverse permutation")
             }
         }
+    }
+
+    /// The bytes of each element in row-major order, whatever the dtype.
+    ///
+    /// Callers must not change the elements through other views while they hold the slices.
+    pub fn element_bytes(&self) -> Vec<&[u8]> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let (base, size) = (self.as_ptr().cast_const(), self.dtype.size());
+        // SAFETY: `Array::new` checked that every element, all `size` bytes, lies in the storage,
+        // which `self` keeps alive for the lifetime of the slices.
+        let bytes = |off| unsafe { std::slice::from_raw_parts(base.offset(off), size) };
+        if self.ndim() == 0 {
+            return vec![bytes(0)];
+        }
+        let (shape, strides) = (self.shape(), self.strides());
+        let last = shape.len() - 1;
+        let mut out = Vec::with_capacity(self.len());
+        crate::kernels::walk::lines(shape, [strides], |_, at| {
+            out.extend((0..shape[last] as isize).map(|i| bytes(at[0] + i * strides[last])));
+        });
+        out
+    }
+
+    /// A row-major array of `dtype` and `shape` with these `bytes`, an element after another.
+    ///
+    /// ```
+    /// use numers::{Array, DType};
+    ///
+    /// let a = Array::from_bytes(DType::Bytes(2), &[2], b"hiyo")?;
+    /// assert_eq!(a.element_bytes(), [b"hi", b"yo"]);
+    /// # Ok::<(), numers::Error>(())
+    /// ```
+    pub fn from_bytes(dtype: DType, shape: &[usize], bytes: &[u8]) -> Result<Self> {
+        let storage = checked_count(shape)
+            .and_then(|n| n.checked_mul(dtype.size()))
+            .filter(|&n| n == bytes.len())
+            .map(Storage::zeroed)
+            .ok_or(Error::LengthMismatch {
+                data: bytes.len(),
+                shape: checked_count(shape)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(dtype.size()),
+            })?;
+        // SAFETY: the storage is new and has exactly `bytes.len()` bytes; any bytes are an element
+        // of any dtype (`RawBool` included).
+        unsafe {
+            storage
+                .as_ptr()
+                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        }
+        let strides = contiguous_strides(shape, dtype.size(), Order::C)?;
+        Self::new(Arc::new(storage), 0, dtype, shape, &strides, true)
     }
 
     /// Exclusive mutable contiguous slice when uniquely owned, not exported, and C-contiguous.
@@ -776,15 +851,13 @@ impl Array {
 
     /// Walks elements in row-major order, yielding each element's coordinates and [`Scalar`] value.
     pub fn for_each_scalar(&self, mut f: impl FnMut(&[usize], Scalar)) -> Result<()> {
-        if matches!(self.dtype, DType::Opaque { .. }) {
-            return Err(Error::InvalidValue);
-        }
+        Scalar::zero(self.dtype)?; // an error for dtypes without scalars
         if self.is_empty() {
             return Ok(());
         }
         let base = self.as_ptr().cast_const();
         if self.ndim() == 0 {
-            // SAFETY: non-opaque 0-d array has 1 valid aligned element at `base`.
+            // SAFETY: a 0-d array has 1 valid aligned element at `base`.
             let val = unsafe { Scalar::read_from(self.dtype, base)? };
             f(&[], val);
             return Ok(());
@@ -801,9 +874,9 @@ impl Array {
             for i in 0..last_len {
                 coord[outer] = i;
                 let off = at[0] + i as isize * last_stride;
-                // SAFETY: `lines` + inner index stay within bounds of `self` and dtype is non-opaque.
+                // SAFETY: `lines` + inner index stay within bounds of `self`.
                 let val = unsafe { Scalar::read_from(self.dtype, base.offset(off)) }
-                    .expect("non-opaque dtype");
+                    .expect("a dtype with scalars");
                 f(&coord, val);
             }
         });
@@ -1179,7 +1252,7 @@ fn detach_if_overlaps<'a>(
 fn check_bounds(storage: &Storage, offset: usize, dtype: DType, layout: &Layout) -> Result<()> {
     let bad = Err(Error::InvalidValue);
     let size = dtype.size();
-    let align = dtype.align().max(1);
+    let (align, unit) = (dtype.align().max(1), dtype.stride_unit());
     if offset > storage.len() {
         return bad;
     }
@@ -1204,7 +1277,7 @@ fn check_bounds(storage: &Storage, offset: usize, dtype: DType, layout: &Layout)
     }
     let (mut low, mut high) = (offset as isize, offset as isize);
     for (&n, &s) in layout.shape().iter().zip(layout.strides()) {
-        if n > 1 && s % align as isize != 0 {
+        if n > 1 && s % unit as isize != 0 {
             return bad;
         }
         let reach = s.checked_mul(n as isize - 1).ok_or(Error::InvalidValue)?;

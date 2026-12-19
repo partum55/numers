@@ -339,6 +339,7 @@ fn check_index(spec: &ViewSpec, key: &[Key], fill: i64, with_array: bool) {
             assert_eq!(g.to_vec::<i64>().unwrap(), vals);
             assert_eq!(v.to_vec::<i64>().unwrap(), vals);
         }
+        IndexOutput::Element(_) => panic!("a number is a scalar"),
     }
 
     let new: Vec<i64> = if with_array {
@@ -355,6 +356,7 @@ fn check_index(spec: &ViewSpec, key: &[Key], fill: i64, with_array: bool) {
     };
     let back = match a.get(&items).unwrap() {
         IndexOutput::Scalar(s) => vec![s],
+        IndexOutput::Element(_) => panic!("a number is a scalar"),
         IndexOutput::Array(g) => coords(g.shape())
             .iter()
             .map(|c| g.get_scalar(c).unwrap())

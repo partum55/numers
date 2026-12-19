@@ -154,7 +154,9 @@ fn load(a: &Array) -> Result<Work> {
 
 fn flat(a: &Array) -> Result<Work> {
     match a.dtype() {
-        DType::Opaque { .. } => Err(Error::NotImplemented("polynomials of opaque elements")),
+        crate::dtype::not_numeric!() => {
+            Err(Error::NotImplemented("polynomials of opaque elements"))
+        }
         d if d.is_complex() => Ok(Work::C(a.astype(DType::C128)?.to_vec().expect("C128"))),
         _ => Ok(Work::R(a.astype(DType::F64)?.to_vec().expect("F64"))),
     }
@@ -1354,13 +1356,19 @@ pub fn int(
         return Err(Error::Value("Too many integration constants".into()));
     }
     let n = c.shape().first().copied().unwrap_or(1);
-    let params = k.iter().chain([&lbnd, &scl]);
+    let k = k
+        .iter()
+        .map(|k| k.complex("integrating polynomials"))
+        .collect::<Result<Vec<_>>>()?;
+    let lbnd = lbnd.complex("integrating polynomials")?;
+    let scl = scl.complex("integrating polynomials")?;
+    let mut params = k.iter().chain([&lbnd, &scl]);
     let data = match flat(c)? {
-        Work::R(v) if params.into_iter().any(|p| p.to_c128().im != 0.0) => Work::C(complex_of(v)),
+        Work::R(v) if params.any(|p| p.im != 0.0) => Work::C(complex_of(v)),
         data => data,
     };
     let out = on!(data, v => Num::wrap(on_columns(&v, n, |mut columns| {
-        let of = |s: Scalar| Num::of(s.to_c128());
+        let of = Num::of;
         for step in 0..m {
             let k = k.get(step).map_or(like(&v, 0.0), |&k| of(k));
             let zero = columns.iter().all(|c| c.len() == 1 && c[0] == like(c, 0.0));

@@ -26,6 +26,7 @@ fn arr(out: IndexOutput) -> Array {
     match out {
         IndexOutput::Array(a) => a,
         IndexOutput::Scalar(s) => panic!("expected array, got {s:?}"),
+        IndexOutput::Element(_) => panic!("a number is a scalar"),
     }
 }
 

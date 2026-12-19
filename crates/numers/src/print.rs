@@ -175,8 +175,10 @@ pub fn array_repr(a: &Array, o: &PrintOptions) -> String {
     );
     if !implied || a.is_empty() {
         let name = match a.dtype() {
-            DType::Opaque { size, .. } => format!("'|V{size}'"),
-            d => d.name().to_string(),
+            d @ DType::Struct(_) => d.to_string(),
+            d if d.is_numeric() => d.name().to_string(),
+            d @ (DType::Datetime(u) | DType::Timedelta(u)) if u.is_generic() => d.to_string(),
+            d => format!("'{d}'"),
         };
         extras.push(format!("dtype={name}"));
     }
@@ -213,6 +215,10 @@ pub fn array_str(a: &Array, o: &PrintOptions) -> String {
         DType::F64 => float_str(gather::<f64>(a, &[])[0], Trim::Zero, false),
         DType::C64 => complex_str(gather::<Complex<f32>>(a, &[])[0]),
         DType::C128 => complex_str(gather::<Complex<f64>>(a, &[])[0]),
+        d if !d.is_numeric() => match a.element(&[]).and_then(|e| e.text()) {
+            Ok(text) => text,
+            Err(e) => format!("<{e}>"),
+        },
         // Integer scalars ignore the print options.
         _ => words(a, &[], &PrintOptions::default()).remove(0),
     }
@@ -310,16 +316,23 @@ fn words(a: &Array, shown: &[Vec<usize>], o: &PrintOptions) -> Vec<String> {
         DType::F64 => float_words(&gather::<f64>(a, shown), o),
         DType::C64 => complex_words(&gather::<Complex<f32>>(a, shown), o),
         DType::C128 => complex_words(&gather::<Complex<f64>>(a, shown), o),
-        DType::Opaque { size, .. } => offsets(a, shown)
-            .into_iter()
-            .map(|off| {
-                // SAFETY: Array::new checked that every element, all `size` bytes, is inside.
-                let bytes = unsafe { std::slice::from_raw_parts(a.as_ptr().offset(off), size) };
-                let hex: String = bytes.iter().map(|b| format!("\\x{b:02X}")).collect();
-                format!("b'{hex}'")
-            })
-            .collect(),
+        crate::dtype::not_numeric!() => {
+            let picked = offsets(a, shown)
+                .into_iter()
+                .flat_map(|off| a.view(off, &[], &[]).map(|e| e.element_bytes().concat()))
+                .flatten()
+                .collect::<Vec<u8>>();
+            let n: usize = shown.iter().map(Vec::len).product();
+            Array::from_bytes(a.dtype(), &[n], &picked)
+                .and_then(|flat| crate::element::words(&flat, o))
+                .unwrap_or_else(|e| vec![format!("<{e}>"); n]) // see `element::printable`
+        }
     }
+}
+
+/// [`words`] for every element of a 1-d array.
+pub(crate) fn flat_words(a: &Array, o: &PrintOptions) -> Vec<String> {
+    words(a, &[(0..a.len()).collect()], o)
 }
 
 /// Byte offsets of the shown elements in row-major order.

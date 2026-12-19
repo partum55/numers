@@ -328,7 +328,12 @@ macro_rules! with_numeric {
                 type $t = Complex<f64>;
                 $body
             }
-            DType::Opaque { .. } => return Err(Error::InvalidValue),
+            d @ crate::dtype::not_numeric!() => {
+                return Err(Error::NotYet {
+                    op: "sort",
+                    dtype: d,
+                })
+            }
         }
     };
 }
@@ -384,9 +389,6 @@ fn partition_slice<T: Sortable>(row: &mut [T], positions: &[usize]) {
 
 /// Sorts `a` along `axis` (or flattened when `None`), returning a new array.
 pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
     let (src, ax) = match axis {
         None => (a.flatten(Order::C), 0usize),
         Some(ax) => {
@@ -400,6 +402,9 @@ pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
 
 /// Sorts `a` in place along `axis`.
 pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
+    if !a.dtype().is_numeric() {
+        return crate::element::sort_in_place(a, axis, kind, false);
+    }
     with_numeric!(a.dtype(), T => {
         a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, T::numpy_cmp))
     })
@@ -418,6 +423,9 @@ pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
 /// # Ok::<(), numers::Error>(())
 /// ```
 pub fn sort_descending_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
+    if !a.dtype().is_numeric() {
+        return crate::element::sort_in_place(a, axis, kind, true);
+    }
     with_numeric!(a.dtype(), T => {
         a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, T::numpy_cmp_desc))
     })
@@ -435,8 +443,8 @@ pub fn argsort_descending(a: &Array, axis: Option<isize>, kind: SortKind) -> Res
 }
 
 fn argsort_impl(a: &Array, axis: Option<isize>, kind: SortKind, descending: bool) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
+    if !a.dtype().is_numeric() {
+        return crate::element::argsort(a, axis, kind, descending);
     }
     let (src, ax) = prep_axis(a, axis)?;
     if src.is_empty() {
@@ -492,9 +500,7 @@ fn argsort_impl(a: &Array, axis: Option<isize>, kind: SortKind, descending: bool
 
 /// Partitions `a` at `kth` along `axis`, returning a new array.
 pub fn partition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("partition")?;
     let (src, ax) = match axis {
         None => (a.flatten(Order::C), 0usize),
         Some(ax) => {
@@ -508,9 +514,7 @@ pub fn partition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array>
 
 /// Partitions `a` in place at `kth` along `axis`.
 pub fn partition_in_place(a: &Array, kth: &[isize], axis: isize) -> Result<()> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("partition")?;
     let ax = resolve_axis(axis, a.ndim())?;
     let positions = resolve_kth(kth, a.shape()[ax], a.is_empty())?;
     with_numeric!(a.dtype(), T => {
@@ -520,9 +524,7 @@ pub fn partition_in_place(a: &Array, kth: &[isize], axis: isize) -> Result<()> {
 
 /// Returns indices that partition `a` at `kth` along `axis`.
 pub fn argpartition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("argpartition")?;
     let (src, ax) = prep_axis(a, axis)?;
     let positions = resolve_kth(kth, src.shape()[ax], src.is_empty())?;
     if src.is_empty() {
@@ -598,9 +600,6 @@ pub fn searchsorted_with_sorter(
             _ => "object too deep for desired array",
         }));
     }
-    if a.dtype().is_opaque() || v.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
     let ordered_a = match sorter {
         None => a.clone(),
         Some(s) => {
@@ -619,6 +618,9 @@ pub fn searchsorted_with_sorter(
             })?
         }
     };
+    if !(a.dtype().is_numeric() && v.dtype().is_numeric()) {
+        return crate::element::searchsorted(&ordered_a, v, side);
+    }
     let common = promote_types(ordered_a.dtype(), v.dtype())?;
     let a_c = cast_array(&ordered_a, common)?;
     let v_c = cast_array(v, common)?;
@@ -883,9 +885,9 @@ pub fn quantile_with(
     let whole = (q.dtype().is_integer() || q.dtype().is_bool()) && !opts.percent;
     let discrete = opts.method.is_discrete() || (opts.method == QuantileMethod::Linear && whole);
     if dtype.is_complex()
-        || dtype.is_opaque()
+        || !dtype.is_numeric()
         || q.dtype().is_complex()
-        || q.dtype().is_opaque()
+        || !q.dtype().is_numeric()
         || q.ndim() > 2
         || (opts.weights.is_some() && opts.method != QuantileMethod::InvertedCdf)
     {
@@ -1195,8 +1197,8 @@ pub fn unique(
 /// ```
 pub fn unique_with(a: &Array, opts: UniqueOptions) -> Result<UniqueResult> {
     let (return_index, return_inverse, return_counts) = (opts.index, opts.inverse, opts.counts);
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
+    if !a.dtype().is_numeric() {
+        return crate::element::unique(a, opts);
     }
     if let Some(axis) = opts.axis {
         let axis = resolve_axis(axis, a.ndim())?;

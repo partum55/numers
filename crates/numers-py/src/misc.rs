@@ -152,10 +152,8 @@ fn dtype_arg(o: &Obj<'_>) -> PyResult<DType> {
     if let Ok(a) = o.cast::<PyArray>() {
         return Ok(a.borrow().inner.dtype());
     }
-    if let Ok(Some(s)) = infer(o)
-        && crate::scalar::is_scalar(o)?
-    {
-        return Ok(s.dtype());
+    if crate::scalar::is_scalar(o)? {
+        return to_dtype(&o.getattr("dtype")?);
     }
     // Arrays of other libraries: what counts is their dtype.
     if !o.is_instance_of::<PyType>() && o.hasattr("__array_interface__")? {
@@ -193,13 +191,8 @@ pub fn promote_types<'py>(type1: &Obj<'py>, type2: &Obj<'py>) -> PyResult<Bound<
         return Ok(d.clone());
     }
     let (a, b) = (to_dtype(type1)?, to_dtype(type2)?);
-    let out = numers::promote_types(a, b).map_err(|_| {
-        pyo3::exceptions::PyTypeError::new_err(format!(
-            "The DTypes <{}> and <{}> do not have a common DType.",
-            a.name(),
-            b.name()
-        ))
-    })?;
+    let out = numers::promote_types(a, b)
+        .map_err(|e| crate::error::to_py(type1.py(), e, "promote_types"))?;
     Bound::new(type1.py(), PyDType::from(out))
 }
 
@@ -209,7 +202,7 @@ pub fn promote_types<'py>(type1: &Obj<'py>, type2: &Obj<'py>) -> PyResult<Bound<
 pub fn min_scalar_type(a: &Obj<'_>) -> PyResult<PyDType> {
     let py = a.py();
     let x = to_array(a, None)?.0;
-    if x.ndim() > 0 {
+    if x.ndim() > 0 || !x.dtype().is_numeric() {
         return Ok(x.dtype().into());
     }
     let s = guard(py, "min_scalar_type", || x.get_scalar(&[]))?;

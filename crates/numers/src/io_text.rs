@@ -84,7 +84,7 @@ pub fn parse_token(token: &str, dtype: DType) -> Option<Scalar> {
                     .map(|x| x as i64)
             })
             .and_then(|v| Scalar::I64(v).cast_checked(dtype).ok()),
-        DType::Opaque { .. } => None,
+        crate::dtype::not_numeric!() => None,
     }
 }
 
@@ -415,6 +415,7 @@ pub fn loadtxt_with(
     o: &LoadTxt,
     converters: &mut [(Option<isize>, Converter<'_>)],
 ) -> Result<Array> {
+    o.dtype.numeric("reading text files")?;
     let text = read_text(r, o.encoding)?;
     if let Some(quote) = o.quotechar {
         return load_rows(&quoted_rows(&text, o, quote)?, o, converters);
@@ -537,6 +538,7 @@ pub fn genfromtxt_with(
     let Some(dtype) = o.dtype else {
         return infer_table(rows, width, o, converters);
     };
+    dtype.numeric("reading text files")?;
     rows.truncate(rows.len().saturating_sub(o.skip_footer));
     let fill = match o.filling_values {
         Some(v) => v.cast_checked(dtype)?,
@@ -758,6 +760,7 @@ pub fn fromstring(text: &str, dtype: DType, count: Option<usize>, sep: &str) -> 
     if sep.is_empty() {
         return Err(Error::InvalidValue);
     }
+    dtype.numeric("reading text")?;
     let sep = sep.trim();
     let mut tokens: Vec<&str> = if sep.is_empty() {
         text.split_whitespace().collect()
@@ -1114,6 +1117,7 @@ impl Default for SaveTxt {
 /// `numpy.savetxt`: a 1-d array as one column, a 2-d array as rows. Complex elements are written as
 /// ` (re+imj)` with the format applied to each part.
 pub fn savetxt(mut w: impl Write, a: &Array, o: &SaveTxt) -> Result<()> {
+    a.dtype().numeric("savetxt")?;
     let (rows, cols) = match *a.shape() {
         [n] => (n, 1),
         [n, m] => (n, m),

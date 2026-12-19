@@ -78,3 +78,8 @@ def test_setitem_nested(key, value):
 ])
 def test_setitem_nested_other_shapes(code):
     check(code)
+
+
+def test_histogramdd_with_too_many_bins():
+    with pytest.raises(ValueError):
+        nr.histogramdd(nr.ones((1, 10)), bins=2**10)

@@ -43,7 +43,7 @@ How these are checked:
 - **`ldexp` has no `reduce`, `accumulate`, `reduceat` or `at`**, and `resolve_dtypes` covers only ufuncs with one result and one loop dtype. `power.reduce` and `arctan2.reduce` combine every element from left to right; NumPy 2.5 skips elements of contiguous float data.
 - **`signature=` selects only loops with one dtype throughout**; a mix of dtypes raises `NotImplementedError`.
 - **Error handling has no `'log'` mode**, and `seterrcall` takes only callables (called as `func(kind, flag)`). `errstate` is thread-local, not a context variable.
-- **`Array` methods not ported:** `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `sort`/`argsort` take no `order=` (no structured dtypes); `setflags` changes only `write`.
+- **`Array` methods not ported:** `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `sort`/`argsort` take no `order=`; `setflags` changes only `write`.
 - **`nanvar` and `nanstd` take no `mean=`.** A quantile between two equal infinities is that infinity, not NaN.
 - **`Array.resize` never invalidates another array's memory.** With `refcheck=False`, views and buffers of the array keep the old memory, where NumPy leaves them pointing at freed memory. Weak references are not checked (arrays do not support them). As in NumPy, `refcheck` can refuse a lone array from Python 3.14 on, and cannot always tell a second name for it.
 - **`Array.flat`** has no public type (`numpy.flatiter`), and works for more than 32 dimensions.
@@ -56,9 +56,9 @@ How these are checked:
 - **I/O:** `load` reads whole files (no `mmap_mode=`) and `NpzFile` loads every entry at once; text encodings are UTF-8 and Latin-1.
 - **NumPy interop:** NumPy functions and ufuncs called on numers arrays run in numers, under NumPy's `errstate`, and return numers arrays. What numers lacks runs in NumPy on converted arguments. A NumPy ufunc called with `out=...` on 0-d numers arrays returns a scalar, because NumPy does not pass `out=...` on. `__array_namespace__` returns `numers`. DLPack export is versioned (1.0, with the read-only flag) when the consumer asks for it, else legacy.
 - **NumPy takes numers types as dtypes.** `numpy.dtype(numers.float64)` and `numpy.zeros(3, dtype=numers.dtype('f4'))` work through `__numpy_dtype__`, which looks NumPy up in `sys.modules` and never imports it. `metadata` is not passed on.
-- **`dtype.newbyteorder` raises `NotImplementedError` for a non-native order** of dtypes of several bytes, and `dtype * n` raises too (no subarray dtypes).
+- **`dtype.newbyteorder` raises `NotImplementedError` for a non-native order** of dtypes of several bytes, and `dtype * n` raises too (no subarray dtypes outside structured dtypes).
 - **Scalars** have no `getfield`, `setfield`, `dump`, `dumps`, `__array_struct__`, `__array_wrap__` or `__setstate__`. Their `__array_interface__["data"]` is a `memoryview`, not a `(pointer, readonly)` tuple. `round` of booleans keeps bool; NumPy gives float16.
-- **`dtype(..., metadata=)` lives on the Python dtype object only.** It survives `dtype(d)`, pickling, copying, `promote_types(d, d)`, `result_type(d)` and `iinfo(d).dtype`. Arrays do not keep it: `zeros(3, dtype=d).dtype.metadata` is `None` (NumPy keeps it on the array, its views, copies and some results), and so `asarray(a, dtype=d)` is `a` itself when only the metadata differs. `align=` and `copy=` are accepted and have no effect, as there are no structured dtypes.
+- **`dtype(..., metadata=)` lives on the Python dtype object only.** It survives `dtype(d)`, pickling, copying, `promote_types(d, d)`, `result_type(d)` and `iinfo(d).dtype`. Arrays do not keep it: `zeros(3, dtype=d).dtype.metadata` is `None` (NumPy keeps it on the array, its views, copies and some results), and so `asarray(a, dtype=d)` is `a` itself when only the metadata differs. `copy=` is accepted and has no effect.
 - **Known gaps:** Python-int scalar arithmetic does not warn on overflow beyond what the core reports. `arange` takes no complex endpoints.
 - **`set_printoptions` has no `override_repr=` or `legacy=`.**
 
@@ -97,10 +97,24 @@ How these are checked:
 
 ## Not yet implemented
 
-The following need new `DType` variants and a separate design decision:
-- `str_`/`bytes_` and `numpy.strings`;
-- `datetime64`/`timedelta64`, including the business-day functions;
-- structured dtypes, including `genfromtxt(names=...)`;
+**Strings (`U`, `S`), `datetime64`, `timedelta64`, `void` and structured dtypes can be stored and moved, but not yet
+computed with.** What works: dtypes in every spelling NumPy takes, promotion and `can_cast`, creating arrays, copying,
+shape manipulation, joining, indexing and assignment, `where`, `tolist`, printing, pickling, scalars, and exchange with
+NumPy without a copy where the data is aligned. What is missing raises `NotImplementedError`:
+- casts between strings and numbers or booleans (and so `nonzero`), comparisons, ufuncs, reductions, sorting, searching
+  and `unique` of these dtypes;
+- `numpy.strings` and `numpy.char`;
+- datetime arithmetic, `"now"` and `"today"`, objects with a time zone, and the business-day functions;
+- fields of arrays (`a["x"]`), `sort(order=)`, `genfromtxt(names=...)`, records and `recarray`;
+- these dtypes in `.npy` and text files;
 - `numpy.ma`.
+
+The object dtype, `StringDType` and non-native byte order are not planned.
+
+Differences in what works:
+- A dtype without a buffer format (times and raw bytes) goes to NumPy through `__array_interface__`.
+- `dtype.flags` has the bits 8, 16 and 128; NumPy 2.5 adds internal ones that depend on how the dtype was written.
+- `dtype((numpy.record, ...))` is a plain structured dtype.
+- The layouts of structured dtypes are kept for the life of the process.
 
 Callable-based APIs (`vectorize`, `frompyfunc`, `apply_along_axis`, `apply_over_axes`, `fromfunction`, `fromiter`) live in the Python layer. They use the Rust building blocks `misc::apply_along_axis` and `misc::from_iter`.

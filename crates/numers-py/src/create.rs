@@ -64,6 +64,15 @@ pub fn _like(
 ) -> PyResult<Py<PyAny>> {
     let x = to_array(a, None)?.0;
     let (dtype, order, shape) = (dt(dtype)?, parse_order(Some(order))?, dims(shape)?);
+    if !dtype.unwrap_or(x.dtype()).is_numeric()
+        && let Some(v) = fill_value
+    {
+        let r = guard(py, kind, || {
+            create::empty_like(&x, dtype, order, shape.as_deref())
+        })?;
+        crate::convert::set(py, &r, &[numers::index::IndexItem::Ellipsis], v)?;
+        return new(py, r);
+    }
     let fill = match fill_value {
         Some(v) => Some(coerce(v, dtype.unwrap_or(x.dtype()))?),
         None => None,

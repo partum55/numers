@@ -93,7 +93,7 @@ pub type Options<'a> = ReduceOptions<'a>;
 /// The result dtype of `what` for elements of `dtype`, following NumPy rules.
 /// Returns `None` for unsupported combinations (such as bitwise on floats/complex or opaque dtypes).
 pub fn result_dtype(what: Reduction, dtype: DType) -> Option<DType> {
-    if dtype.is_opaque() {
+    if !dtype.is_numeric() {
         return None;
     }
     let is_complex = dtype.is_complex();
@@ -109,7 +109,7 @@ pub fn result_dtype(what: Reduction, dtype: DType) -> Option<DType> {
             | DType::U64 => dtype,
             DType::U8 | DType::U16 | DType::U32 => DType::U64,
             DType::Bool | DType::I8 | DType::I16 | DType::I32 => DType::I64,
-            DType::Opaque { .. } => return None,
+            crate::dtype::not_numeric!() => return None,
         },
         Max | Min | Fmax | Fmin => dtype,
         Mean => {
@@ -291,17 +291,13 @@ pub(crate) fn pairwise_slice<T: Copy + Sync, R: Copy + Send>(
     op(start, total)
 }
 
-/// Whether some element of `s` is truthy (or, with `negate`, falsy): blocks of elements tested in
-/// vectorized loops without branches, stopping at the first block that has one.
-fn any_truthy<T: crate::kernels::element::Element>(s: &[T], negate: bool) -> bool {
+/// Whether `test` holds for some element of `s`: blocks of elements tested in vectorized loops
+/// without branches, stopping at the first block that has one.
+fn any_of<T: Copy>(s: &[T], test: impl Fn(T) -> bool) -> bool {
     s.chunks(1024).any(|block| {
         crate::kernels::walk::simd(
             #[inline(always)]
-            || {
-                block
-                    .iter()
-                    .fold(false, |acc, x| acc | (x.truthy() != negate))
-            },
+            || block.iter().fold(false, |acc, &x| acc | test(x)),
         )
     })
 }
@@ -368,6 +364,11 @@ pub fn reduce_with(
     axes: Option<&[isize]>,
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
+    if !a.dtype().is_numeric() {
+        return crate::element::reduce(a, what, axes, opts);
+    }
+    crate::element::numbers_only("dtype=", [opts.dtype])?;
+    crate::element::numbers_only("out=", [opts.out.map(Array::dtype)])?;
     let to_f16 = opts.dtype == Some(DType::F16)
         && !a.dtype().is_complex()
         && matches!(what, Sum | Prod | Mean | Var | Std);
@@ -504,9 +505,7 @@ fn reduce_cast_dtype(
     opts: ReduceOptions<'_>,
     dtype: DType,
 ) -> Result<Array> {
-    if dtype.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    dtype.numeric("reductions")?;
     match what {
         Sum | Prod => {
             if dtype == DType::Bool {
@@ -632,11 +631,12 @@ fn reduce_cast_dtype(
 }
 
 fn validate_scalar_for(s: Scalar, dtype: DType) -> Result<Scalar> {
+    s.dtype().numeric("initial=")?;
     if dtype == DType::Bool {
         return Ok(Scalar::Bool(s.to_bool()));
     }
     if dtype.is_complex() {
-        let c = s.to_c128();
+        let c = s.complex("initial=")?;
         return Ok(if dtype == DType::C64 {
             Scalar::C64(Complex::new(c.re as f32, c.im as f32))
         } else {
@@ -691,7 +691,7 @@ fn check_out(out: &Array, shape: &[usize], what: Reduction) -> Result<()> {
     if !out.is_writeable() {
         return Err(Error::ReadOnly);
     }
-    if out.has_internal_overlap() || out.dtype().is_opaque() {
+    if out.has_internal_overlap() || !out.dtype().is_numeric() {
         return Err(Error::InvalidValue);
     }
     if matches!(what, Argmax | Argmin) && out.dtype() != INTP {
@@ -1066,7 +1066,10 @@ impl ArrayExt for Array {
                 Scalar::C128(v) => v,
                 _ => unreachable!(),
             }),
-            DType::Opaque { .. } => Err(Error::InvalidValue),
+            d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
+                op: "reductions",
+                dtype: d,
+            }),
         }
     }
 }
@@ -1383,7 +1386,10 @@ fn dispatch_reduce(
             perm_a, what, out_dtype, results, n_kept, inner_rows, ddof, initial, mask_rows,
         ),
         // float16 is reduced in float32 by `reduce_with`.
-        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ (DType::F16 | crate::dtype::not_numeric!()) => Err(Error::NotYet {
+            op: "reductions",
+            dtype: d,
+        }),
     }
 }
 
@@ -1645,7 +1651,11 @@ where
                 && mask_rows.is_none()
                 && let Some(s) = perm_a.as_slice::<T>()
             {
-                out[0] = RawBool::from(any_truthy(s, false));
+                out[0] = RawBool::from(any_of(
+                    s,
+                    #[inline(always)]
+                    |x| x.truthy(),
+                ));
             } else if !init {
                 visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
                     if bool::from(out[slot]) {
@@ -1670,7 +1680,11 @@ where
                 && mask_rows.is_none()
                 && let Some(s) = perm_a.as_slice::<T>()
             {
-                out[0] = RawBool::from(!any_truthy(s, true));
+                out[0] = RawBool::from(!any_of(
+                    s,
+                    #[inline(always)]
+                    |x| !x.truthy(),
+                ));
             } else if init {
                 visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
                     if !bool::from(out[slot]) {
@@ -1780,7 +1794,7 @@ where
     match what {
         Sum => {
             let start = match initial {
-                Some(s) => extract_complex::<T>(s),
+                Some(s) => extract_complex::<T>(s)?,
                 None => zero_c,
             };
             let out = fold_permuted_pairwise::<Complex<T>, Complex<T>>(
@@ -1798,7 +1812,7 @@ where
         }
         Prod => {
             let start = match initial {
-                Some(s) => extract_complex::<T>(s),
+                Some(s) => extract_complex::<T>(s)?,
                 None => one_c,
             };
             let out = fold_permuted::<Complex<T>, Complex<T>>(
@@ -1928,7 +1942,7 @@ where
             Ok((Array::from_vec(out, &[results])?, flags))
         }
         Max | Min | Fmax | Fmin => {
-            let start = initial.map(extract_complex::<T>);
+            let start = initial.map(extract_complex::<T>).transpose()?;
             let mut out = vec![start.unwrap_or(zero_c); results];
             let mut counts = vec![0usize; results];
             visit_permuted::<Complex<T>>(
@@ -1964,7 +1978,11 @@ where
                 && mask_rows.is_none()
                 && let Some(s) = perm_a.as_slice::<Complex<T>>()
             {
-                out[0] = RawBool::from(any_truthy(s, false));
+                out[0] = RawBool::from(any_of(
+                    s,
+                    #[inline(always)]
+                    |z| (z.re != T::ZERO) | (z.im != T::ZERO),
+                ));
             } else if !init {
                 visit_permuted::<Complex<T>>(
                     perm_a,
@@ -1997,7 +2015,11 @@ where
                 && mask_rows.is_none()
                 && let Some(s) = perm_a.as_slice::<Complex<T>>()
             {
-                out[0] = RawBool::from(!any_truthy(s, true));
+                out[0] = RawBool::from(!any_of(
+                    s,
+                    #[inline(always)]
+                    |z| (z.re == T::ZERO) & (z.im == T::ZERO),
+                ));
             } else if init {
                 visit_permuted::<Complex<T>>(
                     perm_a,
@@ -2224,9 +2246,9 @@ fn extract_item<T: Item>(s: Scalar) -> Result<T> {
     Ok(arr.as_slice::<T>().expect("0-d slice")[0])
 }
 
-fn extract_complex<T: ComplexFloat>(s: Scalar) -> Complex<T> {
-    let c = s.to_c128();
-    Complex::new(T::from_f64_val(c.re), T::from_f64_val(c.im))
+fn extract_complex<T: ComplexFloat>(s: Scalar) -> Result<Complex<T>> {
+    let c = s.complex("initial=")?;
+    Ok(Complex::new(T::from_f64_val(c.re), T::from_f64_val(c.im)))
 }
 
 /// `max`, `min`, `fmax` or `fmin` (as `op`) of contiguous data in one pass that vectorizes: the
@@ -2599,9 +2621,22 @@ fn cumulate_impl(
     out: Option<&Array>,
     skip_nan: bool,
 ) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
+    if !a.dtype().is_numeric() {
+        if multiply || include_initial || skip_nan {
+            return Err(Error::NotYet {
+                op: "this cumulative function",
+                dtype: a.dtype(),
+            });
+        }
+        let opts = ReduceOptions {
+            dtype,
+            out,
+            ..Default::default()
+        };
+        return crate::element::cumulate(a, axis, opts);
     }
+    crate::element::numbers_only("dtype=", [dtype])?;
+    crate::element::numbers_only("out=", [out.map(Array::dtype)])?;
     let default_dt = if skip_nan {
         match a.dtype() {
             DType::F32 | DType::F64 | DType::C64 | DType::C128 => a.dtype(),
@@ -2612,9 +2647,6 @@ fn cumulate_impl(
         sum_dtype(a.dtype())?
     };
     let target_dt = dtype.unwrap_or(default_dt);
-    if target_dt.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
 
     let (src, ax) = match axis {
         None => {
@@ -2638,7 +2670,7 @@ fn cumulate_impl(
         if !o.is_writeable() {
             return Err(Error::ReadOnly);
         }
-        if o.has_internal_overlap() || o.dtype().is_opaque() {
+        if o.has_internal_overlap() || !o.dtype().is_numeric() {
             return Err(Error::InvalidValue);
         }
     }
@@ -2703,6 +2735,10 @@ fn fill_array_scalar(arr: &Array, val: Scalar) -> Result<()> {
         Scalar::F64(x) => go!(f64, x),
         Scalar::C64(x) => go!(Complex<f32>, x),
         Scalar::C128(x) => go!(Complex<f64>, x),
+        Scalar::Datetime(..) | Scalar::Timedelta(..) => Err(Error::NotYet {
+            op: "cumulative sums",
+            dtype: arr.dtype(),
+        }),
     }
 }
 
@@ -2830,7 +2866,10 @@ fn run_cumulate_typed(
             |a, b| a + b,
             |a, b| a * b
         ),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
+            op: "cumulative sums",
+            dtype: d,
+        }),
     }
 }
 
@@ -2841,9 +2880,7 @@ pub fn average(
     axes: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<(Array, Array)> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("average")?;
     let Some(w) = weights else {
         let ReductionPlan {
             left_shape, count, ..
@@ -2855,9 +2892,7 @@ pub fn average(
         return Ok((avg, sow));
     };
 
-    if w.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    w.dtype().numeric("average")?;
     let ReductionPlan {
         lost,
         left_shape,
@@ -2976,9 +3011,7 @@ pub fn nan_reduce(
     ddof: i64,
 ) -> Result<Array> {
     let dtype = a.dtype();
-    if dtype.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    dtype.numeric("nan functions")?;
     if dtype == DType::F16 {
         return match what {
             NanOp::Mean | NanOp::Var | NanOp::Std => nan_moment_f16(a, what, axes, keepdims, ddof),
@@ -3556,9 +3589,7 @@ where
 /// or over the flattened array when `axis` is `None`. Returns [`Error::Empty`] on empty axes or
 /// all-NaN slices.
 pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("nanargmax and nanargmin")?;
     let orig_ndim = a.ndim();
     let (src, ax) = match axis {
         None => {
@@ -3683,7 +3714,12 @@ pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) ->
         DType::F64 => scan_real!(f64, true),
         DType::C64 => scan_complex!(f32),
         DType::C128 => scan_complex!(f64),
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => {
+            return Err(Error::NotYet {
+                op: "nanargmax and nanargmin",
+                dtype: d,
+            });
+        }
     }
 
     if !all_valid {
@@ -3735,7 +3771,7 @@ pub fn nan_quantile(
     if qs.is_empty() || qs.iter().any(|q| !(0.0..=1.0).contains(q)) {
         return Err(Error::InvalidValue);
     }
-    if a.dtype().is_complex() || a.dtype().is_opaque() {
+    if a.dtype().is_complex() || !a.dtype().is_numeric() {
         return Err(Error::InvalidValue);
     }
     let out_dtype = if a.dtype() == DType::F32 && !many {
@@ -3859,7 +3895,12 @@ pub fn nan_quantile(
         DType::F16 => collect_rows!(f16, f16::to_f64, f16::is_nan),
         DType::F32 => collect_rows!(f32, f64::from, f32::is_nan),
         DType::F64 => collect_rows!(f64, |v| v, f64::is_nan),
-        DType::C64 | DType::C128 | DType::Opaque { .. } => return Err(Error::InvalidValue),
+        d @ (DType::C64 | DType::C128 | crate::dtype::not_numeric!()) => {
+            return Err(Error::NotYet {
+                op: "nanquantile",
+                dtype: d,
+            });
+        }
     }
 
     if all_nan_seen {

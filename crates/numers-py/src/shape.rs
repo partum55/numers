@@ -634,7 +634,7 @@ pub fn _where(condition: &Obj<'_>, x: &Obj<'_>, y: &Obj<'_>) -> PyResult<Py<PyAn
             _ => continue,
         };
         if let Operand::Int(v) = *number
-            && dtype.is_integer()
+            && (dtype.is_integer() || matches!(dtype, numers::DType::Timedelta(_)))
             && !dtype.holds_int(v)
         {
             return Err(PyOverflowError::new_err(format!(

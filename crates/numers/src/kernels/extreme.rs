@@ -21,13 +21,13 @@ const GRAIN: usize = 1 << 17;
 #[inline(always)]
 fn lanes<T: Copy>(v: &[T], op: impl Fn(T, T) -> T) -> [T; LANES] {
     let mut acc: [T; LANES] = std::array::from_fn(|j| v[j]);
-    let mut chunks = v[LANES..].chunks_exact(LANES);
-    for c in &mut chunks {
+    let (chunks, rest) = v[LANES..].as_chunks::<LANES>();
+    for c in chunks {
         for j in 0..LANES {
             acc[j] = op(acc[j], c[j]);
         }
     }
-    for (a, &x) in acc.iter_mut().zip(chunks.remainder()) {
+    for (a, &x) in acc.iter_mut().zip(rest) {
         *a = op(*a, x);
     }
     acc

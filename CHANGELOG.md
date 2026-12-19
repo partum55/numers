@@ -25,7 +25,7 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   `sum`, `mean`, `var`, `std` and their `nan*` forms; the float ufuncs, whose error checks no longer stop vectorization;
   `any`, `all`, integer `arange`, `insert`, `delete`, and the 1-D `dot`, `vdot`, `inner`, `linalg.norm` and
   `linalg.vector_norm`.
-- New ufunc results are not cleared before the loop writes them, and long loops keep each piece on the same thread.
+- New ufunc results are not cleared before the loop writes them.
 - `a ** 2`, `a ** -1` and `a ** 0.5` on float and complex arrays call `square`, `reciprocal` and `sqrt`, as NumPy does,
   so their warnings name the same ufunc.
 - Float 1-D `dot`, `vdot`, `inner` and `linalg.norm` sum in 32 lanes: far more accurate on long vectors than the single

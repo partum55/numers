@@ -16,6 +16,7 @@ differs from NumPy, and what is still missing.
 | array creation, `manip`, math functions, histograms, set routines | `create`, `manip`, `math_fn` |
 | complex helpers, `numpy.fft`, `numpy.linalg`, `numpy.random` (`Generator`, `RandomState`) | `complex`, `fft`, `linalg`, `random` |
 | `array_repr`, `array_str`, `array2string`, print options | `print` |
+| `str_`, `bytes_`, `datetime64`, `timedelta64`, `void` and structured dtypes (see [Not yet implemented](#not-yet-implemented)) | `strings`, `datetime`, `structured` |
 | `.npy`: `save` / `load` | `io` |
 | `.npz`: `savez`, `savez_compressed`, `load` | `io_npz` |
 | `loadtxt`, `savetxt`, `genfromtxt`, `fromstring` | `io_text` |

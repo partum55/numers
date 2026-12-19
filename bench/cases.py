@@ -97,6 +97,7 @@ def two(gen):
 INT_UFUNCS = {"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_count", "invert", "gcd", "lcm", "left_shift",
               "right_shift"}
 BOOL_UFUNCS = {"logical_and", "logical_or", "logical_xor", "logical_not"}
+OWN_INPUTS = {"ldexp", "matvec", "vecmat"}  # ufuncs that take no two float arrays alike: timed with their own cases
 
 
 def ufunc_inputs(name, nin):
@@ -593,6 +594,26 @@ case("np.random.multivariate_normal(m, cov, n/2)",
      group=RL, check="random")
 
 
+# ---------------------------------------------------------------- strings
+ST = "strings"
+
+
+def Str(r, n):  # str_ of up to 8 digits: "123456"
+    return r.integers(0, 10**6, n).astype("U8")
+
+
+case("np.sort(s)", lambda L, s: L.sort(s), one(Str), sizes=LIST, group=ST)
+case("np.argsort(s, kind='stable')", lambda L, s: L.argsort(s, kind="stable"), one(Str), sizes=LIST, group=ST)
+case("np.unique(s)", lambda L, s: L.unique(s), one(Str), sizes=LIST, group=ST)
+case("np.searchsorted(sorted s, t)", lambda L, s, t: L.searchsorted(s, t), lambda r, n: [numpy.sort(Str(r, n)), Str(r, n)],
+     sizes=LIST, group=ST)
+case("s == t", lambda L, s, t: s == t, lambda r, n: [Str(r, n), Str(r, n)], sizes=LIST, group=ST)
+case("s < t", lambda L, s, t: s < t, lambda r, n: [Str(r, n), Str(r, n)], sizes=LIST, group=ST)
+case("np.add(s, t)", lambda L, s, t: L.add(s, t), lambda r, n: [Str(r, n), Str(r, n)], sizes=LIST, group=ST)
+case("s.astype(float64)", lambda L, s: s.astype(L.float64), one(Str), sizes=LIST, group=ST)
+case("i.astype('U8')", lambda L, a: a.astype("U8"), lambda r, n: [I(r, n, 10**6)], sizes=LIST, group=ST)
+
+
 # ---------------------------------------------------------------- what is not timed
 TYPES = "a type or class: nothing to time"
 CONST = "a constant"
@@ -610,7 +631,8 @@ SKIP_TOP = {
                      "dtype", "float16", "float32", "float64", "floating", "generic", "half", "inexact", "int16", "int32",
                      "int64", "int8", "intc", "integer", "intp", "long", "longlong", "number", "short", "signedinteger",
                      "single", "ubyte", "ufunc", "uint16", "uint32", "uint64", "uint8", "uintc", "uintp", "ulong",
-                     "ulonglong", "unsignedinteger", "ushort", "finfo", "iinfo", "int_", "uint"], TYPES),
+                     "ulonglong", "unsignedinteger", "ushort", "finfo", "iinfo", "int_", "uint", "bytes_", "character",
+                     "datetime64", "flexible", "str_", "timedelta64", "void"], TYPES),
     **dict.fromkeys(["can_cast", "isdtype", "issubdtype", "promote_types", "result_type", "isscalar", "iterable",
                      "common_type", "min_scalar_type", "mintypecode", "typename"], DTYPE),
     **dict.fromkeys(["array2string", "array_repr", "array_str", "base_repr", "binary_repr", "format_float_positional",
@@ -687,5 +709,7 @@ def register_ufuncs(numers):
         u = getattr(numers, n)
         if isinstance(u, numers.ufunc) and id(u) not in seen:
             seen.add(id(u))
-            names.append(u.__name__ if hasattr(numpy, u.__name__) else n)
+            name = u.__name__ if hasattr(numpy, u.__name__) else n
+            if name not in OWN_INPUTS:
+                names.append(name)
     add_ufuncs(names, {n: getattr(numers, n).nin for n in names})

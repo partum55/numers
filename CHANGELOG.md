@@ -15,6 +15,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `fftfreq` and `rfftfreq` take `dtype=`; `finfo` and `iinfo` take arrays.
 - Computing with strings (`str_` and `bytes_`): casts to and from numbers, comparisons, joining with `+`, `sort`,
   `argsort`, `searchsorted` and `unique`.
+- `bench/` times strings too (sorting, searching, comparing, joining and casts), and the README has the benchmark of
+  1.0.0-rc.4 against NumPy 2.5 over every shared function.
 
 ### Changed
 

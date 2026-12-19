@@ -1,9 +1,8 @@
 """The functions that 1.0.0-rc.4 made faster give what NumPy gives: take, extremes, fft,
 quantiles and boolean masks, on the shapes, dtypes and layouts that took the new paths."""
 
-import pytest
-
 import numers as nr
+import pytest
 from test_tricks import check, same
 
 np = pytest.importorskip("numpy")

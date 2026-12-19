@@ -8,8 +8,8 @@ shared name is either timed or skipped.
 """
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 import numpy
 
@@ -203,7 +203,7 @@ for _key, (_name, _fn, _make, *_sizes) in METHODS.items():
 
 # ---------------------------------------------------------------- top-level functions
 F = "function"
-lst = lambda r, n: [U(r, n).tolist()]  # noqa: E731
+lst = lambda r, n: [U(r, n).tolist()]
 
 case("np.all(m)", lambda L, m: L.all(m), lambda r, n: [numpy.ones(n, bool)])
 case("np.any(m)", lambda L, m: L.any(m), lambda r, n: [numpy.zeros(n, bool)])
@@ -510,8 +510,8 @@ case("np.linalg.vector_norm(a)", lambda L, a: L.linalg.vector_norm(a), one(U), g
 
 # ---------------------------------------------------------------- numpy.fft
 FT = "fft"
-_spec = lambda r, n: [numpy.fft.rfft(U(r, n))]  # noqa: E731
-_spec2 = lambda r, n: [numpy.fft.rfft2(M(r, n))]  # noqa: E731
+_spec = lambda r, n: [numpy.fft.rfft(U(r, n))]
+_spec2 = lambda r, n: [numpy.fft.rfft2(M(r, n))]
 case("np.fft.fft(a)", lambda L, a: L.fft.fft(a), one(U), group=FT, check="linalg")
 case("np.fft.ifft(z)", lambda L, z: L.fft.ifft(z), one(C), group=FT, check="linalg")
 case("np.fft.rfft(a)", lambda L, a: L.fft.rfft(a), one(U), group=FT, check="linalg")
@@ -543,9 +543,9 @@ DISTRIBUTIONS = {
     "wald": (1.0, 1.0), "weibull": (2.0,), "zipf": (2.0,),
 }
 RG, RL = "random", "random (legacy)"
-gen = lambda L, n: [L.random.default_rng(0), n]  # noqa: E731
-leg = lambda L, n: [n]  # noqa: E731
-seed = lambda L: L.random.seed(0)  # noqa: E731
+gen = lambda L, n: [L.random.default_rng(0), n]
+leg = lambda L, n: [n]
+seed = lambda L: L.random.seed(0)
 
 for _d, _p in DISTRIBUTIONS.items():
     _args = ", ".join(map(str, _p + ("size=n",)))
@@ -553,8 +553,8 @@ for _d, _p in DISTRIBUTIONS.items():
     case(f"np.random.{_d}({_args})", lambda L, n, _d=_d, _p=_p: getattr(L.random, _d)(*_p, size=n), per_lib=leg, reset=seed,
          group=RL, check="random")
 
-_pool = lambda L, n: [L.random.default_rng(0), n, L.asarray(numpy.arange(1000.0))]  # noqa: E731
-_arr = lambda L, n: [L.random.default_rng(0), L.asarray(numpy.arange(float(n)))]  # noqa: E731
+_pool = lambda L, n: [L.random.default_rng(0), n, L.asarray(numpy.arange(1000.0))]
+_arr = lambda L, n: [L.random.default_rng(0), L.asarray(numpy.arange(float(n)))]
 case("rng.integers(0, 100, size=n)", lambda L, g, n: g.integers(0, 100, size=n), per_lib=gen, group=RG, check="random")
 case("rng.random(n)", lambda L, g, n: g.random(n), per_lib=gen, group=RG, check="random")
 case("rng.bytes(n)", lambda L, g, n: g.bytes(n), per_lib=gen, group=RG, check="random")

@@ -1,6 +1,6 @@
-//! Track C formatting helpers against NumPy (`data/gen_track_c_cases.py`).
+//! Formatting helpers against NumPy (`data/gen_golden_cases.py`).
 
-mod track_c_misc {
+mod golden_misc {
     use numers::Scalar;
     use numers::misc::{
         FloatPos, FloatSci, Trim, base_repr, binary_repr, format_float_positional,
@@ -93,10 +93,7 @@ mod track_c_misc {
 
     #[test]
     fn formats_match_numpy() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/data/track_c/formats.txt"
-        );
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/golden/formats.txt");
         let mut failures = Vec::new();
         for line in std::fs::read_to_string(path).unwrap().lines() {
             let f: Vec<&str> = line.split('\t').collect();

@@ -630,7 +630,7 @@ ufuncs! {
     }
 }
 
-// ---------- Complex<T> ufunc math ----------
+// Complex<T> ufunc math
 
 #[inline]
 fn c_div<T: ComplexFloat>(z: Complex<T>, w: Complex<T>) -> Complex<T> {
@@ -667,17 +667,18 @@ fn c_div<T: ComplexFloat>(z: Complex<T>, w: Complex<T>) -> Complex<T> {
 
 #[inline]
 fn c64_sqrt(x: f64, y: f64) -> (f64, f64) {
+    if y.is_infinite() {
+        return (f64::INFINITY, y);
+    }
     if x.is_nan() || y.is_nan() {
-        if x.is_infinite() {
-            return (f64::INFINITY, y);
-        }
-        if y.is_infinite() {
-            return (f64::INFINITY, f64::INFINITY);
-        }
-        return (f64::NAN, f64::NAN);
+        return match x {
+            f64::INFINITY => (x, f64::NAN),
+            f64::NEG_INFINITY => (f64::NAN, f64::INFINITY),
+            _ => (f64::NAN, f64::NAN),
+        };
     }
     if x == 0.0 && y == 0.0 {
-        return (0.0, y.copysign(0.0));
+        return (0.0, y);
     }
     let r = x.hypot(y);
     if x >= 0.0 {
@@ -699,8 +700,11 @@ fn c64_exp(x: f64, y: f64) -> (f64, f64) {
     if y == 0.0 {
         return (x.exp(), y);
     }
-    if x == f64::NEG_INFINITY && y.is_finite() {
-        return (0.0 * y.cos(), 0.0 * y.sin());
+    if x.is_infinite() && !y.is_finite() {
+        return match x > 0.0 {
+            true => (x, f64::NAN),
+            false => (0.0, 0.0_f64.copysign(y)),
+        };
     }
     let ex = x.exp();
     let (s, c) = y.sin_cos();
@@ -785,19 +789,76 @@ fn c64_pow(xr: f64, xi: f64, yr: f64, yi: f64) -> (f64, f64) {
     c64_exp(pr, pi)
 }
 
+// The values at infinities and NaNs below are those of C99's Annex G, which the array API standard
+// asks for and NumPy has from the C library.
+
+#[inline]
+fn c64_sinh(x: f64, y: f64) -> (f64, f64) {
+    if y == 0.0 {
+        (x.sinh(), y)
+    } else if x.is_finite() && y.is_finite() {
+        (x.sinh() * y.cos(), x.cosh() * y.sin())
+    } else if x == 0.0 {
+        (x, f64::NAN)
+    } else if x.is_infinite() && y.is_finite() {
+        (x * y.cos(), f64::INFINITY * y.sin())
+    } else if x.is_infinite() {
+        (x, f64::NAN)
+    } else {
+        (f64::NAN, f64::NAN)
+    }
+}
+
+#[inline]
+fn c64_cosh(x: f64, y: f64) -> (f64, f64) {
+    if y == 0.0 {
+        (x.cosh(), y.copysign(x.signum() * y.signum()))
+    } else if x.is_finite() && y.is_finite() {
+        (x.cosh() * y.cos(), x.sinh() * y.sin())
+    } else if x == 0.0 {
+        (f64::NAN, 0.0)
+    } else if x.is_infinite() && y.is_finite() {
+        (f64::INFINITY * y.cos(), x * y.sin())
+    } else if x.is_infinite() {
+        (f64::INFINITY, f64::NAN)
+    } else {
+        (f64::NAN, f64::NAN)
+    }
+}
+
+#[inline]
+fn c64_sin(x: f64, y: f64) -> (f64, f64) {
+    let (re, im) = c64_sinh(-y, x);
+    (im, -re)
+}
+
+#[inline]
+fn c64_cos(x: f64, y: f64) -> (f64, f64) {
+    c64_cosh(-y, x)
+}
+
 #[inline]
 fn c64_tan(x: f64, y: f64) -> (f64, f64) {
-    if y.abs() > 20.0 && y.is_finite() && x.is_finite() {
-        return (0.0, y.signum());
-    }
-    let d = (2.0 * x).cos() + (2.0 * y).cosh();
-    ((2.0 * x).sin() / d, (2.0 * y).sinh() / d)
+    let (re, im) = c64_tanh(-y, x);
+    (im, -re)
 }
 
 #[inline]
 fn c64_tanh(x: f64, y: f64) -> (f64, f64) {
-    if x.abs() > 20.0 && x.is_finite() && y.is_finite() {
-        return (x.signum(), 0.0);
+    if x.is_infinite() {
+        let side = if y.is_finite() { (2.0 * y).sin() } else { y };
+        return (x.signum(), 0.0_f64.copysign(side));
+    }
+    if x.is_nan() || !y.is_finite() {
+        return match (x == 0.0, y == 0.0) {
+            (true, _) => (x, f64::NAN),
+            (_, true) => (f64::NAN, y),
+            _ => (f64::NAN, f64::NAN),
+        };
+    }
+    if x.abs() > 20.0 {
+        let im = 4.0 * y.sin() * y.cos() * (-2.0 * x.abs()).exp();
+        return (x.signum(), im);
     }
     let d = (2.0 * x).cosh() + (2.0 * y).cos();
     ((2.0 * x).sinh() / d, (2.0 * y).sin() / d)
@@ -805,8 +866,21 @@ fn c64_tanh(x: f64, y: f64) -> (f64, f64) {
 
 #[inline]
 fn c64_arcsinh(x: f64, y: f64) -> (f64, f64) {
-    if x.is_nan() || y.is_nan() {
-        return (f64::NAN, f64::NAN);
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+    if !x.is_finite() || !y.is_finite() {
+        let (re, im) = match (x.is_infinite(), y.is_infinite()) {
+            (true, true) => (f64::INFINITY, FRAC_PI_4),
+            (true, _) if y.is_nan() => (f64::INFINITY, f64::NAN),
+            (true, _) => (f64::INFINITY, 0.0),
+            (_, true) if x.is_nan() => (f64::INFINITY, f64::NAN),
+            (_, true) => (f64::INFINITY, FRAC_PI_2),
+            _ if y == 0.0 => (f64::NAN, 0.0),
+            _ => (f64::NAN, f64::NAN),
+        };
+        return (re.copysign(x), im.copysign(y));
+    }
+    if x == 0.0 && y == 0.0 {
+        return (x, y);
     }
     let neg = x.is_sign_negative();
     let (ax, ay) = if neg { (-x, -y) } else { (x, y) };
@@ -836,8 +910,20 @@ fn c64_arcsin(x: f64, y: f64) -> (f64, f64) {
 
 #[inline]
 fn c64_arccosh(x: f64, y: f64) -> (f64, f64) {
-    if x.is_nan() || y.is_nan() {
-        return (f64::NAN, f64::NAN);
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    if !x.is_finite() || !y.is_finite() {
+        let (re, im) = match (x.is_infinite(), y.is_infinite()) {
+            (true, true) if x > 0.0 => (f64::INFINITY, FRAC_PI_4),
+            (true, true) => (f64::INFINITY, 3.0 * FRAC_PI_4),
+            (true, _) if y.is_nan() => (f64::INFINITY, f64::NAN),
+            (true, _) if x > 0.0 => (f64::INFINITY, 0.0),
+            (true, _) => (f64::INFINITY, PI),
+            (_, true) if x.is_nan() => (f64::INFINITY, f64::NAN),
+            (_, true) => (f64::INFINITY, FRAC_PI_2),
+            _ if x == 0.0 => (f64::NAN, FRAC_PI_2),
+            _ => (f64::NAN, f64::NAN),
+        };
+        return (re, im.copysign(y));
     }
     if x.abs() > 1e150 || y.abs() > 1e150 {
         let (lr, li) = c64_log(x, y);
@@ -862,8 +948,16 @@ fn c64_arccos(x: f64, y: f64) -> (f64, f64) {
 
 #[inline]
 fn c64_arctanh(x: f64, y: f64) -> (f64, f64) {
-    if x.is_nan() || y.is_nan() {
-        return (f64::NAN, f64::NAN);
+    use std::f64::consts::FRAC_PI_2;
+    if !x.is_finite() || !y.is_finite() {
+        let (re, im) = if y.is_infinite() || x.is_infinite() && !y.is_nan() {
+            (0.0, FRAC_PI_2)
+        } else if x.is_infinite() || x == 0.0 {
+            (0.0, f64::NAN)
+        } else {
+            (f64::NAN, f64::NAN)
+        };
+        return (re.copysign(x), im.copysign(y));
     }
     if x.abs() > 1e150 || y.abs() > 1e150 {
         let r2 = x * x + y * y;
@@ -1023,7 +1117,7 @@ where
         Sign => c1_raw!(Same, Complex<T>, c_sign),
         Rint => c1_raw!(Same, Complex<T>, |z| Complex::new(z.re.rint(), z.im.rint())),
         Square => c1_fp!(Square, |z| z * z),
-        Reciprocal => c1_fp!(Reciprocal, |z| c_div(Complex::new(T::ONE, T::ZERO), z)),
+        Reciprocal => c1_fp!(Reciprocal, c_reciprocal),
         Equal => c2_raw!(Bool, RawBool, |a, b| c_cmp_ord(a, b, Ufunc::Equal)),
         NotEqual => c2_raw!(Bool, RawBool, |a, b| c_cmp_ord(a, b, Ufunc::NotEqual)),
         Less => c2_raw!(Bool, RawBool, |a, b| c_cmp_ord(a, b, Ufunc::Less)),
@@ -1073,23 +1167,11 @@ where
             )
         })),
         Log1p => c1_fp!(Log1p, |z| c_map(z, c64_log1p)),
-        Sin => c1_fp!(Sin, |z| c_map(z, |x, y| (
-            x.sin() * y.cosh(),
-            x.cos() * y.sinh()
-        ))),
-        Cos => c1_fp!(Cos, |z| c_map(z, |x, y| (
-            x.cos() * y.cosh(),
-            -x.sin() * y.sinh()
-        ))),
+        Sin => c1_fp!(Sin, |z| c_map(z, c64_sin)),
+        Cos => c1_fp!(Cos, |z| c_map(z, c64_cos)),
         Tan => c1_fp!(Tan, |z| c_map(z, c64_tan)),
-        Sinh => c1_fp!(Sinh, |z| c_map(z, |x, y| (
-            x.sinh() * y.cos(),
-            x.cosh() * y.sin()
-        ))),
-        Cosh => c1_fp!(Cosh, |z| c_map(z, |x, y| (
-            x.cosh() * y.cos(),
-            x.sinh() * y.sin()
-        ))),
+        Sinh => c1_fp!(Sinh, |z| c_map(z, c64_sinh)),
+        Cosh => c1_fp!(Cosh, |z| c_map(z, c64_cosh)),
         Tanh => c1_fp!(Tanh, |z| c_map(z, c64_tanh)),
         Arcsin => c1_fp!(Arcsin, |z| c_map(z, c64_arcsin)),
         Arccos => c1_fp!(Arccos, |z| c_map(z, c64_arccos)),
@@ -1136,6 +1218,19 @@ where
         },
         Out::Same,
     ))
+}
+
+/// `1 / z` by NumPy's steps, which keep the signs of zeros.
+fn c_reciprocal<T: ComplexFloat>(z: Complex<T>) -> Complex<T> {
+    if z.im.abs_val() <= z.re.abs_val() {
+        let r = z.im / z.re;
+        let d = z.re + z.im * r;
+        Complex::new(T::ONE / d, -r / d)
+    } else {
+        let r = z.re / z.im;
+        let d = z.re * r + z.im;
+        Complex::new(r / d, -T::ONE / d)
+    }
 }
 
 /// `z / |z|`, the direction of `z`.
@@ -3601,6 +3696,7 @@ pub enum MixedUfunc {
 }
 
 impl MixedUfunc {
+    /// Every one of them.
     pub const ALL: [MixedUfunc; 4] = [
         MixedUfunc::Divmod,
         MixedUfunc::Frexp,
@@ -3618,6 +3714,7 @@ impl MixedUfunc {
         }
     }
 
+    /// The number of operands.
     pub fn inputs(self) -> usize {
         match self {
             MixedUfunc::Divmod | MixedUfunc::Ldexp => 2,
@@ -3625,6 +3722,7 @@ impl MixedUfunc {
         }
     }
 
+    /// The number of results.
     pub fn outputs(self) -> usize {
         match self {
             MixedUfunc::Ldexp => 1,
@@ -3838,6 +3936,7 @@ impl Default for GufuncOptions<'_> {
 }
 
 impl Gufunc {
+    /// Every one of them.
     pub const ALL: [Gufunc; 4] = [
         Gufunc::Matmul,
         Gufunc::Matvec,
@@ -4318,7 +4417,6 @@ mod tests {
         assert_eq!(abs32.dtype(), DType::F32);
         assert_eq!(abs32.to_vec::<f32>(), Some(vec![5.0]));
 
-        // Arithmetic: Add, Subtract, Multiply, TrueDivide, Conjugate, Power, Reciprocal, Square
         let sum = call(Ufunc::Add, &[Arg::Array(&c1), Arg::Array(&c2)], None)
             .unwrap()
             .array;
@@ -4406,11 +4504,9 @@ mod tests {
             .array;
         assert_eq!(to_bools(&ne), vec![true, false, true]);
 
-        // Predicates
         let isnan = call(Ufunc::Isnan, &[Arg::Array(&ca)], None).unwrap().array;
         assert_eq!(to_bools(&isnan), vec![false, false, true]);
 
-        // Elementary complex math: sqrt(-1) = i, exp(i*pi) = -1, log(e*i) = 1 + i*pi/2, sin/cos/tan/sinh/cosh/tanh/arcsin/arccos/arctan/arcsinh/arccosh/arctanh
         let neg_one = arr(vec![Complex::new(-1.0_f64, 0.0)], &[1]);
         let s = call(Ufunc::Sqrt, &[Arg::Array(&neg_one)], None)
             .unwrap()
@@ -4505,7 +4601,6 @@ mod tests {
         });
         assert_eq!(out.to_vec::<f64>(), Some(vec![0.5, 99.0, 0.75]));
 
-        // Capture Warn events
         let warn_div = ErrState {
             divide: ErrAction::Warn,
             ..Default::default()
@@ -4519,7 +4614,6 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].flags, FpFlags::DIVIDE);
 
-        // Ignore
         with_errstate(
             ErrState {
                 divide: ErrAction::Ignore,
@@ -4553,13 +4647,11 @@ mod tests {
         .unwrap();
         assert_eq!(out_i32.to_vec::<i32>(), Some(vec![0, 1, 1]));
 
-        // accumulate
         let acc_in = arr(vec![1i32, 2, 3, 4], &[2, 2]);
         let acc_res = Ufunc::Add.accumulate(&acc_in, 1, None, None).unwrap();
         assert_eq!(acc_res.dtype(), DType::I64);
         assert_eq!(acc_res.to_vec::<i64>(), Some(vec![1, 3, 3, 7]));
 
-        // outer
         let x = arr(vec![1i32, 2], &[2]);
         let y = arr(vec![10i32, 20, 30], &[3]);
         let out_outer = Ufunc::Multiply
@@ -4580,7 +4672,6 @@ mod tests {
             .unwrap();
         assert_eq!(target.to_vec::<i32>(), Some(vec![16, 20, 35]));
 
-        // where_select and clip on Array
         let cond = arr(vec![RawBool(1), RawBool(0), RawBool(1)], &[3]);
         let ws = cond.where_select(&a, 0.5_f64).unwrap();
         assert_eq!(ws.to_vec::<f64>(), Some(vec![1.0, 0.5, 3.0]));

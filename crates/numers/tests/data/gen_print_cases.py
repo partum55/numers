@@ -192,6 +192,5 @@ def esc(s):
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "print_cases.txt")
 with open(out, "w") as f:
     f.write(f"# numpy {np.__version__}\n")
-    for c in cases:
-        f.write("\t".join(c[:5] + (esc(c[5]), esc(c[6]))) + "\n")
+    f.writelines("\t".join(c[:5] + (esc(c[5]), esc(c[6]))) + "\n" for c in cases)
 print(len(cases), "cases")

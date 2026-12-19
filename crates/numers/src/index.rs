@@ -406,8 +406,11 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
                     norm.push(NormItem::Bool0D(hit));
                 } else {
                     let mnd = mask.ndim();
+                    // NumPy lets a mask without elements select nothing from any axis.
                     let pairs = shape[src_ax..].iter().zip(mask.shape());
-                    if let Some((i, (n, m))) = pairs.enumerate().find(|(_, (n, m))| n != m) {
+                    if let Some((i, (n, m))) =
+                        pairs.enumerate().find(|(_, (n, m))| n != m && **m != 0)
+                    {
                         return Err(Error::Index(format!(
                             "boolean index did not match indexed array along axis {}; size of axis \
                              is {n} but size of corresponding boolean axis is {m}",
@@ -1173,26 +1176,22 @@ mod tests {
             _ => panic!("expected array"),
         }
 
-        // Multiple ellipsis error
         assert_eq!(
             a.get(&[IndexItem::Ellipsis, IndexItem::Ellipsis])
                 .unwrap_err(),
             Error::index("an index can only have a single ellipsis ('...')")
         );
-        // Out of range Int
         assert!(matches!(
             a.get(&[IndexItem::Int(5)]).unwrap_err(),
             Error::IndexOutOfRange { .. }
         ));
 
-        // 0-D get
         let s0 = Array::from_scalar(Scalar::F64(3.5)).unwrap();
         match s0.get(&[IndexItem::Ellipsis]).unwrap() {
             IndexOutput::Array(v) => assert_eq!(v.shape(), &[]),
             _ => panic!("expected 0-D array"),
         }
 
-        // 64-D get/set
         let mut s64 = [1usize; MAX_NDIM];
         s64[0] = 2;
         s64[63] = 3;
@@ -1232,7 +1231,6 @@ mod tests {
             _ => panic!("expected array"),
         }
 
-        // 1-D row mask
         let m1 = bool_arr(vec![false, true], &[2]);
         match a.get(&[IndexItem::BoolMask(m1)]).unwrap() {
             IndexOutput::Array(v) => {
@@ -1335,7 +1333,6 @@ mod tests {
             _ => panic!("expected array"),
         }
 
-        // 2-D broadcast fancy indices
         let r = arr(vec![0i64, 1], &[2, 1]);
         let c = arr(vec![0i64, 2, 3], &[1, 3]);
         let m = arr((0..8i64).collect(), &[2, 4]);
@@ -1388,7 +1385,6 @@ mod tests {
         .unwrap();
         assert_eq!(b.to_vec::<i64>().unwrap(), [4, 3, 2, 1]);
 
-        // Read-only error
         let mut ro = arr(vec![1i64, 2, 3], &[3]);
         ro.set_read_only();
         assert_eq!(

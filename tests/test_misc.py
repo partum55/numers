@@ -1,8 +1,7 @@
 """numers.testing and small utilities (expected values checked against NumPy 2.x)."""
 
-import pytest
-
 import numers as nr
+import pytest
 
 
 def test_testing_assertions():

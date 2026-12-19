@@ -1,13 +1,12 @@
 """Set routines and indexing helpers (expected values checked against NumPy 2.x)."""
 
-import pytest
 
 import numers as nr
 
 
 def test_unique_and_sets():
     assert nr.unique([3, 1, 2, 1]).tolist() == [1, 2, 3]
-    v, idx, inv, cnt = nr.unique([3, 1, 2, 1], return_index=True, return_inverse=True, return_counts=True)
+    _v, idx, inv, cnt = nr.unique([3, 1, 2, 1], return_index=True, return_inverse=True, return_counts=True)
     assert (idx.tolist(), inv.tolist(), cnt.tolist()) == ([1, 2, 0], [2, 0, 1, 0], [2, 1, 1])
     r = nr.unique_all([2, 1, 2])
     assert r.values.tolist() == [1, 2] and r.counts.tolist() == [1, 2] and r.indices.tolist() == [1, 0]

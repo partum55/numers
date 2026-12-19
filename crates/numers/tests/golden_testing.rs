@@ -1,6 +1,6 @@
-//! Track C assertion messages against NumPy's (`data/gen_track_c_cases.py`).
+//! Assertion messages against NumPy's (`data/gen_golden_cases.py`).
 
-mod track_c_testing {
+mod golden_testing {
     use numers::Array;
     use numers::testing::{
         assert_allclose, assert_almost_equal, assert_approx_equal, assert_array_equal,
@@ -27,7 +27,7 @@ mod track_c_testing {
     fn messages_match_numpy() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/data/track_c/messages.txt"
+            "/tests/data/golden/messages.txt"
         );
         let golden = std::fs::read_to_string(path).unwrap();
         let (nan, inf) = (f64::NAN, f64::INFINITY);

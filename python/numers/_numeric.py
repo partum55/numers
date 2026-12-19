@@ -86,6 +86,6 @@ def histogram2d(x, y, bins=10, range=None, density=None, weights=None):
     return h, ex, ey
 
 
-import builtins as _builtins  # noqa: E402
+import builtins as _builtins
 
 builtins_range = _builtins.range

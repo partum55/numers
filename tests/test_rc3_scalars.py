@@ -6,24 +6,14 @@ import numbers
 import re
 import warnings
 
-import pytest
-
 import numers as nr
+import pytest
 
 np = pytest.importorskip("numpy")
 
 VALUES = [("float64", 2.55), ("float32", -1.5), ("float16", 0.25), ("int8", -3), ("int64", 15), ("uint8", 200),
           ("bool", True), ("complex64", 1 + 2j), ("complex128", 0.5 - 1.25j), ("float64", float("nan"))]
-CALLS = """x.round() x.round(1) x.astype('f4') x.astype(int) x.astype(bool) x.max() x.min() x.sum() x.prod() x.mean() x.std() x.var()
-x.any() x.all() x.argmax() x.argmin() x.argsort() x.cumsum() x.cumprod() x.reshape(1) x.reshape(1,1) x.reshape(()) x.reshape(2) x.ravel()
-x.flatten() x.squeeze() x.transpose() x.T x.real x.imag x.conj() x.conjugate() x.copy() x.tolist() x.item() x.item(0) x.item(1)
-x.item(()) x.tobytes() x.repeat(3) x.take(0) x.take([0,0]) x.clip(0,1) x.nonzero() x.byteswap() x.searchsorted(1) x.swapaxes(0,1)
-x.diagonal() x.trace() x.sort() x.fill(0) x.setflags(write=True) x.strides x.base x.device x.to_device('cpu') x.shape x.ndim x.size
-x.itemsize x.nbytes x.flags.writeable x.flags.owndata x.flags.c_contiguous x[()] x[...] x[None] x[0] x[1:] x['a'] iter(x) len(x)
-x.__copy__() bytes(x.data) memoryview(x).readonly memoryview(x).format list(x.flat) x.__array_priority__ x.sum(axis=0) x.max(keepdims=True)
-x.is_integer() x.as_integer_ratio() x.bit_count() x.numerator x.denominator x.compress([True]) x.put(0,1) x.resize(())
-x.view() x.mT x.sum(dtype='f8') x.mean().round(2) x.getfield_ isinstance(x,numbers.Number) isinstance(x,numbers.Real)
-isinstance(x,numbers.Integral) isinstance(x,numbers.Complex)""".split()
+CALLS = ["x.round()", "x.round(1)", "x.astype('f4')", "x.astype(int)", "x.astype(bool)", "x.max()", "x.min()", "x.sum()", "x.prod()", "x.mean()", "x.std()", "x.var()", "x.any()", "x.all()", "x.argmax()", "x.argmin()", "x.argsort()", "x.cumsum()", "x.cumprod()", "x.reshape(1)", "x.reshape(1,1)", "x.reshape(())", "x.reshape(2)", "x.ravel()", "x.flatten()", "x.squeeze()", "x.transpose()", "x.T", "x.real", "x.imag", "x.conj()", "x.conjugate()", "x.copy()", "x.tolist()", "x.item()", "x.item(0)", "x.item(1)", "x.item(())", "x.tobytes()", "x.repeat(3)", "x.take(0)", "x.take([0,0])", "x.clip(0,1)", "x.nonzero()", "x.byteswap()", "x.searchsorted(1)", "x.swapaxes(0,1)", "x.diagonal()", "x.trace()", "x.sort()", "x.fill(0)", "x.setflags(write=True)", "x.strides", "x.base", "x.device", "x.to_device('cpu')", "x.shape", "x.ndim", "x.size", "x.itemsize", "x.nbytes", "x.flags.writeable", "x.flags.owndata", "x.flags.c_contiguous", "x[()]", "x[...]", "x[None]", "x[0]", "x[1:]", "x['a']", "iter(x)", "len(x)", "x.__copy__()", "bytes(x.data)", "memoryview(x).readonly", "memoryview(x).format", "list(x.flat)", "x.__array_priority__", "x.sum(axis=0)", "x.max(keepdims=True)", "x.is_integer()", "x.as_integer_ratio()", "x.bit_count()", "x.numerator", "x.denominator", "x.compress([True])", "x.put(0,1)", "x.resize(())", "x.view()", "x.mT", "x.sum(dtype='f8')", "x.mean().round(2)", "x.getfield_", "isinstance(x,numbers.Number)", "isinstance(x,numbers.Real)", "isinstance(x,numbers.Integral)", "isinstance(x,numbers.Complex)"]
 
 
 def outcome(code, x):

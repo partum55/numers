@@ -22,7 +22,7 @@ type Obj<'py> = Bound<'py, PyAny>;
 
 /// `nansum`, `nanprod`, `nanmin`, `nanmax`, `nanmean`, `nanvar`, `nanstd` and `ptp`.
 #[pyfunction]
-#[pyo3(signature = (kind, a, axis=None, keepdims=false, ddof=0, dtype=None, out=None, initial=None, r#where=None))]
+#[pyo3(signature = (kind, a, axis=None, keepdims=false, ddof=0.0, dtype=None, out=None, initial=None, r#where=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn _nan(
     py: Python<'_>,
@@ -30,7 +30,7 @@ pub fn _nan(
     a: &Obj<'_>,
     axis: Option<&Obj<'_>>,
     keepdims: bool,
-    ddof: i64,
+    ddof: f64,
     dtype: Option<&Obj<'_>>,
     out: Option<Obj<'_>>,
     initial: Option<&Obj<'_>>,

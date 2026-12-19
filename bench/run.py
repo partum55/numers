@@ -10,9 +10,8 @@ import platform
 import sys
 import time
 
-import numpy
-
 import numers
+import numpy
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "tests"))
 from functions import PORTED, REDUCTIONS

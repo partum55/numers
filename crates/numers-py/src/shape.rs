@@ -625,6 +625,29 @@ pub fn trim_zeros(filt: &Obj<'_>, trim: &str, axis: Option<&Obj<'_>>) -> PyResul
     view(&p, r)
 }
 
+/// A Python `int` past `int64` as the value it has beside `other`.
+fn beside(number: Operand, other: &Operand) -> PyResult<Operand> {
+    let v = match number {
+        Operand::Int(v) if i64::try_from(v).is_err() => v as f64,
+        Operand::BigInt(v) => v,
+        _ => return Ok(number),
+    };
+    let inexact = match other {
+        Operand::Array(a) => a.dtype().is_float() || a.dtype().is_complex(),
+        Operand::Scalar(s) => s.dtype().is_float() || s.dtype().is_complex(),
+        Operand::Float(_) | Operand::Complex(_) => true,
+        Operand::Int(_) | Operand::BigInt(_) => false,
+    };
+    match number.strong() {
+        _ if inexact && v.is_infinite() => Err(PyOverflowError::new_err(
+            "int too large to convert to float",
+        )),
+        _ if inexact => Ok(Operand::Float(v)),
+        s @ Operand::Scalar(_) => Ok(s),
+        _ => Err(crate::scalar::too_big()),
+    }
+}
+
 /// `where(condition, x, y)`; the one-argument form is `nonzero` (in Python).
 #[pyfunction]
 pub fn _where(condition: &Obj<'_>, x: &Obj<'_>, y: &Obj<'_>) -> PyResult<Py<PyAny>> {
@@ -650,6 +673,8 @@ pub fn _where(condition: &Obj<'_>, x: &Obj<'_>, y: &Obj<'_>) -> PyResult<Py<PyAn
             )));
         }
     }
+    let (x, y) = (beside(x, &y)?, y);
+    let y = beside(y, &x)?;
     let r = guard(py, "where", || {
         cond.where_select(x.input(None), y.input(None))
     })?;

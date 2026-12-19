@@ -4,7 +4,7 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-import numers as nr  # noqa: E402
+import numers as nr
 
 
 def test_dlpack_versioned_is_writeable_and_readonly_flag():
@@ -25,7 +25,7 @@ def test_array_interface_offset_ignored_for_address():
     base = np.arange(6, dtype="int32")
 
     class Iface:
-        __array_interface__ = {**base.__array_interface__, "offset": 8}
+        __array_interface__ = {**base.__array_interface__, "offset": 8}  # noqa: RUF012
 
     assert nr.asarray(Iface()).tolist() == list(range(6))
 

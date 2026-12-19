@@ -1,6 +1,6 @@
-//! Track C polynomials against NumPy (`data/gen_track_c_cases.py`).
+//! Polynomials against NumPy (`data/gen_golden_cases.py`).
 
-mod track_c_poly {
+mod golden_poly {
     use std::collections::HashMap;
 
     use numers::poly::{
@@ -9,7 +9,7 @@ mod track_c_poly {
     use numers::{Array, Complex, DType};
 
     fn golden() -> HashMap<String, Vec<f64>> {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/track_c/poly.txt");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/golden/poly.txt");
         std::fs::read_to_string(path)
             .unwrap()
             .lines()

@@ -145,6 +145,7 @@ impl Mt19937 {
         key[i] = key[mid] ^ (y >> 1) ^ ((y & 1).wrapping_neg() & 0x9908_b0df);
     }
 
+    /// The next 32 random bits.
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
         if self.pos >= N {

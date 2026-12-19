@@ -39,3 +39,17 @@ testpaths = ["tests"]
 dev = [
     "ruff>=0.17.8",
 ]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint.per-file-ignores]
+# These modules gather the public names, in compact imports, and the ufuncs come from the Rust module at import.
+"python/numers/__init__.py" = ["F401", "F811", "F821", "I001"]
+"python/numers/{_create,_indexing,_io,_misc,_numeric,_products,_shape,_stats,linalg}.py" = ["F401", "I001"]
+"python/numers/polynomial/__init__.py" = ["F821", "PLE0604"]
+"python/numers/random.py" = ["PLE0604"]
+# Code under test is called for its errors, compared with itself (NaN) and caught whatever it raises.
+"{tests,bench}/**" = ["B018", "B023", "BLE001", "PLR0124", "S102"]
+"tests/test_rc4_speed.py" = ["F841"] # names for `eval`
+"crates/numers/tests/data/*.py" = ["PLR0124"]

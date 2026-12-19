@@ -1,4 +1,4 @@
-//! Core additions made for the Python layer (Phase C).
+//! Core additions made for the Python layer.
 
 use numers::ufunc::{Input, Ufunc, call_dtype, compare_dtype};
 use numers::{Array, Casting, DType, Scalar};

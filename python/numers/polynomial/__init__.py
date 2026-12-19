@@ -10,7 +10,8 @@ import warnings as _warnings
 from .. import _numers as _n
 from ..exceptions import RankWarning as _RankWarning
 from . import polyutils
-from ._polybase import ABCPolyBase as _Base, _SUPERSCRIPTS
+from ._polybase import _SUPERSCRIPTS
+from ._polybase import ABCPolyBase as _Base
 
 # The prefix, the class, its name in print, the domain, and ``x`` and ``off + scl*x`` as series.
 _BASES = {
@@ -100,7 +101,7 @@ def _functions(p, make_line):
             c, scl = _n._asarray(c) * scl ** m, 1
         return _along(lambda c: _n._series_der(p, c, m, scl), c, axis)
 
-    def int_(c, m=1, k=[], lbnd=0, scl=1, axis=0):
+    def int_(c, m=1, k=[], lbnd=0, scl=1, axis=0):  # noqa: B006 (NumPy's signature)
         try:
             k = list(k)
         except TypeError:

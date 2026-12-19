@@ -88,7 +88,12 @@ impl Array {
     /// Array of `dtype` and `shape` filled with `value`.
     pub fn full(dtype: DType, shape: &[usize], value: Scalar, order: Order) -> Result<Self> {
         let val = value.cast_checked(dtype)?;
-        if (order == Order::C || shape.len() <= 1)
+        // Larger arrays are filled below, on threads. Up to this size the allocator reuses memory,
+        // which one thread fills faster than several can touch new pages.
+        let bytes = checked_count(shape).and_then(|n| n.checked_mul(dtype.size()));
+        let small = bytes.is_some_and(|b| b < 32 << 20);
+        if small
+            && (order == Order::C || shape.len() <= 1)
             && let Some(out) = crate::create::full_c(dtype, shape, val)
         {
             return Ok(out);
@@ -137,18 +142,22 @@ impl Array {
         Ok(out)
     }
 
+    /// The type of the elements.
     pub fn dtype(&self) -> DType {
         self.dtype
     }
 
+    /// The number of axes.
     pub fn ndim(&self) -> usize {
         self.layout.ndim()
     }
 
+    /// The shape and the strides.
     pub fn layout(&self) -> &Layout {
         &self.layout
     }
 
+    /// The length of each axis.
     pub fn shape(&self) -> &[usize] {
         self.layout.shape()
     }
@@ -169,22 +178,27 @@ impl Array {
         self.element_strides().to_buf(0)
     }
 
+    /// The number of elements.
     pub fn len(&self) -> usize {
         self.layout.len()
     }
 
+    /// Whether there are no elements.
     pub fn is_empty(&self) -> bool {
         self.layout.is_empty()
     }
 
+    /// The bytes of one element.
     pub fn itemsize(&self) -> usize {
         self.dtype.size()
     }
 
+    /// The bytes of all elements together, without the gaps between them.
     pub fn nbytes(&self) -> usize {
         self.len() * self.dtype.size()
     }
 
+    /// The memory this array looks at, which views share.
     pub fn storage(&self) -> &Arc<Storage> {
         &self.storage
     }
@@ -194,6 +208,7 @@ impl Array {
         self.offset
     }
 
+    /// Whether the elements may be changed through this array.
     pub fn is_writeable(&self) -> bool {
         self.writeable
     }
@@ -209,14 +224,17 @@ impl Array {
         unsafe { self.storage.as_ptr().add(self.offset) }
     }
 
+    /// Whether the elements lie without gaps in row-major order.
     pub fn is_c_contiguous(&self) -> bool {
         self.layout.is_c_contiguous(self.dtype.size())
     }
 
+    /// Whether the elements lie without gaps in column-major order.
     pub fn is_f_contiguous(&self) -> bool {
         self.layout.is_f_contiguous(self.dtype.size())
     }
 
+    /// Whether every element is at an address its type allows.
     pub fn is_aligned(&self) -> bool {
         let align = self.dtype.align().max(1);
         (self.as_ptr() as usize).is_multiple_of(align)
@@ -227,6 +245,7 @@ impl Array {
                 .all(|(&n, &s)| n <= 1 || s % align as isize == 0)
     }
 
+    /// Whether both arrays look at the same storage, though perhaps at different elements.
     pub fn shares_storage(&self, other: &Array) -> bool {
         Arc::ptr_eq(&self.storage, &other.storage)
     }
@@ -1489,7 +1508,6 @@ mod tests {
         let b = a.map_unary::<i64, i64>(|x| x * 10).unwrap();
         assert_eq!(b.to_vec::<i64>().unwrap(), [0, 10, 20, 30, 40]);
 
-        // In-place same layout
         let inplace = arange(5);
         inplace
             .map_unary_into::<i64, i64>(&inplace, |x| x + 1)
@@ -1515,7 +1533,6 @@ mod tests {
             .unwrap();
         assert_eq!(x.to_vec::<i64>().unwrap(), [3, 3, 3, 3]);
 
-        // 10D binary map
         let mut s10_a = [1usize; 10];
         s10_a[2] = 3;
         let mut s10_b = [1usize; 10];
@@ -1551,7 +1568,6 @@ mod tests {
     #[test]
     fn row_iterators_and_error_guards() {
         let a = arange(12).reshape(&[2, 3, 2]).unwrap();
-        // Contiguous last axis
         let mut last_rows = Vec::new();
         a.for_each_row::<i64>(-1, |idx, row| last_rows.push((idx.to_vec(), row.to_vec())))
             .unwrap();
@@ -1559,7 +1575,6 @@ mod tests {
         assert_eq!(last_rows[0], (vec![0, 0], vec![0, 1]));
         assert_eq!(last_rows[5], (vec![1, 2], vec![10, 11]));
 
-        // Non-contiguous middle axis
         let mut mid_rows = Vec::new();
         a.for_each_row::<i64>(1, |idx, row| mid_rows.push((idx.to_vec(), row.to_vec())))
             .unwrap();
@@ -1593,7 +1608,6 @@ mod tests {
             .unwrap();
         assert_eq!(rev.to_vec::<i64>().unwrap(), [4, 4, 4, 4, 4]);
 
-        // Read-only rejection
         let mut ro = arange(4);
         ro.set_read_only();
         assert_eq!(
@@ -1601,7 +1615,6 @@ mod tests {
             Error::ReadOnly
         );
 
-        // Broadcast-axis write rejection
         let bcast_inner = Array::from_scalar(Scalar::I64(5))
             .unwrap()
             .broadcast_to(&[2, 3])

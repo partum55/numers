@@ -7,10 +7,9 @@ import pickle
 import subprocess
 import sys
 
+import numers as np
 import numpy
 import pytest
-
-import numers as np
 
 
 def test_same_names_and_objects():
@@ -276,9 +275,10 @@ def test_works_after_fork_and_spawn():
             "  want = [work(1 << 20), work(1 << 19)]\n"
             "  for how in {'fork', 'spawn'} & set(mp.get_all_start_methods()):\n"
             "    with mp.get_context(how).Pool(2) as p: print(p.map(work, [1 << 20, 1 << 19]) == want)")
-    import pathlib, tempfile
+    import pathlib
+    import tempfile
     with tempfile.TemporaryDirectory() as d:
         path = pathlib.Path(d, "main.py")
         path.write_text(code)
-        out = subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=60)
+        out = subprocess.run([sys.executable, str(path)], check=False, capture_output=True, text=True, timeout=60)
     assert out.stdout.count("True") == len({"fork", "spawn"} & set(mp.get_all_start_methods())), out.stdout + out.stderr

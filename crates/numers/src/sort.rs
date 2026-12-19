@@ -1401,7 +1401,6 @@ mod tests {
 
     #[test]
     fn sort_all_dtypes_and_complex_with_nans() {
-        // Bool
         let b = arr(vec![RawBool(1), RawBool(0), RawBool(1), RawBool(0)], &[4]);
         assert!(
             sort(&b, Some(0), SortKind::Quicksort)
@@ -1411,7 +1410,6 @@ mod tests {
                 == [RawBool(0), RawBool(0), RawBool(1), RawBool(1)]
         );
 
-        // Signed / unsigned integers
         let u = arr(vec![30u8, 10, 20], &[3]);
         assert_eq!(
             sort(&u, Some(0), SortKind::Heapsort)
@@ -1537,7 +1535,6 @@ mod tests {
         let sf = sort(&flipped, Some(0), SortKind::Quicksort).unwrap();
         assert_eq!(sf.to_vec::<i32>().unwrap(), [3, 1, 2, 9, 7, 8]);
 
-        // Argsort stability
         let dup = arr(vec![2i32, 1, 2, 1, 2], &[5]);
         assert_eq!(
             argsort(&dup, Some(0), SortKind::Stable)
@@ -1555,7 +1552,6 @@ mod tests {
             [4, 0, 1, 2, 3]
         );
 
-        // Read-only error on sort_in_place
         let mut ro = arr(vec![3i32, 1, 2], &[3]);
         ro.set_read_only();
         assert_eq!(
@@ -1563,7 +1559,6 @@ mod tests {
             Error::ReadOnly
         );
 
-        // 64D sort along axis -1
         let mut s64 = [1usize; crate::layout::MAX_NDIM];
         s64[0] = 2;
         s64[63] = 3;
@@ -1589,7 +1584,6 @@ mod tests {
         let ap = argpartition(&arr(vec![5i32, 1, 4, 2, 3], &[5]), &[2], Some(0)).unwrap();
         assert_eq!(ap.to_vec::<i64>().unwrap()[2], 4);
 
-        // searchsorted
         let sorted = arr(vec![10i32, 20, 20, 30], &[4]);
         let queries = arr(vec![20i32, 25], &[2]);
         assert_eq!(
@@ -1611,7 +1605,6 @@ mod tests {
         assert_eq!(s0.shape(), &[]);
         assert_eq!(s0.get_scalar(&[]).unwrap(), Scalar::I64(3));
 
-        // median / percentile / quantile
         let m_data = arr(vec![7i32, 1, 3, 2, 10, 20, 30, 40], &[2, 4]);
         let med = median(&m_data, Some(1), true).unwrap();
         assert_eq!(med.shape(), &[2, 1]);
@@ -1666,7 +1659,6 @@ mod tests {
                 .is_nan()
         );
 
-        // unique including C128
         let u = unique(&arr(vec![5i32, 2, 5, 2], &[2, 2]), true, true, true).unwrap();
         assert_eq!(u.values.to_vec::<i32>().unwrap(), [2, 5]);
         assert_eq!(u.indices.unwrap().to_vec::<i64>().unwrap(), [1, 0]);

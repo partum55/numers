@@ -25,6 +25,7 @@ pub enum Norm {
 }
 
 impl Norm {
+    /// The scaling of the transform in the other direction.
     #[inline]
     pub const fn swap(self) -> Self {
         match self {

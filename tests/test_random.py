@@ -7,9 +7,8 @@ import pickle
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 
-import pytest
-
 import numers as nr
+import pytest
 from numers import random as rnd
 
 r = rnd.default_rng

@@ -64,7 +64,7 @@ fn bad(msg: &str) -> Error {
     Error::Io(format!("bad .npz archive: {msg}"))
 }
 
-// --- Writing --------------------------------------------------------------------------------
+// Writing
 
 /// Little-endian fields, appended.
 trait Put {
@@ -238,7 +238,7 @@ pub fn savez_compressed(w: impl Write, arrays: &[(&str, &Array)]) -> Result<()> 
     write_zip(w, arrays, true)
 }
 
-// --- Reading --------------------------------------------------------------------------------
+// Reading
 
 /// Little-endian fields read from the front of a slice.
 struct Cursor<'a>(&'a [u8]);

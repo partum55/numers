@@ -4,6 +4,7 @@ import math as _math
 import sys as _sys
 
 from . import _interop, _numers, exceptions, fft, linalg, polynomial, random, testing
+from ._array_api import __array_api_version__, __array_namespace_info__, _check_device
 from ._config import (array2string, array_repr, array_str, errstate, getbufsize, geterr, geterrcall, get_printoptions,
                       printoptions, setbufsize, seterr, seterrcall, set_printoptions, show_config, show_runtime)
 from ._methods import (all, amax, amin, any, argmax, argmin, argpartition, argsort, around, choose, clip, compress,
@@ -72,8 +73,10 @@ e = _math.e
 euler_gamma = 0.5772156649015329
 
 
-def asarray(a, dtype=None, order=None, *, copy=None):
+def asarray(a, dtype=None, order=None, *, device=None, copy=None):
     """``a`` as an array: ``a`` itself if it is one already, no copy of buffer-protocol data."""
+    if device is not None:
+        _check_device(device)
     return _numers._asarray(a, dtype, copy, order)
 
 

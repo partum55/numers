@@ -1,8 +1,7 @@
 """Numerical helpers (expected values checked against NumPy 2.x)."""
 
-import pytest
-
 import numers as nr
+import pytest
 
 NAN, INF = float("nan"), float("inf")
 
@@ -50,7 +49,7 @@ def test_histograms():
     assert h.tolist() == [2, 1, 1] and e.tolist() == pytest.approx([1.0, 1.6666666666666667, 2.3333333333333335, 3.0])
     assert nr.histogram([1, 2, 2, 3], bins=[0, 2, 4])[0].tolist() == [1, 3]
     assert nr.histogram_bin_edges([1, 2, 5], bins="auto").tolist() == pytest.approx([1.0, 2.333333333333333, 3.6666666666666665, 5.0])
-    h, ex, ey = nr.histogram2d([1, 2, 3], [1, 1, 2], bins=2)
+    h, ex, _ey = nr.histogram2d([1, 2, 3], [1, 1, 2], bins=2)
     assert h.tolist() == [[1.0, 0.0], [1.0, 1.0]] and ex.tolist() == [1.0, 2.0, 3.0]
     h, edges = nr.histogramdd(nr.array([[1, 1], [2, 2], [3, 1]]), bins=2)
     assert h.tolist() == [[1.0, 0.0], [1.0, 1.0]] and len(edges) == 2

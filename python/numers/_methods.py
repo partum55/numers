@@ -143,7 +143,7 @@ def take(a, indices, axis=None, out=None, mode="raise"):
 
 def put(a, ind, v, mode="raise"):
     if not isinstance(a, _n.Array):
-        raise TypeError("argument 1 must be numers.Array, not %s" % type(a).__name__)
+        raise TypeError(f"argument 1 must be numers.Array, not {type(a).__name__}")
     a.put(ind, v, mode)
 
 

@@ -126,11 +126,13 @@ fn gcd(a: u64, b: u64) -> u64 {
 }
 
 impl TimeUnit {
+    /// No unit: `datetime64` without one, which takes the unit of whatever it meets.
     pub const GENERIC: TimeUnit = TimeUnit {
         base: Generic,
         count: 1,
     };
 
+    /// `count` times `base`, as in `datetime64[10ms]`; an error if `count` is 0 or too large.
     pub fn new(base: TimeBase, count: u32) -> Result<Self> {
         if count == 0 || count > i32::MAX as u32 {
             return Err(Error::Value(format!(
@@ -143,14 +145,17 @@ impl TimeUnit {
         })
     }
 
+    /// The unit that is counted.
     pub const fn base(self) -> TimeBase {
         self.base
     }
 
+    /// How many of the base unit make one step.
     pub const fn count(self) -> u32 {
         self.count
     }
 
+    /// Whether this is [`TimeUnit::GENERIC`].
     pub fn is_generic(self) -> bool {
         self.base == Generic
     }

@@ -192,7 +192,7 @@ impl Axes {
 /// # Safety
 /// Both pointers must be valid for `es` bytes and must not overlap.
 #[inline(always)]
-unsafe fn copy_elem<const N: usize>(src: *const u8, dst: *mut u8, es: usize) {
+pub(super) unsafe fn copy_elem<const N: usize>(src: *const u8, dst: *mut u8, es: usize) {
     unsafe {
         if N == 0 {
             dst.copy_from_nonoverlapping(src, es);

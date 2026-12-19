@@ -110,9 +110,9 @@ sys.meta_path.insert(0, _Finder())
 
 
 def swap(text):
-    text = re.sub(r"^(\s*)import numpy as np\s*$", r"\1import _numers_shim as np", text, flags=re.M)
-    text = re.sub(r"^(\s*)from numpy import", r"\1from _numers_shim.top import", text, flags=re.M)
-    return re.sub(r"^(\s*)from numpy((?:\.(?!_)\w+)+) import", r"\1from _numers_shim\2 import", text, flags=re.M)
+    text = re.sub(r"^(\s*)import numpy as np\s*$", r"\1import _numers_shim as np", text, flags=re.MULTILINE)
+    text = re.sub(r"^(\s*)from numpy import", r"\1from _numers_shim.top import", text, flags=re.MULTILINE)
+    return re.sub(r"^(\s*)from numpy((?:\.(?!_)\w+)+) import", r"\1from _numers_shim\2 import", text, flags=re.MULTILINE)
 
 
 def run(root, path, plugin, lenient=False):
@@ -121,7 +121,7 @@ def run(root, path, plugin, lenient=False):
                NUMERS_SHIM_LOG=str(root / "borrowed.txt"), NUMERS_SHIM_LENIENT=str(int(lenient)))
     done = subprocess.run([sys.executable, "-m", "pytest", *plugin, "-q", "-n", "8", "--timeout=60", "--tb=native", "--continue-on-collection-errors",
                            "-p", "no:cacheprovider", "-p", "no:randomly", f"--junitxml={report}", "-o", "junit_family=xunit1",
-                           str(path)], cwd=root, capture_output=True, text=True, env=env)
+                           str(path)], check=False, cwd=root, capture_output=True, text=True, env=env)
     if not report.exists():
         return {f"{path.stem}::<collection>": f"pytest left no report (exit {done.returncode}): {done.stdout[-500:]}"}
     results = {}

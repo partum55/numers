@@ -47,7 +47,7 @@ def _to_numpy(x, made):
 def _in_numpy(func, args, kwargs):
     made = {}
     r = func(*_to_numpy(args, made), **_to_numpy(kwargs, made))
-    back = lambda a: made[id(a)][0] if id(a) in made else a  # noqa: E731  (`out=` is returned as it was given)
+    back = lambda a: made[id(a)][0] if id(a) in made else a
     return tuple(map(back, r)) if type(r) is tuple else back(r)
 
 

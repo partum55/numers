@@ -6,9 +6,8 @@ import subprocess
 import sys
 import types
 
-import pytest
-
 import numers as nr
+import pytest
 
 FLOATS = ["float16", "float32", "float64", "complex64", "complex128"]
 INTS = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"]
@@ -67,9 +66,11 @@ def test_arguments_and_errors_are_numpys(info):
     for arg in same:
         assert outcome(nr, arg) == outcome(np, arg), arg
     for make in (lambda m: m.float32, lambda m: m.float16(1), lambda m: m.int8, lambda m: m.int8(1), lambda m: m.bool,
-                 lambda m: m.dtype("u2"), lambda m: m.complex64(1), lambda m: m.ones(2), lambda m: m.array(1),
-                 lambda m: m.floating, lambda m: m.integer):
+                 lambda m: m.dtype("u2"), lambda m: m.complex64(1), lambda m: m.floating, lambda m: m.integer):
         assert outcome(nr, make(nr)) == outcome(np, make(np))
+    # An array stands for its dtype, as the array API standard asks; NumPy 2.5 refuses it.
+    for dtype in ("f4", "i8"):
+        assert outcome(nr, nr.ones(2, dtype)) == outcome(nr, dtype)
 
 
 def test_info_identity():

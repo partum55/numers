@@ -1,7 +1,6 @@
 """dtype=, out=, where=, initial= and keepdims= of the nan functions and ptp, against NumPy."""
 
 import pytest
-
 from test_tricks import check
 
 pytest.importorskip("numpy")

@@ -27,15 +27,19 @@ use std::str::FromStr;
 pub struct f16(u16);
 
 impl f16 {
+    /// Positive infinity.
     pub const INFINITY: f16 = f16(0x7c00);
+    /// A quiet NaN.
     pub const NAN: f16 = f16(0x7e00);
     /// Largest finite value, 65504.
     pub const MAX: f16 = f16(0x7bff);
 
+    /// The number with these IEEE 754 binary16 bits.
     pub const fn from_bits(bits: u16) -> Self {
         f16(bits)
     }
 
+    /// The IEEE 754 binary16 bits.
     pub const fn to_bits(self) -> u16 {
         self.0
     }
@@ -96,10 +100,12 @@ impl f16 {
         f64::from(self.to_f32())
     }
 
+    /// Whether this is NaN.
     pub fn is_nan(self) -> bool {
         self.0 & 0x7fff > 0x7c00
     }
 
+    /// Whether this is neither infinite nor NaN.
     pub fn is_finite(self) -> bool {
         self.0 & 0x7c00 != 0x7c00
     }

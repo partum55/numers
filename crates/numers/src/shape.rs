@@ -1270,7 +1270,6 @@ mod tests {
         assert_eq!(rot.shape(), &[3, 2]);
         assert_eq!(rot.to_vec::<i64>().unwrap(), [2, 5, 1, 4, 0, 3]);
 
-        // 10D transpose/flip/roll
         let s10 = [2, 1, 2, 1, 2, 1, 2, 1, 1, 3];
         let a10 = Array::from_vec((0..48i32).collect(), &s10).unwrap();
         let t10 = a10.transpose(None).unwrap();
@@ -1287,7 +1286,6 @@ mod tests {
             crate::Scalar::I32(25)
         );
 
-        // 64D transpose/flip/roll/squeeze/expand_dims/split/tile
         let mut s64 = [1usize; MAX_NDIM];
         s64[0] = 2;
         s64[63] = 3;

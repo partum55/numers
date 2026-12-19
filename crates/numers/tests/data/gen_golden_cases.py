@@ -1,6 +1,6 @@
-"""Golden cases for the Track C tests (`tests/track_c_*.rs`), produced by NumPy.
+"""Golden cases for the tests `tests/golden_*.rs`, produced by NumPy.
 
-Run from this directory: `python3 gen_track_c_cases.py`. The outputs are committed, so the
+Run from this directory: `python3 gen_golden_cases.py`. The outputs are committed, so the
 tests never need NumPy.
 """
 
@@ -9,7 +9,7 @@ import os
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "track_c")
+OUT = os.path.join(HERE, "golden")
 os.makedirs(OUT, exist_ok=True)
 
 
@@ -18,13 +18,13 @@ def path(name):
 
 
 def npz():
-    arrays = dict(
-        a=np.arange(6.0).reshape(2, 3),
-        b=np.asfortranarray(np.arange(6, dtype=np.int32).reshape(2, 3)),
-        c=np.array(1 + 2j),
-        d=np.array([True, False, True]),
-        e=np.zeros((0, 3), np.uint16),
-    )
+    arrays = {
+        "a": np.arange(6.0).reshape(2, 3),
+        "b": np.asfortranarray(np.arange(6, dtype=np.int32).reshape(2, 3)),
+        "c": np.array(1 + 2j),
+        "d": np.array([True, False, True]),
+        "e": np.zeros((0, 3), np.uint16),
+    }
     np.savez(path("savez.npz"), **arrays)
     np.savez_compressed(path("savez_compressed.npz"), **arrays)
 
@@ -42,9 +42,8 @@ def printf():
     with open(path("printf.txt"), "w") as f:
         for fmt in PRINTF:
             for v in VALUES:
-                if fmt[-1] in "di" or fmt[-2:] in ("d|",):
-                    if v != v or v in (float("inf"), float("-inf")):
-                        continue
+                if (fmt[-1] in "di" or fmt[-2:] == "d|") and (v != v or v in (float("inf"), float("-inf"))):
+                    continue
                 f.write(f"{fmt}\t{v!r}\t{fmt % np.float64(v)}\n")
 
 
@@ -95,29 +94,34 @@ def poly():
     rows["w"] = w
     rows["c"] = c
     with open(path("poly.txt"), "w") as f:
-        for k, v in rows.items():
-            f.write(k + "\t" + " ".join(repr(float(t)) for t in np.ravel(v)) + "\n")
+        f.writelines(k + "\t" + " ".join(repr(float(t)) for t in np.ravel(v)) + "\n" for k, v in rows.items())
 
 
 def messages():
-    from numpy.testing import (assert_allclose, assert_almost_equal, assert_approx_equal,
-                               assert_array_equal, assert_array_less, assert_array_max_ulp)
+    from numpy.testing import (
+        assert_allclose,
+        assert_almost_equal,
+        assert_approx_equal,
+        assert_array_equal,
+        assert_array_less,
+        assert_array_max_ulp,
+    )
     a = np.array
     cases = [
         ("allclose", assert_allclose, (a([1.0, 2.0, 3.1]), a([1.0, 2.0, 3.0])), {}),
-        ("allclose_nan", assert_allclose, (a([1.0, np.nan, 3.0]), a([1.0, 2.0, 3.0])), dict(rtol=1e-3)),
-        ("allclose_shapes", assert_allclose, (a([[1.0, 2.0], [3.0, 4.0]]), a([1.0, 2.5])), dict(atol=0.1)),
+        ("allclose_nan", assert_allclose, (a([1.0, np.nan, 3.0]), a([1.0, 2.0, 3.0])), {"rtol": 1e-3}),
+        ("allclose_shapes", assert_allclose, (a([[1.0, 2.0], [3.0, 4.0]]), a([1.0, 2.5])), {"atol": 0.1}),
         ("allclose_inf", assert_allclose, (a([1.0, np.inf]), a([1.0, -np.inf])), {}),
         ("equal_int", assert_array_equal, (a([1, 2, 3]), a([1, 2, 4])), {}),
         ("equal_shapes", assert_array_equal, (a([1, 2, 3]), a([1, 2])), {}),
         ("equal_nan", assert_array_equal, (a([1.0, np.nan]), a([1.0, 1.0])), {}),
-        ("equal_strict", assert_array_equal, (a([1, 2]), a([1.0, 2.0])), dict(strict=True)),
+        ("equal_strict", assert_array_equal, (a([1, 2]), a([1.0, 2.0])), {"strict": True}),
         ("equal_scalar", assert_array_equal, (a([1, 2, 3]), a(2)), {}),
         ("equal_bool", assert_array_equal, (a([True, False]), a([True, True])), {}),
         ("less", assert_array_less, (a([1.0, 5.0]), a([2.0, 3.0])), {}),
-        ("almost", assert_almost_equal, (a([1.0, 2.0]), a([1.0, 2.001])), dict(decimal=4)),
-        ("approx", assert_approx_equal, (1.234, 1.235), dict(significant=4)),
-        ("ulp", assert_array_max_ulp, (a([1.0]), a([1.0 + 4e-16])), dict(maxulp=1)),
+        ("almost", assert_almost_equal, (a([1.0, 2.0]), a([1.0, 2.001])), {"decimal": 4}),
+        ("approx", assert_approx_equal, (1.234, 1.235), {"significant": 4}),
+        ("ulp", assert_array_max_ulp, (a([1.0]), a([1.0 + 4e-16])), {"maxulp": 1}),
     ]
     with open(path("messages.txt"), "w") as f:
         for name, fn, args, kw in cases:
@@ -133,12 +137,12 @@ def formats():
     rows = []
     vals = [0.0, -0.0, 1.0, 0.1, 1.5, -2.25, 123456.789, 1e-7, 1e22, 5e-324, 2.0**60,
             np.float32(0.1), np.float32(16777216.0), np.nan, np.inf, -np.inf]
-    pos = [dict(), dict(precision=3), dict(precision=3, unique=False), dict(trim="."),
-           dict(trim="0"), dict(trim="-"), dict(sign=True), dict(pad_left=5, pad_right=4),
-           dict(precision=4, fractional=False), dict(min_digits=5),
-           dict(precision=2, unique=False, trim="-")]
-    sci = [dict(), dict(precision=3), dict(precision=3, unique=False), dict(trim="-"),
-           dict(exp_digits=3), dict(sign=True, pad_left=4), dict(min_digits=4)]
+    pos = [{}, {"precision": 3}, {"precision": 3, "unique": False}, {"trim": "."},
+           {"trim": "0"}, {"trim": "-"}, {"sign": True}, {"pad_left": 5, "pad_right": 4},
+           {"precision": 4, "fractional": False}, {"min_digits": 5},
+           {"precision": 2, "unique": False, "trim": "-"}]
+    sci = [{}, {"precision": 3}, {"precision": 3, "unique": False}, {"trim": "-"},
+           {"exp_digits": 3}, {"sign": True, "pad_left": 4}, {"min_digits": 4}]
     for v in vals:
         kind = "f32" if isinstance(v, np.float32) else "f64"
         for i, kw in enumerate(pos):

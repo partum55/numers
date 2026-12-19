@@ -2050,7 +2050,6 @@ mod tests {
         assert!(tz.shares_storage(&z));
         assert_eq!(tz.to_vec::<f64>().unwrap(), vec![1.0, 0.0, 2.0]);
 
-        // 64D pad
         let s64 = [1usize; MAX_NDIM];
         let mut pw64 = [(0usize, 0usize); MAX_NDIM];
         pw64[63] = (1, 1);

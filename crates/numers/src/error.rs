@@ -6,8 +6,10 @@ use crate::dtype::DType;
 use crate::err_state::FpFlags;
 use crate::layout::shape_text;
 
+/// What fallible functions of this crate return.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Why a call failed. The Python package turns each into the exception NumPy raises.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {

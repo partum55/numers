@@ -13,7 +13,7 @@ use crate::layout::Order;
 use crate::print::{Trim, complex_str, float_str};
 use crate::scalar::Scalar;
 
-// --- Parsing --------------------------------------------------------------------------------
+// Parsing
 
 /// A float, written as NumPy's text readers accept it: `1`, `-2.5e3`, `.5`, `inf`, `NaN`.
 fn real(t: &str) -> Option<f64> {
@@ -116,7 +116,7 @@ fn ensure_ndmin(a: Array, ndmin: usize) -> Result<Array> {
     a.reshape(&shape).ok_or(Error::ShapeMismatch)
 }
 
-// --- Reading --------------------------------------------------------------------------------
+// Reading
 
 /// How the bytes of a text file map to characters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -794,7 +794,7 @@ pub fn fromstring(text: &str, dtype: DType, count: Option<usize>, sep: &str) -> 
     from_scalars(&values, dtype, &[values.len()])
 }
 
-// --- Formatting -----------------------------------------------------------------------------
+// Formatting
 
 /// `str()` of a NumPy scalar: `True`, `3`, `1.0`, `1e-05`, `(1+2j)`.
 pub fn scalar_str(x: Scalar) -> String {

@@ -13,7 +13,7 @@ use numers::{Array, DType, IndexMode, Order};
 use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::{parse_order, to_array};
 use crate::dtype::to_dtype;
-use crate::error::guard;
+use crate::error::{guard, guard_sized};
 use crate::scalar::{Operand, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -52,7 +52,7 @@ fn reduce(
     dtype: Option<&Obj<'_>>,
     out: Option<Bound<'_, PyArray>>,
     keepdims: bool,
-    ddof: i64,
+    ddof: f64,
     initial: Option<&Obj<'_>>,
     where_: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
@@ -77,7 +77,7 @@ fn reduce(
         initial,
         where_: mask.as_ref(),
     };
-    let r = guard(py, op, || {
+    let r = guard_sized(py, op, a.len(), || {
         numers::reduce::reduce_with(&a, what, axes.as_deref(), opts)
     })
     .map_err(|e| no_identity(py, e, op))?;
@@ -301,7 +301,7 @@ macro_rules! reduction {
                 initial: Option<&Obj<'_>>,
                 r#where: Option<&Obj<'_>>,
             ) -> PyResult<Py<PyAny>> {
-                reduce(slf, $what, $op, axis, dtype, out, keepdims, 0, initial, r#where)
+                reduce(slf, $what, $op, axis, dtype, out, keepdims, 0.0, initial, r#where)
             }
         }
     };
@@ -324,7 +324,7 @@ macro_rules! extreme {
                 r#where: Option<&Obj<'_>>,
             ) -> PyResult<Py<PyAny>> {
                 reduce(
-                    slf, $what, $op, axis, None, out, keepdims, 0, initial, r#where,
+                    slf, $what, $op, axis, None, out, keepdims, 0.0, initial, r#where,
                 )
             }
         }
@@ -346,7 +346,9 @@ macro_rules! logical {
                 keepdims: bool,
                 r#where: Option<&Obj<'_>>,
             ) -> PyResult<Py<PyAny>> {
-                reduce(slf, $what, $op, axis, None, out, keepdims, 0, None, r#where)
+                reduce(
+                    slf, $what, $op, axis, None, out, keepdims, 0.0, None, r#where,
+                )
             }
         }
     };
@@ -359,14 +361,14 @@ macro_rules! moment {
     ($name:ident, $what:expr) => {
         #[pymethods]
         impl PyArray {
-            #[pyo3(signature = (axis=None, dtype=None, out=None, ddof=0, keepdims=false, *, r#where=None))]
+            #[pyo3(signature = (axis=None, dtype=None, out=None, ddof=0.0, keepdims=false, *, r#where=None))]
             #[allow(clippy::too_many_arguments)]
             fn $name(
                 slf: &Bound<'_, Self>,
                 axis: Option<&Obj<'_>>,
                 dtype: Option<&Obj<'_>>,
                 out: Option<Bound<'_, PyArray>>,
-                ddof: i64,
+                ddof: f64,
                 keepdims: bool,
                 r#where: Option<&Obj<'_>>,
             ) -> PyResult<Py<PyAny>> {
@@ -483,7 +485,7 @@ impl PyArray {
             dtype,
             out,
             keepdims,
-            0,
+            0.0,
             None,
             r#where,
         )
@@ -633,7 +635,10 @@ impl PyArray {
     fn ravel(slf: &Bound<'_, Self>, order: &str) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
         let order = layout_order(&a, order)?;
-        view(slf, guard(slf.py(), "ravel", || a.ravel(order))?)
+        view(
+            slf,
+            guard_sized(slf.py(), "ravel", a.len(), || a.ravel(order))?,
+        )
     }
 
     #[pyo3(signature = (order="C"))]
@@ -648,7 +653,7 @@ impl PyArray {
         let (a, axes) = (inner(slf), axes_of(axis)?);
         view(
             slf,
-            guard(slf.py(), "squeeze", || a.squeeze(axes.as_deref()))?,
+            guard_sized(slf.py(), "squeeze", 0, || a.squeeze(axes.as_deref()))?,
         )
     }
 
@@ -656,7 +661,7 @@ impl PyArray {
         let a = inner(slf);
         view(
             slf,
-            guard(slf.py(), "swapaxes", || a.swapaxes(axis1, axis2))?,
+            guard_sized(slf.py(), "swapaxes", 0, || a.swapaxes(axis1, axis2))?,
         )
     }
 
@@ -670,7 +675,7 @@ impl PyArray {
         let a = inner(slf);
         view(
             slf,
-            guard(slf.py(), "diagonal", || {
+            guard_sized(slf.py(), "diagonal", 0, || {
                 numers::linalg::diagonal(&a, offset, axis1, axis2)
             })?,
         )
@@ -925,7 +930,12 @@ impl PyArray {
         slf: &Bound<'py, Self>,
         api_version: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let _ = api_version;
+        const VERSIONS: [&str; 5] = ["2021.12", "2022.12", "2023.12", "2024.12", "2025.12"];
+        if let Some(v) = api_version.filter(|v| !VERSIONS.contains(v)) {
+            return Err(PyValueError::new_err(format!(
+                "Version \"{v}\" of the Array API Standard is not supported."
+            )));
+        }
         Ok(slf.py().import("numers")?.into_any())
     }
 }

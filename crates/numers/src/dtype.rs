@@ -332,26 +332,32 @@ impl DType {
         }
     }
 
+    /// Whether this is `bool`.
     pub const fn is_bool(self) -> bool {
         matches!(self, DType::Bool)
     }
 
+    /// Whether this is a signed integer.
     pub const fn is_signed(self) -> bool {
         matches!(self, DType::I8 | DType::I16 | DType::I32 | DType::I64)
     }
 
+    /// Whether this is an unsigned integer.
     pub const fn is_unsigned(self) -> bool {
         matches!(self, DType::U8 | DType::U16 | DType::U32 | DType::U64)
     }
 
+    /// Whether this is an integer, signed or not; `bool` is none.
     pub const fn is_integer(self) -> bool {
         self.is_signed() || self.is_unsigned()
     }
 
+    /// Whether this is a real floating-point type.
     pub const fn is_float(self) -> bool {
         matches!(self, DType::F16 | DType::F32 | DType::F64)
     }
 
+    /// Whether this is a complex type.
     pub const fn is_complex(self) -> bool {
         matches!(self, DType::C64 | DType::C128)
     }
@@ -408,6 +414,7 @@ impl DType {
         if unit == 0 { 1 } else { unit }
     }
 
+    /// Whether this is raw bytes of a fixed size (`void`).
     pub const fn is_opaque(self) -> bool {
         matches!(self, DType::Opaque { .. })
     }
@@ -485,6 +492,7 @@ impl std::fmt::Display for DType {
 
 /// Rust primitive type corresponding to a primitive [`DType`].
 pub trait Item: Copy + Send + Sync + 'static {
+    /// The dtype of arrays with elements of this type.
     const DTYPE: DType;
 }
 
@@ -615,6 +623,7 @@ pub enum Casting {
 }
 
 impl Casting {
+    /// The dtype NumPy gives `s`: a name (`"float64"`), a code (`"<f8"`, `"i4"`) or a unit (`"M8[ns]"`).
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s {
             "no" => Casting::No,

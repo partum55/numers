@@ -2135,9 +2135,7 @@ pub fn histogram2d(
     Ok((h, xedges, yedges))
 }
 
-// ---------------------------------------------------------------------------
 // Total-order RankKey for lexsort, isin, set ops, and unique_*
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct FloatKey(u64);
@@ -2891,7 +2889,6 @@ mod tests {
             vec![Complex::new(2.0, 2.0), Complex::new(1.0, -1.0)]
         );
 
-        // 64D lexsort
         let mut s64 = [1usize; MAX_NDIM];
         s64[63] = 3;
         let k64 = Array::from_vec(vec![3i32, 1, 2], &s64).unwrap();

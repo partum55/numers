@@ -11,36 +11,48 @@ use crate::error::{Error, Result};
 pub struct FpFlags(u8);
 
 impl FpFlags {
+    /// No error.
     pub const NONE: FpFlags = FpFlags(0);
+    /// A finite number divided by zero.
     pub const DIVIDE: FpFlags = FpFlags(1 << 0);
+    /// A result too large for the dtype.
     pub const OVER: FpFlags = FpFlags(1 << 1);
+    /// A result too small for the dtype.
     pub const UNDER: FpFlags = FpFlags(1 << 2);
+    /// A result that is no number, such as `0 / 0`.
     pub const INVALID: FpFlags = FpFlags(1 << 3);
 
+    /// The flags of [`FpFlags::bits`].
     pub const fn from_bits(bits: u8) -> Self {
         FpFlags(bits & 0x0f)
     }
 
+    /// The flags as the bits of one byte.
     pub const fn bits(self) -> u8 {
         self.0
     }
 
+    /// Whether no error is set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
+    /// Whether every error of `other` is set.
     pub const fn contains(self, other: FpFlags) -> bool {
         (self.0 & other.0) == other.0
     }
 
+    /// Sets the errors of `other` too.
     pub fn insert(&mut self, other: FpFlags) {
         self.0 |= other.0;
     }
 
+    /// The errors of both.
     pub const fn union(self, other: FpFlags) -> Self {
         FpFlags(self.0 | other.0)
     }
 
+    /// NumPy's words for the first error set, as in "divide by zero encountered".
     pub const fn label(self) -> &'static str {
         if self.contains(Self::INVALID) {
             "invalid value"
@@ -91,6 +103,7 @@ pub enum ErrAction {
 }
 
 impl ErrAction {
+    /// The mode NumPy's `errstate` calls `s`.
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s {
             "ignore" => ErrAction::Ignore,
@@ -102,6 +115,7 @@ impl ErrAction {
         })
     }
 
+    /// The name NumPy's `errstate` has for this mode.
     pub const fn as_str(self) -> &'static str {
         match self {
             ErrAction::Ignore => "ignore",

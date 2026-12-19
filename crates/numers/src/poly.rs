@@ -43,12 +43,12 @@ use crate::dtype::{DType, Item, common_type, promote_types};
 use crate::error::{Error, Result};
 use crate::kernels::complex::{Complex, cmp_complex};
 use crate::layout::{Order, broadcast_shapes};
-use crate::linalg::{eigvals, eigvalsh, inv, lstsq};
+use crate::linalg::{eigvalsh, inv, lstsq, real_or_complex_eigvals};
 use crate::scalar::Scalar;
 use crate::shape::reshape;
 use crate::ufunc::{Arg, Ufunc, call};
 
-// --- Element arithmetic ---------------------------------------------------------------------
+// Element arithmetic
 
 /// `f64` or `Complex<f64>`: what coefficients are computed in.
 trait Num:
@@ -238,13 +238,13 @@ fn eval_on(
     }
 }
 
-// --- Legacy numpy.poly* (highest power first) ------------------------------------------------
+// Legacy numpy.poly* (highest power first)
 
 /// `numpy.poly`: the monic polynomial with the given roots, or the characteristic polynomial of a
 /// square matrix. Complex roots in conjugate pairs give real coefficients.
 pub fn poly(seq: &Array) -> Result<Array> {
     let roots = match seq.shape() {
-        [n, m] if n == m && *n != 0 => flat(&eigvals(seq)?)?,
+        [n, m] if n == m && *n != 0 => flat(&real_or_complex_eigvals(seq)?)?,
         [] | [_] => flat(seq)?,
         _ => return Err(Error::ShapeMismatch),
     };
@@ -298,7 +298,7 @@ pub fn roots(p: &Array) -> Result<Array> {
             for i in 1..n {
                 a[i * n + i - 1] = Num::real(1.0);
             }
-            flat(&eigvals(&Array::from_vec(a, &[n, n])?)?)?
+            flat(&real_or_complex_eigvals(&Array::from_vec(a, &[n, n])?)?)?
         };
         store(match found {
             Work::R(mut r) => { r.extend(std::iter::repeat_n(0.0, trailing)); Work::R(r) }
@@ -573,7 +573,7 @@ pub fn polyfit(
     Ok(fit)
 }
 
-// --- numpy.polynomial (lowest power first) ---------------------------------------------------
+// numpy.polynomial (lowest power first)
 
 /// The basis of a `numpy.polynomial` series.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1107,7 +1107,7 @@ pub fn series_roots(basis: Basis, c: &Array) -> Result<Array> {
             if basis != Basis::Power {
                 m.reverse(); // the rotated matrix gives smaller errors
             }
-            flat(&eigvals(&Array::from_vec(m, &[n, n])?)?)?
+            flat(&real_or_complex_eigvals(&Array::from_vec(m, &[n, n])?)?)?
         }
     });
     sort_values(&mut roots);

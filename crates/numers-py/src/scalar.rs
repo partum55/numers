@@ -214,15 +214,31 @@ fn big_int(v: &Bound<'_, PyAny>) -> PyErr {
     PyOverflowError::new_err(format!("Python integer {v} is too large for numers"))
 }
 
+/// NumPy's error for a Python `int` that no integer dtype holds.
+pub fn too_big() -> PyErr {
+    PyOverflowError::new_err("Python int too large to convert to C long")
+}
+
+/// `v` as `int64`, else `uint64`, if it fits one.
+fn whole(v: i128) -> Option<Scalar> {
+    let signed = i64::try_from(v).map(Scalar::I64);
+    signed.or_else(|_| u64::try_from(v).map(Scalar::U64)).ok()
+}
+
 /// A Python `int` (or anything with `__index__`) as a core scalar: `int64`, else `uint64`.
 fn int_scalar(obj: &Bound<'_, PyAny>) -> PyResult<(i128, Scalar)> {
     let v: i128 = obj.extract().map_err(|_| big_int(obj))?;
-    let s = match (i64::try_from(v), u64::try_from(v)) {
-        (Ok(i), _) => Scalar::I64(i),
-        (_, Ok(u)) => Scalar::U64(u),
-        _ => return Err(big_int(obj)),
-    };
-    Ok((v, s))
+    Ok((v, whole(v).ok_or_else(|| big_int(obj))?))
+}
+
+/// Whether [`coerce`] takes `obj` as a number: all that [`infer`] does, and an `int` of any size.
+pub fn is_number(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if is_scalar(obj)? {
+        return Ok(scalar_of(obj)?.is_some());
+    }
+    Ok(obj.is_instance_of::<PyInt>()
+        || obj.is_instance_of::<PyFloat>()
+        || obj.is_instance_of::<PyComplex>())
 }
 
 /// The scalar a Python number or numers scalar stands for, with NumPy's default dtype (`int` is
@@ -265,6 +281,15 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
     }
     let s = if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() && !is_scalar(obj)?
     {
+        if !dtype.is_integer() && obj.extract::<i64>().is_err() {
+            if dtype == DType::Bool {
+                return Ok(Scalar::Bool(true));
+            }
+            let v = Scalar::F64(obj.extract()?);
+            return v
+                .cast_unsafe(dtype)
+                .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"));
+        }
         let (v, s) = int_scalar(obj)?;
         if dtype.is_integer() && !dtype.holds_int(v) {
             return Err(PyOverflowError::new_err(format!(
@@ -320,6 +345,8 @@ pub enum Operand {
     Scalar(Scalar),
     /// Python `int`, `float`, `complex`: weak, they take the dtype of the other operands.
     Int(i128),
+    /// A Python `int` past `i128`, as the nearest float: infinite if no float comes near it.
+    BigInt(f64),
     Float(f64),
     Complex(Complex<f64>),
 }
@@ -338,7 +365,14 @@ impl Operand {
             return Ok(Some(Operand::Array(to_array(obj, None)?.0)));
         }
         if obj.is_instance_of::<PyInt>() {
-            return Ok(Some(Operand::Int(int_scalar(obj)?.0)));
+            return Ok(Some(match obj.extract::<i128>() {
+                Ok(v) => Operand::Int(v),
+                Err(_) => Operand::BigInt(match obj.extract::<f64>() {
+                    Ok(v) => v,
+                    Err(_) if obj.lt(0)? => f64::NEG_INFINITY,
+                    Err(_) => f64::INFINITY,
+                }),
+            }));
         }
         if obj.is_exact_instance_of::<PyFloat>() {
             return Ok(Some(Operand::Float(obj.extract()?)));
@@ -350,6 +384,13 @@ impl Operand {
             Ok((a, _)) => Ok(Some(Operand::Array(a))),
             Err(e) if e.is_instance_of::<PyTypeError>(obj.py()) => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&Array> {
+        match self {
+            Operand::Array(a) => Some(a),
+            _ => None,
         }
     }
 
@@ -371,19 +412,18 @@ impl Operand {
                 (Err(_), Some(d)) if d.is_integer() => Input::Scalar(Scalar::U64(v as u64)),
                 (Err(_), Some(_)) => Input::Float(v as f64),
             },
+            Operand::BigInt(_) if run.is_none() => Input::Int(0),
+            Operand::BigInt(v) => Input::Float(v),
             Operand::Float(v) => Input::Float(v),
             Operand::Complex(v) => Input::Complex(v),
         }
     }
 
     /// Python numbers as the dtypes `numers.asarray` gives them, when no operand is typed
-    /// (`numers.add(1, 2)` is `int64`, as in NumPy).
+    /// (`numers.add(1, 2)` is `int64`, as in NumPy). An `int` past `uint64` stays weak.
     pub fn strong(self) -> Operand {
         match self {
-            Operand::Int(v) => Operand::Scalar(match i64::try_from(v) {
-                Ok(i) => Scalar::I64(i),
-                Err(_) => Scalar::U64(v as u64),
-            }),
+            Operand::Int(v) => whole(v).map_or(Operand::Int(v), Operand::Scalar),
             Operand::Float(v) => Operand::Scalar(Scalar::F64(v)),
             Operand::Complex(v) => Operand::Scalar(Scalar::C128(v)),
             o => o,
@@ -395,10 +435,8 @@ impl Operand {
         let s = match *self {
             Operand::Array(ref a) => return Ok(a.clone()),
             Operand::Scalar(s) => s,
-            Operand::Int(v) => match i64::try_from(v) {
-                Ok(i) => Scalar::I64(i),
-                Err(_) => Scalar::U64(v as u64),
-            },
+            Operand::Int(v) => whole(v).ok_or_else(too_big)?,
+            Operand::BigInt(_) => return Err(too_big()),
             Operand::Float(v) => Scalar::F64(v),
             Operand::Complex(v) => Scalar::C128(v),
         };

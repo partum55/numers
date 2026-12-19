@@ -10,10 +10,9 @@ import io
 import pickle
 import re
 
+import numers
 import numpy
 import pytest
-
-import numers
 
 RECORD = [("a", "i4"), ("b", "f8"), ("c", "U2")]
 ALIGNED = numpy.dtype([("x", "i1"), ("y", "f8", (2,)), ("z", [("p", "i2"), ("q", "S3")])], align=True)
@@ -622,7 +621,7 @@ def test_creation_from_scalars_and_arrays():
     ([5], "M8", ValueError), ([5.5], "M8[s]", ValueError), ([5.5], "m8[s]", ValueError), (["x"], "M8[s]", ValueError),
     (["2020-13"], "M8", ValueError), (["\xe9"], "S", ValueError), ([b"\xff"], "U", ValueError), (["x"], int, ValueError),
     ([(1, 2, 3)], "i4,f8", ValueError), ([1], "V4", TypeError), (["ab"], "V4", TypeError), ([b"abcdef", b"a"], "V", TypeError), ([None], "U3", TypeError),
-    ([dt.datetime(2020, 1, 1, tzinfo=dt.timezone.utc)], "M8[s]", NotImplementedError), (["now"], "M8[s]", NotImplementedError),
+    ([dt.datetime(2020, 1, 1, tzinfo=dt.UTC)], "M8[s]", NotImplementedError), (["now"], "M8[s]", NotImplementedError),
 ], ids=repr)
 def test_creation_errors(value, dtype, error):
     with pytest.raises(error):

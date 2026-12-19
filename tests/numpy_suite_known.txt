@@ -1,4 +1,4 @@
-# Tests of NumPy that fail with numers by design. Regenerated from the Phase D run (see docs/phase-d-report.md).
+# Tests of NumPy that fail with numers by design.
 
 # object dtype (postponed: no object arrays): 718
 suite._core.tests.test_array_coercion.TestArrayLikes::test_0d_object_special_case[__array__]

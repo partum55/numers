@@ -48,12 +48,11 @@ if args.one_thread:  # before NumPy is imported, or the BLAS has already started
     for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMERS_NUM_THREADS"):
         os.environ[var] = "1"
 
-import numpy  # noqa: E402
-
-import numers  # noqa: E402
+import numers
+import numpy
 
 sys.path.insert(0, str(HERE))
-import cases  # noqa: E402
+import cases
 
 BUDGET = 0.15 if args.quick else 0.4  # seconds per measurement, both libraries together
 MIN_SAMPLE = 0.002  # a sample loops a fast call until it takes this long, so the clock's resolution does not count
@@ -197,19 +196,19 @@ def machine():
 
     def ram():
         try:
-            kb = next(int(line.split()[1]) for line in open("/proc/meminfo") if line.startswith("MemTotal"))
+            kb = next(int(line.split()[1]) for line in pathlib.Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemTotal"))
             return f"{kb / 2**20:.0f} GiB"
         except (OSError, StopIteration):
             return None
 
     def run(*command):
         try:
-            return subprocess.run(command, capture_output=True, text=True, timeout=10, cwd=HERE).stdout.strip() or None
+            return subprocess.run(command, check=False, capture_output=True, text=True, timeout=10, cwd=HERE).stdout.strip() or None
         except (OSError, subprocess.SubprocessError):
             return None
 
     def simd():
-        flags = open("/proc/cpuinfo").read() if os.path.exists("/proc/cpuinfo") else ""
+        flags = pathlib.Path("/proc/cpuinfo").read_text() if os.path.exists("/proc/cpuinfo") else ""
         return "AVX-512" if " avx512f" in flags else "AVX2" if " avx2" in flags else "baseline"
 
     blas = numpy.show_config("dicts")["Build Dependencies"]["blas"]
@@ -298,7 +297,7 @@ def one_run(out_path):
             # the timing, on the same memory
             np_in, nr_in = inputs(numpy), None
             nr_in = inputs(numers) if c.per_lib else [to_numers(x) for x in np_in]
-            t = measure(lambda: c.fn(numpy, *np_in), lambda: c.fn(numers, *nr_in))
+            t = measure(lambda: c.fn(numpy, *np_in), lambda: c.fn(numers, *nr_in))  # noqa: F821 (deleted below)
             results["results"].append({"case": c.name, "group": c.group, "size": n, **t})
             row.append(f"{t['numpy']['median'] / t['numers']['median']:7.2f}x")
             del np_in, nr_in

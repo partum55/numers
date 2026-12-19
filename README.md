@@ -240,9 +240,9 @@ python bench/charts.py
 
 ## Roadmap
 
-- **1.0:** benchmarks, and the differences NumPy's own test suite still finds.
-- **1.1:** strings, dates, `object` and structured arrays, masked arrays.
-- **Speed:** a faster `sort`, faster `exp`, `log` and `sin` on small arrays, threads for more reductions.
+- **Data types:** computing with strings, dates and structured arrays, which can only be stored and indexed now; masked
+  arrays.
+- **Speed:** sorting, short arrays, matrix products and decompositions.
 
 ## License
 

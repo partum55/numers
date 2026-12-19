@@ -6,15 +6,34 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- The array API standard, version 2025.12: `__array_api_version__`, `__array_namespace_info__()`, `device=` for every
+  function that makes an array, and a `ValueError` for an unsupported `api_version`. SciPy and scikit-learn compute with
+  numers arrays through it.
+- `var`, `std`, `nanvar` and `nanstd` take a `ddof` that is not a whole number; in Rust `ReduceOptions::ddof` is an `f64`.
+- `fftfreq` and `rfftfreq` take `dtype=`; `finfo` and `iinfo` take arrays.
+
 ### Changed
+
+- `linalg.eig` and `linalg.eigvals` always give complex arrays, as NumPy does since 2.5 and the standard asks.
 
 - Faster: `diff`, `ediff1d`, `modf` of contiguous float arrays, transforms whose length is a power of two up to 1024,
   and calls on small arrays that looked up the thread pool without using it.
+- Faster: calls on fewer than 4096 elements and calls that make a view keep the GIL; copies of transposed arrays go in
+  tiles and on threads; large `full` and `ones` fill on threads.
 
 ### Fixed
 
 - `diff` and `ediff1d` subtract with the ufunc, as NumPy does, so an overflow warns (or raises) as
   "overflow encountered in subtract".
+- A Python `int` past `uint64` is a float next to floats and compares with any integer, instead of an `OverflowError`.
+- Complex `exp`, `sqrt`, `sin`, `cos`, `tan`, their hyperbolic and inverse forms and `reciprocal` have C99's values at
+  infinities, NaNs, zeros and where a part overflows; many were NaN.
+- `var` and `std` with `ddof` equal to or above the number of elements give infinity, as NumPy, not NaN.
+- `device=` refuses anything but `"cpu"` where it was ignored.
+- A boolean mask without elements selects nothing, whatever the length of the axis.
+- `trace` of a complex array takes an integer `dtype=`.
 
 ## [1.0.0-rc.4] - 2026-12-19
 

@@ -181,7 +181,7 @@ class ABCPolyBase:
             out = f(a, b)
         except ZeroDivisionError:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 (as NumPy: the other operand may know how)
             return NotImplemented
         return tuple(map(self._like, out)) if isinstance(out, tuple) else self._like(out)
 
@@ -271,7 +271,7 @@ class ABCPolyBase:
         """``(off, scl)`` of the map ``off + scl*x`` from the domain to the window."""
         return pu.mapparms(self.domain, self.window)
 
-    def integ(self, m=1, k=[], lbnd=None):
+    def integ(self, m=1, k=[], lbnd=None):  # noqa: B006 (NumPy's signature)
         """The ``m``-th antiderivative, with the constants ``k`` as its values at ``lbnd`` (default: where the mapped variable is 0)."""
         off, scl = self.mapparms()
         return self._like(self._int(self.coef, m, k, 0 if lbnd is None else off + scl * lbnd, 1. / scl))
@@ -308,7 +308,7 @@ class ABCPolyBase:
         return (series, *status) if full else series
 
     @classmethod
-    def fromroots(cls, roots, domain=[], window=None, symbol="x"):
+    def fromroots(cls, roots, domain=[], window=None, symbol="x"):  # noqa: B006 (NumPy's signature)
         """The monic polynomial with these roots; the domain is their range for ``None``, that of the class for ``[]``."""
         [roots] = pu.as_series([roots], trim=False)
         if domain is None:

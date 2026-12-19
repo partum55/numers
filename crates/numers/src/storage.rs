@@ -146,10 +146,12 @@ impl Storage {
         self.ptr.as_ptr()
     }
 
+    /// The size in bytes.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether there are no bytes.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

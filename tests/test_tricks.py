@@ -4,9 +4,8 @@ import subprocess
 import sys
 import warnings
 
-import pytest
-
 import numers as nr
+import pytest
 
 np = pytest.importorskip("numpy")
 

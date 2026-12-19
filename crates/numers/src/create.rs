@@ -1708,7 +1708,6 @@ mod tests {
         assert_eq!(op_zero.shape(), &[4]);
         assert!(ones_like(&op, None, CopyOrder::C, None).is_err());
 
-        // 64D *_like
         let shape64 = [1usize; MAX_NDIM];
         let a64 = Array::zeros(DType::F32, &shape64, Order::C).unwrap();
         let z64 = ones_like(&a64, None, CopyOrder::K, None).unwrap();
@@ -1853,7 +1852,6 @@ mod tests {
             Scalar::C128(Complex::new(-3.0, 4.0))
         );
 
-        // 64D tril
         let mut s64 = [1usize; MAX_NDIM];
         s64[62] = 2;
         s64[63] = 2;

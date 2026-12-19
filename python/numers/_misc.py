@@ -46,7 +46,7 @@ def issubdtype(arg1, arg2):
 
 def _limits_dtype(x):
     """``(dtype, repr, kind)`` of ``x``, or else of its type. What numers has no dtype for is str, bytes or object."""
-    for t in (x, type(x)):
+    for t in (x.dtype if isinstance(x, _n.Array) else x, type(x)):
         try:
             d = _n.dtype(t)
             return d, repr(d), d.kind
@@ -59,7 +59,7 @@ def _limits_dtype(x):
 class finfo:
     """Limits of a float type, or of the parts of a complex one: ``eps``, ``max``, ``tiny``, ..."""
 
-    _cache = {}
+    _cache = {}  # noqa: RUF012 (shared on purpose)
     __class_getitem__ = classmethod(_GenericAlias)
 
     def __new__(cls, dtype):

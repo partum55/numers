@@ -11,10 +11,37 @@ import types as _types
 
 from . import _numers as _n
 
-__all__ = ["generic", "number", "integer", "signedinteger", "unsignedinteger", "inexact", "floating",
-           "complexfloating", "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32",
-           "uint64", "float16", "float32", "float64", "complex64", "complex128", "flexible", "character", "str_",
-           "bytes_", "void", "datetime64", "timedelta64"]
+__all__ = [
+    "bool",
+    "bytes_",
+    "character",
+    "complex64",
+    "complex128",
+    "complexfloating",
+    "datetime64",
+    "flexible",
+    "float16",
+    "float32",
+    "float64",
+    "floating",
+    "generic",
+    "inexact",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "integer",
+    "number",
+    "signedinteger",
+    "str_",
+    "timedelta64",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "unsignedinteger",
+    "void",
+]
 
 
 def _binary(name):

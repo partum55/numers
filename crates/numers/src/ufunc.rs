@@ -139,6 +139,12 @@ fn float_underflow<F: Float + SubnormalCheck + Copy>(x: F) -> bool {
 
 trait SubnormalCheck {
     fn subnormal_val(self) -> bool;
+    /// Whether `p`, the rounded product `a * b` of finite numbers, is tiny (zero or subnormal) and
+    /// not exact. The smaller factor is scaled up first, so that the residual is not tiny too.
+    fn mul_inexact(a: Self, b: Self, p: Self) -> bool;
+    /// Whether `q`, the rounded quotient `a / b` of finite numbers, is not exact, `a` scaled up as
+    /// in [`SubnormalCheck::mul_inexact`].
+    fn div_inexact(a: Self, b: Self, q: Self) -> bool;
 }
 
 impl SubnormalCheck for f32 {
@@ -146,12 +152,36 @@ impl SubnormalCheck for f32 {
     fn subnormal_val(self) -> bool {
         self.is_subnormal()
     }
+    #[inline]
+    fn mul_inexact(a: Self, b: Self, p: Self) -> bool {
+        let s = (2.0 as Self).powi(64);
+        let (small, big) = if a.abs() < b.abs() { (a, b) } else { (b, a) };
+        // A product of nonzero numbers is never exactly zero.
+        p == 0.0 || (small * s).mul_add(big, -(p * s)) != 0.0
+    }
+    #[inline]
+    fn div_inexact(a: Self, b: Self, q: Self) -> bool {
+        let s = (2.0 as Self).powi(64);
+        q == 0.0 || (-(q * s)).mul_add(b, a * s) != 0.0
+    }
 }
 
 impl SubnormalCheck for f64 {
     #[inline(always)]
     fn subnormal_val(self) -> bool {
         self.is_subnormal()
+    }
+    #[inline]
+    fn mul_inexact(a: Self, b: Self, p: Self) -> bool {
+        let s = (2.0 as Self).powi(600);
+        let (small, big) = if a.abs() < b.abs() { (a, b) } else { (b, a) };
+        // A product of nonzero numbers is never exactly zero.
+        p == 0.0 || (small * s).mul_add(big, -(p * s)) != 0.0
+    }
+    #[inline]
+    fn div_inexact(a: Self, b: Self, q: Self) -> bool {
+        let s = (2.0 as Self).powi(600);
+        q == 0.0 || (-(q * s)).mul_add(b, a * s) != 0.0
     }
 }
 
@@ -164,13 +194,9 @@ fn check_unary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, x: F, out: F
         } else if out.isinf() && x.isfinite() {
             if matches!(
                 op,
-                Ufunc::Log
-                    | Ufunc::Log2
-                    | Ufunc::Log10
-                    | Ufunc::Log1p
-                    | Ufunc::Reciprocal
-                    | Ufunc::Arctanh
-            ) {
+                Ufunc::Log | Ufunc::Log2 | Ufunc::Log10 | Ufunc::Log1p | Ufunc::Arctanh
+            ) || (op == Ufunc::Reciprocal && x == F::default())
+            {
                 f |= FpFlags::DIVIDE.bits();
             } else {
                 f |= FpFlags::OVER.bits();
@@ -178,7 +204,7 @@ fn check_unary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, x: F, out: F
         } else if x.isfinite()
             && x != F::default()
             && (float_underflow(out)
-                || (out == F::default() && matches!(op, Ufunc::Exp | Ufunc::Exp2)))
+                || (out == F::default() && matches!(op, Ufunc::Exp | Ufunc::Exp2 | Ufunc::Square)))
         {
             f |= FpFlags::UNDER.bits();
         }
@@ -210,13 +236,20 @@ fn check_binary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, a: F, b: F,
             } else {
                 f |= FpFlags::OVER.bits();
             }
-        } else if a.isfinite()
-            && b.isfinite()
-            && float_underflow(out)
-            && !float_underflow(a)
-            && !float_underflow(b)
-        {
-            f |= FpFlags::UNDER.bits();
+        } else if a.isfinite() && b.isfinite() && (out == F::default() || out.subnormal_val()) {
+            // IEEE flags an underflow for a tiny result that is also inexact. Sums and differences
+            // that are tiny are always exact.
+            let zero = F::default();
+            let under = match op {
+                Ufunc::Add | Ufunc::Subtract => false,
+                Ufunc::Multiply => a != zero && b != zero && F::mul_inexact(a, b, out),
+                Ufunc::Divide | Ufunc::TrueDivide => a != zero && F::div_inexact(a, b, out),
+                Ufunc::Power | Ufunc::FloatPower => a != zero,
+                _ => out != zero && !float_underflow(a) && !float_underflow(b),
+            };
+            if under {
+                f |= FpFlags::UNDER.bits();
+            }
         }
     }
     f
@@ -314,6 +347,11 @@ fn int_power_flag<T: Number>(_a: T, b: T, _out: T) -> u8 {
 
 trait RealLoopReport: Element + Sized {
     const IS_REAL_FLOAT: bool;
+    /// Whether `out` of `op` cannot carry a floating-point flag (a normal number, or a zero
+    /// where only a subnormal underflows), so the exact checks can be skipped.
+    fn quiet(_op: Ufunc, _out: Self) -> bool {
+        false
+    }
     fn check_unary_fp(_op: Ufunc, _a: Self, _out: Self) -> u8 {
         0
     }
@@ -322,8 +360,32 @@ trait RealLoopReport: Element + Sized {
     }
 }
 
+/// Whether a zero result of `op` can be an underflow.
+#[inline(always)]
+fn zero_may_underflow(op: Ufunc) -> bool {
+    matches!(
+        op,
+        Ufunc::Exp
+            | Ufunc::Exp2
+            | Ufunc::Square
+            | Ufunc::Multiply
+            | Ufunc::Divide
+            | Ufunc::TrueDivide
+            | Ufunc::Power
+            | Ufunc::FloatPower
+    )
+}
+
 impl RealLoopReport for f32 {
     const IS_REAL_FLOAT: bool = true;
+    #[inline(always)]
+    fn quiet(op: Ufunc, out: Self) -> bool {
+        // On the bits and without branches: the loops vectorize, and no NaN is compared, which
+        // would raise an error of its own.
+        let (bits, inf) = (out.to_bits(), Self::INFINITY.to_bits());
+        let normal = (bits & inf != 0) & (bits & inf != inf);
+        normal | ((bits << 1 == 0) & !zero_may_underflow(op))
+    }
     #[inline]
     fn check_unary_fp(op: Ufunc, a: Self, out: Self) -> u8 {
         check_unary_fp_real(op, a, out)
@@ -336,6 +398,14 @@ impl RealLoopReport for f32 {
 
 impl RealLoopReport for f64 {
     const IS_REAL_FLOAT: bool = true;
+    #[inline(always)]
+    fn quiet(op: Ufunc, out: Self) -> bool {
+        // On the bits and without branches: the loops vectorize, and no NaN is compared, which
+        // would raise an error of its own.
+        let (bits, inf) = (out.to_bits(), Self::INFINITY.to_bits());
+        let normal = (bits & inf != 0) & (bits & inf != inf);
+        normal | ((bits << 1 == 0) & !zero_may_underflow(op))
+    }
     #[inline]
     fn check_unary_fp(op: Ufunc, a: Self, out: Self) -> u8 {
         check_unary_fp_real(op, a, out)
@@ -409,15 +479,15 @@ macro_rules! ufuncs {
     (@loop $op:ident one $f:expr) => { |c| one::<T, _>(c, $f) };
     (@loop $op:ident two $f:expr) => { |c| two::<T, _>(c, $f) };
     (@loop $op:ident one_fp $f:expr) => {
-        |c| one_fp::<T, _>(c, $f, |a, o| T::check_unary_fp(Ufunc::$op, a, o))
+        |c| one_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
     };
     (@loop $op:ident two_fp $f:expr) => {
-        |c| two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+        |c| two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
     };
     (@loop $op:ident two_num_fp $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 two::<T, _>(c, $f)
             }
@@ -426,7 +496,7 @@ macro_rules! ufuncs {
     (@loop $op:ident one_num_fp $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                one_fp::<T, _>(c, $f, |a, o| T::check_unary_fp(Ufunc::$op, a, o))
+                one_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
             } else {
                 one::<T, _>(c, $f)
             }
@@ -435,7 +505,7 @@ macro_rules! ufuncs {
     (@loop $op:ident division $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_div_flag, $f)
             }
@@ -444,7 +514,7 @@ macro_rules! ufuncs {
     (@loop $op:ident fmod $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_fmod_flag, $f)
             }
@@ -453,7 +523,7 @@ macro_rules! ufuncs {
     (@loop $op:ident power $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_power_flag, $f)
             }
@@ -885,9 +955,12 @@ where
         ($op_kind:ident, $f:expr) => {
             (
                 |c| {
-                    one_fp::<Complex<T>, Complex<T>>(c, $f, |a, o| {
-                        check_unary_fp_complex(Ufunc::$op_kind, a, o)
-                    })
+                    one_fp::<Complex<T>, Complex<T>>(
+                        c,
+                        $f,
+                        |_| false,
+                        |a, o| check_unary_fp_complex(Ufunc::$op_kind, a, o),
+                    )
                 },
                 Out::Same,
             )
@@ -897,9 +970,12 @@ where
         ($op_kind:ident, $f:expr) => {
             (
                 |c| {
-                    two_fp::<Complex<T>, Complex<T>>(c, $f, |a, b, o| {
-                        check_binary_fp_complex(Ufunc::$op_kind, a, b, o)
-                    })
+                    two_fp::<Complex<T>, Complex<T>>(
+                        c,
+                        $f,
+                        |_| false,
+                        |a, b, o| check_binary_fp_complex(Ufunc::$op_kind, a, b, o),
+                    )
                 },
                 Out::Same,
             )
@@ -1056,7 +1132,7 @@ where
                 true => FpFlags::DIVIDE.bits(),
                 false => 0,
             };
-            one_fp(c, inverse, flag)
+            one_fp(c, inverse, |_| false, flag)
         },
         Out::Same,
     ))
@@ -1110,7 +1186,7 @@ impl Ufunc {
             DType::F64 => any!(f64: element number float),
             DType::C64 => find_complex::<f32>(self),
             DType::C128 => find_complex::<f64>(self),
-            DType::Opaque { .. } => None,
+            crate::dtype::not_numeric!() => None,
         }
     }
 
@@ -1284,6 +1360,7 @@ impl Ufunc {
             _ if wide => DType::I64,
             _ => a,
         };
+        d.numeric(self.label())?;
         let x = Input::Scalar(Scalar::zero(d)?);
         let (run, res) = self
             .types_inputs(&[x, x])
@@ -1321,6 +1398,16 @@ impl Ufunc {
         opts: ReduceOptions<'_>,
     ) -> Result<Array> {
         self.check_binary("reduce")?;
+        crate::element::numbers_only("out=", [opts.out.map(Array::dtype)])?;
+        if !a.dtype().is_numeric() {
+            return match self.reduction() {
+                Some(what) => crate::element::reduce(a, what, axes, opts),
+                None => Err(Error::NotYet {
+                    op: "reduce",
+                    dtype: a.dtype(),
+                }),
+            };
+        }
         let name = self.label();
         let ndim = a.ndim();
         let axes: Vec<usize> = match axes {
@@ -1475,6 +1562,8 @@ impl Ufunc {
         out: Option<&Array>,
     ) -> Result<Array> {
         self.check_binary("reduceat")?;
+        let out_dtype = out.map(Array::dtype);
+        crate::element::numbers_only("reduceat", [Some(a.dtype()), dtype, out_dtype])?;
         let ax = resolve_axis(axis, a.ndim())?;
         if indices.ndim() != 1 {
             let wrong = if indices.ndim() == 0 { "small" } else { "deep" };
@@ -1644,7 +1733,7 @@ impl Ufunc {
                 let y = scalar_complex(self, a, b);
                 (y, check_binary_fp_complex(self, a, b, y))
             }),
-            DType::Opaque { .. } => unreachable!("no opaque loop"),
+            crate::dtype::not_numeric!() => unreachable!("no opaque loop"),
         }
     }
 
@@ -1657,6 +1746,8 @@ impl Ufunc {
         out: Option<&Array>,
     ) -> Result<Array> {
         self.check_binary("accumulate")?;
+        let out_dtype = out.map(Array::dtype);
+        crate::element::numbers_only("accumulate", [Some(a.dtype()), dtype, out_dtype])?;
         let ax = resolve_axis(axis, a.ndim())?;
         let dtype = self.reduction_dtype(a.dtype(), dtype, out.map(Array::dtype))?;
         let dst = match out {
@@ -1737,6 +1828,14 @@ impl Ufunc {
             _ => {}
         }
         let dtype = a.dtype();
+        dtype.numeric("ufunc.at")?;
+        if let Some(d) = b.and_then(|b| match b {
+            Input::Array(x) => Some(x.dtype()),
+            Input::Scalar(s) => Some(s.dtype()),
+            _ => None,
+        }) {
+            d.numeric("ufunc.at")?;
+        }
         let (run, res) = match b {
             None => self.types_inputs(&[Input::Array(a)]),
             Some(b) => self.types_inputs(&[Input::Array(a), b]),
@@ -1896,6 +1995,7 @@ fn selected(a: &Array, key: &[IndexItem]) -> Result<(Vec<usize>, Vec<usize>)> {
     let got = match all.get(key)? {
         IndexOutput::Array(x) => x,
         IndexOutput::Scalar(s) => Array::from_scalar(s)?,
+        IndexOutput::Element(x) => x,
     };
     let slots = got.to_vec::<i64>().ok_or(Error::InvalidValue)?;
     let slots = slots.into_iter().map(|i| i as usize).collect();
@@ -2145,7 +2245,7 @@ fn rank(d: DType) -> u8 {
         DType::F64 => 11,
         DType::C64 => 12,
         DType::C128 => 13,
-        DType::Opaque { .. } => u8::MAX,
+        crate::dtype::not_numeric!() => u8::MAX,
     }
 }
 
@@ -2319,6 +2419,12 @@ impl Array {
         if dtype == self.dtype() {
             return Ok(self.clone());
         }
+        if !(dtype.is_numeric() && self.dtype().is_numeric()) {
+            let cast = crate::element::cast(self, dtype)?;
+            let out = Array::alloc_k_order(cast.dtype(), self.shape(), &[self])?;
+            crate::kernels::shape::copy_into(&cast, &out)?;
+            return Ok(out);
+        }
         let out = Array::alloc_k_order(dtype, self.shape(), &[self])?;
         assign(&out, self)?;
         Ok(out)
@@ -2352,8 +2458,8 @@ fn input_shape<'a>(inp: Input<'a>) -> &'a [usize] {
 }
 
 fn where_select_impl(cond: &Array, x: Input<'_>, y: Input<'_>) -> Result<Array> {
-    if cond.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
+    if crate::element::is_foreign(&[x, y], None) {
+        return crate::element::where_select(cond, x, y);
     }
     let dtype = match (x, y) {
         (Input::Array(_), _)
@@ -2408,7 +2514,12 @@ fn where_select_impl(cond: &Array, x: Input<'_>, y: Input<'_>) -> Result<Array> 
         DType::F64 => go!(f64)?,
         DType::C64 => go!(Complex<f32>)?,
         DType::C128 => go!(Complex<f64>)?,
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => {
+            return Err(Error::NotYet {
+                op: "where",
+                dtype: d,
+            });
+        }
     }
     Ok(out)
 }
@@ -2419,9 +2530,9 @@ fn clip_impl(
     high: Option<Input<'_>>,
     out: Option<&Array>,
 ) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    let bounds = [low, high].map(crate::element::dtype_of);
+    crate::element::numbers_only("clip", [Some(a.dtype()), out.map(Array::dtype)])?;
+    crate::element::numbers_only("clip", bounds)?;
     match (low, high) {
         (None, None) => {
             let res = a.copy_with(crate::layout::CopyOrder::K);
@@ -2502,12 +2613,27 @@ fn clip_impl(
                 let hi_arr = materialize_input(hi, dtype)?;
                 macro_rules! go_real {
                     ($t:ty) => {
-                        a_arr.map_ternary_into::<$t, $t, $t, $t>(
-                            &lo_arr,
-                            &hi_arr,
-                            &target,
-                            Element::clip,
-                        )
+                        if let (None, Some(src), Some(&[l]), Some(&[h])) = (
+                            out,
+                            a_arr.as_slice::<$t>(),
+                            lo_arr.as_slice::<$t>(),
+                            hi_arr.as_slice::<$t>(),
+                        ) && target.is_c_contiguous()
+                            && src.len() == target.len()
+                        {
+                            // Scalar limits on contiguous data: one vectorized pass.
+                            let flat = target.reshape(&[target.len()]).expect("contiguous");
+                            flat.for_each_row_mut::<$t>(0, |_, d| {
+                                crate::kernels::extreme::clip(src, d, l, h)
+                            })
+                        } else {
+                            a_arr.map_ternary_into::<$t, $t, $t, $t>(
+                                &lo_arr,
+                                &hi_arr,
+                                &target,
+                                Element::clip,
+                            )
+                        }
                     };
                 }
                 match dtype {
@@ -2545,7 +2671,12 @@ fn clip_impl(
                             &target,
                             |x, l, h| c_extreme(c_extreme(x, l, true, false), h, false, false),
                         )?,
-                    DType::Opaque { .. } => return Err(Error::InvalidValue),
+                    d @ crate::dtype::not_numeric!() => {
+                        return Err(Error::NotYet {
+                            op: "clip",
+                            dtype: d,
+                        });
+                    }
                 }
             }
             if let Some(o) = out
@@ -2585,6 +2716,10 @@ pub fn assign(dst: &Array, src: &Array) -> Result<()> {
     }
     if dst.is_empty() {
         return Ok(());
+    }
+    if !(dst.dtype().is_numeric() && src.dtype().is_numeric()) {
+        let cast = crate::element::cast(src, dst.dtype())?;
+        return crate::kernels::shape::copy_into(&cast, dst);
     }
     let src_detached = if dst.may_overlap(src) && !dst.same_layout(src) {
         std::borrow::Cow::Owned(src.copy(Order::C))
@@ -2727,12 +2862,17 @@ pub fn call_inputs(
         return Err(Error::InvalidValue);
     }
     let Some((run, result)) = op.types_inputs(args) else {
+        if crate::element::is_foreign(args, None) {
+            return crate::element::ufunc(op, args, None, out, where_mask, casting);
+        }
+        crate::element::numbers_only("out=", [out.map(Array::dtype)])?;
         return compare_signed_unsigned(op, args, out, where_mask, casting);
     };
     if run == DType::F16 {
         return f16_via_f32(op, args, out, where_mask, casting, result);
     }
     let (f, _) = op.find(run).ok_or(Error::InvalidValue)?;
+    crate::element::numbers_only("out=", [out.map(Array::dtype)])?;
 
     if let Some(m) = where_mask
         && m.dtype() != DType::Bool
@@ -2822,35 +2962,48 @@ pub fn call_inputs(
         }
     }
 
-    let target = if let Some(o) = out {
-        o.clone()
-    } else {
-        let mut k_inputs: Vec<&Array> = Vec::with_capacity(3);
-        for a in args {
-            if let Input::Array(arr) = a {
-                k_inputs.push(arr);
-            }
+    let mut k_inputs: Vec<&Array> = Vec::with_capacity(3);
+    for a in args {
+        if let Input::Array(arr) = a {
+            k_inputs.push(arr);
         }
-        if let Some(m) = where_mask {
-            k_inputs.push(m);
-        }
-        Array::alloc_k_order(result, shape, &k_inputs)?
-    };
-
+    }
+    if let Some(m) = where_mask {
+        k_inputs.push(m);
+    }
     let ops: [Operand<'_>; 2] = std::array::from_fn(|i| match args.get(i) {
         Some(Input::Array(a)) => Operand::Array(a),
         _ => Operand::Slot(&scalars[i]),
     });
     let track_fp = op.reports() && fp_tracking_enabled();
-    let (ok, fp_bits) = run_loop(
-        f,
-        run,
-        result,
-        &ops[..args.len()],
-        &target,
-        mask_owned.as_ref(),
-        track_fp,
-    )?;
+    let (target, ok, fp_bits) = match (out, &mask_owned) {
+        // A new result that the loop writes in full: its memory need not be cleared first.
+        (None, None) => crate::kernels::ufunc_loops::run_loop_fresh(
+            f,
+            run,
+            result,
+            &ops[..args.len()],
+            shape,
+            &k_inputs,
+            track_fp,
+        )?,
+        _ => {
+            let target = match out {
+                Some(o) => o.clone(),
+                None => Array::alloc_k_order(result, shape, &k_inputs)?,
+            };
+            let (ok, fp_bits) = run_loop(
+                f,
+                run,
+                result,
+                &ops[..args.len()],
+                &target,
+                mask_owned.as_ref(),
+                track_fp,
+            )?;
+            (target, ok, fp_bits)
+        }
+    };
 
     if fp_bits != 0 {
         report(
@@ -2947,7 +3100,10 @@ fn assign_masked(dst: &Array, src: &Array, mask: &Array) -> Result<()> {
         DType::F64 => go!(f64),
         DType::C64 => go!(Complex<f32>),
         DType::C128 => go!(Complex<f64>),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
+            op: "where=",
+            dtype: d,
+        }),
     }
 }
 
@@ -3087,10 +3243,16 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
     if args.len() != 2 {
         return Err(Error::InvalidValue);
     }
+    for a in args {
+        if let Arg::Array(x) = a {
+            x.dtype().number("ldexp")?;
+        }
+    }
+    crate::element::numbers_only("out=", [out.map(Array::dtype)])?;
     let float_dtype = match args[0] {
         Arg::Array(a) => {
             let d = a.dtype();
-            if d.is_complex() || d.is_opaque() {
+            if d.is_complex() {
                 return Err(Error::InvalidValue);
             }
             if is_float(d) {
@@ -3108,7 +3270,7 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
         Arg::Array(b) => {
             let d = b.dtype();
             // No signed integer holds every uint64.
-            if d.is_complex() || d.is_opaque() || is_float(d) || d == DType::U64 {
+            if d.is_complex() || !d.is_numeric() || is_float(d) || d == DType::U64 {
                 return Err(Error::InvalidValue);
             }
             d
@@ -3236,6 +3398,14 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
 pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Array, bool)> {
     if args.len() != 2 {
         return Err(Error::InvalidValue);
+    }
+    for a in args {
+        if let Arg::Array(x) = a {
+            x.dtype().numeric("divmod")?;
+        }
+    }
+    if let Some((q, r)) = out {
+        crate::element::numbers_only("out=", [Some(q.dtype()), Some(r.dtype())])?;
     }
     let (run, _) = Ufunc::FloorDivide.types(args).ok_or(Error::InvalidValue)?;
     if run == DType::Bool || run.is_complex() {
@@ -3370,6 +3540,9 @@ pub fn call_dtype(
     where_mask: Option<&Array>,
     casting: Casting,
 ) -> Result<Done> {
+    if crate::element::is_foreign(args, Some(dtype)) {
+        return crate::element::ufunc(op, args, Some(dtype), out, where_mask, casting);
+    }
     let check = |from: DType| {
         if can_cast(from, dtype, casting) {
             Ok(())
@@ -3502,6 +3675,7 @@ impl MixedUfunc {
         if args.len() != self.inputs() || out.len() != self.outputs() {
             return Err(Error::InvalidValue);
         }
+        crate::element::numbers_only("out=", out.iter().map(|o| o.map(Array::dtype)))?;
         let mut held: Vec<Option<Array>> = vec![None; args.len()];
         if let Some(d) = dtype {
             // `dtype=` names all results. The exponents of `ldexp` keep their dtype.
@@ -3729,6 +3903,11 @@ impl Gufunc {
     pub fn call(self, a: &Array, b: &Array, opts: GufuncOptions<'_>) -> Result<Array> {
         use crate::linalg;
         let (name, signature) = (self.name(), self.signature());
+        let others = [opts.dtype, opts.out.map(Array::dtype)];
+        for d in [a.dtype(), b.dtype()] {
+            d.number(name)?;
+        }
+        crate::element::numbers_only(name, others)?;
         let [ca, cb, mut co] = self.core_dims(a.ndim(), b.ndim());
         for (i, (x, need)) in [(a, ca), (b, cb)].into_iter().enumerate() {
             if x.ndim() < need {
@@ -3841,7 +4020,11 @@ fn two_out_unary(
     is_frexp: bool,
 ) -> Result<(Array, Array)> {
     let d = a.dtype();
-    if d.is_complex() || d.is_opaque() {
+    d.number(if is_frexp { "frexp" } else { "modf" })?;
+    if let Some((x, y)) = out {
+        crate::element::numbers_only("out=", [Some(x.dtype()), Some(y.dtype())])?;
+    }
+    if d.is_complex() {
         return Err(Error::InvalidValue);
     }
     let float_dtype = if is_float(d) {
@@ -3857,6 +4040,24 @@ fn two_out_unary(
             Some((o1, o2)) => (into_out(r1, Some(o1))?, into_out(r2, Some(o2))?),
             None => (r1, r2),
         });
+    }
+    if is_frexp && out.is_none() {
+        let shape = a.shape();
+        let n = a.len();
+        macro_rules! frexp_c {
+            ($t:ty, $f:ident) => {
+                if let Some(src) = a.as_slice::<$t>() {
+                    let (mut m, mut e) = (vec![0.0 as $t; n], vec![0i32; n]);
+                    crate::kernels::element::$f(src, &mut m, &mut e);
+                    return Ok((Array::from_vec(m, shape)?, Array::from_vec(e, shape)?));
+                }
+            };
+        }
+        match float_dtype {
+            DType::F64 => frexp_c!(f64, frexp_f64),
+            DType::F32 => frexp_c!(f32, frexp_f32),
+            _ => {}
+        }
     }
     let dtype2 = if is_frexp { DType::I32 } else { float_dtype };
     let shape = a.shape();

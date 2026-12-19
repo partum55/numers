@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "numers"
-version = "1.0.0rc3"
+version = "1.0.0rc4"
 description = "NumPy for Python, written in Rust"
 readme = "README.md"
 license = "MIT"
@@ -34,3 +34,8 @@ module-name = "numers._numers"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.8",
+]

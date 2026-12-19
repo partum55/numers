@@ -1,34 +1,46 @@
-"""The benchmark behind the README: numers against NumPy on the same data, saved as JSON for bench/charts.py.
+"""The benchmark behind the README: numers against NumPy over every public function they share, saved as JSON.
 
     uv venv && source .venv/bin/activate
     uv pip install maturin numpy
     maturin develop --release
-    python bench/readme.py                       everything, to bench/results.json
-    python bench/readme.py --quick               fewer sizes and repeats, for a first look
+    python bench/readme.py                       three full runs, keeps the median one in bench/results.json
+    python bench/readme.py --runs 1 --quick      one run, fewer sizes and repeats, for a first look
     python bench/readme.py --one-thread          numers and NumPy's BLAS on one thread each
-    python bench/readme.py --out my-machine.json sum sort      only cases whose name has one of these words
-    python bench/charts.py                       charts and tables from bench/results.json
+    python bench/readme.py --runs 1 sort unique  only cases whose name has one of these words
+    python bench/charts.py                       charts and bench/results.md from bench/results.json
 
-Every number is a median of repeated runs after a warm-up, numers and NumPy taking turns, on the same
-array (numers gets a view of NumPy's memory, so neither gets a warm cache the other did not). Each result
-is checked against NumPy before it is timed. A speedup above 1 means numers is faster; below 1, slower.
+What is timed is in bench/cases.py, with the list of what is not and why. Every number is a median of repeated
+runs after a warm-up, numers and NumPy taking turns on the same data: numers gets ``numers.asarray`` of NumPy's
+array, a view of the same memory, so neither gets a warm cache the other did not. Each result is first checked
+against NumPy, on separate copies of the inputs; a case whose result differs, or that raises in numers, is not
+timed and is listed under "mismatches" instead. A speedup above 1 means numers is faster; below 1, slower.
+
+A full run takes most of an hour. With --runs 3 each run is a fresh process, and the run whose geometric-mean
+speedup is the median of the three is kept, so that one noisy run does not decide the numbers.
 """
 
 import argparse
 import importlib.metadata
 import json
+import math
+import numbers
 import os
 import pathlib
 import platform
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
+import warnings
+import zlib
 
+HERE = pathlib.Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--quick", action="store_true", help="three sizes, fewer repeats")
 parser.add_argument("--one-thread", action="store_true", help="numers and NumPy's BLAS on one thread each")
-parser.add_argument("--out", default=str(pathlib.Path(__file__).with_name("results.json")))
+parser.add_argument("--runs", type=int, default=3, help="full runs, each in a fresh process; the median one is kept")
+parser.add_argument("--out", default=str(HERE / "results.json"))
 parser.add_argument("only", nargs="*", help="run only cases whose name contains one of these words")
 args = parser.parse_args()
 
@@ -40,98 +52,140 @@ import numpy  # noqa: E402
 
 import numers  # noqa: E402
 
-SIZES = [100, 10_000, 1_000_000] if args.quick else [100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000]
-SIDES = [32, 128] if args.quick else [32, 128, 512]
-BUDGET = 0.3 if args.quick else 1.0  # seconds per measurement, both libraries together
+sys.path.insert(0, str(HERE))
+import cases  # noqa: E402
+
+BUDGET = 0.15 if args.quick else 0.4  # seconds per measurement, both libraries together
 MIN_SAMPLE = 0.002  # a sample loops a fast call until it takes this long, so the clock's resolution does not count
-
-rng = numpy.random.default_rng(0)
-
-
-def lib(a):
-    return numers if type(a) is numers.Array else numpy
+MIN_COUNT, MAX_COUNT = 5, 31
 
 
-# name -> (function, kind of input). Inputs are float64 in [0.05, 0.95), so every function is in its domain.
-ARRAYS = {
-    "a + b": (lambda a, b: a + b, 2),
-    "a * b": (lambda a, b: a * b, 2),
-    "a > 0.5": (lambda a: a > 0.5, 1),
-    "np.sqrt(a)": (lambda a: lib(a).sqrt(a), 1),
-    "np.exp(a)": (lambda a: lib(a).exp(a), 1),
-    "np.log(a)": (lambda a: lib(a).log(a), 1),
-    "np.sin(a)": (lambda a: lib(a).sin(a), 1),
-    "np.tanh(a)": (lambda a: lib(a).tanh(a), 1),
-    "a.sum()": (lambda a: a.sum(), 1),
-    "a.mean()": (lambda a: a.mean(), 1),
-    "a.std()": (lambda a: a.std(), 1),
-    "a.max()": (lambda a: a.max(), 1),
-    "a.argmax()": (lambda a: a.argmax(), 1),
-    "np.where(a > b, a, b)": (lambda a, b: lib(a).where(a > b, a, b), 2),
-    "a[a > 0.5]": (lambda a: a[a > 0.5], 1),
-    "np.cumsum(a)": (lambda a: lib(a).cumsum(a), 1),
-    "np.sort(a)": (lambda a: lib(a).sort(a), 1),
-    "np.median(a)": (lambda a: lib(a).median(a), 1),
-    "np.unique(a)": (lambda a: lib(a).unique(a), 1),
-    "np.histogram(a, 50)": (lambda a: lib(a).histogram(a, 50), 1),
-}
-MATRICES = {
-    "a @ b": lambda a, b: a @ b,
-    "np.linalg.solve(a, b)": lambda a, b: lib(a).linalg.solve(a, b),
-    "np.linalg.inv(a)": lambda a, b: lib(a).linalg.inv(a),
-    "np.linalg.det(a)": lambda a, b: lib(a).linalg.det(a),
-    "np.linalg.eigh(a)": lambda a, b: lib(a).linalg.eigh(a),
-    "np.linalg.svd(a)": lambda a, b: lib(a).linalg.svd(a),
-}
+# ---------------------------------------------------------------- checking a result against NumPy
+def plain(v):
+    """numers' results and their parts as NumPy or Python values."""
+    if isinstance(v, numers.Array):
+        return numpy.asarray(v)
+    if isinstance(v, numers.generic):  # a numers scalar: through a 0-d array, which carries its dtype
+        return numpy.asarray(numers.asarray(v))
+    return v
 
 
-def same(x, y):
-    """numers' result matches NumPy's, to the last few bits of a float."""
-    if isinstance(x, tuple):
-        return all(same(p, q) for p, q in zip(x, y, strict=True))
-    x, y = numpy.asarray(x), numpy.asarray(y)
-    return x.shape == y.shape and numpy.allclose(x, y, rtol=1e-9, atol=1e-12, equal_nan=True)
+def items(v):
+    try:
+        return list(v)
+    except TypeError:
+        return None
 
 
-def same_eigh(x, y):
-    """Eigenvectors may differ in sign, so compare the values and the reconstructed matrix."""
-    return same(x[0], y[0]) and numpy.allclose(numpy.abs(numpy.asarray(x[1])), numpy.abs(numpy.asarray(y[1])), atol=1e-7)
+def compare(x, y, rtol, atol, absolute=False):
+    """None if numers' ``y`` matches NumPy's ``x``, else why not."""
+    y = plain(y)
+    if isinstance(x, (bytes, str)) or x is None:
+        return None if x == y else f"{type(x).__name__} differs"
+    if isinstance(x, (tuple, list)) and not (x and isinstance(x, list) and isinstance(x[0], numbers.Number)):
+        ys = items(y)
+        if ys is None or len(ys) != len(x):
+            return f"{len(x)} parts in NumPy, {'none' if ys is None else len(ys)} in numers"
+        for i, (p, q) in enumerate(zip(x, ys)):
+            if (why := compare(p, q, rtol, atol, absolute)) is not None:
+                return f"part {i}: {why}"
+        return None
+    X, Y = numpy.asarray(x), numpy.asarray(y)
+    if X.shape != Y.shape:
+        return f"shape {X.shape} in NumPy, {Y.shape} in numers"
+    if X.dtype != Y.dtype:
+        return f"dtype {X.dtype} in NumPy, {Y.dtype} in numers"
+    if X.dtype.kind in "fc":
+        if X.dtype.itemsize <= 4 or X.dtype == numpy.complex64:
+            rtol, atol = max(rtol, 1e-5), max(atol, 1e-6)
+        if absolute:
+            X, Y = numpy.abs(X), numpy.abs(Y)
+        ok = numpy.isclose(X, Y, rtol=rtol, atol=atol, equal_nan=True)
+        if not ok.all():
+            i = numpy.flatnonzero(~ok.ravel())[0]
+            return f"{(~ok).sum()} of {ok.size} values differ, first at {i}: {X.ravel()[i]!r} vs {Y.ravel()[i]!r}"
+        return None
+    if X.dtype.kind == "O":
+        return None if all(p == q for p, q in zip(X.ravel(), Y.ravel())) else "object values differ"
+    if not numpy.array_equal(X, Y):
+        i = numpy.flatnonzero((X != Y).ravel())[0]
+        return f"{(X != Y).sum()} of {X.size} values differ, first at {i}: {X.ravel()[i]!r} vs {Y.ravel()[i]!r}"
+    return None
 
 
-def same_svd(x, y):
-    return same(x[1], y[1])
+def eig_order(w):
+    w = numpy.asarray(w)
+    return numpy.lexsort((w.imag.round(8), w.real.round(8)))
 
 
-def once(f, inputs):
-    start = time.perf_counter()
-    f(*inputs)
-    return time.perf_counter() - start
+def check(kind, x, y):
+    if kind in ("close", "random", "pairs"):
+        return compare(x, y, 1e-9, 1e-12)
+    if kind == "linalg":
+        return compare(x, y, 1e-7, 1e-9)
+    if kind == "shape":  # empty arrays: what is in them is undefined
+        Y = numpy.asarray(plain(y))
+        return None if (x.shape, x.dtype) == (Y.shape, Y.dtype) else f"{x.shape} {x.dtype} vs {Y.shape} {Y.dtype}"
+    if kind == "sign":  # eigh, qr, svd: each vector is defined up to its sign
+        return compare(x, y, 1e-7, 1e-9, absolute=True)
+    if kind in ("eig", "eigvals"):
+        w, v = (x, None) if kind == "eigvals" else (x[0], x[1])
+        ys = [plain(p) for p in items(y)] if kind == "eig" else [plain(y)]
+        wy = ys[0]
+        ox, oy = eig_order(w), eig_order(wy)
+        if (why := compare(numpy.asarray(w)[ox], numpy.asarray(wy)[oy], 1e-7, 1e-9)) is not None:
+            return "eigenvalues: " + why
+        if kind == "eig":  # unit vectors, defined up to a complex factor of modulus 1
+            return compare(numpy.asarray(v)[:, ox], numpy.asarray(ys[1])[:, oy], 1e-6, 1e-8, absolute=True)
+        return None
+    if kind == "partition":  # only the k-th element has a fixed place; the rest only its side of it
+        k = len(x) // 2
+        y = numpy.asarray(plain(y))
+        if (why := compare(x[k], y[k], 0, 0)) is not None:
+            return f"k-th element: {why}"
+        return compare(numpy.sort(x), numpy.sort(y), 0, 0)
+    if kind == "path":  # einsum_path: the contraction order; the printed report is not compared
+        return compare(x[0], items(y)[0], 0, 0)
+    if kind == "state":  # default_rng: the same stream
+        return compare(x.random(5), y.random(5), 0, 0)
+    raise ValueError(kind)
 
 
-def sample(f, inputs, loops):
+# ---------------------------------------------------------------- timing
+def sample(f, loops):
     start = time.perf_counter()
     for _ in range(loops):
-        f(*inputs)
+        f()
     return (time.perf_counter() - start) / loops
 
 
-def measure(f, np_in, nr_in):
+def measure(f_np, f_nr):
     """Median seconds per call for NumPy and for numers, with the quartiles."""
-    for _ in range(3):  # warm-up: page faults, caches, lazy imports
-        f(*np_in), f(*nr_in)
-    single = max(once(f, np_in), once(f, nr_in), 1e-7)
+    single = max(sample(f_np, 1), sample(f_nr, 1), 1e-7)  # warm-up: page faults, caches, lazy imports
+    if single < 0.05:
+        for _ in range(2):
+            f_np(), f_nr()
+        single = max(sample(f_np, 1), sample(f_nr, 1), 1e-7)
     loops = max(1, int(MIN_SAMPLE / single))
-    count = min(31, max(5, int(BUDGET / (2 * single * loops))))
+    count = min(MAX_COUNT, max(MIN_COUNT, int(BUDGET / (2 * single * loops))))
     times = {"numpy": [], "numers": []}
     for i in range(count):  # take turns, so drift in clock speed hits both
-        order = [("numpy", np_in), ("numers", nr_in)] if i % 2 == 0 else [("numers", nr_in), ("numpy", np_in)]
-        for name, inputs in order:
-            times[name].append(sample(f, inputs, loops))
+        order = [("numpy", f_np), ("numers", f_nr)] if i % 2 == 0 else [("numers", f_nr), ("numpy", f_np)]
+        for name, f in order:
+            times[name].append(sample(f, loops))
     out = {}
     for name, ts in times.items():
-        q = statistics.quantiles(ts, n=4) if len(ts) > 1 else [ts[0]] * 3
+        q = statistics.quantiles(ts, n=4)
         out[name] = {"median": statistics.median(ts), "q1": q[0], "q3": q[2], "samples": len(ts), "loops": loops}
     return out
+
+
+def to_numers(x):
+    return numers.asarray(x) if isinstance(x, numpy.ndarray) else x
+
+
+def copy(x):
+    return x.copy() if isinstance(x, numpy.ndarray) else x
 
 
 def machine():
@@ -150,16 +204,22 @@ def machine():
 
     def run(*command):
         try:
-            return subprocess.run(command, capture_output=True, text=True, timeout=5, cwd=pathlib.Path(__file__).parent).stdout.strip() or None
+            return subprocess.run(command, capture_output=True, text=True, timeout=10, cwd=HERE).stdout.strip() or None
         except (OSError, subprocess.SubprocessError):
             return None
+
+    def simd():
+        flags = open("/proc/cpuinfo").read() if os.path.exists("/proc/cpuinfo") else ""
+        return "AVX-512" if " avx512f" in flags else "AVX2" if " avx2" in flags else "baseline"
 
     blas = numpy.show_config("dicts")["Build Dependencies"]["blas"]
     return {
         "cpu": cpu(),
         "logical_cpus": os.cpu_count(),
+        "simd": simd(),
         "ram": ram(),
         "os": platform.platform(),
+        "virtual_machine": " hypervisor" in open("/proc/cpuinfo").read() if os.path.exists("/proc/cpuinfo") else None,
         "python": platform.python_version(),
         "numpy": numpy.__version__,
         "numpy_blas": f"{blas.get('name')} {blas.get('version')}",
@@ -167,6 +227,9 @@ def machine():
         "numers": importlib.metadata.version("numers"),
         "numers_commit": run("git", "rev-parse", "--short", "HEAD"),
         "numers_threads": int(os.environ.get("NUMERS_NUM_THREADS") or os.cpu_count() or 1),
+        "rustc": run("rustc", "--version"),
+        "build": "maturin develop --release",
+        "load_before": os.getloadavg()[0] if hasattr(os, "getloadavg") else None,
         "date": time.strftime("%Y-%m-%d"),
     }
 
@@ -175,46 +238,102 @@ def wanted(name):
     return not args.only or any(w in name for w in args.only)
 
 
-def main():
+def sizes(c):
+    s = c.sizes
+    if args.quick:
+        s = [n for n in s if n in (100, 10_000, 1_000_000, 1_024, 99_856, 1)] or s[:1]
+    return s
+
+
+def one_run(out_path):
+    warnings.simplefilter("ignore")
+    numpy.seterr(all="ignore")
+    numers.seterr(all="ignore")
+    cases.register_ufuncs(numers)
+    cover = cases.coverage(numers)
     info = machine()
-    print(", ".join(f"{k}: {v}" for k, v in info.items()), "\n", flush=True)
-    results = {"machine": info, "arrays": [], "matrices": []}
-
-    print(f"{'NumPy time / numers time':26}" + "".join(f"{s:>11,}" for s in SIZES))
-    for name, (f, count) in ARRAYS.items():
-        if not wanted(name):
+    print(", ".join(f"{k}: {v}" for k, v in info.items()), flush=True)
+    if cover["missing"]:
+        print("Not timed and not listed as skipped:", ", ".join(cover["missing"]), flush=True)
+    results = {"machine": info, "results": [], "mismatches": [], "harness_errors": [],
+               "aliases": cover["aliases"], "skipped": cover["skipped"], "not_covered": cover["missing"],
+               "notes": {c.name: c.note for c in cases.CASES if c.note}}
+    started = time.time()
+    for c in cases.CASES:
+        if not wanted(c.name):
             continue
         row = []
-        for size in SIZES:
-            np_in = [rng.random(size) * 0.9 + 0.05 for _ in range(count)]
-            nr_in = [a.view(numers.Array) for a in np_in]
-            if not same(f(*np_in), f(*nr_in)):
-                raise SystemExit(f"{name} at {size:,}: numers and NumPy disagree, so the timing would mean nothing")
-            t = measure(f, np_in, nr_in)
-            results["arrays"].append({"case": name, "size": size, **t})
-            row.append(t["numpy"]["median"] / t["numers"]["median"])
-        print(f"{name:26}" + "".join(f"{r:10.2f}x" for r in row), flush=True)
+        for n in sizes(c):
+            seed = zlib.crc32(f"{c.name}|{n}".encode())
 
-    print(f"\n{'square matrices of side':26}" + "".join(f"{s:>11}" for s in SIDES))
-    for name, f in MATRICES.items():
-        if not wanted(name):
-            continue
-        row = []
-        for side in SIDES:
-            a = rng.random((side, side))
-            a = a @ a.T / side + numpy.eye(side)  # symmetric, well conditioned
-            b = rng.random((side, side))
-            np_in, nr_in = [a, b], [a.view(numers.Array), b.view(numers.Array)]
-            check = {"np.linalg.eigh(a)": same_eigh, "np.linalg.svd(a)": same_svd}.get(name, same)
-            if not check(f(*np_in), f(*nr_in)):
-                raise SystemExit(f"{name} at side {side}: numers and NumPy disagree, so the timing would mean nothing")
-            t = measure(f, np_in, nr_in)
-            results["matrices"].append({"case": name, "side": side, **t})
-            row.append(t["numpy"]["median"] / t["numers"]["median"])
-        print(f"{name:26}" + "".join(f"{r:10.2f}x" for r in row), flush=True)
+            def inputs(lib):
+                if c.per_lib:
+                    return c.per_lib(lib, n)
+                base = c.make(numpy.random.default_rng(seed), n)
+                return base if lib is numpy else [to_numers(x) for x in base]
 
-    pathlib.Path(args.out).write_text(json.dumps(results, indent=1) + "\n")
-    print(f"\nSaved to {args.out}. Charts: python bench/charts.py {args.out}")
+            # the check, on separate copies, so that calls which write into their input are checked too
+            try:
+                np_in = inputs(numpy) if c.per_lib else [copy(x) for x in c.make(numpy.random.default_rng(seed), n)]
+                if c.reset:
+                    c.reset(numpy)
+                expected = c.fn(numpy, *np_in)
+            except Exception as e:  # the case itself is wrong: a bug in cases.py, not in numers
+                results["harness_errors"].append({"case": c.name, "size": n, "error": f"{type(e).__name__}: {e}"})
+                row.append("  bad")
+                continue
+            try:
+                nr_in = inputs(numers) if c.per_lib else [to_numers(copy(x)) for x in c.make(numpy.random.default_rng(seed), n)]
+                if c.reset:
+                    c.reset(numers)
+                got = c.fn(numers, *nr_in)
+                why = check(c.check, expected, got)
+            except Exception as e:
+                why = f"raises {type(e).__name__}: {str(e)[:200]}"
+            if why is not None:
+                results["mismatches"].append({"case": c.name, "group": c.group, "size": n, "why": why})
+                row.append(" differs")
+                continue
+            del np_in, nr_in, expected, got
+            # the timing, on the same memory
+            np_in, nr_in = inputs(numpy), None
+            nr_in = inputs(numers) if c.per_lib else [to_numers(x) for x in np_in]
+            t = measure(lambda: c.fn(numpy, *np_in), lambda: c.fn(numers, *nr_in))
+            results["results"].append({"case": c.name, "group": c.group, "size": n, **t})
+            row.append(f"{t['numpy']['median'] / t['numers']['median']:7.2f}x")
+            del np_in, nr_in
+        print(f"{c.name[:44]:44}" + " ".join(row), flush=True)
+    results["machine"]["seconds"] = round(time.time() - started)
+    results["machine"]["load_after"] = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
+    pathlib.Path(out_path).write_text(json.dumps(results, indent=0) + "\n")
+    print(f"Saved to {out_path}: {len(results['results'])} timings, {len(results['mismatches'])} mismatches.", flush=True)
+
+
+def geomean(run):
+    xs = [r["numpy"]["median"] / r["numers"]["median"] for r in run["results"]]
+    return math.exp(sum(map(math.log, xs)) / len(xs)) if xs else float("nan")
+
+
+def main():
+    if args.runs <= 1:
+        return one_run(args.out)
+    runs = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for i in range(args.runs):
+            path = pathlib.Path(tmp) / f"run{i}.json"
+            command = [sys.executable, __file__, "--runs", "1", "--out", str(path)]
+            command += ["--quick"] * args.quick + ["--one-thread"] * args.one_thread + args.only
+            print(f"\n=== run {i + 1} of {args.runs} ===", flush=True)
+            subprocess.run(command, check=True)
+            runs.append(json.loads(path.read_text()))
+    scores = [geomean(r) for r in runs]
+    kept = sorted(range(len(runs)), key=scores.__getitem__)[len(runs) // 2]
+    out = runs[kept]
+    out["runs"] = [{"geomean_speedup": round(s, 4), "seconds": r["machine"]["seconds"], "kept": i == kept}
+                   for i, (s, r) in enumerate(zip(scores, runs))]
+    pathlib.Path(args.out).write_text(json.dumps(out, indent=0) + "\n")
+    print(f"\nGeometric-mean speedups of the runs: {', '.join(f'{s:.3f}' for s in scores)}; kept run {kept + 1}.")
+    print(f"Saved to {args.out}. Charts and tables: python bench/charts.py")
 
 
 if __name__ == "__main__":

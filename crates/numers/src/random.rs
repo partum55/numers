@@ -3764,7 +3764,7 @@ macro_rules! dispatch_item {
                 type $T = Complex<f64>;
                 $body
             }
-            other @ DType::Opaque { .. } => Err(Error::IncompatibleDType {
+            other @ crate::dtype::not_numeric!() => Err(Error::IncompatibleDType {
                 expected: DType::F64,
                 got: other,
             }),

@@ -25,19 +25,21 @@
 //! [`crate::convert::to_array`]. Ufuncs go through [`ufunc`], which does NEP 50.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyAttributeError, PyKeyError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyAttributeError, PyKeyError, PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyString, PyTuple};
 
 use numers::index::{IndexItem, IndexOutput};
 use numers::reduce::Reduction;
 use numers::ufunc::{Gufunc, Input, Ufunc};
-use numers::{Array, Casting, CopyOrder, DType, Order};
+use numers::{Array, Casting, CopyOrder, DType, Element, Order};
 
 use crate::convert::{index_key, parse_order, tolist};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::guard;
-use crate::scalar::{self, Operand, builtin};
+use crate::scalar::{self, Operand};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -121,6 +123,9 @@ pub fn result(py: Python<'_>, a: Array, out: Option<Bound<'_, PyArray>>) -> PyRe
         return Ok(out.into_any().unbind());
     }
     if a.ndim() == 0 {
+        if !a.dtype().is_numeric() {
+            return scalar::element_to_py(py, a, None);
+        }
         let s = guard(py, "item", || a.get_scalar(&[]))?;
         return scalar::to_py(py, s);
     }
@@ -167,6 +172,28 @@ pub fn ufunc_with(
         ops = ops.into_iter().map(Operand::strong).collect();
     }
     let name = ufunc_name(op);
+    let foreign = {
+        let probe: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
+        numers::element::is_foreign(&probe, dtype)
+    };
+    if foreign {
+        for o in &ops {
+            if let Operand::Int(v) = *o
+                && i64::try_from(v).is_err()
+            {
+                return Err(PyOverflowError::new_err(format!(
+                    "Python integer {v} out of bounds for int64"
+                )));
+            }
+        }
+        let inputs: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
+        let out_arr = out.as_ref().map(|o| o.borrow().inner.clone());
+        let done = guard(py, name, || match dtype {
+            Some(d) => numers::ufunc::call_dtype(op, &inputs, d, out_arr.as_ref(), where_, casting),
+            None => numers::ufunc::call_inputs(op, &inputs, out_arr.as_ref(), where_, casting),
+        })?;
+        return result(py, done.array, out).map(Some);
+    }
     let probe: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
     let (run, res) = match (op.types_inputs(&probe), dtype) {
         (Some(types), _) => types,
@@ -301,6 +328,25 @@ fn unary(a: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
     Ok(ufunc(py, op, &[a], None)?.unwrap_or_else(|| py.NotImplemented()))
 }
 
+/// The ufunc NumPy's `a ** b` calls in place of `power` when `a` is a float or complex array and
+/// `b` is exactly the Python int 2 or -1 or the Python float 0.5 (NumPy's `fast_scalar_power`): the
+/// result is the same, but the warnings name that ufunc, and it is faster.
+fn fast_scalar_power(a: &Bound<'_, PyArray>, b: &Bound<'_, PyAny>) -> Option<Ufunc> {
+    let op = if b.is_exact_instance_of::<pyo3::types::PyInt>() {
+        match b.extract::<i64>().ok()? {
+            2 => Ufunc::Square,
+            -1 => Ufunc::Reciprocal,
+            _ => return None,
+        }
+    } else if b.is_exact_instance_of::<pyo3::types::PyFloat>() && b.extract::<f64>().ok()? == 0.5 {
+        Ufunc::Sqrt
+    } else {
+        return None;
+    };
+    let dtype = a.borrow().inner.dtype();
+    (dtype.is_float() || dtype.is_complex()).then_some(op)
+}
+
 fn inplace(slf: &Bound<'_, PyArray>, other: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<()> {
     let done = ufunc(slf.py(), op, &[slf.as_any(), other], Some(slf.clone()))?;
     done.map(drop).ok_or_else(|| {
@@ -432,6 +478,24 @@ fn memory_order(a: &Array, order: CopyOrder) -> Order {
         CopyOrder::A if a.is_f_contiguous() && !a.is_c_contiguous() => Order::F,
         _ => Order::C,
     }
+}
+
+/// Field names are no indices yet.
+fn no_fields(a: &Array, key: &Bound<'_, PyAny>) -> PyResult<()> {
+    if a.dtype().fields().is_none() {
+        return Ok(());
+    }
+    let name = |k: &Bound<'_, PyAny>| k.is_instance_of::<PyString>();
+    let names = match key.cast::<PyList>() {
+        Ok(l) => !l.is_empty() && l.iter().all(|k| name(&k)),
+        Err(_) => name(key),
+    };
+    if names {
+        return Err(PyNotImplementedError::new_err(
+            "numers does not support access to the fields of records yet",
+        ));
+    }
+    Ok(())
 }
 
 // The operators, one ufunc each (`#[pymethods]` cannot come out of `macro_rules!`).
@@ -613,6 +677,9 @@ impl PyArray {
         if !modulo.is_none() {
             return Ok(slf.py().NotImplemented());
         }
+        if let Some(op) = fast_scalar_power(slf, other) {
+            return unary(slf.as_any(), op);
+        }
         binary(slf.as_any(), other, Ufunc::Power)
     }
 
@@ -624,6 +691,10 @@ impl PyArray {
     }
 
     fn __ipow__(slf: &Bound<'_, Self>, other: &Obj<'_>, _modulo: &Obj<'_>) -> PyResult<()> {
+        if let Some(op) = fast_scalar_power(slf, other) {
+            ufunc(slf.py(), op, &[slf.as_any()], Some(slf.clone()))?;
+            return Ok(());
+        }
         inplace(slf, other, Ufunc::Power)
     }
 
@@ -810,10 +881,12 @@ impl PyArray {
 
     fn __getitem__(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        let key = index_key(key)?;
         let a = slf.borrow().inner.clone();
+        no_fields(&a, key)?;
+        let key = index_key(key)?;
         match guard(py, "getitem", || a.get(&key))? {
             IndexOutput::Scalar(s) => scalar::to_py(py, s),
+            IndexOutput::Element(e) => scalar::element_to_py(py, e, Some(slf)),
             IndexOutput::Array(r) => Ok(Self::wrap_view(slf, r)?.into_any()),
         }
     }
@@ -824,6 +897,7 @@ impl PyArray {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        no_fields(&self.inner, key)?;
         crate::convert::set(py, &self.inner, &index_key(key)?, value)
     }
 
@@ -844,6 +918,18 @@ impl PyArray {
 
     fn __bool__(&self) -> PyResult<bool> {
         match self.inner.len() {
+            1 if !self.inner.dtype().is_numeric() && !self.inner.dtype().is_time() => {
+                match self.first()? {
+                    Element::Str(s) => Ok(!s.is_empty()),
+                    Element::Bytes(b) => Ok(!b.is_empty()),
+                    Element::Record(r) if r.dtype().fields().is_none() => {
+                        Ok(r.element_bytes().concat().iter().any(|&b| b != 0))
+                    }
+                    _ => Err(PyNotImplementedError::new_err(
+                        "numers does not support the truth value of records yet",
+                    )),
+                }
+            }
             1 => Ok(self
                 .inner
                 .item_flat(0)
@@ -882,13 +968,13 @@ impl PyArray {
     }
 
     fn __repr__(&self) -> PyResult<String> {
+        crate::options::printable(&self.inner)?;
         let text = numers::array_repr(&self.inner, &numers::get_printoptions());
         crate::options::printed(text)
     }
 
     fn __str__(&self) -> PyResult<String> {
-        let text = numers::array_str(&self.inner, &numers::get_printoptions());
-        crate::options::printed(text)
+        crate::options::array_text(&self.inner)
     }
 
     fn __format__(&self, py: Python<'_>, spec: &str) -> PyResult<String> {
@@ -1024,10 +1110,8 @@ impl PyArray {
         args: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let a = &self.inner;
-        let s = match args.len() {
-            0 if a.len() == 1 => a
-                .item_flat(0)
-                .map_err(|e| crate::error::to_py(py, e, "item"))?,
+        let e = match args.len() {
+            0 if a.len() == 1 => self.first()?,
             0 => {
                 return Err(PyValueError::new_err(
                     "can only convert an array of size 1 to a Python scalar",
@@ -1042,7 +1126,7 @@ impl PyArray {
                         "index {i} is out of bounds for size {n}"
                     )));
                 }
-                guard(py, "item", || a.item_flat(flat as usize))?
+                self.flat_element(py, flat as usize)?
             }
             _ => {
                 let key = match args.len() {
@@ -1051,7 +1135,8 @@ impl PyArray {
                 };
                 let key: Vec<IndexItem> = key.into_iter().map(IndexItem::Int).collect();
                 match guard(py, "item", || a.get(&key))? {
-                    IndexOutput::Scalar(s) => s,
+                    IndexOutput::Scalar(s) => Element::Scalar(s),
+                    IndexOutput::Element(e) => guard(py, "item", || e.element(&[]))?,
                     IndexOutput::Array(_) => {
                         return Err(PyValueError::new_err(
                             "incorrect number of indices for array",
@@ -1060,7 +1145,7 @@ impl PyArray {
                 }
             }
         };
-        builtin(py, s)
+        scalar::element_builtin(py, e)
     }
 
     #[pyo3(signature = (order="C"))]
@@ -1084,22 +1169,33 @@ impl PyArray {
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
         let rebuild = py.import("numers")?.getattr("_reconstruct")?;
-        let args = (
-            self.shape(py)?,
-            self.inner.dtype().typestr(),
-            self.tobytes(py, "C")?,
-        );
+        let dtype = self.inner.dtype();
+        let dtype = match dtype.fields() {
+            None => dtype.typestr().into_pyobject(py)?.into_any(),
+            Some(_) => Bound::new(py, PyDType::from(dtype))?.into_any(),
+        };
+        let args = (self.shape(py)?, dtype, self.tobytes(py, "C")?);
         Ok((rebuild, args.into_pyobject(py)?))
     }
 
     #[getter]
     fn __array_interface__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let a = &self.inner;
+        // Consumers turn the gaps of a `descr` into fields. Without this they ask `__array__`.
+        let exact = a
+            .dtype()
+            .fields()
+            .is_none_or(|l| l.pieces().is_some_and(|p| p.iter().all(Result::is_ok)));
+        if !exact {
+            return Err(PyAttributeError::new_err(
+                "the array interface cannot describe records with gaps",
+            ));
+        }
         let d = PyDict::new(py);
         d.set_item("version", 3)?;
         d.set_item("shape", self.shape(py)?)?;
         d.set_item("typestr", a.dtype().typestr())?;
-        d.set_item("descr", vec![("", a.dtype().typestr())])?;
+        d.set_item("descr", crate::dtype::descr(py, a.dtype())?)?;
         d.set_item("data", (a.as_ptr().expose_provenance(), !a.is_writeable()))?;
         d.set_item(
             "strides",
@@ -1120,7 +1216,19 @@ impl PyArray {
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let np = slf.py().import("numpy")?;
-        let mut out = np.call_method1("asarray", (PyMemoryView::from(slf.as_any())?,))?;
+        let a = slf.borrow().inner.clone();
+        let mut out = if a.dtype().is_numeric() {
+            np.call_method1("asarray", (PyMemoryView::from(slf.as_any())?,))?
+        } else {
+            // As raw bytes: buffers have no formats for datetimes and for some records.
+            let (size, shape, strides) = (a.itemsize(), a.shape(), a.strides());
+            let raw = guard(slf.py(), "__array__", || {
+                a.view_with_dtype(DType::opaque(size, 1)?, 0, shape, strides)
+            })?;
+            let raw = Bound::new(slf.py(), PyArray::derived(slf, raw))?;
+            let raw = np.call_method1("asarray", (raw,))?; // through the array interface
+            raw.call_method1("view", (crate::dtype::to_numpy(np.as_any(), a.dtype())?,))?
+        };
         if let Some(d) = dtype.filter(|d| !d.is_none()) {
             let cast = out.call_method1("astype", (d,))?;
             if copy == Some(false)
@@ -1167,8 +1275,24 @@ impl PyArray {
 
 impl PyArray {
     fn item0<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let s = guard(py, "item", || self.inner.item_flat(0))?;
-        builtin(py, s)
+        scalar::element_builtin(py, self.flat_element(py, 0)?)
+    }
+
+    fn first(&self) -> PyResult<Element> {
+        Python::attach(|py| self.flat_element(py, 0))
+    }
+
+    /// The element at a position in C order.
+    fn flat_element(&self, py: Python<'_>, at: usize) -> PyResult<Element> {
+        let a = &self.inner;
+        guard(py, "item", || {
+            let mut index = vec![0; a.ndim()];
+            let mut rest = at;
+            for (i, &n) in index.iter_mut().zip(a.shape()).rev() {
+                (*i, rest) = (rest % n.max(1), rest / n.max(1));
+            }
+            a.element(&index)
+        })
     }
 
     /// `int(a)`, `float(a)`, `complex(a)`: only for 0-d arrays, as in NumPy 2.5.

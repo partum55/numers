@@ -6,6 +6,49 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [1.0.0-rc.4] - 2026-12-19
+
+### Added
+
+- The dtypes `str_`, `bytes_`, `datetime64`, `timedelta64`, `void` and structured dtypes: arrays of them can be
+  created, copied, indexed, joined, reshaped, printed, pickled and exchanged with NumPy. Computing with them (casts to
+  numbers, comparisons, ufuncs, sorting, fields) is not there yet and raises `NotImplementedError`.
+- `exceptions.DTypePromotionError`.
+- `bench/`: the benchmark against NumPy over every shared function (`bench/readme.py`, `bench/charts.py`).
+
+### Changed
+
+- Faster, with the same results (bit for bit where NumPy's own order is known): `take`, `take_along_axis` and
+  fancy indexing; `max`, `min`, `argmax`, `argmin`, `nanmax`, `nanmin`, `maximum.reduce`; the `fft` family (mixed-radix
+  plans, cached); `percentile`, `quantile`, `median` and their `nan*` forms (selection instead of sorting); boolean masks,
+  `putmask`, `place`, `compress`; `histogram`, `histogram_bin_edges`, `frexp`, `ldexp`, `pad`, `clip`, `full`, `copy`;
+  `sum`, `mean`, `var`, `std` and their `nan*` forms; the float ufuncs, whose error checks no longer stop vectorization;
+  `any`, `all`, integer `arange`, `insert`, `delete`, and the 1-D `dot`, `vdot`, `inner`, `linalg.norm` and
+  `linalg.vector_norm`.
+- New ufunc results are not cleared before the loop writes them.
+- `a ** 2`, `a ** -1` and `a ** 0.5` on float and complex arrays call `square`, `reciprocal` and `sqrt`, as NumPy does,
+  so their warnings name the same ufunc.
+- Float 1-D `dot`, `vdot`, `inner` and `linalg.norm` sum in 32 lanes: far more accurate on long vectors than the single
+  running sum before, and within rounding of NumPy's BLAS rather than equal to it.
+- **Breaking, Rust:** `DType`, `Scalar`, `Error` and `IndexOutput` have new variants, `DType::is_numeric` is true for
+  numbers and booleans only, and `Scalar::to_c128` returns an `Option`.
+
+### Fixed
+
+- `genfromtxt(dtype=None)` infers bool, int64, float64 or complex128 per column as NumPy does, and raises
+  `NotImplementedError` where NumPy would return a structured array; it returned float64.
+- `a[0] = [[1, 2]]` on a 2-d array raises NumPy's `ValueError`; nested lists deeper than the target were accepted.
+- `sum`, `mean`, `var`, `std` and their `nan*` forms of contiguous arrays over 8192 elements could differ from NumPy in
+  the last bit; NumPy sums the whole array pairwise when it needs no cast.
+- Underflow is reported as the processor reports it: for tiny inexact products, quotients and powers, including those
+  that round to zero, and never for tiny sums. `reciprocal` of a subnormal reports overflow, not division by zero.
+- `arange` of a small integer dtype wraps past its range as NumPy does; it raised `TypeError`.
+- float32 `histogram` bin edges and `density=True` could differ from NumPy in the last bit.
+- `histogramdd` with too many bins raises.
+- `resize` gives NumPy's errors on Python 3.14.
+- `view` to a smaller dtype whose size does not divide the old one raises.
+- Complex fields of NumPy records whose size is no multiple of the field's are copied, not misread.
+
 ## [1.0.0-rc.3] - 2026-12-18
 
 ### Added
@@ -145,7 +188,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.3...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.4...HEAD
+[1.0.0-rc.4]: https://github.com/partum55/numers/compare/v1.0.0-rc.3...v1.0.0-rc.4
 [1.0.0-rc.3]: https://github.com/partum55/numers/compare/v1.0.0-rc.2...v1.0.0-rc.3
 [1.0.0-rc.2]: https://github.com/partum55/numers/compare/v1.0.0-rc.1...v1.0.0-rc.2
 [1.0.0-rc.1]: https://github.com/partum55/numers/compare/v0.1.7...v1.0.0-rc.1

@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "numers"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "faer",
  "miniz_oxide",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "numers-py"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "numers",
  "pyo3",

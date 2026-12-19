@@ -7,10 +7,12 @@ use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
 
+pub use crate::datetime::{TimeBase, TimeUnit};
+pub use crate::structured::{Field, StructId, StructLayout};
+
 /// Element dtype of an [`crate::Array`].
 ///
-/// Non-exhaustive: Wave C6 adds `F16`, string, datetime and structured dtypes, all staying
-/// `Copy` (structured layouts are interned and referred to by id).
+/// `Copy` and small: the layouts of structured dtypes are interned and referred to by id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DType {
@@ -29,12 +31,39 @@ pub enum DType {
     F64,
     C64,
     C128,
-    /// Opaque fixed-size elements (e.g. external structured/string/datetime buffers).
+    /// Opaque fixed-size elements: NumPy's unstructured `void` (`V10`).
     Opaque {
         size: usize,
         align: usize,
     },
+    /// Strings of up to this many Unicode code points, stored as UTF-32 and padded with NULs
+    /// (`U5`, `str_`). `Str(0)` is NumPy's `U`, whose width comes from the data.
+    Str(u32),
+    /// Byte strings of up to this many bytes, padded with NULs (`S5`, `bytes_`).
+    Bytes(u32),
+    /// Moments counted in this unit from 1970 (`M8[s]`), in an `i64`; `i64::MIN` is "not a time".
+    Datetime(TimeUnit),
+    /// Durations counted in this unit (`m8[s]`).
+    Timedelta(TimeUnit),
+    /// Records with named fields.
+    Struct(StructId),
 }
+
+// Every array holds a dtype and kernels pass it around by value.
+const _: () = assert!(size_of::<DType>() <= 24);
+
+/// The dtypes without numeric kernels, as a pattern: matches on numbers stay exhaustive.
+macro_rules! not_numeric {
+    () => {
+        $crate::DType::Opaque { .. }
+            | $crate::DType::Str(_)
+            | $crate::DType::Bytes(_)
+            | $crate::DType::Datetime(_)
+            | $crate::DType::Timedelta(_)
+            | $crate::DType::Struct(_)
+    };
+}
+pub(crate) use not_numeric;
 
 const LONG_64: bool = size_of::<c_long>() == 8;
 /// Native pointer-sized signed integer (`intp`).
@@ -62,6 +91,10 @@ impl DType {
             DType::I64 | DType::U64 | DType::F64 | DType::C64 => 8,
             DType::C128 => 16,
             DType::Opaque { size, .. } => size,
+            DType::Str(n) => 4 * n as usize,
+            DType::Bytes(n) => n as usize,
+            DType::Datetime(_) | DType::Timedelta(_) => 8,
+            DType::Struct(s) => s.size(),
         }
     }
 
@@ -71,11 +104,14 @@ impl DType {
             DType::C64 => 4,
             DType::C128 => 8,
             DType::Opaque { align, .. } => align,
+            DType::Str(_) => 4,
+            DType::Bytes(_) => 1,
+            DType::Struct(s) => s.align(),
             other => other.size(),
         }
     }
 
-    /// Canonical NumPy dtype name.
+    /// Canonical NumPy dtype name, without the width or unit; [`DType::full_name`] has them.
     pub const fn name(self) -> &'static str {
         match self {
             DType::Bool => "bool",
@@ -92,11 +128,15 @@ impl DType {
             DType::F64 => "float64",
             DType::C64 => "complex64",
             DType::C128 => "complex128",
-            DType::Opaque { .. } => "void",
+            DType::Opaque { .. } | DType::Struct(_) => "void",
+            DType::Str(_) => "str",
+            DType::Bytes(_) => "bytes",
+            DType::Datetime(_) => "datetime64",
+            DType::Timedelta(_) => "timedelta64",
         }
     }
 
-    /// One-character NumPy kind code (`b`, `i`, `u`, `f`, `c`, `V`).
+    /// One-character NumPy kind code (`b`, `i`, `u`, `f`, `c`, `V`, `U`, `S`, `M`, `m`).
     pub const fn kind_char(self) -> char {
         match self {
             DType::Bool => 'b',
@@ -104,7 +144,11 @@ impl DType {
             DType::U8 | DType::U16 | DType::U32 | DType::U64 => 'u',
             DType::F16 | DType::F32 | DType::F64 => 'f',
             DType::C64 | DType::C128 => 'c',
-            DType::Opaque { .. } => 'V',
+            DType::Opaque { .. } | DType::Struct(_) => 'V',
+            DType::Str(_) => 'U',
+            DType::Bytes(_) => 'S',
+            DType::Datetime(_) => 'M',
+            DType::Timedelta(_) => 'm',
         }
     }
 
@@ -137,22 +181,63 @@ impl DType {
             DType::F64 => 'd',
             DType::C64 => 'F',
             DType::C128 => 'D',
-            DType::Opaque { .. } => 'V',
+            _ => self.kind_char(),
         }
     }
 
-    /// NumPy array-interface `typestr` (`"<f8"`, `"|b1"`, `"|V12"`).
+    /// NumPy array-interface `typestr` (`"<f8"`, `"|b1"`, `"|V12"`, `"<U5"`,
+    /// `"<M8[ns]"`). A structured dtype is only its size here.
     pub fn typestr(self) -> String {
         let le = cfg!(target_endian = "little");
         match self {
             DType::Bool => "|b1".to_string(),
             DType::I8 => "|i1".to_string(),
             DType::U8 => "|u1".to_string(),
-            DType::Opaque { size, .. } => format!("|V{size}"),
+            DType::Opaque { .. } | DType::Struct(_) => format!("|V{}", self.size()),
+            DType::Bytes(n) => format!("|S{n}"),
+            DType::Str(n) => format!("{}U{n}", if le { '<' } else { '>' }),
+            DType::Datetime(u) | DType::Timedelta(u) => {
+                format!("{}{}8{u}", if le { '<' } else { '>' }, self.kind_char())
+            }
             _ => {
                 let endian = if le { '<' } else { '>' };
                 format!("{endian}{}{}", self.kind_char(), self.size())
             }
+        }
+    }
+
+    /// NumPy's `dtype.name`: `float64`, `str160`, `bytes40`, `void96`, `datetime64[25s]`.
+    pub fn full_name(self) -> String {
+        match self {
+            DType::Datetime(u) | DType::Timedelta(u) => format!("{}{u}", self.name()),
+            d if d.is_numeric() || d.size() == 0 => d.name().to_string(),
+            d => format!("{}{}", d.name(), 8 * d.size()),
+        }
+    }
+
+    /// What NumPy's `repr` writes between `dtype(` and `)`: `'float64'`, `'<U5'`, `'S5'`,
+    /// `'<M8[ns]'`, `[('a', '<i4')]`.
+    pub fn repr_text(self) -> String {
+        match self {
+            DType::Struct(s) => s.layout().repr_text(),
+            d if d.is_numeric() => format!("'{}'", d.name()),
+            _ => self.field_text(),
+        }
+    }
+
+    /// The dtype as the `repr` of a structured dtype writes it for a field: `'<f8'`, `'?'`,
+    /// `'S5'`, `'<U'`.
+    pub fn field_text(self) -> String {
+        match self {
+            DType::Bool => "'?'".into(),
+            DType::Struct(s) => s.layout().text(false),
+            DType::Str(0) | DType::Bytes(0) | DType::Opaque { size: 0, .. } => {
+                format!(
+                    "'{}'",
+                    self.typestr().trim_start_matches('|').trim_end_matches('0')
+                )
+            }
+            _ => format!("'{}'", self.typestr().trim_start_matches('|')),
         }
     }
 
@@ -188,14 +273,15 @@ impl DType {
                 )));
             }
         };
-        if native || self.size() == 1 {
+        if native || self.size() == 1 || matches!(self, DType::Bytes(_) | DType::Opaque { .. }) {
             Ok(self)
         } else {
             Err(Error::NotImplemented("dtypes in non-native byte order"))
         }
     }
 
-    /// PEP-3118 buffer-protocol format string (`None` for opaque elements).
+    /// PEP-3118 buffer-protocol format string of a number (`None` for other dtypes, whose
+    /// formats [`DType::pep3118`] makes).
     pub const fn buffer_format(self) -> Option<&'static CStr> {
         Some(match self {
             DType::Bool => c"?",
@@ -224,8 +310,26 @@ impl DType {
             DType::F64 => c"d",
             DType::C64 => c"Zf",
             DType::C128 => c"Zd",
-            DType::Opaque { .. } => return None,
+            not_numeric!() => return None,
         })
+    }
+
+    /// The PEP-3118 format of any dtype: `d`, `5w`, `5s`, `T{=i:a:=d:b:}`. NumPy has none for
+    /// datetimes and for fields that overlap or are out of order, and neither has numers.
+    pub fn pep3118(self) -> Result<String> {
+        if let Some(f) = self.buffer_format() {
+            return Ok(f.to_string_lossy().into_owned());
+        }
+        match self {
+            DType::Str(n) => Ok(format!("{n}w")),
+            DType::Bytes(n) => Ok(format!("{n}s")),
+            DType::Opaque { size, .. } => Ok(format!("{size}x")),
+            DType::Struct(s) => s.layout().pep3118(),
+            _ => Err(Error::Value(format!(
+                "cannot include dtype '{}' in a buffer",
+                self.kind_char()
+            ))),
+        }
     }
 
     pub const fn is_bool(self) -> bool {
@@ -252,8 +356,56 @@ impl DType {
         matches!(self, DType::C64 | DType::C128)
     }
 
+    /// Booleans, integers, floats and complex numbers: the dtypes with numeric kernels.
     pub const fn is_numeric(self) -> bool {
-        !self.is_opaque()
+        !matches!(self, not_numeric!())
+    }
+
+    /// `Datetime` or `Timedelta`.
+    pub const fn is_time(self) -> bool {
+        matches!(self, DType::Datetime(_) | DType::Timedelta(_))
+    }
+
+    /// `Str` or `Bytes`.
+    pub const fn is_text(self) -> bool {
+        matches!(self, DType::Str(_) | DType::Bytes(_))
+    }
+
+    /// The layout of a structured dtype.
+    pub fn fields(self) -> Option<&'static StructLayout> {
+        match self {
+            DType::Struct(s) => Some(s.layout()),
+            _ => None,
+        }
+    }
+
+    /// The error of `op`, which NumPy has for this dtype and numers does not yet, unless the
+    /// dtype is numeric.
+    pub(crate) fn numeric(self, op: &'static str) -> Result<()> {
+        if self.is_numeric() {
+            return Ok(());
+        }
+        Err(Error::NotYet { op, dtype: self })
+    }
+
+    /// The error of `op`, which NumPy does not have for this dtype either, unless the dtype is
+    /// numeric.
+    pub(crate) fn number(self, op: &'static str) -> Result<()> {
+        if self.is_numeric() {
+            return Ok(());
+        }
+        Err(Error::UnsupportedDType { op, dtype: self })
+    }
+
+    /// What byte strides of an array must be multiples of. Numeric kernels count in elements; the
+    /// other dtypes are only ever moved as bytes, so the stride of a field in a record will do.
+    pub const fn stride_unit(self) -> usize {
+        let unit = if self.is_numeric() {
+            self.size()
+        } else {
+            self.align()
+        };
+        if unit == 0 { 1 } else { unit }
     }
 
     pub const fn is_opaque(self) -> bool {
@@ -269,14 +421,65 @@ impl DType {
     }
 
     /// Whether the integer `v` is a value of `self`: NumPy's bounds check for a Python integer
-    /// given to an array of this dtype. Never for `Bool`, always for floats and complex.
+    /// given to an array of this dtype. Never for `Bool`, always for floats and complex. A
+    /// timedelta holds the `i64`s, the least of them as NaT.
     pub fn holds_int(self, v: i128) -> bool {
         fits(v, self)
     }
 
-    /// Parses a dtype string name (`"float64"`, `"int"`) or type code (`"f8"`, `"<i4"`, `"?"`, `"l"`).
+    /// Parses a dtype string name (`"float64"`, `"int"`), a type code (`"f8"`, `"<i4"`, `"?"`, `"l"`,
+    /// `"U5"`, `"M8[ns]"`) or a list of fields (`"i4,f8"`).
+    ///
+    /// ```
+    /// use numers::DType;
+    ///
+    /// assert_eq!(DType::parse("U5")?, DType::Str(5));
+    /// assert_eq!(DType::parse("M8[1000ms]")?.typestr(), "<M8[1000ms]");
+    /// let record = DType::parse("i4, (2,)f8")?;
+    /// assert_eq!(record.to_string(), "[('f0', '<i4'), ('f1', '<f8', (2,))]");
+    /// # Ok::<(), numers::Error>(())
+    /// ```
     pub fn parse(s: &str) -> Result<DType> {
-        named(s).or_else(|| coded(s)).ok_or(Error::InvalidValue)
+        if let Some(d) = named(s) {
+            return Ok(d);
+        }
+        if crate::structured::is_field_list(s) {
+            return crate::structured::parse_fields(s);
+        }
+        match crate::datetime::parse_dtype(s)? {
+            Some(d) => Ok(d),
+            None => coded(s).ok_or_else(|| {
+                let swapped = if cfg!(target_endian = "little") {
+                    '>'
+                } else {
+                    '<'
+                };
+                match s.strip_prefix(swapped).map(coded) {
+                    Some(Some(_)) => Error::NotImplemented("dtypes in non-native byte order"),
+                    _ => Error::Type(format!("data type '{s}' not understood")),
+                }
+            }),
+        }
+    }
+
+    /// The dtype that an array gets for `self`: `U` and `S` without a width hold one character.
+    pub(crate) const fn allocated(self) -> Self {
+        match self {
+            DType::Str(0) => DType::Str(1),
+            DType::Bytes(0) => DType::Bytes(1),
+            d => d,
+        }
+    }
+}
+
+/// NumPy's `str(dtype)`: `float64`, `<U5`, `|S5`, `datetime64[ns]`, `[('a', '<i4')]`.
+impl std::fmt::Display for DType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DType::Struct(s) => f.write_str(&s.layout().text(true)),
+            DType::Str(_) | DType::Bytes(_) | DType::Opaque { .. } => f.write_str(&self.typestr()),
+            _ => f.write_str(&self.full_name()),
+        }
     }
 }
 
@@ -325,6 +528,9 @@ fn named(s: &str) -> Option<DType> {
         "float64" | "double" | "float" => DType::F64,
         "complex64" | "csingle" => DType::C64,
         "complex128" | "cdouble" | "complex" => DType::C128,
+        "str" | "str_" | "unicode" => DType::Str(0),
+        "bytes" | "bytes_" => DType::Bytes(0),
+        "void" => DType::Opaque { size: 0, align: 1 },
         _ => return None,
     })
 }
@@ -357,6 +563,10 @@ fn coded(s: &str) -> Option<DType> {
             'd' => DType::F64,
             'F' => DType::C64,
             'D' => DType::C128,
+            'U' => DType::Str(0),
+            'S' => DType::Bytes(0),
+            'c' => DType::Bytes(1),
+            'V' => DType::Opaque { size: 0, align: 1 },
             _ => return None,
         }
     } else {
@@ -379,6 +589,9 @@ fn coded(s: &str) -> Option<DType> {
             ('f', 8) => DType::F64,
             ('c', 8) => DType::C64,
             ('c', 16) => DType::C128,
+            ('U', n) if n <= i32::MAX as usize / 4 => DType::Str(n as u32),
+            ('S', n) if n <= i32::MAX as usize => DType::Bytes(n as u32),
+            ('V', n) if n <= i32::MAX as usize => DType::Opaque { size: n, align: 1 },
             _ => return None,
         }
     };
@@ -387,11 +600,12 @@ fn coded(s: &str) -> Option<DType> {
     } else {
         b'<'
     };
-    (order != swapped || dtype.size() == 1).then_some(dtype)
+    let no_order = dtype.size() == 1 || matches!(dtype, DType::Bytes(_) | DType::Opaque { .. });
+    (order != swapped || no_order).then_some(dtype)
 }
 
 /// How much [`can_cast`] lets a cast change values, matching NumPy's `casting` argument.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Casting {
     No,
     Equiv,
@@ -439,7 +653,7 @@ fn kind(d: DType) -> Result<Kind> {
         DType::I8 | DType::I16 | DType::I32 | DType::I64 => Kind::Signed,
         DType::F16 | DType::F32 | DType::F64 => Kind::Float,
         DType::C64 | DType::C128 => Kind::Complex,
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        not_numeric!() => return Err(Error::Type(format!("dtype {d} is not numeric"))),
     })
 }
 
@@ -449,8 +663,11 @@ fn wider(a: DType, b: DType) -> DType {
 
 /// Smallest type to which both `a` and `b` cast safely (`numpy.promote_types`).
 pub fn promote_types(a: DType, b: DType) -> Result<DType> {
-    if a == b {
+    if a == b && a.fields().is_none() {
         return Ok(a);
+    }
+    if !(a.is_numeric() && b.is_numeric()) {
+        return crate::element::promote(a, b);
     }
     let (ka, kb) = (kind(a)?, kind(b)?);
     let (lo, hi, klo, khi) = if ka <= kb {
@@ -493,7 +710,7 @@ pub fn can_cast(from: DType, to: DType, casting: Casting) -> bool {
         return true;
     }
     let (Ok(kf), Ok(kt)) = (kind(from), kind(to)) else {
-        return false;
+        return crate::element::cast_safety(from, to).is_some_and(|needs| needs <= casting);
     };
     match casting {
         Casting::No | Casting::Equiv => false,
@@ -511,10 +728,16 @@ fn fits(v: i128, d: DType) -> bool {
         DType::U16 => u16::try_from(v).is_ok(),
         DType::I32 => i32::try_from(v).is_ok(),
         DType::U32 => u32::try_from(v).is_ok(),
-        DType::I64 => i64::try_from(v).is_ok(),
+        // A timedelta is an i64 too; i64::MIN becomes NaT, as in NumPy.
+        DType::I64 | DType::Timedelta(_) => i64::try_from(v).is_ok(),
         DType::U64 => u64::try_from(v).is_ok(),
         DType::F16 | DType::F32 | DType::F64 | DType::C64 | DType::C128 => true,
-        DType::Bool | DType::Opaque { .. } => false,
+        DType::Bool
+        | DType::Opaque { .. }
+        | DType::Str(_)
+        | DType::Bytes(_)
+        | DType::Datetime(_)
+        | DType::Struct(_) => false,
     }
 }
 
@@ -556,6 +779,18 @@ pub fn result_type(args: &[Operand]) -> Result<DType> {
         (None, Some(Kind::Complex)) => DType::C128,
         (None, Some(Kind::Float)) => DType::F64,
         (None, Some(_)) => INTP,
+        // A Python int is a number of the timedelta's units.
+        (Some(s @ DType::Timedelta(_)), Some(Kind::Signed)) => s,
+        (Some(s), Some(w)) if !s.is_numeric() => {
+            return Err(Error::Promotion(format!(
+                "The DType {s} and a Python {} do not have a common DType.",
+                match w {
+                    Kind::Complex => "complex",
+                    Kind::Float => "float",
+                    _ => "int",
+                }
+            )));
+        }
         (Some(s), Some(w)) => match (kind(s)?, w) {
             (Kind::Bool, Kind::Signed) => INTP,
             (Kind::Bool | Kind::Unsigned | Kind::Signed, Kind::Float) => DType::F64,
@@ -569,6 +804,9 @@ pub fn result_type(args: &[Operand]) -> Result<DType> {
         if let Operand::Int(v) = arg
             && !fits(v, out)
         {
+            if out.is_time() {
+                return Err(Error::Overflow);
+            }
             return Err(Error::InvalidValue);
         }
     }
@@ -610,9 +848,11 @@ pub fn min_scalar_type_of(value: crate::Scalar) -> DType {
         crate::Scalar::U64(v) => Operand::Int(v.into()),
         _ if dtype.is_bool() => Operand::Bool,
         _ if dtype.is_complex() => {
-            let z = value.to_c128();
-            let fits = z.re.abs() < 3.4e38 && z.im.abs() < 3.4e38;
-            return if fits { DType::C64 } else { DType::C128 };
+            let single = |z: Complex<f64>| z.re.abs() < 3.4e38 && z.im.abs() < 3.4e38;
+            return match value.to_c128() {
+                Some(z) if single(z) => DType::C64,
+                _ => DType::C128,
+            };
         }
         _ => match (dtype.is_integer(), value.to_i64(), value.to_f64()) {
             (true, Some(v), _) => Operand::Int(v.into()),
@@ -658,6 +898,59 @@ mod tests {
         );
         assert_eq!(DType::Bool.typestr(), "|b1");
         assert!(DType::parse(">i4").is_err() || cfg!(target_endian = "big"));
+    }
+
+    #[test]
+    fn names_and_errors_of_the_other_dtypes() {
+        let names = |s: &str| {
+            let d = DType::parse(s).unwrap();
+            (d.full_name(), d.to_string(), d.repr_text(), d.num())
+        };
+        let want = |a: &str, b: &str, c: &str, n| (a.into(), b.into(), c.into(), n);
+        assert_eq!(names("U5"), want("str160", "<U5", "'<U5'", 19));
+        assert_eq!(names("S"), want("bytes", "|S0", "'S'", 18));
+        assert_eq!(names("V10"), want("void80", "|V10", "'V10'", 20));
+        assert_eq!(
+            names("M8[25s]"),
+            want("datetime64[25s]", "datetime64[25s]", "'<M8[25s]'", 21)
+        );
+        assert_eq!(names("m8"), want("timedelta64", "timedelta64", "'<m8'", 22));
+        let fields = "[('f0', '<i4'), ('f1', '?')]";
+        assert_eq!(names("i4,?"), want("void40", fields, fields, 20));
+
+        // Who refuses, NumPy or only numers, shows in the kind of error.
+        let s = DType::Str(3);
+        assert!(matches!(
+            promote_types(s, DType::Opaque { size: 3, align: 1 }),
+            Err(Error::Promotion(_))
+        ));
+        assert!(matches!(
+            result_type(&[Operand::Array(s), Operand::Int(1)]),
+            Err(Error::Promotion(_))
+        ));
+        assert_eq!(
+            s.numeric("diff"),
+            Err(Error::NotYet {
+                op: "diff",
+                dtype: s
+            })
+        );
+        assert_eq!(
+            s.number("sin"),
+            Err(Error::UnsupportedDType {
+                op: "sin",
+                dtype: s
+            })
+        );
+        assert!(matches!(DType::parse("a5"), Err(Error::Type(_))));
+        if cfg!(target_endian = "little") {
+            for swapped in [">U5", ">i4", ">M8[s]"] {
+                assert!(matches!(
+                    DType::parse(swapped),
+                    Err(Error::NotImplemented(_))
+                ));
+            }
+        }
     }
 
     #[test]
@@ -707,5 +1000,19 @@ mod tests {
         assert!(DType::I64.holds_int(i64::MIN.into()) && !DType::I64.holds_int(1 << 63));
         assert!(DType::U64.holds_int(u64::MAX.into()) && DType::F32.holds_int(1 << 100));
         assert!(!DType::Bool.holds_int(0));
+        let m8 = DType::parse("m8[s]").unwrap();
+        let min = i128::from(i64::MIN);
+        for (v, fits) in [
+            (i64::MAX.into(), true),
+            (1 << 63, false),
+            (min, true),
+            (min - 1, false),
+            (1 << 100, false),
+        ] {
+            assert_eq!(m8.holds_int(v), fits, "{v}");
+            let both = result_type(&[Operand::Array(m8), Operand::Int(v)]);
+            assert_eq!(both, if fits { Ok(m8) } else { Err(Error::Overflow) });
+        }
+        assert!(!DType::parse("M8[s]").unwrap().holds_int(0));
     }
 }

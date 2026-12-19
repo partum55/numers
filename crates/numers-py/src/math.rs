@@ -399,13 +399,17 @@ pub fn interp(
     if values.dtype().is_complex() {
         let mut fp = Vec::with_capacity(values.len());
         guard(py, "interp", || {
-            values.for_each_scalar(|_, s| fp.push(s.to_c128()))
+            values.for_each_scalar(|_, s| fp.push(s.to_c128().expect("a complex array")))
         })?;
         let end = |o: Option<&Obj<'_>>| -> PyResult<Option<numers::Complex<f64>>> {
             let number = |o: &Obj<'_>| {
                 infer(o)?.ok_or_else(|| PyTypeError::new_err("left and right must be numbers"))
             };
-            Ok(o.map(number).transpose()?.map(numers::Scalar::to_c128))
+            let complex = |s: numers::Scalar| {
+                s.to_c128()
+                    .ok_or_else(|| PyTypeError::new_err("left and right must be numbers"))
+            };
+            o.map(number).transpose()?.map(complex).transpose()
         };
         let (left, right) = (end(left)?, end(right)?);
         let r = guard(py, "interp", || {

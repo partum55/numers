@@ -96,11 +96,7 @@ pub type EigVals = Array;
 // ============================================================================
 
 fn ensure_numeric(d: DType) -> Result<()> {
-    if d.is_opaque() {
-        Err(Error::InvalidValue)
-    } else {
-        Ok(())
-    }
+    d.number("linear algebra")
 }
 
 /// Common promoted dtype across numeric `dtypes` using `promote_types`.
@@ -192,7 +188,7 @@ fn cast_array(a: &Array, target: DType) -> Result<Array> {
                 DType::F64 => a.map_unary(|x: $src_ty| Cast::<f64>::cast(x)),
                 DType::C64 => a.map_unary(|x: $src_ty| Complex::new(Cast::<f32>::cast(x), 0.0)),
                 DType::C128 => a.map_unary(|x: $src_ty| Complex::new(Cast::<f64>::cast(x), 0.0)),
-                DType::Opaque { .. } => unreachable!(),
+                crate::dtype::not_numeric!() => unreachable!(),
             }
         };
     }
@@ -217,7 +213,7 @@ fn cast_array(a: &Array, target: DType) -> Result<Array> {
             DType::C64 => a.map_unary(|z: Complex<f64>| Complex::new(z.re as f32, z.im as f32)),
             _ => unreachable!(),
         },
-        DType::Opaque { .. } => unreachable!(),
+        crate::dtype::not_numeric!() => unreachable!(),
     }
 }
 
@@ -287,7 +283,10 @@ fn multiply_broadcast(a: &Array, b: &Array, run: DType) -> Result<Array> {
         DType::F64 => mul_t!(f64, |x, y| x * y),
         DType::C64 => mul_t!(Complex<f32>, |x, y| x * y),
         DType::C128 => mul_t!(Complex<f64>, |x, y| x * y),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => Err(Error::UnsupportedDType {
+            op: "multiply",
+            dtype: d,
+        }),
     }
 }
 
@@ -525,7 +524,10 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
         DType::F64 => Array::from_vec(float!(f64), &out_shape),
         DType::C64 => Array::from_vec(complex!(f32), &out_shape),
         DType::C128 => Array::from_vec(complex!(f64), &out_shape),
-        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ (DType::F16 | crate::dtype::not_numeric!()) => Err(Error::UnsupportedDType {
+            op: "matmul",
+            dtype: d,
+        }),
     }
 }
 
@@ -550,10 +552,7 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
         ($t:ty) => {{
             let sa = c_slice::<$t>(&a_c)?;
             let sb = c_slice::<$t>(&b_c)?;
-            let mut acc = <$t>::default();
-            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                acc = acc.add(x.multiply(y));
-            }
+            let acc = crate::kernels::reduce::dot(sa, sb);
             out.set_scalar(&[], ScalarItemExt::from_item(acc))?;
         }};
     }
@@ -589,7 +588,7 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
             }
             out.set_scalar(&[], Scalar::C128(acc))?;
         }
-        DType::F16 | DType::Opaque { .. } => unreachable!(),
+        DType::F16 | crate::dtype::not_numeric!() => unreachable!(),
     }
     Ok(out)
 }
@@ -708,6 +707,9 @@ pub fn inner(a: &Array, b: &Array) -> Result<Array> {
         return multiply_broadcast(a, b, run);
     }
     aligned(a, b, b.ndim() - 1)?;
+    if a.ndim() == 1 && b.ndim() == 1 {
+        return flat_dot_sum(a, b, run, false);
+    }
     tensordot(a, b, &[a.ndim() - 1], &[b.ndim() - 1])
 }
 
@@ -927,7 +929,10 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
             Complex<f64>,
             |acc: Complex<f64>, x: Complex<f64>, y: Complex<f64>| acc + x.conj() * y
         ),
-        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ (DType::F16 | crate::dtype::not_numeric!()) => Err(Error::UnsupportedDType {
+            op: "vecdot",
+            dtype: d,
+        }),
     }
 }
 
@@ -975,8 +980,10 @@ pub fn kron(a: &Array, b: &Array) -> Result<Array> {
             let va = ac.item_flat(ia)?;
             let vb = bc.item_flat(ib)?;
             let val = match run {
-                DType::C64 => Scalar::C64(va.to_c128().into_c64() * vb.to_c128().into_c64()),
-                DType::C128 => Scalar::C128(va.to_c128() * vb.to_c128()),
+                DType::C64 => {
+                    Scalar::C64(va.complex("kron")?.into_c64() * vb.complex("kron")?.into_c64())
+                }
+                DType::C128 => Scalar::C128(va.complex("kron")? * vb.complex("kron")?),
                 _ => {
                     let p = va.to_f64().unwrap_or(0.0) * vb.to_f64().unwrap_or(0.0);
                     Scalar::F64(p).cast_unsafe(run)?
@@ -1325,7 +1332,10 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
         DType::C64 => sum_t!(Complex<f32>, |a: Complex<f32>, b: Complex<f32>| a + b),
         DType::C128 => sum_t!(Complex<f64>, |a: Complex<f64>, b: Complex<f64>| a + b),
         DType::F16 => unreachable!("summed as f32"),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => Err(Error::UnsupportedDType {
+            op: "sum",
+            dtype: d,
+        }),
     }
 }
 
@@ -1585,6 +1595,12 @@ fn real_scalar_to_array(val: f64, dt: DType, shape: &[usize], data: Vec<f64>) ->
 
 /// `numpy.linalg.vector_norm`: vector norm along `axes` (`None` => all axes).
 pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) -> Result<Array> {
+    if axes.is_none()
+        && ord == 2.0
+        && let Some(out) = real_norm(x, keepdims, false)?
+    {
+        return Ok(out);
+    }
     if x.dtype() == DType::F16 {
         return vector_norm(&x.astype(DType::F32)?, axes, keepdims, ord)?.astype(DType::F16);
     }
@@ -1879,6 +1895,18 @@ pub fn norm(
     keepdims: bool,
 ) -> Result<Array> {
     ensure_numeric(x.dtype())?;
+    let two_norm = match ord {
+        None => true,
+        Some(NormOrd::Fro) => x.ndim() == 2,
+        Some(NormOrd::P(p)) => p == 2.0 && x.ndim() == 1,
+        Some(NormOrd::Nuc) => false,
+    };
+    if axis.is_none()
+        && two_norm
+        && let Some(out) = real_norm(x, keepdims, true)?
+    {
+        return Ok(out);
+    }
     match axis {
         None => match ord {
             None => vector_norm(x, None, keepdims, 2.0),
@@ -1930,6 +1958,44 @@ pub fn norm(
         }
         Some(_) => Err(Error::value("Improper number of dimensions to norm.")),
     }
+}
+
+/// The 2-norm of all of `x` as NumPy computes it, for float32 and float64 (and integers and bools,
+/// which it takes as float64): `sqrt(dot(x, x))` of `x` in memory order for `norm` (`by_dot`),
+/// `sqrt(add.reduce(x * x))` of `x` flattened in C order, which sums pairwise, for `vector_norm`.
+/// None for other dtypes and empty arrays, which the general code takes.
+fn real_norm(x: &Array, keepdims: bool, by_dot: bool) -> Result<Option<Array>> {
+    let x = match x.dtype() {
+        DType::F32 | DType::F64 => x.clone(),
+        d if d.is_integer() || d == DType::Bool => x.astype(DType::F64)?,
+        _ => return Ok(None),
+    };
+    if x.is_empty() {
+        return Ok(None);
+    }
+    let shape = if keepdims { vec![1; x.ndim()] } else { vec![] };
+    let flat = if x.is_c_contiguous() {
+        x
+    } else if by_dot && x.is_f_contiguous() {
+        x.transpose(None)?
+    } else {
+        x.copy(Order::C)
+    };
+    macro_rules! go {
+        ($t:ty) => {{
+            let s = c_slice::<$t>(&flat)?;
+            let sq = if by_dot {
+                crate::kernels::reduce::dot(s, s)
+            } else {
+                crate::reduce::pairwise_slice(s, true, 0.0, |v| v * v, |a, b| a + b)
+            };
+            Array::from_vec(vec![sq.sqrt()], &shape)?
+        }};
+    }
+    Ok(Some(match flat.dtype() {
+        DType::F64 => go!(f64),
+        _ => go!(f32),
+    }))
 }
 
 /// `numpy.linalg.cond`: condition number of a matrix (or stack of matrices).
@@ -2220,7 +2286,7 @@ pub fn trace(
         other => other,
     };
     let out_dt = dtype.unwrap_or(default_dt);
-    ensure_numeric(out_dt)?;
+    out_dt.numeric("trace")?;
 
     let acc_dt = if out_dt.is_complex() || out_dt.is_float() {
         out_dt

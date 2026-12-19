@@ -105,10 +105,10 @@ pub fn write_out(
     let dst = out.borrow().inner.clone();
     if !numers::can_cast(r.dtype(), dst.dtype(), numers::Casting::SameKind) {
         return Err(PyTypeError::new_err(format!(
-            "Cannot cast ufunc '{op}' output{which} from dtype('{}') to dtype('{}') with casting \
+            "Cannot cast ufunc '{op}' output{which} from dtype({}) to dtype({}) with casting \
              rule 'same_kind'",
-            r.dtype().name(),
-            dst.dtype().name()
+            r.dtype().repr_text(),
+            dst.dtype().repr_text()
         )));
     }
     let Ok(r) = r.broadcast_to(dst.shape()) else {

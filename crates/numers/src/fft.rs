@@ -9,7 +9,7 @@
 use crate::complex::{Complex, alloc_k_order_like, cast_real_to_float, complex_dtype, real_dtype};
 use crate::kernels::complex::ComplexFloat;
 pub use crate::kernels::fft::Norm;
-use crate::kernels::fft::{Plan1d, RfftPlan, fill_hermitian_buf};
+use crate::kernels::fft::{IrfftPlan, Plan1d, RfftPlan, fill_hermitian_buf};
 use crate::{Array, CopyOrder, DType, Error, Item, Result, resolve_axis};
 
 /// Options for 1-D FFT functions (`n`, `axis`, `norm`).
@@ -50,7 +50,10 @@ enum FftKind {
 fn fft_input(a: &Array) -> Result<Array> {
     match a.dtype() {
         DType::C64 | DType::C128 | DType::F32 | DType::F64 => Ok(a.clone()),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => Err(Error::UnsupportedDType {
+            op: "fft",
+            dtype: d,
+        }),
         _ => cast_real_to_float::<f64>(a),
     }
 }
@@ -129,7 +132,7 @@ where
     Complex<T>: Item,
     R: Item,
 {
-    let plan = Plan1d::<T>::new(n, inverse);
+    let plan = Plan1d::<T>::get(n, inverse);
     let scale = norm.scale::<T>(n, inverse);
     x.zip_lanes_into::<R, Complex<T>, _>(
         out,
@@ -160,7 +163,7 @@ where
     T: ComplexFloat + Item,
     Complex<T>: Item,
 {
-    let plan = RfftPlan::<T>::new(n);
+    let plan = RfftPlan::<T>::get(n);
     let scale = norm.scale::<T>(n, false);
     let buf_len = if n > 1 && n.is_multiple_of(2) {
         n / 2
@@ -202,7 +205,7 @@ where
     Complex<T>: Item,
     R: Item,
 {
-    let plan = Plan1d::<T>::new(n, true);
+    let plan = IrfftPlan::<T>::get(n);
     let scale = norm.scale::<T>(n, true);
     x.zip_lanes_into::<R, T, _>(
         out,
@@ -210,16 +213,25 @@ where
         lane_work(n),
         || {
             (
-                vec![Complex::<T>::zero(); n],
-                vec![Complex::<T>::zero(); plan.scratch_len()],
+                vec![Complex::<T>::zero(); plan.buf_len()],
+                vec![Complex::<T>::zero(); plan.inner.scratch_len()],
             )
         },
         |(buf, scratch), src, dst| {
-            fill_hermitian_buf(buf, n, src.len(), conj_in, |k| to_complex(src[k]));
-            plan.execute(buf, scratch, scale);
-            for (d, z) in dst.iter_mut().zip(buf.iter()) {
-                *d = z.re;
+            if plan.takes_half() {
+                // The half `X_0 ..= X_{n/2}`, cut or padded, both ends real.
+                let half = n / 2;
+                buf.fill(Complex::zero());
+                for (k, slot) in buf.iter_mut().enumerate().take(src.len()) {
+                    let v = to_complex(src[k]);
+                    *slot = if conj_in { v.conj() } else { v };
+                }
+                buf[0].im = T::ZERO;
+                buf[half].im = T::ZERO;
+            } else {
+                fill_hermitian_buf(buf, n, src.len(), conj_in, |k| to_complex(src[k]));
             }
+            plan.execute(buf, dst, scratch, scale);
         },
     )
 }
@@ -231,9 +243,7 @@ fn fft_1d_impl(
     inverse: bool,
     norm: Norm,
 ) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().number("fft")?;
     let ax = resolve_axis(axis, a.ndim())?;
     let n = n.unwrap_or(a.shape()[ax]);
     if n == 0 {
@@ -267,7 +277,7 @@ fn rfft_1d_impl(
     norm: Norm,
     hermitian: bool,
 ) -> Result<Array> {
-    if a.dtype().is_opaque() || a.dtype().is_complex() {
+    if !a.dtype().is_numeric() || a.dtype().is_complex() {
         return Err(Error::InvalidValue);
     }
     let ax = resolve_axis(axis, a.ndim())?;
@@ -298,9 +308,7 @@ fn irfft_1d_impl(
     norm: Norm,
     hermitian: bool,
 ) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().number("irfft")?;
     let ax = resolve_axis(axis, a.ndim())?;
     if a.shape()[ax] == 0 {
         return Err(Error::InvalidValue);
@@ -337,9 +345,7 @@ fn fftn_impl(
     kind: FftKind,
     norm: Norm,
 ) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().number("fftn")?;
     if kind == FftKind::Rfft && a.dtype().is_complex() {
         return Err(Error::InvalidValue);
     }
@@ -485,9 +491,7 @@ pub fn rfftfreq(n: usize, d: f64) -> Result<Array> {
 
 /// `numpy.fft.fftshift` is `roll` by half of each axis (`ifftshift`: back).
 fn shift_impl(a: &Array, axes: Option<&[isize]>, inverse: bool) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().number("fftshift")?;
     let ndim = a.ndim();
     let resolved_axes: Vec<usize> = match axes {
         Some(ax_list) => ax_list

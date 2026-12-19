@@ -11,7 +11,9 @@
 
 pub mod array;
 pub mod create;
+pub mod datetime;
 pub mod dtype;
+pub mod element;
 pub mod err_state;
 pub mod error;
 pub mod index;
@@ -31,6 +33,8 @@ pub mod scalar;
 pub mod shape;
 pub mod sort;
 pub mod storage;
+pub mod strings;
+pub mod structured;
 pub mod testing;
 
 mod kernels;
@@ -46,9 +50,10 @@ pub mod ufunc;
 
 pub use array::Array;
 pub use dtype::{
-    Casting, DType, INTP, Item, Operand, UINTP, can_cast, common_type, min_scalar_type,
-    promote_types, result_type,
+    Casting, DType, Field, INTP, Item, Operand, StructLayout, TimeBase, TimeUnit, UINTP, can_cast,
+    common_type, min_scalar_type, promote_types, result_type,
 };
+pub use element::Element;
 pub use err_state::{
     ErrAction, ErrState, FpEvent, FpFlags, capture_events, get_err, report as report_fp, set_err,
     with_errstate,

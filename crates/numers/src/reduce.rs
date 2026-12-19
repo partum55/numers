@@ -30,6 +30,7 @@ use crate::error::{Error, Result};
 use crate::half::{f16, narrow, widen};
 use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
 use crate::kernels::element::{Bits, Cast, Element, Float, Number, RawBool, Reduce};
+use crate::kernels::extreme;
 use crate::kernels::reduce::NUMPY_BUFFER;
 use crate::layout::{MAX_NDIM, Order, axis_order, normalize_axes, resolve_axis};
 use crate::ufunc::assign;
@@ -92,7 +93,7 @@ pub type Options<'a> = ReduceOptions<'a>;
 /// The result dtype of `what` for elements of `dtype`, following NumPy rules.
 /// Returns `None` for unsupported combinations (such as bitwise on floats/complex or opaque dtypes).
 pub fn result_dtype(what: Reduction, dtype: DType) -> Option<DType> {
-    if dtype.is_opaque() {
+    if !dtype.is_numeric() {
         return None;
     }
     let is_complex = dtype.is_complex();
@@ -108,7 +109,7 @@ pub fn result_dtype(what: Reduction, dtype: DType) -> Option<DType> {
             | DType::U64 => dtype,
             DType::U8 | DType::U16 | DType::U32 => DType::U64,
             DType::Bool | DType::I8 | DType::I16 | DType::I32 => DType::I64,
-            DType::Opaque { .. } => return None,
+            crate::dtype::not_numeric!() => return None,
         },
         Max | Min | Fmax | Fmin => dtype,
         Mean => {
@@ -180,6 +181,127 @@ pub(crate) fn pairwise_fold<T: Copy>(slice: &[T], mut op: impl FnMut(T, T) -> T)
     rec(slice, &mut op)
 }
 
+/// The leaf of [`pairwise_fold`] (at most 128 elements, not empty), loading each with `load`.
+#[inline(always)]
+fn pairwise_leaf<T: Copy, R: Copy>(s: &[T], load: &impl Fn(T) -> R, op: &impl Fn(R, R) -> R) -> R {
+    if s.len() < 8 {
+        return s[1..].iter().fold(load(s[0]), |a, &x| op(a, load(x)));
+    }
+    let mut r: [R; 8] = std::array::from_fn(|j| load(s[j]));
+    let even = s.len() - (s.len() % 8);
+    for chunk in s[8..even].as_chunks::<8>().0 {
+        for j in 0..8 {
+            r[j] = op(r[j], load(chunk[j]));
+        }
+    }
+    for j in 0..4 {
+        r[j] = op(r[2 * j], r[2 * j + 1]);
+    }
+    for j in 0..2 {
+        r[j] = op(r[2 * j], r[2 * j + 1]);
+    }
+    let mut acc = op(r[0], r[1]);
+    for &x in &s[even..] {
+        acc = op(acc, load(x));
+    }
+    acc
+}
+
+/// Where [`pairwise_fold`] splits `len` elements, down to its leaves or `depth` levels, whichever
+/// comes first.
+fn pairwise_nodes(at: usize, len: usize, depth: u32, out: &mut Vec<(usize, usize)>) {
+    if len <= 128 || depth == 0 {
+        out.push((at, len));
+    } else {
+        let mid = len / 2 - (len / 2) % 8;
+        pairwise_nodes(at, mid, depth - 1, out);
+        pairwise_nodes(at + mid, len - mid, depth - 1, out);
+    }
+}
+
+/// Combines the sums of the nodes [`pairwise_nodes`] gave for `len` and `depth`, as
+/// [`pairwise_fold`] does.
+fn pairwise_combine<R: Copy>(
+    len: usize,
+    depth: u32,
+    sums: &mut impl Iterator<Item = R>,
+    op: &impl Fn(R, R) -> R,
+) -> R {
+    if len <= 128 || depth == 0 {
+        return sums.next().expect("one sum per node");
+    }
+    let mid = len / 2 - (len / 2) % 8;
+    let a = pairwise_combine(mid, depth - 1, sums, op);
+    let b = pairwise_combine(len - mid, depth - 1, sums, op);
+    op(a, b)
+}
+
+/// [`pairwise_fold`] of `s` (not empty) with each element loaded by `load`. The leaves are bound by
+/// the latency of their additions, not by the width of the registers, so plain code is as fast
+/// here as vectorized code.
+fn pairwise_tree<T: Copy, R: Copy>(s: &[T], load: &impl Fn(T) -> R, op: &impl Fn(R, R) -> R) -> R {
+    if s.len() <= 128 {
+        return pairwise_leaf(s, load, op);
+    }
+    let mid = s.len() / 2 - (s.len() / 2) % 8;
+    op(
+        pairwise_tree(&s[..mid], load, op),
+        pairwise_tree(&s[mid..], load, op),
+    )
+}
+
+/// `start` combined with `s` (contiguous, its elements loaded with `load`) as NumPy sums it:
+/// pairwise over the whole slice when `whole` (no cast, so NumPy hands its loop the whole array),
+/// otherwise in blocks of [`NUMPY_BUFFER`] (NumPy's cast buffer) each summed pairwise and added in
+/// order. Large inputs are cut into a fixed number of subtrees summed on threads and combined in
+/// the same order, so the result does not depend on the number of threads.
+pub(crate) fn pairwise_slice<T: Copy + Sync, R: Copy + Send>(
+    s: &[T],
+    whole: bool,
+    start: R,
+    load: impl Fn(T) -> R + Sync,
+    op: impl Fn(R, R) -> R + Sync,
+) -> R {
+    const PIECE: usize = 1 << 17;
+    if s.is_empty() {
+        return start;
+    }
+    if !whole {
+        let blocks = s.len().div_ceil(NUMPY_BUFFER);
+        let sums = crate::kernels::par::map_pieces(blocks, PIECE / NUMPY_BUFFER, |from, to| {
+            (from..to)
+                .map(|b| {
+                    let end = ((b + 1) * NUMPY_BUFFER).min(s.len());
+                    pairwise_tree(&s[b * NUMPY_BUFFER..end], &load, &op)
+                })
+                .collect::<Vec<R>>()
+        });
+        return sums.into_iter().flatten().fold(start, &op);
+    }
+    let depth = if s.len() >= 2 * PIECE { 4 } else { 0 };
+    let mut nodes = Vec::new();
+    pairwise_nodes(0, s.len(), depth, &mut nodes);
+    let sums = crate::kernels::par::map_pieces(nodes.len(), 1, |from, to| {
+        nodes[from..to]
+            .iter()
+            .map(|&(at, len)| pairwise_tree(&s[at..at + len], &load, &op))
+            .collect::<Vec<R>>()
+    });
+    let total = pairwise_combine(s.len(), depth, &mut sums.into_iter().flatten(), &op);
+    op(start, total)
+}
+
+/// Whether `test` holds for some element of `s`: blocks of elements tested in vectorized loops
+/// without branches, stopping at the first block that has one.
+fn any_of<T: Copy>(s: &[T], test: impl Fn(T) -> bool) -> bool {
+    s.chunks(1024).any(|block| {
+        crate::kernels::walk::simd(
+            #[inline(always)]
+            || block.iter().fold(false, |acc, &x| acc | test(x)),
+        )
+    })
+}
+
 /// Accumulates elements in chunks of [`NUMPY_BUFFER`] and reduces each chunk pairwise.
 struct BufferedAcc<T: Copy> {
     acc: T,
@@ -242,6 +364,11 @@ pub fn reduce_with(
     axes: Option<&[isize]>,
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
+    if !a.dtype().is_numeric() {
+        return crate::element::reduce(a, what, axes, opts);
+    }
+    crate::element::numbers_only("dtype=", [opts.dtype])?;
+    crate::element::numbers_only("out=", [opts.out.map(Array::dtype)])?;
     let to_f16 = opts.dtype == Some(DType::F16)
         && !a.dtype().is_complex()
         && matches!(what, Sum | Prod | Mean | Var | Std);
@@ -378,9 +505,7 @@ fn reduce_cast_dtype(
     opts: ReduceOptions<'_>,
     dtype: DType,
 ) -> Result<Array> {
-    if dtype.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    dtype.numeric("reductions")?;
     match what {
         Sum | Prod => {
             if dtype == DType::Bool {
@@ -506,11 +631,12 @@ fn reduce_cast_dtype(
 }
 
 fn validate_scalar_for(s: Scalar, dtype: DType) -> Result<Scalar> {
+    s.dtype().numeric("initial=")?;
     if dtype == DType::Bool {
         return Ok(Scalar::Bool(s.to_bool()));
     }
     if dtype.is_complex() {
-        let c = s.to_c128();
+        let c = s.complex("initial=")?;
         return Ok(if dtype == DType::C64 {
             Scalar::C64(Complex::new(c.re as f32, c.im as f32))
         } else {
@@ -565,7 +691,7 @@ fn check_out(out: &Array, shape: &[usize], what: Reduction) -> Result<()> {
     if !out.is_writeable() {
         return Err(Error::ReadOnly);
     }
-    if out.has_internal_overlap() || out.dtype().is_opaque() {
+    if out.has_internal_overlap() || !out.dtype().is_numeric() {
         return Err(Error::InvalidValue);
     }
     if matches!(what, Argmax | Argmin) && out.dtype() != INTP {
@@ -940,7 +1066,10 @@ impl ArrayExt for Array {
                 Scalar::C128(v) => v,
                 _ => unreachable!(),
             }),
-            DType::Opaque { .. } => Err(Error::InvalidValue),
+            d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
+                op: "reductions",
+                dtype: d,
+            }),
         }
     }
 }
@@ -1257,7 +1386,10 @@ fn dispatch_reduce(
             perm_a, what, out_dtype, results, n_kept, inner_rows, ddof, initial, mask_rows,
         ),
         // float16 is reduced in float32 by `reduce_with`.
-        DType::F16 | DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ (DType::F16 | crate::dtype::not_numeric!()) => Err(Error::NotYet {
+            op: "reductions",
+            dtype: d,
+        }),
     }
 }
 
@@ -1379,6 +1511,25 @@ where
                 Some(s) => Some(extract_item::<T>(s)?),
                 None => None,
             };
+            if mask_rows.is_none() {
+                let fast = match (largest, ignore_nan) {
+                    (true, false) => {
+                        fast_extreme(perm_a, n_kept, inner_rows, results, T::maximum, start)
+                    }
+                    (false, false) => {
+                        fast_extreme(perm_a, n_kept, inner_rows, results, T::minimum, start)
+                    }
+                    (true, true) => {
+                        fast_extreme(perm_a, n_kept, inner_rows, results, T::fmax, start)
+                    }
+                    (false, true) => {
+                        fast_extreme(perm_a, n_kept, inner_rows, results, T::fmin, start)
+                    }
+                };
+                if let Some(out) = fast {
+                    return Ok((Array::from_vec(out, &[results])?, flags));
+                }
+            }
             let mut out = vec![start.unwrap_or_default(); results];
             let mut counts = vec![0usize; results];
             let op = match (largest, ignore_nan) {
@@ -1406,8 +1557,14 @@ where
             Ok((Array::from_vec(out, &[results])?, flags))
         }
         Mean => {
-            let (sums, counts) =
-                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, mask_rows, |_x| false)?;
+            let (sums, counts) = sum_and_counts::<T>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                mask_rows,
+                None::<fn(T) -> bool>,
+            )?;
             let mut out = Vec::with_capacity(results);
             for (&sum, &cnt) in sums.iter().zip(counts.iter()) {
                 if cnt == 0 {
@@ -1425,8 +1582,14 @@ where
             Ok((Array::from_vec(out, &[results])?, flags))
         }
         Var | Std => {
-            let (sums, counts) =
-                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, mask_rows, |_x| false)?;
+            let (sums, counts) = sum_and_counts::<T>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                mask_rows,
+                None::<fn(T) -> bool>,
+            )?;
             let means: Vec<T::Mean> = sums
                 .iter()
                 .zip(counts.iter())
@@ -1445,7 +1608,7 @@ where
                 n_kept,
                 inner_rows,
                 mask_rows,
-                |_x| false,
+                None::<fn(T) -> bool>,
             )?;
             let mut out = Vec::with_capacity(results);
             for (&sq, &cnt) in sq_sums.iter().zip(counts.iter()) {
@@ -1482,7 +1645,18 @@ where
         Any => {
             let init = initial.is_some_and(|s| s.to_bool());
             let mut out = vec![RawBool::from(init); results];
-            if !init {
+            if !init
+                && results == 1
+                && n_kept == 0
+                && mask_rows.is_none()
+                && let Some(s) = perm_a.as_slice::<T>()
+            {
+                out[0] = RawBool::from(any_of(
+                    s,
+                    #[inline(always)]
+                    |x| x.truthy(),
+                ));
+            } else if !init {
                 visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
                     if bool::from(out[slot]) {
                         return;
@@ -1500,7 +1674,18 @@ where
         All => {
             let init = initial.is_none_or(|s| s.to_bool());
             let mut out = vec![RawBool::from(init); results];
-            if init {
+            if init
+                && results == 1
+                && n_kept == 0
+                && mask_rows.is_none()
+                && let Some(s) = perm_a.as_slice::<T>()
+            {
+                out[0] = RawBool::from(!any_of(
+                    s,
+                    #[inline(always)]
+                    |x| !x.truthy(),
+                ));
+            } else if init {
                 visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
                     if !bool::from(out[slot]) {
                         return;
@@ -1534,35 +1719,43 @@ where
         }
         Argmax | Argmin => {
             let largest = what == Argmax;
+            let fast = mask_rows
+                .is_none()
+                .then(|| fast_arg::<T>(perm_a, n_kept, inner_rows, results, largest))
+                .flatten();
             let mut out = vec![0usize; results];
             let mut best = vec![T::default(); results];
-            let mut has = vec![false; results];
-            visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
-                for (j, &x) in row.iter().enumerate() {
-                    if mask.is_some_and(|m| !bool::from(m[j])) {
-                        continue;
+            let mut has = vec![fast.is_some(); results];
+            if let Some(fast) = fast {
+                out = fast;
+            } else {
+                visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
+                    for (j, &x) in row.iter().enumerate() {
+                        if mask.is_some_and(|m| !bool::from(m[j])) {
+                            continue;
+                        }
+                        if !has[slot] {
+                            best[slot] = x;
+                            out[slot] = j;
+                            has[slot] = true;
+                            continue;
+                        }
+                        if T::FLOAT && best[slot].is_nan() {
+                            continue;
+                        }
+                        let better = (T::FLOAT && x.is_nan())
+                            || if largest {
+                                x > best[slot]
+                            } else {
+                                x < best[slot]
+                            };
+                        if better {
+                            best[slot] = x;
+                            out[slot] = j;
+                        }
                     }
-                    if !has[slot] {
-                        best[slot] = x;
-                        out[slot] = j;
-                        has[slot] = true;
-                        continue;
-                    }
-                    if T::FLOAT && best[slot].is_nan() {
-                        continue;
-                    }
-                    let better = (T::FLOAT && x.is_nan())
-                        || if largest {
-                            x > best[slot]
-                        } else {
-                            x < best[slot]
-                        };
-                    if better {
-                        best[slot] = x;
-                        out[slot] = j;
-                    }
-                }
-            })?;
+                })?;
+            }
             if has.contains(&false) {
                 return Err(Error::Empty);
             }
@@ -1601,7 +1794,7 @@ where
     match what {
         Sum => {
             let start = match initial {
-                Some(s) => extract_complex::<T>(s),
+                Some(s) => extract_complex::<T>(s)?,
                 None => zero_c,
             };
             let out = fold_permuted_pairwise::<Complex<T>, Complex<T>>(
@@ -1619,7 +1812,7 @@ where
         }
         Prod => {
             let start = match initial {
-                Some(s) => extract_complex::<T>(s),
+                Some(s) => extract_complex::<T>(s)?,
                 None => one_c,
             };
             let out = fold_permuted::<Complex<T>, Complex<T>>(
@@ -1749,7 +1942,7 @@ where
             Ok((Array::from_vec(out, &[results])?, flags))
         }
         Max | Min | Fmax | Fmin => {
-            let start = initial.map(extract_complex::<T>);
+            let start = initial.map(extract_complex::<T>).transpose()?;
             let mut out = vec![start.unwrap_or(zero_c); results];
             let mut counts = vec![0usize; results];
             visit_permuted::<Complex<T>>(
@@ -1779,7 +1972,18 @@ where
         Any => {
             let init = initial.is_some_and(|s| s.to_bool());
             let mut out = vec![RawBool::from(init); results];
-            if !init {
+            if !init
+                && results == 1
+                && n_kept == 0
+                && mask_rows.is_none()
+                && let Some(s) = perm_a.as_slice::<Complex<T>>()
+            {
+                out[0] = RawBool::from(any_of(
+                    s,
+                    #[inline(always)]
+                    |z| (z.re != T::ZERO) | (z.im != T::ZERO),
+                ));
+            } else if !init {
                 visit_permuted::<Complex<T>>(
                     perm_a,
                     n_kept,
@@ -1805,7 +2009,18 @@ where
         All => {
             let init = initial.is_none_or(|s| s.to_bool());
             let mut out = vec![RawBool::from(init); results];
-            if init {
+            if init
+                && results == 1
+                && n_kept == 0
+                && mask_rows.is_none()
+                && let Some(s) = perm_a.as_slice::<Complex<T>>()
+            {
+                out[0] = RawBool::from(!any_of(
+                    s,
+                    #[inline(always)]
+                    |z| (z.re == T::ZERO) & (z.im == T::ZERO),
+                ));
+            } else if init {
                 visit_permuted::<Complex<T>>(
                     perm_a,
                     n_kept,
@@ -2031,9 +2246,76 @@ fn extract_item<T: Item>(s: Scalar) -> Result<T> {
     Ok(arr.as_slice::<T>().expect("0-d slice")[0])
 }
 
-fn extract_complex<T: ComplexFloat>(s: Scalar) -> Complex<T> {
-    let c = s.to_c128();
-    Complex::new(T::from_f64_val(c.re), T::from_f64_val(c.im))
+fn extract_complex<T: ComplexFloat>(s: Scalar) -> Result<Complex<T>> {
+    let c = s.complex("initial=")?;
+    Ok(Complex::new(T::from_f64_val(c.re), T::from_f64_val(c.im)))
+}
+
+/// `max`, `min`, `fmax` or `fmin` (as `op`) of contiguous data in one pass that vectorizes: the
+/// whole array (`n_kept == 0`), its rows when the reduced axis is the last in memory, or its
+/// columns when it is the first. `None` for other layouts.
+fn fast_extreme<T: Reduce + Item>(
+    perm_a: &Array,
+    n_kept: usize,
+    inner_rows: usize,
+    results: usize,
+    op: impl Fn(T, T) -> T + Copy + Sync,
+    start: Option<T>,
+) -> Option<Vec<T>> {
+    if perm_a.is_empty() || (n_kept > 0 && inner_rows != 1) {
+        return None;
+    }
+    let seed = |r: T| start.map_or(r, |s| op(s, r));
+    if let Some(v) = perm_a.as_slice::<T>() {
+        if results == 1 {
+            return Some(vec![seed(extreme::fold(v, op))]);
+        }
+        let mut out = vec![T::default(); results];
+        extreme::fold_each(v, &mut out, op);
+        return Some(out.into_iter().map(seed).collect());
+    }
+    let m = lost_axis_first(perm_a, n_kept)?;
+    let v = m.as_slice::<T>()?;
+    let mut out = v[..results].to_vec();
+    extreme::fold_rows(&v[results..], &mut out, op);
+    Some(out.into_iter().map(seed).collect())
+}
+
+/// `argmax` (`largest`) or `argmin` of contiguous data, laid out as for [`fast_extreme`].
+fn fast_arg<T: Reduce + Item>(
+    perm_a: &Array,
+    n_kept: usize,
+    inner_rows: usize,
+    results: usize,
+    largest: bool,
+) -> Option<Vec<usize>> {
+    if perm_a.is_empty() || (n_kept > 0 && inner_rows != 1) {
+        return None;
+    }
+    if let Some(v) = perm_a.as_slice::<T>() {
+        if results == 1 {
+            return Some(vec![extreme::arg(v, largest)]);
+        }
+        let mut at = vec![0; results];
+        extreme::arg_each(v, &mut at, largest);
+        return Some(at);
+    }
+    let m = lost_axis_first(perm_a, n_kept)?;
+    let v = m.as_slice::<T>()?;
+    let (mut best, mut at) = (vec![T::default(); results], vec![0; results]);
+    extreme::arg_rows(v, &mut best, &mut at, largest);
+    Some(at)
+}
+
+/// `perm_a`, whose one reduced axis is last, with that axis moved to the front: the array as laid
+/// out in memory when that axis is its first.
+fn lost_axis_first(perm_a: &Array, n_kept: usize) -> Option<Array> {
+    if n_kept == 0 {
+        return None;
+    }
+    let last = perm_a.ndim() - 1;
+    let back: Vec<usize> = std::iter::once(last).chain(0..last).collect();
+    perm_a.permute(&back).ok()
 }
 
 fn visit_permuted<T: Item>(
@@ -2092,18 +2374,25 @@ fn fold_permuted<T: Item, R: Copy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fold_permuted_pairwise<T: Item, R: Copy>(
+fn fold_permuted_pairwise<T: Item + 'static, R: Copy + Send + 'static>(
     perm_a: &Array,
     results: usize,
     n_kept: usize,
     inner_rows: usize,
     start: R,
-    load: impl Fn(T) -> R,
-    op: impl Fn(R, R) -> R,
+    load: impl Fn(T) -> R + Sync,
+    op: impl Fn(R, R) -> R + Sync,
     mask_rows: Option<&[RawBool]>,
 ) -> Result<Vec<R>> {
     let mut out = vec![start; results];
     if n_kept == 0 && mask_rows.is_none() {
+        if results > 0
+            && let Some(s) = perm_a.as_slice::<T>()
+        {
+            let whole = std::any::TypeId::of::<T>() == std::any::TypeId::of::<R>();
+            out[0] = pairwise_slice(s, whole, start, load, op);
+            return Ok(out);
+        }
         if results > 0 {
             let mut acc = BufferedAcc::new(start);
             perm_a.for_each_strided::<T>(|x| acc.push(load(x), &op))?;
@@ -2137,15 +2426,36 @@ fn sum_and_counts<T: Reduce + Item>(
     n_kept: usize,
     inner_rows: usize,
     mask_rows: Option<&[RawBool]>,
-    skip: impl Fn(T) -> bool,
+    skip: Option<impl Fn(T) -> bool + Sync>,
 ) -> Result<(Vec<T::Mean>, Vec<usize>)>
 where
-    T::Mean: Default,
+    T::Mean: Default + Send,
 {
     let mut sums = vec![T::Mean::default(); results];
     let mut counts = vec![0usize; results];
     if n_kept == 0 && mask_rows.is_none() {
+        if results > 0
+            && let Some(s) = perm_a.as_slice::<T>()
+        {
+            // NumPy's nan functions sum a copy with the skipped elements replaced by zero.
+            let skipped = |x| skip.as_ref().is_some_and(|f| f(x));
+            let whole = std::any::TypeId::of::<T>() == std::any::TypeId::of::<T::Mean>();
+            let load = |x: T| {
+                if skipped(x) {
+                    T::Mean::default()
+                } else {
+                    x.cast()
+                }
+            };
+            sums[0] = pairwise_slice(s, whole, T::Mean::default(), load, T::Mean::add);
+            counts[0] = match &skip {
+                Some(f) => s.iter().filter(|&&x| !f(x)).count(),
+                None => s.len(),
+            };
+            return Ok((sums, counts));
+        }
         if results > 0 {
+            let skip = |x| skip.as_ref().is_some_and(|f| f(x));
             let mut acc = BufferedAcc::new(T::Mean::default());
             let mut cnt = 0usize;
             perm_a.for_each_strided::<T>(|x| {
@@ -2159,6 +2469,7 @@ where
         }
         return Ok((sums, counts));
     }
+    let skip = |x| skip.as_ref().is_some_and(|f| f(x));
     let mut tmp = Vec::new();
     visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
         tmp.clear();
@@ -2183,12 +2494,30 @@ fn sum_sq_devs<T: Reduce + Item>(
     n_kept: usize,
     inner_rows: usize,
     mask_rows: Option<&[RawBool]>,
-    skip: impl Fn(T) -> bool,
+    skip: Option<impl Fn(T) -> bool + Sync>,
 ) -> Result<Vec<T::Mean>>
 where
-    T::Mean: Default,
+    T::Mean: Default + Send + Sync,
 {
     let mut sq = vec![T::Mean::default(); results];
+    if n_kept == 0
+        && mask_rows.is_none()
+        && results > 0
+        && let Some(s) = perm_a.as_slice::<T>()
+    {
+        let m = means[0];
+        let dev = |x: T| {
+            if skip.as_ref().is_some_and(|f| f(x)) {
+                return T::Mean::default();
+            }
+            let d = Cast::<T::Mean>::cast(x).subtract(m);
+            d.multiply(d)
+        };
+        // NumPy sums an array of the deviations (zero where skipped), which needs no cast.
+        sq[0] = pairwise_slice(s, true, T::Mean::default(), dev, T::Mean::add);
+        return Ok(sq);
+    }
+    let skip = |x| skip.as_ref().is_some_and(|f| f(x));
     if n_kept == 0 && mask_rows.is_none() {
         if results > 0 {
             let m = means[0];
@@ -2292,9 +2621,22 @@ fn cumulate_impl(
     out: Option<&Array>,
     skip_nan: bool,
 ) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
+    if !a.dtype().is_numeric() {
+        if multiply || include_initial || skip_nan {
+            return Err(Error::NotYet {
+                op: "this cumulative function",
+                dtype: a.dtype(),
+            });
+        }
+        let opts = ReduceOptions {
+            dtype,
+            out,
+            ..Default::default()
+        };
+        return crate::element::cumulate(a, axis, opts);
     }
+    crate::element::numbers_only("dtype=", [dtype])?;
+    crate::element::numbers_only("out=", [out.map(Array::dtype)])?;
     let default_dt = if skip_nan {
         match a.dtype() {
             DType::F32 | DType::F64 | DType::C64 | DType::C128 => a.dtype(),
@@ -2305,9 +2647,6 @@ fn cumulate_impl(
         sum_dtype(a.dtype())?
     };
     let target_dt = dtype.unwrap_or(default_dt);
-    if target_dt.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
 
     let (src, ax) = match axis {
         None => {
@@ -2331,7 +2670,7 @@ fn cumulate_impl(
         if !o.is_writeable() {
             return Err(Error::ReadOnly);
         }
-        if o.has_internal_overlap() || o.dtype().is_opaque() {
+        if o.has_internal_overlap() || !o.dtype().is_numeric() {
             return Err(Error::InvalidValue);
         }
     }
@@ -2396,6 +2735,10 @@ fn fill_array_scalar(arr: &Array, val: Scalar) -> Result<()> {
         Scalar::F64(x) => go!(f64, x),
         Scalar::C64(x) => go!(Complex<f32>, x),
         Scalar::C128(x) => go!(Complex<f64>, x),
+        Scalar::Datetime(..) | Scalar::Timedelta(..) => Err(Error::NotYet {
+            op: "cumulative sums",
+            dtype: arr.dtype(),
+        }),
     }
 }
 
@@ -2523,7 +2866,10 @@ fn run_cumulate_typed(
             |a, b| a + b,
             |a, b| a * b
         ),
-        DType::Opaque { .. } => Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
+            op: "cumulative sums",
+            dtype: d,
+        }),
     }
 }
 
@@ -2534,9 +2880,7 @@ pub fn average(
     axes: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<(Array, Array)> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("average")?;
     let Some(w) = weights else {
         let ReductionPlan {
             left_shape, count, ..
@@ -2548,9 +2892,7 @@ pub fn average(
         return Ok((avg, sow));
     };
 
-    if w.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    w.dtype().numeric("average")?;
     let ReductionPlan {
         lost,
         left_shape,
@@ -2669,9 +3011,7 @@ pub fn nan_reduce(
     ddof: i64,
 ) -> Result<Array> {
     let dtype = a.dtype();
-    if dtype.is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    dtype.numeric("nan functions")?;
     if dtype == DType::F16 {
         return match what {
             NanOp::Mean | NanOp::Var | NanOp::Std => nan_moment_f16(a, what, axes, keepdims, ddof),
@@ -3024,16 +3364,39 @@ where
         }
         NanOp::Min | NanOp::Max => {
             let op = if what == NanOp::Max { T::fmax } else { T::fmin };
-            let out =
-                fold_permuted::<T, T>(perm_a, results, n_kept, inner_rows, nan_t, |x| x, op, None)?;
+            // `op` is a pointer here: give the fast path the functions themselves to inline.
+            let fast = if what == NanOp::Max {
+                fast_extreme(perm_a, n_kept, inner_rows, results, T::fmax, None)
+            } else {
+                fast_extreme(perm_a, n_kept, inner_rows, results, T::fmin, None)
+            };
+            let out = match fast {
+                Some(out) => out,
+                None => fold_permuted::<T, T>(
+                    perm_a,
+                    results,
+                    n_kept,
+                    inner_rows,
+                    nan_t,
+                    |x| x,
+                    op,
+                    None,
+                )?,
+            };
             if out.iter().any(|x| x.isnan()) {
                 flags.insert(FpFlags::INVALID);
             }
             Ok((Array::from_vec(out, &[results])?, flags))
         }
         NanOp::Mean => {
-            let (sums, counts) =
-                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, None, |x| x.isnan())?;
+            let (sums, counts) = sum_and_counts::<T>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                None,
+                Some(|x: T| x.isnan()),
+            )?;
             let mut out = Vec::with_capacity(results);
             for (&s, &c) in sums.iter().zip(counts.iter()) {
                 if c == 0 {
@@ -3046,8 +3409,14 @@ where
             Ok((Array::from_vec(out, &[results])?, flags))
         }
         NanOp::Var | NanOp::Std => {
-            let (sums, counts) =
-                sum_and_counts::<T>(perm_a, results, n_kept, inner_rows, None, |x| x.isnan())?;
+            let (sums, counts) = sum_and_counts::<T>(
+                perm_a,
+                results,
+                n_kept,
+                inner_rows,
+                None,
+                Some(|x: T| x.isnan()),
+            )?;
             let means: Vec<T::Mean> = sums
                 .iter()
                 .zip(counts.iter())
@@ -3059,10 +3428,15 @@ where
                     }
                 })
                 .collect();
-            let sq_sums =
-                sum_sq_devs::<T>(perm_a, &means, results, n_kept, inner_rows, None, |x| {
-                    x.isnan()
-                })?;
+            let sq_sums = sum_sq_devs::<T>(
+                perm_a,
+                &means,
+                results,
+                n_kept,
+                inner_rows,
+                None,
+                Some(|x: T| x.isnan()),
+            )?;
             let mut out = Vec::with_capacity(results);
             for (&sq, &c) in sq_sums.iter().zip(counts.iter()) {
                 let denom = c as i64 - ddof;
@@ -3215,9 +3589,7 @@ where
 /// or over the flattened array when `axis` is `None`. Returns [`Error::Empty`] on empty axes or
 /// all-NaN slices.
 pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) -> Result<Array> {
-    if a.dtype().is_opaque() {
-        return Err(Error::InvalidValue);
-    }
+    a.dtype().numeric("nanargmax and nanargmin")?;
     let orig_ndim = a.ndim();
     let (src, ax) = match axis {
         None => {
@@ -3342,7 +3714,12 @@ pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) ->
         DType::F64 => scan_real!(f64, true),
         DType::C64 => scan_complex!(f32),
         DType::C128 => scan_complex!(f64),
-        DType::Opaque { .. } => return Err(Error::InvalidValue),
+        d @ crate::dtype::not_numeric!() => {
+            return Err(Error::NotYet {
+                op: "nanargmax and nanargmin",
+                dtype: d,
+            });
+        }
     }
 
     if !all_valid {
@@ -3394,7 +3771,7 @@ pub fn nan_quantile(
     if qs.is_empty() || qs.iter().any(|q| !(0.0..=1.0).contains(q)) {
         return Err(Error::InvalidValue);
     }
-    if a.dtype().is_complex() || a.dtype().is_opaque() {
+    if a.dtype().is_complex() || !a.dtype().is_numeric() {
         return Err(Error::InvalidValue);
     }
     let out_dtype = if a.dtype() == DType::F32 && !many {
@@ -3518,7 +3895,12 @@ pub fn nan_quantile(
         DType::F16 => collect_rows!(f16, f16::to_f64, f16::is_nan),
         DType::F32 => collect_rows!(f32, f64::from, f32::is_nan),
         DType::F64 => collect_rows!(f64, |v| v, f64::is_nan),
-        DType::C64 | DType::C128 | DType::Opaque { .. } => return Err(Error::InvalidValue),
+        d @ (DType::C64 | DType::C128 | crate::dtype::not_numeric!()) => {
+            return Err(Error::NotYet {
+                op: "nanquantile",
+                dtype: d,
+            });
+        }
     }
 
     if all_nan_seen {

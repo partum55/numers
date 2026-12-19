@@ -171,18 +171,17 @@ impl FlatIter {
         if self.index >= a.len() {
             return Ok(None);
         }
-        let s = guard(py, "flat", || a.item_flat(self.index))?;
+        let at = IndexItem::Int(self.index as isize);
+        let item = guard(py, "flat", || flat_get(&a, &at))?;
         self.index += 1;
-        crate::scalar::to_py(py, s).map(Some)
+        self.wrap(py, item).map(Some)
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &Obj<'_>) -> PyResult<Py<PyAny>> {
         let a = self.inner(py);
         let key = flat_key(key, a.len())?;
-        match guard(py, "flat", || flat_get(&a, &key)).map_err(|e| self.bounds(py, e))? {
-            IndexOutput::Scalar(s) => crate::scalar::to_py(py, s),
-            IndexOutput::Array(r) => Ok(Py::new(py, PyArray::new(r))?.into_any()),
-        }
+        let item = guard(py, "flat", || flat_get(&a, &key)).map_err(|e| self.bounds(py, e))?;
+        self.wrap(py, item)
     }
 
     fn __setitem__(&self, py: Python<'_>, key: &Obj<'_>, value: &Obj<'_>) -> PyResult<()> {
@@ -239,6 +238,16 @@ impl FlatIter {
 }
 
 impl FlatIter {
+    fn wrap(&self, py: Python<'_>, item: IndexOutput) -> PyResult<Py<PyAny>> {
+        match item {
+            IndexOutput::Scalar(s) => crate::scalar::to_py(py, s),
+            IndexOutput::Element(e) => {
+                crate::scalar::element_to_py(py, e, Some(self.array.bind(py)))
+            }
+            IndexOutput::Array(r) => Ok(Py::new(py, PyArray::new(r))?.into_any()),
+        }
+    }
+
     /// NumPy's text for a position outside the iterator.
     fn bounds(&self, py: Python<'_>, e: PyErr) -> PyErr {
         let text = e.value(py).to_string();
@@ -295,20 +304,23 @@ impl PyArray {
             .map_err(|_| PyValueError::new_err("negative dimensions not allowed"))?;
         // A call holds one reference besides the variable's own; from Python 3.14 on it borrows.
         let own = if py.version_info() >= (3, 14) { 1 } else { 2 };
-        let named = crate::ffi::refcount(slf.as_any()) > own;
+        let refs = crate::ffi::refcount(slf.as_any());
         let mut me = slf.borrow_mut();
+        let single = me.inner.is_c_contiguous() || me.inner.is_f_contiguous();
+        // There, two references can also be one variable and the call, and NumPy says so.
+        let unsure = own == 1
+            && refs == 2
+            && std::sync::Arc::strong_count(me.inner.storage()) == 1
+            && me.inner.storage().exports() == 0;
         let resizes = shape.iter().product::<usize>() != me.inner.len();
-        if resizes
-            && me.base.is_some()
-            && (me.inner.is_c_contiguous() || me.inner.is_f_contiguous())
-        {
+        if resizes && me.base.is_some() && single {
             return Err(PyValueError::new_err(
                 "cannot resize this array: it does not own its data",
             ));
         }
         let inner = &mut me.inner;
         let done = py.detach(|| {
-            if refcheck && resizes && named {
+            if refcheck && resizes && single && refs > own {
                 return Err(Error::Shared);
             }
             numers::manip::resize_in_place(inner, &shape, refcheck)
@@ -317,6 +329,11 @@ impl PyArray {
             Error::InvalidValue => {
                 PyValueError::new_err("resize only works on single-segment arrays")
             }
+            Error::Shared if unsure => PyValueError::new_err(
+                "cannot resize an array that may be referenced by another object.\nIt is possible \
+                 that this is a false positive.\nIf you are sure that the array is uniquely \
+                 referenced, set refcheck=False.",
+            ),
             Error::Shared => PyValueError::new_err(
                 "cannot resize an array that references or is referenced\nby another object in \
                  this way.\nUse the np.resize function to get a new resized copy or\n set \

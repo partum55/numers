@@ -429,6 +429,221 @@ unsafe fn binary_run<A: Copy, B: Copy, O>(
     }
 }
 
+/// How many elements [`unary_fp`] and [`binary_fp`] compute before they check the results.
+const FP_BLOCK: usize = 256;
+
+/// [`unary`] that also returns the floating-point flags `fp(a, out)` gives. It computes blocks of
+/// elements in a loop the compiler can vectorize, and only when `quiet` is false for a result of
+/// the block (a NaN, an infinity, a subnormal) does it call `fp` on each element of the block.
+///
+/// # Safety
+/// As for [`unary`].
+#[inline]
+pub unsafe fn unary_fp<A: Copy, O: Copy>(
+    shape: &[usize],
+    a: (*const A, &[isize]),
+    out: (*mut O, &[isize]),
+    f: impl Fn(A) -> O + Sync,
+    quiet: impl Fn(O) -> bool + Sync,
+    fp: impl Fn(A, O) -> u8 + Sync,
+) -> u8 {
+    let flags = std::sync::atomic::AtomicU8::new(0);
+    // SAFETY: the caller's promises; the closures are `Sync`.
+    unsafe {
+        walk_par(shape, [out.1, a.1], |at, len, step| {
+            let (o, a) = (out.0.offset(at[0]), a.0.offset(at[1]));
+            let fl = simd(
+                #[inline(always)]
+                || match step {
+                    [1, 1] => unary_fp_run(o, a, len, 1, 1, &f, &quiet, &fp),
+                    [so, sa] => unary_fp_run(o, a, len, so, sa, &f, &quiet, &fp),
+                },
+            );
+            if fl != 0 {
+                flags.fetch_or(fl, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+    }
+    flags.into_inner()
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unary_fp_run<A: Copy, O: Copy>(
+    o: *mut O,
+    a: *const A,
+    len: usize,
+    so: isize,
+    sa: isize,
+    f: &impl Fn(A) -> O,
+    quiet: &impl Fn(O) -> bool,
+    fp: &impl Fn(A, O) -> u8,
+) -> u8 {
+    let mut flags = 0;
+    if o.cast_const().cast::<u8>() != a.cast::<u8>() {
+        // `out` is not `a`: the results go straight there, and are read back for the checks.
+        let mut i = 0;
+        while i < len {
+            let n = FP_BLOCK.min(len - i);
+            let mut ok = true;
+            for k in i..i + n {
+                // SAFETY: the caller's promises: element `k` is valid in both.
+                unsafe {
+                    let y = f(*a.offset(k as isize * sa));
+                    ok &= quiet(y);
+                    o.offset(k as isize * so).write(y);
+                }
+            }
+            if !ok {
+                for k in i..i + n {
+                    // SAFETY: as above; `out` was just written.
+                    unsafe { flags |= fp(*a.offset(k as isize * sa), *o.offset(k as isize * so)) };
+                }
+            }
+            i += n;
+        }
+        return flags;
+    }
+    let mut i = 0;
+    while i < len {
+        let n = FP_BLOCK.min(len - i);
+        // SAFETY: the caller's promises: elements `i..i + n` are valid. The inputs are copied
+        // first, so that `out` may be `a` itself.
+        let first = unsafe { *a.offset(i as isize * sa) };
+        let mut xs = [first; FP_BLOCK];
+        for (k, x) in xs[..n].iter_mut().enumerate() {
+            *x = unsafe { *a.offset((i + k) as isize * sa) };
+        }
+        let mut ys = [f(first); FP_BLOCK];
+        let mut ok = true;
+        for (y, &x) in ys[..n].iter_mut().zip(&xs[..n]) {
+            *y = f(x);
+            ok &= quiet(*y);
+        }
+        for (k, &y) in ys[..n].iter().enumerate() {
+            unsafe { o.offset((i + k) as isize * so).write(y) };
+        }
+        if !ok {
+            for (&x, &y) in xs[..n].iter().zip(&ys[..n]) {
+                flags |= fp(x, y);
+            }
+        }
+        i += n;
+    }
+    flags
+}
+
+/// [`binary`] that also returns the floating-point flags `fp(a, b, out)` gives, checked as in
+/// [`unary_fp`].
+///
+/// # Safety
+/// As for [`unary`], for both inputs.
+#[inline]
+pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
+    shape: &[usize],
+    a: (*const A, &[isize]),
+    b: (*const B, &[isize]),
+    out: (*mut O, &[isize]),
+    f: impl Fn(A, B) -> O + Sync,
+    quiet: impl Fn(O) -> bool + Sync,
+    fp: impl Fn(A, B, O) -> u8 + Sync,
+) -> u8 {
+    let flags = std::sync::atomic::AtomicU8::new(0);
+    // SAFETY: the caller's promises; the closures are `Sync`.
+    unsafe {
+        walk_par(shape, [out.1, a.1, b.1], |at, len, step| {
+            let (o, a, b) = (out.0.offset(at[0]), a.0.offset(at[1]), b.0.offset(at[2]));
+            let fl = simd(
+                #[inline(always)]
+                || match step {
+                    [1, 1, 1] => binary_fp_run(o, a, b, len, [1, 1, 1], &f, &quiet, &fp),
+                    [1, 1, 0] => binary_fp_run(o, a, b, len, [1, 1, 0], &f, &quiet, &fp),
+                    [1, 0, 1] => binary_fp_run(o, a, b, len, [1, 0, 1], &f, &quiet, &fp),
+                    s => binary_fp_run(o, a, b, len, s, &f, &quiet, &fp),
+                },
+            );
+            if fl != 0 {
+                flags.fetch_or(fl, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+    }
+    flags.into_inner()
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn binary_fp_run<A: Copy, B: Copy, O: Copy>(
+    o: *mut O,
+    a: *const A,
+    b: *const B,
+    len: usize,
+    [so, sa, sb]: [isize; 3],
+    f: &impl Fn(A, B) -> O,
+    quiet: &impl Fn(O) -> bool,
+    fp: &impl Fn(A, B, O) -> u8,
+) -> u8 {
+    let mut flags = 0;
+    let out = o.cast_const().cast::<u8>();
+    if out != a.cast::<u8>() && out != b.cast::<u8>() {
+        // `out` is neither input: the results go straight there, and are read back for the checks.
+        let mut i = 0;
+        while i < len {
+            let n = FP_BLOCK.min(len - i);
+            let mut ok = true;
+            for k in i..i + n {
+                // SAFETY: the caller's promises: element `k` is valid in all three.
+                unsafe {
+                    let y = f(*a.offset(k as isize * sa), *b.offset(k as isize * sb));
+                    ok &= quiet(y);
+                    o.offset(k as isize * so).write(y);
+                }
+            }
+            if !ok {
+                for k in i..i + n {
+                    // SAFETY: as above; `out` was just written.
+                    unsafe {
+                        let (x, z) = (*a.offset(k as isize * sa), *b.offset(k as isize * sb));
+                        flags |= fp(x, z, *o.offset(k as isize * so));
+                    }
+                }
+            }
+            i += n;
+        }
+        return flags;
+    }
+    let mut i = 0;
+    while i < len {
+        let n = FP_BLOCK.min(len - i);
+        // SAFETY: the caller's promises: elements `i..i + n` are valid. The inputs are copied
+        // first, so that `out` may be `a` or `b` itself.
+        let (fa, fb) = unsafe { (*a.offset(i as isize * sa), *b.offset(i as isize * sb)) };
+        let mut xs = [fa; FP_BLOCK];
+        let mut zs = [fb; FP_BLOCK];
+        for k in 0..n {
+            unsafe {
+                xs[k] = *a.offset((i + k) as isize * sa);
+                zs[k] = *b.offset((i + k) as isize * sb);
+            }
+        }
+        let mut ys = [f(fa, fb); FP_BLOCK];
+        let mut ok = true;
+        for k in 0..n {
+            ys[k] = f(xs[k], zs[k]);
+            ok &= quiet(ys[k]);
+        }
+        for (k, &y) in ys[..n].iter().enumerate() {
+            unsafe { o.offset((i + k) as isize * so).write(y) };
+        }
+        if !ok {
+            for k in 0..n {
+                flags |= fp(xs[k], zs[k], ys[k]);
+            }
+        }
+        i += n;
+    }
+    flags
+}
+
 /// Writes `f(a, b, c)` to `out` for every element. Strides count elements.
 ///
 /// # Safety

@@ -13,7 +13,8 @@ from . import _numers as _n
 
 __all__ = ["generic", "number", "integer", "signedinteger", "unsignedinteger", "inexact", "floating",
            "complexfloating", "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32",
-           "uint64", "float16", "float32", "float64", "complex64", "complex128"]
+           "uint64", "float16", "float32", "float64", "complex64", "complex128", "flexible", "character", "str_",
+           "bytes_", "void", "datetime64", "timedelta64"]
 
 
 def _binary(name):
@@ -101,7 +102,11 @@ class generic:
     def __array_interface__(self):
         a = _frozen(self)
         # A buffer, which keeps the memory alive, where arrays give a bare pointer.
-        return a.__array_interface__ | {"data": memoryview(a), "strides": ()}
+        try:
+            data = memoryview(a)
+        except BufferError:  # times and raw bytes have no buffer format
+            data = a.tobytes()
+        return a.__array_interface__ | {"data": data, "strides": ()}
 
     def __repr__(self):
         if type(self).__name__ == "bool":
@@ -259,6 +264,192 @@ float64 = _concrete("float64", floating, float)
 complex64 = _concrete("complex64", complexfloating)
 complex128 = _concrete("complex128", complexfloating, complex)
 
+class flexible(generic):
+    __slots__ = ()
+
+
+class character(flexible):
+    __slots__ = ()
+
+
+class str_(str, character):
+    """A string; its dtype is as wide as it is long."""
+
+    __slots__ = ()
+    _dtype = _n.dtype("U")
+    _v = property(str.__str__)
+    dtype = property(lambda self: _n.dtype(f"U{len(self)}"))
+
+    def __repr__(self):
+        return f"numers.str_({str.__repr__(self)})"
+
+    def __reduce__(self):
+        return str_, (self._v,)
+
+
+class bytes_(bytes, character):
+    """A byte string; its dtype is as wide as it is long."""
+
+    __slots__ = ()
+    _dtype = _n.dtype("S")
+    _v = property(lambda self: bytes(memoryview(self)))
+    dtype = property(lambda self: _n.dtype(f"S{len(self)}"))
+
+    def __repr__(self):
+        return f"numers.bytes_({bytes.__repr__(self)})"
+
+    def __reduce__(self):
+        return bytes_, (self._v,)
+
+
+def _unit(unit):
+    """The text between the brackets of ``M8[...]`` for a unit given as ``'s'`` or ``('s', 25)``."""
+    if unit is None or isinstance(unit, str):
+        return unit
+    name, count = unit[:2]
+    return f"{count}{name}"
+
+
+class _time:
+    """What ``datetime64`` and ``timedelta64`` share: a count of units, in a dtype."""
+
+    __slots__ = ()
+
+    @classmethod
+    def _of(cls, count, dtype):
+        self = object.__new__(cls)
+        self._i, self.dtype = count, dtype
+        return self
+
+    @property
+    def _v(self):
+        return self.item()
+
+    def item(self, *args):
+        return _n._asarray(self).item(*args)
+
+    def __eq__(self, other):
+        same = _n._same_element(self, other)
+        if same is None:
+            return NotImplemented
+        return bool(same)
+
+    def __ne__(self, other):
+        same = _n._same_element(self, other)
+        return NotImplemented if same is None else bool(not same)
+
+    def __hash__(self):
+        return _n._time_hash(self)
+
+    def __bool__(self):
+        return self._i != 0
+
+    def __reduce__(self):
+        return type(self)._of, (self._i, self.dtype)
+
+    def __format__(self, spec):
+        return format(str(self), spec)
+
+
+class datetime64(_time, generic):
+    """A moment, as a number of units from 1970."""
+
+    __slots__ = ("_i", "dtype")
+    _dtype = _n.dtype("M8")
+
+    def __new__(cls, value=None, unit=None, /):
+        return cls._of(*_n._time_scalar("M", value, _unit(unit)))
+
+    def __repr__(self):
+        unit = str(self.dtype)[11:-1] or "generic"
+        nat = str(self) == "NaT"
+        return f"numers.datetime64('{self}'{f',{unit!r}' if nat or unit[0].isdigit() else ''})"
+
+
+class timedelta64(_time, signedinteger):
+    """A number of units of time."""
+
+    __slots__ = ("_i", "dtype")
+    _dtype = _n.dtype("m8")
+    __index__ = None
+
+    def __new__(cls, value=0, unit=None, /):
+        return cls._of(*_n._time_scalar("m", value, _unit(unit)))
+
+    def __repr__(self):
+        unit = str(self.dtype)[12:-1]
+        value = "'NaT'" if str(self) == "NaT" else self._i
+        return f"numers.timedelta64({value}{f',{unit!r}' if unit else ''})"
+
+
+class void(flexible):
+    """A record, or raw bytes. One taken from an array uses the memory of the array."""
+
+    __slots__ = ("_a",)
+    _dtype = _n.dtype("V")
+    dtype = property(lambda self: self._a.dtype)
+
+    def __new__(cls, length_or_data, /, dtype=None):
+        if dtype is None and isinstance(length_or_data, int):
+            return cls._of(_n.zeros((), f"V{int(length_or_data)}"))
+        return cls._of(_n._asarray(length_or_data, "V" if dtype is None else dtype, True))
+
+    @classmethod
+    def _of(cls, array):
+        self = object.__new__(cls)
+        self._a = array
+        return self
+
+    @property
+    def _v(self):
+        return self._a.item()
+
+    def item(self, *args):
+        return self._a.item(*args)
+
+    def __repr__(self):
+        return f"numers.void({self}{'' if self.dtype.names is None else f', dtype={self.dtype}'})"
+
+    def __len__(self):
+        if self.dtype.names is None:
+            raise TypeError("object of type 'numers.void' has no len()")
+        return len(self.dtype)
+
+    def __getitem__(self, key):
+        if self.dtype.names is None:
+            raise IndexError("invalid index to scalar variable.")
+        raise NotImplementedError("numers does not support access to the fields of records yet")
+
+    def __setitem__(self, key, value):
+        self[key]
+
+    def __eq__(self, other):
+        same = _n._same_element(self, other)
+        if same is None:
+            raise TypeError("Cannot compare structured or void to non-void arrays.")
+        return bool(same)
+
+    def __ne__(self, other):
+        return bool(not self == other)
+
+    def __hash__(self):
+        if self.dtype.names is not None:
+            raise TypeError("unhashable type: 'writeable void-scalar'")
+        return hash(self._v)
+
+    def __bool__(self):
+        return self._a.__bool__()
+
+    def __format__(self, spec):
+        return format(str(self), spec)
+
+    def __reduce__(self):
+        return type(self)._of, (self._a,)
+
+
+for _cls in (flexible, character, str_, bytes_, void, datetime64, timedelta64):
+    _cls.__module__ = "numers"
+
 _numbers.Integral.register(integer)
 _numbers.Real.register(floating)
 _numbers.Complex.register(inexact)
@@ -269,7 +460,9 @@ for _cls in (generic, number, integer, signedinteger, unsignedinteger, inexact, 
 
 _n._register_scalars(generic, {c.__name__: c for c in (bool, int8, int16, int32, int64, uint8, uint16, uint32,
                                                        uint64, float16, float32, float64, complex64,
-                                                       complex128)})
+                                                       complex128)}
+                     | {"str": str_, "bytes": bytes_, "void": void, "datetime64": datetime64,
+                        "timedelta64": timedelta64})
 
 # One object each, so that ``x is numers.True_`` works, as in NumPy.
 _TRUE, _FALSE = generic.__new__(bool, True), generic.__new__(bool, False)

@@ -88,5 +88,7 @@ nanpercentile, nanquantile = _q("nanpercentile", True, True), _q("nanquantile", 
 
 
 def count_nonzero(a, axis=None, *, keepdims=False):
+    if axis is None and not keepdims:
+        return _n._count_nonzero(a)
     from . import asarray
     return (asarray(a) != 0).sum(axis=axis, keepdims=keepdims)

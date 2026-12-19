@@ -126,6 +126,24 @@ pub(crate) enum Operand<'a> {
     Slot(&'a Slot),
 }
 
+/// [`run_loop`] into a new array of `result`, `shape` and the memory order of `inputs` (as
+/// [`Array::alloc_k_order`]), which is not cleared first: the loop writes every element.
+pub(crate) fn run_loop_fresh(
+    f: Loop,
+    run: DType,
+    result: DType,
+    ops: &[Operand<'_>],
+    shape: &[usize],
+    inputs: &[&Array],
+    track_fp: bool,
+) -> Result<(Array, bool, u8)> {
+    // SAFETY: without a mask, every loop writes every element of the target before anything
+    // reads it; on an error the array is dropped unread.
+    let target = unsafe { Array::alloc_k_order_uninit(result, shape, inputs)? };
+    let (ok, flags) = run_loop(f, run, result, ops, &target, None, track_fp)?;
+    Ok((target, ok, flags))
+}
+
 /// Runs `f` (a loop over `run` producing `result`) on `ops` into `target`, where `mask` is
 /// true. Array inputs of another dtype are cast to `run` on the fly. Inputs and `mask` must
 /// broadcast to `target`'s shape; one that aliases `target` other than element for element is
@@ -139,7 +157,7 @@ pub(crate) fn run_loop(
     mask: Option<&Array>,
     track_fp: bool,
 ) -> Result<(bool, u8)> {
-    if ops.is_empty() || ops.len() > 2 || run.is_opaque() || result.is_opaque() {
+    if ops.is_empty() || ops.len() > 2 || !run.is_numeric() || !result.is_numeric() {
         return Err(Error::InvalidValue);
     }
     if target.dtype() != result {
@@ -172,9 +190,7 @@ pub(crate) fn run_loop(
             }
             continue;
         };
-        if a.dtype().is_opaque() {
-            return Err(Error::InvalidValue);
-        }
+        a.dtype().numeric("this ufunc")?;
         if target.may_overlap(a) && !(a.dtype() == run && target.same_layout(a)) {
             detached[i] = Some(a.copy(Order::C));
         }
@@ -448,6 +464,7 @@ pub(crate) fn two<A: Item, O: Item>(c: &Call, f: impl Fn(A, A) -> O + Sync) -> (
 pub(crate) fn one_fp<A: Item, O: Item>(
     c: &Call,
     f: impl Fn(A) -> O + Sync,
+    quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, O) -> u8 + Sync,
 ) -> (bool, u8) {
     c.check::<A, O>();
@@ -479,27 +496,24 @@ pub(crate) fn one_fp<A: Item, O: Item>(
         }
         return (true, flags.into_inner());
     }
-    unsafe {
-        unary::<A, O>(
+    // SAFETY: `run_loop` validated shapes, strides and output; `check` the dtypes.
+    let flags = unsafe {
+        crate::kernels::walk::unary_fp::<A, O>(
             c.shape,
             (c.a.0.cast(), c.a.1),
             (c.out.0.cast::<O>(), c.out.1),
-            |x| {
-                let y = f(x);
-                let fl = fp(x, y);
-                if fl != 0 {
-                    flags.fetch_or(fl, Ordering::Relaxed);
-                }
-                y
-            },
-        );
-    }
-    (true, flags.into_inner())
+            f,
+            quiet,
+            fp,
+        )
+    };
+    (true, flags)
 }
 
 pub(crate) fn two_fp<A: Item, O: Item>(
     c: &Call,
     f: impl Fn(A, A) -> O + Sync,
+    quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, A, O) -> u8 + Sync,
 ) -> (bool, u8) {
     c.check::<A, O>();
@@ -533,23 +547,19 @@ pub(crate) fn two_fp<A: Item, O: Item>(
         }
         return (true, flags.into_inner());
     }
-    unsafe {
-        binary::<A, A, O>(
+    // SAFETY: `run_loop` validated shapes, strides and output; `check` the dtypes.
+    let flags = unsafe {
+        crate::kernels::walk::binary_fp::<A, A, O>(
             c.shape,
             (c.a.0.cast(), c.a.1),
             (c.b.0.cast(), c.b.1),
             (c.out.0.cast::<O>(), c.out.1),
-            |a, b| {
-                let y = f(a, b);
-                let fl = fp(a, b, y);
-                if fl != 0 {
-                    flags.fetch_or(fl, Ordering::Relaxed);
-                }
-                y
-            },
-        );
-    }
-    (true, flags.into_inner())
+            f,
+            quiet,
+            fp,
+        )
+    };
+    (true, flags)
 }
 
 /// A binary loop that checks integer or float failure conditions and records FP flags.
@@ -786,5 +796,35 @@ mod tests {
             None,
             false,
         );
+    }
+
+    /// New results are not cleared before the loop runs, so every element must be written: Miri
+    /// reports a read of one that is not. This also runs the blocked checks of float errors.
+    #[test]
+    fn fresh_results_are_written_in_full() -> Result<()> {
+        use crate::ufunc::{Arg, Ufunc, call};
+        let v: Vec<f64> = (0..300).map(|i| f64::from(i) * 1.5 - 200.0).collect();
+        let a = Array::from_vec(v, &[20, 15])?;
+        let t = a.transpose(None)?;
+        let ints = Array::from_vec((0..15i32).collect(), &[15])?;
+        let cases = [
+            (Ufunc::Square, vec![Arg::Array(&a)]),
+            (Ufunc::Sqrt, vec![Arg::Array(&t)]),
+            (Ufunc::Add, vec![Arg::Array(&a), Arg::Array(&ints)]),
+            (Ufunc::Multiply, vec![Arg::Array(&t), Arg::Float(1e-320)]),
+            (Ufunc::Divide, vec![Arg::Array(&a), Arg::Array(&a)]),
+            (Ufunc::Negative, vec![Arg::Array(&ints)]),
+        ];
+        for (op, args) in cases {
+            let done = call(op, &args, None)?;
+            let out = done.array.astype(DType::F64)?.copy(Order::C);
+            let vals = out.to_vec::<f64>().expect("float64");
+            assert_eq!(vals.len(), out.len());
+            assert!(
+                vals.iter().all(|x| !x.is_nan() || op != Ufunc::Square),
+                "{op:?}"
+            );
+        }
+        Ok(())
     }
 }

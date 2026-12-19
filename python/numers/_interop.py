@@ -33,6 +33,8 @@ def _to_numpy(x, made):
         a = x.__array__()
         made[id(a)] = x, a
         return a
+    if isinstance(x, generic) and x.dtype.kind in "SUVMm":
+        return x.__array__()[()]
     if isinstance(x, generic):
         return x.dtype.__numpy_dtype__.type(x.item())
     if type(x) in (list, tuple):

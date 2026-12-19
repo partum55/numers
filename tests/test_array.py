@@ -53,7 +53,7 @@ def test_sequences_and_dtype_discovery():
     with pytest.raises(OverflowError, match="out of bounds for uint8"):
         nr.array([300], dtype=nr.uint8)
     with pytest.raises(TypeError):
-        nr.array(["a"])
+        nr.array([object()])
 
 
 def test_memoryview_round_trip():

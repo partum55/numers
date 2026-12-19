@@ -362,19 +362,14 @@ macro_rules! float_trait {
     (@call $t:ident $x:ident $name:ident) => { <$t>::$name($x) };
     (@nextafter f32 $x:ident $y:ident) => { unsafe { nextafterf($x, $y) } };
     (@nextafter f64 $x:ident $y:ident) => { unsafe { nextafter($x, $y) } };
-    // MSVC has no ldexpf or frexpf to link. Through f64 the results are the same: exact, or rounded once.
-    (@ldexp f32 $x:ident $e:ident) => { unsafe { ldexp($x as f64, $e) as f32 } };
-    (@ldexp f64 $x:ident $e:ident) => { unsafe { ldexp($x, $e) } };
+    // Through f64 the f32 results are the same as ldexpf's and frexpf's: exact, or rounded once.
+    (@ldexp f32 $x:ident $e:ident) => { scalbn($x as f64, $e) as f32 };
+    (@ldexp f64 $x:ident $e:ident) => { scalbn($x, $e) };
     (@frexp f32 $x:ident) => {{
-        let mut e = 0;
-        let m = unsafe { frexp($x as f64, &mut e) };
+        let (m, e) = frexp_finite($x as f64);
         (m as f32, e)
     }};
-    (@frexp f64 $x:ident) => {{
-        let mut e = 0;
-        let m = unsafe { frexp($x, &mut e) };
-        (m, e)
-    }};
+    (@frexp f64 $x:ident) => { frexp_finite($x) };
 }
 
 // From the C library, like everything else here that is not exact. Rust has its own formulas for
@@ -385,9 +380,88 @@ unsafe extern "C" {
     fn atanh(x: f64) -> f64;
     fn nextafter(x: f64, y: f64) -> f64;
     fn nextafterf(x: f32, y: f32) -> f32;
-    fn ldexp(x: f64, exp: std::ffi::c_int) -> f64;
-    fn frexp(x: f64, exp: *mut std::ffi::c_int) -> f64;
 }
+
+/// `x * 2**n`, rounded once: the C library's `scalbn` (musl's steps), so `ldexp`'s results.
+#[inline]
+fn scalbn(x: f64, mut n: i32) -> f64 {
+    let two_1023 = f64::from_bits(0x7fe0_0000_0000_0000);
+    // 2**-1022 * 2**53: the exponent is lowered in steps that stay normal, so only the
+    // last product rounds.
+    let two_m969 = f64::from_bits(0x0360_0000_0000_0000);
+    let mut y = x;
+    if n > 1023 {
+        y *= two_1023;
+        n -= 1023;
+        if n > 1023 {
+            y *= two_1023;
+            n = (n - 1023).min(1023);
+        }
+    } else if n < -1022 {
+        y *= two_m969;
+        n += 1022 - 53;
+        if n < -1022 {
+            y *= two_m969;
+            n = (n + 1022 - 53).max(-1022);
+        }
+    }
+    y * f64::from_bits(((0x3ff + n) as u64) << 52)
+}
+
+/// `frexp` of a finite, non-zero `x`, on the bits: the mantissa in `[0.5, 1)`, exact.
+#[inline]
+fn frexp_finite(x: f64) -> (f64, i32) {
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    if exp == 0 {
+        // Subnormal: scaled by 2**64 it is normal, and exactly so.
+        let (m, e) = frexp_finite(x * f64::from_bits(0x43f0_0000_0000_0000));
+        return (m, e - 64);
+    }
+    (
+        f64::from_bits((bits & !(0x7ff << 52)) | (1022 << 52)),
+        exp - 1022,
+    )
+}
+
+macro_rules! frexp_slice {
+    ($name:ident, $part:ident, $t:ty) => {
+        /// Whether any of `src` is subnormal, infinite or NaN: those come out wrong here.
+        #[inline(always)]
+        fn $part(src: &[$t], mant: &mut [$t], exp: &mut [i32]) -> bool {
+            let mut special = false;
+            for ((&x, m), e) in src.iter().zip(mant.iter_mut()).zip(exp.iter_mut()) {
+                let bits = (x as f64).to_bits();
+                let ex = ((bits >> 52) & 0x7ff) as i32;
+                let normal = ex != 0 && ex != 0x7ff;
+                let mn = f64::from_bits((bits & !(0x7ff << 52)) | (1022 << 52)) as $t;
+                *m = if normal { mn } else { x };
+                *e = if normal { ex - 1022 } else { 0 };
+                special |= !normal & (x != 0.0);
+            }
+            special
+        }
+
+        /// [`Float::frexp`] of each of `src`, into `mant` and `exp` (all of one length): normal
+        /// numbers in a loop the compiler vectorizes, then the rest one by one.
+        pub(crate) fn $name(src: &[$t], mant: &mut [$t], exp: &mut [i32]) {
+            let special = crate::kernels::walk::simd(
+                #[inline(always)]
+                || $part(src, mant, exp),
+            );
+            if special {
+                for ((&x, m), e) in src.iter().zip(mant.iter_mut()).zip(exp.iter_mut()) {
+                    if x != 0.0 && !x.is_normal() {
+                        (*m, *e) = x.frexp();
+                    }
+                }
+            }
+        }
+    };
+}
+
+frexp_slice!(frexp_f64, frexp_f64_part, f64);
+frexp_slice!(frexp_f32, frexp_f32_part, f32);
 
 /// Chebyshev evaluation, matching NumPy's `i0` (`_chbevl`) for Cephes Bessel I0.
 #[inline]
@@ -773,5 +847,59 @@ impl Cast<crate::half::f16> for crate::half::f16 {
     #[inline(always)]
     fn cast(self) -> crate::half::f16 {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{frexp_finite, scalbn};
+
+    unsafe extern "C" {
+        fn ldexp(x: f64, exp: std::ffi::c_int) -> f64;
+        fn frexp(x: f64, exp: *mut std::ffi::c_int) -> f64;
+    }
+
+    /// The bit-level `scalbn` and `frexp` give the C library's results, bit for bit, on
+    /// normal, subnormal, huge and tiny numbers and on exponents that overflow or underflow.
+    #[test]
+    #[cfg_attr(miri, ignore)] // calls into the C library
+    fn ldexp_and_frexp_match_the_c_library() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let specials = [
+            1.0,
+            -1.0,
+            0.5,
+            f64::MIN_POSITIVE,
+            5e-324,
+            -5e-324,
+            f64::MAX,
+            1e-310,
+            3.0,
+        ];
+        for i in 0..200_000 {
+            let x = if i < specials.len() {
+                specials[i]
+            } else {
+                f64::from_bits(next())
+            };
+            if !x.is_finite() || x == 0.0 {
+                continue;
+            }
+            let n = (next() % 4400) as i32 - 2200;
+            // SAFETY: plain C functions on numbers; `e` outlives the call.
+            let (want, wm, we) = unsafe {
+                let mut e = 0;
+                (ldexp(x, n), frexp(x, &mut e), e)
+            };
+            assert_eq!(scalbn(x, n).to_bits(), want.to_bits(), "ldexp({x:e}, {n})");
+            let (m, e) = frexp_finite(x);
+            assert_eq!((m.to_bits(), e), (wm.to_bits(), we), "frexp({x:e})");
+        }
     }
 }

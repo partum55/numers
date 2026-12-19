@@ -221,7 +221,7 @@ def tables(results):
                 f"median was kept. Geometric means: {scores}."), ""]
     out += [("Each cell is NumPy's median time divided by numers' on the same data; above 1× numers is faster. "
             "Each result was checked against NumPy before it was timed. Inputs are float64 in [0.05, 0.95) "
-            "unless the name says otherwise (`i` int64, `m` bool, `z` complex128, `A` a square matrix)."), ""]
+            "unless the name says otherwise (`i` int64, `m` bool, `z` complex128, `s` and `t` strings of up to 8 digits, `A` a square matrix)."), ""]
     rows = results["results"]
     for group in dict.fromkeys(r["group"] for r in rows):
         g = [r for r in rows if r["group"] == group]

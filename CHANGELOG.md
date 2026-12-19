@@ -6,6 +6,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-19
+
 ### Added
 
 - The array API standard, version 2025.12: `__array_api_version__`, `__array_namespace_info__()`, `device=` for every
@@ -227,7 +229,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.4...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/partum55/numers/compare/v1.0.0-rc.4...v1.0.0
 [1.0.0-rc.4]: https://github.com/partum55/numers/compare/v1.0.0-rc.3...v1.0.0-rc.4
 [1.0.0-rc.3]: https://github.com/partum55/numers/compare/v1.0.0-rc.2...v1.0.0-rc.3
 [1.0.0-rc.2]: https://github.com/partum55/numers/compare/v1.0.0-rc.1...v1.0.0-rc.2

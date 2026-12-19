@@ -44,6 +44,13 @@ How these are checked:
 - **`signature=` selects only loops with one dtype throughout**; a mix of dtypes raises `NotImplementedError`.
 - **Error handling has no `'log'` mode**, and `seterrcall` takes only callables (called as `func(kind, flag)`). `errstate` is thread-local, not a context variable.
 - **`Array` methods not ported:** `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `sort`/`argsort` take no `order=`; `setflags` changes only `write`.
+- **Float `dot`, `vdot`, `inner` and `linalg.norm` of 1-d arrays sum in numers' own order** (32 lanes in pieces of
+  65536 elements, as BLAS kernels do), so they can differ from NumPy's BLAS in the last bits, as BLAS libraries differ
+  from each other. Integer dots and `linalg.vector_norm` give NumPy's result exactly.
+- **Floating-point errors of ufuncs are worked out from the operands and the result**, not read from the processor.
+  For `add`, `subtract`, `multiply` and `divide` they agree with the processor, underflow included. Elsewhere (`power`,
+  `square` and the functions) a tiny result that happens to be exact can still report an underflow that the processor
+  would not.
 - **`nanvar` and `nanstd` take no `mean=`.** A quantile between two equal infinities is that infinity, not NaN.
 - **`Array.resize` never invalidates another array's memory.** With `refcheck=False`, views and buffers of the array keep the old memory, where NumPy leaves them pointing at freed memory. Weak references are not checked (arrays do not support them). As in NumPy, `refcheck` can refuse a lone array from Python 3.14 on, and cannot always tell a second name for it.
 - **`Array.flat`** has no public type (`numpy.flatiter`), and works for more than 32 dimensions.

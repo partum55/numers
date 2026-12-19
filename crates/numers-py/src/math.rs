@@ -237,7 +237,7 @@ pub fn diff(
     let (x, pre, app) = (arr(a)?, opt(prepend)?, opt(append)?);
     new(
         py,
-        guard(py, "diff", || {
+        guard(py, "subtract", || {
             math_fn::diff(&x, n, axis, pre.as_ref(), app.as_ref())
         })?,
     )
@@ -254,7 +254,7 @@ pub fn ediff1d(
     let (x, end, begin) = (arr(ary)?, opt(to_end)?, opt(to_begin)?);
     new(
         py,
-        guard(py, "ediff1d", || {
+        guard(py, "subtract", || {
             math_fn::ediff1d(&x, end.as_ref(), begin.as_ref())
         })?,
     )

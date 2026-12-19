@@ -98,9 +98,10 @@ impl<T> Shared<T> {
 /// # Safety
 /// `run` may be called from several threads at once, for different pieces.
 pub(crate) unsafe fn pieces(n: usize, grain: usize, run: impl Fn(usize, usize)) {
-    let pool = match pool() {
-        Some(pool) if n >= 2 * grain => pool,
-        _ => return run(0, n),
+    // The cheap test first: `pool()` costs a system call.
+    let pool = match (n >= 2 * grain).then(pool).flatten() {
+        Some(pool) => pool,
+        None => return run(0, n),
     };
     let count = (n / grain).min(pool.current_num_threads());
     let mine = take_errors();
@@ -127,9 +128,9 @@ pub(crate) fn map_pieces<R: Send>(
     grain: usize,
     f: impl Fn(usize, usize) -> R + Sync,
 ) -> Vec<R> {
-    let pool = match pool() {
-        Some(pool) if n >= 2 * grain => pool,
-        _ => return vec![f(0, n)],
+    let pool = match (n >= 2 * grain).then(pool).flatten() {
+        Some(pool) => pool,
+        None => return vec![f(0, n)],
     };
     let count = (n / grain).min(pool.current_num_threads());
     let mine = take_errors();
@@ -161,9 +162,9 @@ pub(crate) fn chunks<T: Send>(
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
     let n = data.len() / unit;
-    let pool = match pool() {
-        Some(pool) if threads && n >= 2 * grain => pool,
-        _ => return f(0, data),
+    let pool = match (threads && n >= 2 * grain).then(pool).flatten() {
+        Some(pool) => pool,
+        None => return f(0, data),
     };
     let count = (n / grain).min(pool.current_num_threads());
     let mine = take_errors();
@@ -188,8 +189,8 @@ pub(crate) fn chunks<T: Send>(
 /// `f(i, part)` for the consecutive parts of `data` that `sizes` give, which add up to its
 /// length, each on a thread of its own when there are several.
 pub(crate) fn parts<T: Send>(data: &mut [T], sizes: &[usize], f: impl Fn(usize, &mut [T]) + Sync) {
-    let pool = match pool() {
-        Some(pool) if sizes.len() > 1 => pool,
+    let pool = match (sizes.len() > 1).then(pool).flatten() {
+        Some(pool) => pool,
         _ => {
             let mut rest = data;
             for (i, &n) in sizes.iter().enumerate() {
@@ -232,7 +233,7 @@ pub(crate) fn faer<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
 }
 
 fn faer_on<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
-    let Some(pool) = pool().filter(|_| threads) else {
+    let Some(pool) = threads.then(pool).flatten() else {
         // Not faer's own default: that would start rayon's global pool.
         faer::set_global_parallelism(faer::Par::Seq);
         return f();

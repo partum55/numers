@@ -34,9 +34,23 @@ fn out_inner(out: &Option<Bound<'_, PyArray>>) -> Option<Array> {
 pub fn into_out(py: Python<'_>, r: Array, out: Option<Bound<'_, PyArray>>) -> PyResult<Py<PyAny>> {
     if let Some(o) = &out {
         let dst = o.borrow().inner.clone();
+        no_numbers_in_text(r.dtype(), o)?;
         guard(py, "out", || numers::ufunc::assign(&dst, &r))?;
     }
     result(py, r, out)
+}
+
+/// NumPy has no loop that writes a number into a str/bytes `out`, so it refuses.
+pub fn no_numbers_in_text(r: DType, out: &Bound<'_, PyArray>) -> PyResult<()> {
+    let to = out.borrow().inner.dtype();
+    if to.is_text() && !r.is_text() {
+        return Err(PyTypeError::new_err(format!(
+            "no loop writes dtype({}) into an out of dtype({})",
+            r.repr_text(),
+            to.repr_text()
+        )));
+    }
+    Ok(())
 }
 
 pub fn dtype_opt(d: Option<&Obj<'_>>) -> PyResult<Option<DType>> {
@@ -102,6 +116,7 @@ pub fn write_out(
     op: &str,
     which: &str,
 ) -> PyResult<()> {
+    no_numbers_in_text(r.dtype(), out)?;
     let dst = out.borrow().inner.clone();
     if !numers::can_cast(r.dtype(), dst.dtype(), numers::Casting::SameKind) {
         return Err(PyTypeError::new_err(format!(

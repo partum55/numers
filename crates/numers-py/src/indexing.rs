@@ -249,6 +249,12 @@ pub fn putmask(
     values: &Obj<'_>,
 ) -> PyResult<()> {
     let x = target(a);
+    if !x.dtype().is_text() && to_array(values, None)?.0.dtype().is_text() {
+        return Err(PyTypeError::new_err(format!(
+            "Cannot cast array data from str/bytes to dtype({}) according to the rule 'safe'",
+            x.dtype().repr_text()
+        )));
+    }
     let (m, v) = (arr(mask)?, to_array(values, Some(x.dtype()))?.0);
     guard(py, "putmask", || manip::putmask(&x, &m, &v))
 }

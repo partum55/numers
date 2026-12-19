@@ -77,20 +77,38 @@ pip builds from source, which needs Rust 1.89+.
 
 Each bar is NumPy's median time divided by numers' on the same array, and each result is checked against NumPy
 before it is timed. The charts show the 22 most used operations, picked by how common they are, not by the result.
-Measured on numers 1.0.0-rc.2 against NumPy 2.5.5, in a cloud container (KVM virtual machine, 4 cores of an
-Intel Xeon at 2.3 GHz, 16 GiB RAM, Linux, Python 3.13), not on a quiet desktop. The median of three full runs is kept.
+Measured on the `v2/rc4-speed` branch at commit `17ab4fe` (version string 1.0.0rc3, before the 1.0.0-rc.4 release),
+built with plain `maturin develop --release`, against NumPy 2.5.5 with its OpenBLAS, in a cloud container (KVM virtual
+machine, 4 cores of an Intel Xeon at 2.3 GHz with AVX-512, 16 GiB RAM, Linux, Python 3.13), not on a quiet desktop.
+Three full runs gave geometric-mean speedups of 0.920, 0.931 and 0.924 over all 3,198 timings; the median run is kept.
+For 1.0.0-rc.2 they were 0.644, 0.637 and 0.634. The release also vectorizes the loops of `log`, `sqrt`, `a + b` and some
+others again, which these runs do not have yet.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-dark.svg">
-  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-light.svg" alt="Speedup of numers 1.0.0-rc.2 over NumPy for the 22 most used operations on 1,000,000 float64 elements and 1000 by 1000 matrices: 4.1 times faster for where, 0.03 times for fft; 6 faster, 16 slower">
+  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-light.svg" alt="Speedup of numers over NumPy for the 22 most used operations on 1,000,000 float64 elements and 1000 by 1000 matrices: 4.8 times faster for a boolean mask, 0.08 times for unique; 15 faster, 7 slower">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-dark.svg">
-  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-light.svg" alt="Speedup of numers 1.0.0-rc.2 over NumPy from 100 to 10 million elements for a + b, sum, sort and exp">
+  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-light.svg" alt="Speedup of numers over NumPy from 100 to 10 million elements for a + b, sum, sort and exp">
 </picture>
 
-All 548 timed cases, the results that differ from NumPy and the skipped names are in
+numers is faster on 1,336 of the 3,198 timings. Where it is slower:
+
+- **Sorting:** `sort`, `argsort` and `unique` run at 0.1x to 0.3x from 10,000 elements on. NumPy sorts with
+  AVX-512 kernels; numers' sorts are plain Rust.
+- **Small arrays:** under about 10,000 elements most functions run at 0.4x to 0.9x, because the fixed cost of a call
+  from Python is higher than NumPy's. The geometric mean is 1.05x at 100 elements (scalars and small creations), 0.80x
+  at 10,000 and 0.94x at 1,000,000.
+- **Transcendental functions below 1M elements:** `exp`, `log`, `tan` and the like run at 0.2x to 0.5x there, where
+  NumPy uses Intel's vectorized math library; from 1M elements numers' threads make most of them faster.
+- **Matrices:** `a @ b`, `solve`, `inv` and `svd` of 1000 by 1000 matrices run at 0.35x to 0.6x (faer against
+  OpenBLAS), and the 1-D `dot` and `norm` at about 0.2x of OpenBLAS's threaded kernels at 1M elements.
+- **`empty`:** numers zeroes new memory on purpose, so `np.empty` of 100,000 to 1,000,000 elements is 0.01x to 0.02x.
+
+Three results differ from NumPy and are not timed: `frompyfunc` (numers has no object dtype), `lstsq` (its rank is int64,
+NumPy's int32) and the legacy `multivariate_normal` (another SVD sign). All 550 timed cases are in
 [`bench/results.md`](https://github.com/partum55/numers/blob/main/bench/results.md). To measure on your machine,
 see [Development](#development).
 

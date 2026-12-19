@@ -6,6 +6,36 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- `bench/`: the benchmark against NumPy over every shared function (`bench/readme.py`, `bench/charts.py`).
+
+### Changed
+
+- Faster, with the same results (bit for bit where NumPy's own order is known): `take`, `take_along_axis` and
+  fancy indexing; `max`, `min`, `argmax`, `argmin`, `nanmax`, `nanmin`, `maximum.reduce`; the `fft` family (mixed-radix
+  plans, cached); `percentile`, `quantile`, `median` and their `nan*` forms (selection instead of sorting); boolean masks,
+  `putmask`, `place`, `compress`; `histogram`, `histogram_bin_edges`, `frexp`, `ldexp`, `pad`, `clip`, `full`, `copy`;
+  `sum`, `mean`, `var`, `std` and their `nan*` forms; the float ufuncs, whose error checks no longer stop vectorization;
+  `any`, `all`, integer `arange`, and the 1-D `dot`, `vdot`, `inner`, `linalg.norm` and `linalg.vector_norm`.
+- New ufunc results are not cleared before the loop writes them, and long loops keep each piece on the same thread.
+- `a ** 2`, `a ** -1` and `a ** 0.5` on float and complex arrays call `square`, `reciprocal` and `sqrt`, as NumPy does,
+  so their warnings name the same ufunc.
+- Float 1-D `dot`, `vdot`, `inner` and `linalg.norm` sum in 32 lanes: far more accurate on long vectors than the single
+  running sum before, and within rounding of NumPy's BLAS rather than equal to it.
+
+### Fixed
+
+- `genfromtxt(dtype=None)` infers bool, int64, float64 or complex128 per column as NumPy does, and raises
+  `NotImplementedError` where NumPy would return a structured array; it returned float64.
+- `a[0] = [[1, 2]]` on a 2-d array raises NumPy's `ValueError`; nested lists deeper than the target were accepted.
+- `sum`, `mean`, `var`, `std` and their `nan*` forms of contiguous arrays over 8192 elements could differ from NumPy in
+  the last bit; NumPy sums the whole array pairwise when it needs no cast.
+- Underflow is reported as the processor reports it: for tiny inexact products, quotients and powers, including those
+  that round to zero, and never for tiny sums. `reciprocal` of a subnormal reports overflow, not division by zero.
+- `arange` of a small integer dtype wraps past its range as NumPy does; it raised `TypeError`.
+- float32 `histogram` bin edges and `density=True` could differ from NumPy in the last bit.
+
 ## [1.0.0-rc.3] - 2026-12-18
 
 ### Added

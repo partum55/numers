@@ -8,7 +8,57 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [1.0.0] - 2026-12-19
 
-### Added
+The first stable release of numers 1.x. Since 0.1.7, numers is no longer a layer over NumPy: it is a complete array
+library with its own array type, written in Rust and used from both Python and Rust. This sums up what changed
+since 0.1.7; [CHANGELOG.md](https://github.com/partum55/numers/blob/main/CHANGELOG.md) lists every change of the
+release candidates one by one.
+
+### Highlights
+
+- **numers' own array, `numers.Array`.** It replaces the subclass of `numpy.ndarray` that 0.1 had, with numers' own
+  scalars (`numers.float64`) and dtypes (`numers.dtype`). NumPy still takes them: `numpy.asarray(x)` gives a NumPy view
+  of the same memory, `numers.asarray(x)` takes a NumPy array without a copy, and numers dtypes work as NumPy dtypes.
+- **One Rust core for Python and Rust.** Every array, dtype and function lives in the `numers` crate; the Python module
+  only converts arguments. The Rust API is one dynamic `Array` with a runtime `DType`, like NumPy's, and the
+  [Rust guide](https://github.com/partum55/numers/blob/main/docs/rust-guide.md) maps NumPy names to it.
+- **The array API standard, 2025.12.** SciPy, scikit-learn and other libraries that speak the standard compute with
+  numers arrays directly: `__array_namespace__`, `__array_namespace_info__()`, `device=` and DLPack 1.0.
+- **Works inside NumPy code.** `__array_ufunc__` and `__array_function__` run NumPy functions called on numers arrays
+  in numers, and arrays go between numers, NumPy, PyTorch and others without a copy (buffer protocol,
+  `__array_interface__`, DLPack).
+- **More of NumPy.** `float16`; computing with strings (`str_`, `bytes_`); `datetime64`, `timedelta64` and structured
+  dtypes that can be stored, indexed and exchanged; arrays of up to 64 dimensions; ufunc objects with `reduce`,
+  `accumulate`, `reduceat`, `outer` and `at`; the legacy `numpy.random` API with NumPy's streams (`RandomState`,
+  `MT19937`, `seed`, `rand`, …); the `numpy.polynomial` classes; all 13 methods of `quantile` and `percentile`;
+  `errstate`, print options, `.npy`, `.npz` and text files, `numers.testing`.
+- **The same answers as NumPy.** Values, dtypes, warnings, error types and messages follow NumPy 2.5, the same seed
+  gives the same random numbers, and complex functions have C99's values at infinities and NaNs. NumPy's own test
+  suite passes 29,308 of its 38,185 tests on numers (1.0.0-rc.4, 50 modules).
+- **Faster.** Loops are compiled for AVX-512, AVX2 and plain x86-64 and picked at start; arrays from 128K elements
+  are split between threads with results that are the same to the bit; `sort`, `argsort` and `unique` use a parallel
+  radix sort; reductions, indexing, masks, `fft`, `percentile` and many more were rewritten for speed. Over all 3,261
+  timings of the benchmark numers runs at 0.94x NumPy's speed on average (geometric mean) and is faster on 1,420 of
+  them; the [README](https://github.com/partum55/numers/blob/main/README.md#benchmarks) shows where it is faster and where it is slower.
+
+### Upgrading from 0.1
+
+- **Breaking:** arrays are `numers.Array`, not `numpy.ndarray`, so `isinstance(x, numpy.ndarray)` is false. Pass
+  them to code that needs a NumPy array with `numpy.asarray(x)`; it does not copy.
+- **Breaking:** a function numers does not have raises `AttributeError`; 0.1 called NumPy for it.
+  [COMPATIBILITY.md](https://github.com/partum55/numers/blob/main/COMPATIBILITY.md) lists what is missing.
+- **Breaking:** NumPy is no longer a dependency. Install `numers[numpy]` to exchange arrays with it.
+- **Breaking, Rust:** the generic `Array<T>` is replaced by one dynamic `Array` with a runtime `DType`; `Error`,
+  `DType` and `Scalar` have more variants.
+
+### Not yet supported
+
+Computing with `datetime64`, `timedelta64` and structured dtypes (they can be stored, indexed and moved),
+`numpy.strings`, `numpy.char` and `numpy.ma` raise `NotImplementedError`. The object dtype, `StringDType` and
+non-native byte order are not planned.
+
+### Since 1.0.0-rc.4
+
+#### Added
 
 - The array API standard, version 2025.12: `__array_api_version__`, `__array_namespace_info__()`, `device=` for every
   function that makes an array, and a `ValueError` for an unsupported `api_version`. SciPy and scikit-learn compute with
@@ -17,10 +67,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `fftfreq` and `rfftfreq` take `dtype=`; `finfo` and `iinfo` take arrays.
 - Computing with strings (`str_` and `bytes_`): casts to and from numbers, comparisons, joining with `+`, `sort`,
   `argsort`, `searchsorted` and `unique`.
-- `bench/` times strings too (sorting, searching, comparing, joining and casts), and the README has the benchmark of
-  1.0.0-rc.4 against NumPy 2.5 over every shared function.
+- `bench/` times strings too: sorting, searching, comparing, joining and casts.
 
-### Changed
+#### Changed
 
 - `linalg.eig` and `linalg.eigvals` always give complex arrays, as NumPy does since 2.5 and the standard asks.
 - Faster: `diff`, `ediff1d`, `modf` of contiguous float arrays, transforms whose length is a power of two up to 1024,
@@ -35,7 +84,7 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   Every kind of `argsort` now gives the stable order, which is one of the orders NumPy's quicksort and heapsort may
   give, and `sort(kind="stable")` keeps the order of `0.0` and `-0.0` and of NaNs as NumPy does.
 
-### Fixed
+#### Fixed
 
 - `diff` and `ediff1d` subtract with the ufunc, as NumPy does, so an overflow warns (or raises) as
   "overflow encountered in subtract".

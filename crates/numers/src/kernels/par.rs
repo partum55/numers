@@ -219,6 +219,38 @@ pub(crate) fn parts<T: Send>(data: &mut [T], sizes: &[usize], f: impl Fn(usize, 
     raise(mine | errors.into_inner());
 }
 
+/// `f(i, item)` for every item, each on a thread of the pool when there are several, and their
+/// results in the order of the items.
+pub(crate) fn each<T: Send, R: Send>(items: Vec<T>, f: impl Fn(usize, T) -> R + Sync) -> Vec<R> {
+    let pool = match (items.len() > 1).then(pool).flatten() {
+        Some(pool) => pool,
+        None => {
+            return items
+                .into_iter()
+                .enumerate()
+                .map(|(i, x)| f(i, x))
+                .collect();
+        }
+    };
+    let mine = take_errors();
+    let errors = AtomicU32::new(0);
+    let mut out: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    pool.scope(|s| {
+        for ((i, x), slot) in items.into_iter().enumerate().zip(&mut out) {
+            let (f, errors) = (&f, &errors);
+            s.spawn(move |_| {
+                take_errors();
+                *slot = Some(f(i, x));
+                errors.fetch_or(take_errors(), Ordering::Relaxed);
+            });
+        }
+    });
+    raise(mine | errors.into_inner());
+    out.into_iter()
+        .map(|r| r.expect("every item ran"))
+        .collect()
+}
+
 /// Multiplications in a matrix product from which threads pay off: 1024 x 1024 x 1024. Below,
 /// waking every thread of the pool (see `faer`) can cost a time slice of the system's scheduler
 /// on a busy machine, more than the work saves, the more so with NumPy's BLAS threads beside.

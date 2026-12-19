@@ -17,11 +17,17 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 ### Changed
 
 - `linalg.eig` and `linalg.eigvals` always give complex arrays, as NumPy does since 2.5 and the standard asks.
-
 - Faster: `diff`, `ediff1d`, `modf` of contiguous float arrays, transforms whose length is a power of two up to 1024,
   and calls on small arrays that looked up the thread pool without using it.
 - Faster: calls on fewer than 4096 elements and calls that make a view keep the GIL; copies of transposed arrays go in
   tiles and on threads; large `full` and `ones` fill on threads.
+- Faster `sort`, `argsort` and `unique` (with `unique_all`, `unique_counts`, `unique_inverse`, `unique_values`) of
+  booleans, integers and floats: a radix sort by keys that order as the values do, on threads from 65,536 elements.
+  They were 2 to 12 times slower than NumPy. Now `argsort` from about 100,000 elements, `sort` from about 1M,
+  `unique` of integers, `unique_all` and `unique_inverse` match or beat NumPy; a float `sort` of 1,000 to 10,000
+  elements is still 2 to 3 times slower than NumPy's AVX-512 sort.
+  Every kind of `argsort` now gives the stable order, which is one of the orders NumPy's quicksort and heapsort may
+  give, and `sort(kind="stable")` keeps the order of `0.0` and `-0.0` and of NaNs as NumPy does.
 
 ### Fixed
 

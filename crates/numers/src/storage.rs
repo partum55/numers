@@ -66,6 +66,27 @@ impl Storage {
         }
     }
 
+    /// `len` bytes that hold nothing yet, for a result that is about to be written in full: unlike
+    /// [`Storage::zeroed`], the memory is not cleared first, which for a large array is a third
+    /// of the time of a simple ufunc.
+    ///
+    /// # Safety
+    /// Every byte must be written before any is read, and before the storage is shared.
+    pub(crate) unsafe fn uninit(len: usize) -> Self {
+        if len == 0 {
+            return Self::zeroed(0);
+        }
+        let layout = Layout::from_size_align(len, ALIGN).expect("size fits isize");
+        // SAFETY: the size is not 0; the caller writes the bytes before reading them.
+        let ptr = unsafe { alloc::alloc(layout) };
+        Storage {
+            ptr: NonNull::new(ptr).unwrap_or_else(|| alloc::handle_alloc_error(layout)),
+            len,
+            owner: Owner::Own,
+            exports: AtomicUsize::new(0),
+        }
+    }
+
     /// Large zeroed storage from `calloc`, which hands out fresh pages that the system has already
     /// zeroed. Rust's allocator zeroes memory aligned beyond 16 bytes by writing it, which
     /// touches every page once before the array is filled: twice the work of NumPy.
@@ -162,7 +183,7 @@ impl Drop for Storage {
     fn drop(&mut self) {
         if matches!(self.owner, Owner::Own) && self.len > 0 {
             let layout = Layout::from_size_align(self.len, ALIGN).expect("checked on allocation");
-            // SAFETY: allocated in `zeroed` with this layout.
+            // SAFETY: allocated in `zeroed` or `uninit` with this layout.
             unsafe { alloc::dealloc(self.ptr.as_ptr(), layout) };
         }
         #[cfg(all(unix, not(miri)))]

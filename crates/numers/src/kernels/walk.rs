@@ -480,6 +480,30 @@ unsafe fn unary_fp_run<A: Copy, O: Copy>(
     fp: &impl Fn(A, O) -> u8,
 ) -> u8 {
     let mut flags = 0;
+    if o.cast_const().cast::<u8>() != a.cast::<u8>() {
+        // `out` is not `a`: the results go straight there, and are read back for the checks.
+        let mut i = 0;
+        while i < len {
+            let n = FP_BLOCK.min(len - i);
+            let mut ok = true;
+            for k in i..i + n {
+                // SAFETY: the caller's promises: element `k` is valid in both.
+                unsafe {
+                    let y = f(*a.offset(k as isize * sa));
+                    ok &= quiet(y);
+                    o.offset(k as isize * so).write(y);
+                }
+            }
+            if !ok {
+                for k in i..i + n {
+                    // SAFETY: as above; `out` was just written.
+                    unsafe { flags |= fp(*a.offset(k as isize * sa), *o.offset(k as isize * so)) };
+                }
+            }
+            i += n;
+        }
+        return flags;
+    }
     let mut i = 0;
     while i < len {
         let n = FP_BLOCK.min(len - i);
@@ -559,6 +583,34 @@ unsafe fn binary_fp_run<A: Copy, B: Copy, O: Copy>(
     fp: &impl Fn(A, B, O) -> u8,
 ) -> u8 {
     let mut flags = 0;
+    let out = o.cast_const().cast::<u8>();
+    if out != a.cast::<u8>() && out != b.cast::<u8>() {
+        // `out` is neither input: the results go straight there, and are read back for the checks.
+        let mut i = 0;
+        while i < len {
+            let n = FP_BLOCK.min(len - i);
+            let mut ok = true;
+            for k in i..i + n {
+                // SAFETY: the caller's promises: element `k` is valid in all three.
+                unsafe {
+                    let y = f(*a.offset(k as isize * sa), *b.offset(k as isize * sb));
+                    ok &= quiet(y);
+                    o.offset(k as isize * so).write(y);
+                }
+            }
+            if !ok {
+                for k in i..i + n {
+                    // SAFETY: as above; `out` was just written.
+                    unsafe {
+                        let (x, z) = (*a.offset(k as isize * sa), *b.offset(k as isize * sb));
+                        flags |= fp(x, z, *o.offset(k as isize * so));
+                    }
+                }
+            }
+            i += n;
+        }
+        return flags;
+    }
     let mut i = 0;
     while i < len {
         let n = FP_BLOCK.min(len - i);

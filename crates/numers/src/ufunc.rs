@@ -2913,35 +2913,48 @@ pub fn call_inputs(
         }
     }
 
-    let target = if let Some(o) = out {
-        o.clone()
-    } else {
-        let mut k_inputs: Vec<&Array> = Vec::with_capacity(3);
-        for a in args {
-            if let Input::Array(arr) = a {
-                k_inputs.push(arr);
-            }
+    let mut k_inputs: Vec<&Array> = Vec::with_capacity(3);
+    for a in args {
+        if let Input::Array(arr) = a {
+            k_inputs.push(arr);
         }
-        if let Some(m) = where_mask {
-            k_inputs.push(m);
-        }
-        Array::alloc_k_order(result, shape, &k_inputs)?
-    };
-
+    }
+    if let Some(m) = where_mask {
+        k_inputs.push(m);
+    }
     let ops: [Operand<'_>; 2] = std::array::from_fn(|i| match args.get(i) {
         Some(Input::Array(a)) => Operand::Array(a),
         _ => Operand::Slot(&scalars[i]),
     });
     let track_fp = op.reports() && fp_tracking_enabled();
-    let (ok, fp_bits) = run_loop(
-        f,
-        run,
-        result,
-        &ops[..args.len()],
-        &target,
-        mask_owned.as_ref(),
-        track_fp,
-    )?;
+    let (target, ok, fp_bits) = match (out, &mask_owned) {
+        // A new result that the loop writes in full: its memory need not be cleared first.
+        (None, None) => crate::kernels::ufunc_loops::run_loop_fresh(
+            f,
+            run,
+            result,
+            &ops[..args.len()],
+            shape,
+            &k_inputs,
+            track_fp,
+        )?,
+        _ => {
+            let target = match out {
+                Some(o) => o.clone(),
+                None => Array::alloc_k_order(result, shape, &k_inputs)?,
+            };
+            let (ok, fp_bits) = run_loop(
+                f,
+                run,
+                result,
+                &ops[..args.len()],
+                &target,
+                mask_owned.as_ref(),
+                track_fp,
+            )?;
+            (target, ok, fp_bits)
+        }
+    };
 
     if fp_bits != 0 {
         report(

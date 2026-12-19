@@ -722,6 +722,23 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
         .ok()
         .filter(|&n| n <= MAX_ARANGE_LEN)
         .ok_or(Error::Overflow)?;
+    // When both ends fit the dtype, so does every element: wrapping arithmetic in the dtype
+    // itself gives each one exactly.
+    let last = s + (len.max(1) as i128 - 1) * st;
+    macro_rules! direct {
+        ($($dt:ident $t:ty),*) => {
+            match target {
+                $(DType::$dt if <$t>::try_from(s).is_ok() && <$t>::try_from(last).is_ok() => {
+                    let (s, st) = (s as $t, st as $t);
+                    let v: Vec<$t> =
+                        (0..len).map(|i| s.wrapping_add((i as $t).wrapping_mul(st))).collect();
+                    return Array::from_vec(v, &[len]);
+                })*
+                _ => {}
+            }
+        };
+    }
+    direct!(I8 i8, I16 i16, I32 i32, I64 i64, U8 u8, U16 u16, U32 u32, U64 u64);
     let vals: Vec<Scalar> = (0..len)
         .map(|i| {
             let v = s + (i as i128) * st;

@@ -126,6 +126,24 @@ pub(crate) enum Operand<'a> {
     Slot(&'a Slot),
 }
 
+/// [`run_loop`] into a new array of `result`, `shape` and the memory order of `inputs` (as
+/// [`Array::alloc_k_order`]), which is not cleared first: the loop writes every element.
+pub(crate) fn run_loop_fresh(
+    f: Loop,
+    run: DType,
+    result: DType,
+    ops: &[Operand<'_>],
+    shape: &[usize],
+    inputs: &[&Array],
+    track_fp: bool,
+) -> Result<(Array, bool, u8)> {
+    // SAFETY: without a mask, every loop writes every element of the target before anything
+    // reads it; on an error the array is dropped unread.
+    let target = unsafe { Array::alloc_k_order_uninit(result, shape, inputs)? };
+    let (ok, flags) = run_loop(f, run, result, ops, &target, None, track_fp)?;
+    Ok((target, ok, flags))
+}
+
 /// Runs `f` (a loop over `run` producing `result`) on `ops` into `target`, where `mask` is
 /// true. Array inputs of another dtype are cast to `run` on the fly. Inputs and `mask` must
 /// broadcast to `target`'s shape; one that aliases `target` other than element for element is
@@ -780,5 +798,35 @@ mod tests {
             None,
             false,
         );
+    }
+
+    /// New results are not cleared before the loop runs, so every element must be written: Miri
+    /// reports a read of one that is not. This also runs the blocked checks of float errors.
+    #[test]
+    fn fresh_results_are_written_in_full() -> Result<()> {
+        use crate::ufunc::{Arg, Ufunc, call};
+        let v: Vec<f64> = (0..300).map(|i| f64::from(i) * 1.5 - 200.0).collect();
+        let a = Array::from_vec(v, &[20, 15])?;
+        let t = a.transpose(None)?;
+        let ints = Array::from_vec((0..15i32).collect(), &[15])?;
+        let cases = [
+            (Ufunc::Square, vec![Arg::Array(&a)]),
+            (Ufunc::Sqrt, vec![Arg::Array(&t)]),
+            (Ufunc::Add, vec![Arg::Array(&a), Arg::Array(&ints)]),
+            (Ufunc::Multiply, vec![Arg::Array(&t), Arg::Float(1e-320)]),
+            (Ufunc::Divide, vec![Arg::Array(&a), Arg::Array(&a)]),
+            (Ufunc::Negative, vec![Arg::Array(&ints)]),
+        ];
+        for (op, args) in cases {
+            let done = call(op, &args, None)?;
+            let out = done.array.astype(DType::F64)?.copy(Order::C);
+            let vals = out.to_vec::<f64>().expect("float64");
+            assert_eq!(vals.len(), out.len());
+            assert!(
+                vals.iter().all(|x| !x.is_nan() || op != Ufunc::Square),
+                "{op:?}"
+            );
+        }
+        Ok(())
     }
 }

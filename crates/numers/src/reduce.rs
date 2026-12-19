@@ -291,6 +291,21 @@ pub(crate) fn pairwise_slice<T: Copy + Sync, R: Copy + Send>(
     op(start, total)
 }
 
+/// Whether some element of `s` is truthy (or, with `negate`, falsy): blocks of elements tested in
+/// vectorized loops without branches, stopping at the first block that has one.
+fn any_truthy<T: crate::kernels::element::Element>(s: &[T], negate: bool) -> bool {
+    s.chunks(1024).any(|block| {
+        crate::kernels::walk::simd(
+            #[inline(always)]
+            || {
+                block
+                    .iter()
+                    .fold(false, |acc, x| acc | (x.truthy() != negate))
+            },
+        )
+    })
+}
+
 /// Accumulates elements in chunks of [`NUMPY_BUFFER`] and reduces each chunk pairwise.
 struct BufferedAcc<T: Copy> {
     acc: T,
@@ -1624,7 +1639,14 @@ where
         Any => {
             let init = initial.is_some_and(|s| s.to_bool());
             let mut out = vec![RawBool::from(init); results];
-            if !init {
+            if !init
+                && results == 1
+                && n_kept == 0
+                && mask_rows.is_none()
+                && let Some(s) = perm_a.as_slice::<T>()
+            {
+                out[0] = RawBool::from(any_truthy(s, false));
+            } else if !init {
                 visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
                     if bool::from(out[slot]) {
                         return;
@@ -1642,7 +1664,14 @@ where
         All => {
             let init = initial.is_none_or(|s| s.to_bool());
             let mut out = vec![RawBool::from(init); results];
-            if init {
+            if init
+                && results == 1
+                && n_kept == 0
+                && mask_rows.is_none()
+                && let Some(s) = perm_a.as_slice::<T>()
+            {
+                out[0] = RawBool::from(!any_truthy(s, true));
+            } else if init {
                 visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
                     if !bool::from(out[slot]) {
                         return;
@@ -1929,7 +1958,14 @@ where
         Any => {
             let init = initial.is_some_and(|s| s.to_bool());
             let mut out = vec![RawBool::from(init); results];
-            if !init {
+            if !init
+                && results == 1
+                && n_kept == 0
+                && mask_rows.is_none()
+                && let Some(s) = perm_a.as_slice::<T>()
+            {
+                out[0] = RawBool::from(any_truthy(s, false));
+            } else if !init {
                 visit_permuted::<Complex<T>>(
                     perm_a,
                     n_kept,
@@ -1955,7 +1991,14 @@ where
         All => {
             let init = initial.is_none_or(|s| s.to_bool());
             let mut out = vec![RawBool::from(init); results];
-            if init {
+            if init
+                && results == 1
+                && n_kept == 0
+                && mask_rows.is_none()
+                && let Some(s) = perm_a.as_slice::<T>()
+            {
+                out[0] = RawBool::from(!any_truthy(s, true));
+            } else if init {
                 visit_permuted::<Complex<T>>(
                     perm_a,
                     n_kept,

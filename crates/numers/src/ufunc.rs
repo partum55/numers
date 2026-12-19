@@ -4059,6 +4059,25 @@ fn two_out_unary(
             _ => {}
         }
     }
+    // Only short arrays: from about 24 KB on, the loop below is faster, on threads when long.
+    if !is_frexp && out.is_none() && a.len() * float_dtype.size() <= 24 << 10 {
+        let shape = a.shape();
+        let n = a.len();
+        macro_rules! modf_c {
+            ($t:ty, $f:ident) => {
+                if let Some(src) = a.as_slice::<$t>() {
+                    let (mut f, mut i) = (vec![0.0 as $t; n], vec![0.0 as $t; n]);
+                    crate::kernels::element::$f(src, &mut f, &mut i);
+                    return Ok((Array::from_vec(f, shape)?, Array::from_vec(i, shape)?));
+                }
+            };
+        }
+        match float_dtype {
+            DType::F64 => modf_c!(f64, modf_f64),
+            DType::F32 => modf_c!(f32, modf_f32),
+            _ => {}
+        }
+    }
     let dtype2 = if is_frexp { DType::I32 } else { float_dtype };
     let shape = a.shape();
     let ndim = a.ndim();

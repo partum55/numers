@@ -93,11 +93,11 @@ impl Storage {
     #[cfg(all(unix, not(miri)))]
     fn calloc(len: usize) -> Self {
         unsafe extern "C" {
-            fn calloc(count: usize, size: usize) -> *mut u8;
+            fn calloc(count: usize, size: usize) -> *mut std::ffi::c_void;
         }
         let size = len.checked_add(ALIGN).expect("size fits isize");
         // SAFETY: plain call; the result is checked for null and freed with `free` in `drop`.
-        let base = unsafe { calloc(size, 1) };
+        let base = unsafe { calloc(size, 1) }.cast::<u8>();
         let Some(base) = NonNull::new(base) else {
             alloc::handle_alloc_error(Layout::from_size_align(len, ALIGN).expect("size fits"));
         };

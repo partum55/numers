@@ -67,6 +67,12 @@ struct Stage<T> {
 
 enum PlanKind<T> {
     One,
+    /// In place for short powers of two, where the passes of Stockham cost more than they save:
+    /// the bit-reversal swaps, then `twiddles[k] = root(k, n)` for `k < n / 2`.
+    Radix2 {
+        swaps: Vec<(u32, u32)>,
+        twiddles: Vec<Complex<T>>,
+    },
     Stockham(Vec<Stage<T>>),
     Bluestein {
         m: usize,
@@ -148,6 +154,30 @@ fn cached<P: Send + Sync + 'static>(n: usize, inverse: bool, make: impl FnOnce()
     }
     cache.insert(key, plan.clone());
     plan
+}
+
+/// The longest power of two done by [`PlanKind::Radix2`].
+const RADIX2_MAX: usize = 1024;
+
+/// The in-place radix-2 transform of [`PlanKind::Radix2`].
+#[inline(always)]
+fn radix2<T: ComplexFloat>(buf: &mut [Complex<T>], swaps: &[(u32, u32)], twiddles: &[Complex<T>]) {
+    let n = buf.len();
+    for &(i, j) in swaps {
+        buf.swap(i as usize, j as usize);
+    }
+    let mut half = 1;
+    while half < n {
+        let step = n / (2 * half);
+        for block in buf.chunks_exact_mut(2 * half) {
+            let (lo, hi) = block.split_at_mut(half);
+            for (k, (u, v)) in lo.iter_mut().zip(hi).enumerate() {
+                let t = *v * twiddles[k * step];
+                (*u, *v) = (*u + t, *u - t);
+            }
+        }
+        half *= 2;
+    }
 }
 
 /// Radix-`r` butterflies of [`Stage`], on the `p` from `p0` whose outputs are `y`.
@@ -255,6 +285,15 @@ impl<T: ComplexFloat + 'static> Plan1d<T> {
         let sign = if inverse { 1.0 } else { -1.0 };
         let kind = if n <= 1 {
             PlanKind::One
+        } else if n.is_power_of_two() && n <= RADIX2_MAX {
+            let bits = n.trailing_zeros();
+            let swaps = (0..n)
+                .map(|i| (i, i.reverse_bits() >> (usize::BITS - bits)))
+                .filter(|&(i, j)| i < j)
+                .map(|(i, j)| (i as u32, j as u32))
+                .collect();
+            let twiddles = (0..n / 2).map(|k| root(k, n, sign)).collect();
+            PlanKind::Radix2 { swaps, twiddles }
         } else if let Some(rs) = radices(n) {
             let mut stages = Vec::with_capacity(rs.len());
             let (mut len, mut s) = (n, 1);
@@ -311,7 +350,7 @@ impl<T: ComplexFloat + 'static> Plan1d<T> {
     #[inline]
     pub(crate) fn scratch_len(&self) -> usize {
         match &self.kind {
-            PlanKind::One => 0,
+            PlanKind::One | PlanKind::Radix2 { .. } => 0,
             PlanKind::Stockham(_) => self.n,
             PlanKind::Bluestein { m, inner, .. } => m + inner.scratch_len(),
         }
@@ -323,6 +362,18 @@ impl<T: ComplexFloat + 'static> Plan1d<T> {
             PlanKind::One => {
                 if self.n == 1 {
                     buf[0] = buf[0] * scale;
+                }
+            }
+            PlanKind::Radix2 { swaps, twiddles } => {
+                let buf = &mut buf[..self.n];
+                walk::simd(
+                    #[inline(always)]
+                    || radix2(buf, swaps, twiddles),
+                );
+                if scale != T::ONE {
+                    for z in buf {
+                        *z = *z * scale;
+                    }
                 }
             }
             PlanKind::Stockham(stages) => {
@@ -603,9 +654,11 @@ mod tests {
 
     #[test]
     fn matches_the_definition() {
-        // Powers of two and four, small primes, a direct prime (61), Bluestein (67, 2 * 101).
+        // Powers of two (radix-2 up to 1024, Stockham above), small primes, a direct prime (61),
+        // Bluestein (67, 2 * 101).
         for n in [
-            1, 2, 3, 4, 5, 6, 7, 8, 12, 15, 16, 30, 49, 61, 64, 67, 100, 202, 243, 1000,
+            1, 2, 3, 4, 5, 6, 7, 8, 12, 15, 16, 30, 49, 61, 64, 67, 100, 128, 202, 243, 1000, 1024,
+            2048,
         ] {
             let x: Vec<Complex<f64>> = (0..n)
                 .map(|j| Complex::new((j as f64 * 0.37).sin(), (j as f64 * 0.11).cos()))

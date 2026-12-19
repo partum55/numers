@@ -6,6 +6,16 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- Faster: `diff`, `ediff1d`, `modf` of contiguous float arrays, transforms whose length is a power of two up to 1024,
+  and calls on small arrays that looked up the thread pool without using it.
+
+### Fixed
+
+- `diff` and `ediff1d` subtract with the ufunc, as NumPy does, so an overflow warns (or raises) as
+  "overflow encountered in subtract".
+
 ## [1.0.0-rc.4] - 2026-12-19
 
 ### Added

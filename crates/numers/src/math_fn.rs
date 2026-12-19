@@ -587,73 +587,25 @@ pub fn unwrap_int(p: &Array, discont: Option<f64>, axis: isize, period: i64) -> 
     out.astype(p.dtype())
 }
 
-fn diff_slice<T: Copy>(src: &[T], n: usize, dst: &mut [T], sub: fn(T, T) -> T) {
-    if n == 1 {
-        for i in 0..dst.len() {
-            dst[i] = sub(src[i + 1], src[i]);
-        }
-        return;
-    }
-    let mut buf = src.to_vec();
-    for _ in 0..n {
-        for i in 0..buf.len() - 1 {
-            buf[i] = sub(buf[i + 1], buf[i]);
-        }
-        buf.pop();
-    }
-    dst.copy_from_slice(&buf);
-}
-
+/// `n` times `a[1:] - a[:-1]` along `ax` with the `subtract` ufunc (`not_equal` for booleans), as
+/// NumPy does: same values, dtype, warnings and memory order.
 fn diff_compute(a: &Array, n: usize, ax: usize) -> Result<Array> {
+    let op = if a.dtype() == DType::Bool {
+        Ufunc::NotEqual
+    } else {
+        Ufunc::Subtract
+    };
     if n == 0 {
         return Ok(a.copy_with(CopyOrder::K));
     }
-    let mut out_shape = a.shape().to_vec();
-    out_shape[ax] = out_shape[ax].saturating_sub(n);
-    let out = Array::alloc_k_order(a.dtype(), &out_shape, &[a])?;
-    if out.is_empty() {
-        return Ok(out);
+    let mut cur = a.clone();
+    for _ in 0..n {
+        let len = cur.shape()[ax].saturating_sub(1);
+        let hi = cur.slice(ax, 1.min(cur.shape()[ax]), 1, len)?;
+        let lo = cur.slice(ax, 0, 1, len)?;
+        cur = call(op, &[Arg::Array(&hi), Arg::Array(&lo)], None)?.array;
     }
-    macro_rules! run_diff {
-        ($t:ty, $sub:expr) => {{
-            let mut lanes: Vec<Vec<$t>> = Vec::new();
-            a.for_each_row::<$t>(ax as isize, |_, row| {
-                let mut dst = vec![<$t>::default(); row.len() - n];
-                diff_slice(row, n, &mut dst, $sub);
-                lanes.push(dst);
-            })?;
-            let mut idx = 0usize;
-            out.for_each_row_mut::<$t>(ax as isize, |_, row| {
-                row.copy_from_slice(&lanes[idx]);
-                idx += 1;
-            })?;
-        }};
-    }
-    match a.dtype() {
-        DType::Bool => run_diff!(RawBool, |x: RawBool, y: RawBool| {
-            RawBool::from(bool::from(x) ^ bool::from(y))
-        }),
-        DType::I8 => run_diff!(i8, Number::subtract),
-        DType::U8 => run_diff!(u8, Number::subtract),
-        DType::I16 => run_diff!(i16, Number::subtract),
-        DType::U16 => run_diff!(u16, Number::subtract),
-        DType::I32 => run_diff!(i32, Number::subtract),
-        DType::U32 => run_diff!(u32, Number::subtract),
-        DType::I64 => run_diff!(i64, Number::subtract),
-        DType::U64 => run_diff!(u64, Number::subtract),
-        DType::F16 => run_diff!(f16, |x: f16, y: f16| f16::from_f32(x.to_f32() - y.to_f32())),
-        DType::F32 => run_diff!(f32, Number::subtract),
-        DType::F64 => run_diff!(f64, Number::subtract),
-        DType::C64 => run_diff!(Complex<f32>, |x, y| x - y),
-        DType::C128 => run_diff!(Complex<f64>, |x, y| x - y),
-        d @ crate::dtype::not_numeric!() => {
-            return Err(Error::NotYet {
-                op: "diff",
-                dtype: d,
-            });
-        }
-    }
-    Ok(out)
+    Ok(cur)
 }
 
 /// Calculates the `n`-th discrete difference along `axis` (`numpy.diff`), supporting `C64`/`C128`.
@@ -755,16 +707,17 @@ pub fn ediff1d(a: &Array, to_end: Option<&Array>, to_begin: Option<&Array>) -> R
     let n = flat.len();
     let total = begin.len() + n.saturating_sub(1) + end.len();
 
+    let mid = diff_compute(&flat, 1, 0)?;
+    if begin.is_empty() && end.is_empty() {
+        return Ok(mid);
+    }
     macro_rules! build_ediff {
-        ($t:ty, $sub:expr) => {{
-            let src = flat.as_slice::<$t>().ok_or(Error::InvalidValue)?;
+        ($t:ty) => {{
             let mut out = Vec::with_capacity(total);
             for s in begin {
                 out.push(ScalarConv::from_scalar(s));
             }
-            for w in src.windows(2) {
-                out.push($sub(w[1], w[0]));
-            }
+            out.extend_from_slice(mid.as_slice::<$t>().ok_or(Error::InvalidValue)?);
             for s in end {
                 out.push(ScalarConv::from_scalar(s));
             }
@@ -772,19 +725,19 @@ pub fn ediff1d(a: &Array, to_end: Option<&Array>, to_begin: Option<&Array>) -> R
         }};
     }
     match dtype {
-        DType::I8 => build_ediff!(i8, Number::subtract),
-        DType::U8 => build_ediff!(u8, Number::subtract),
-        DType::I16 => build_ediff!(i16, Number::subtract),
-        DType::U16 => build_ediff!(u16, Number::subtract),
-        DType::I32 => build_ediff!(i32, Number::subtract),
-        DType::U32 => build_ediff!(u32, Number::subtract),
-        DType::I64 => build_ediff!(i64, Number::subtract),
-        DType::U64 => build_ediff!(u64, Number::subtract),
-        DType::F16 => build_ediff!(f16, |x: f16, y: f16| f16::from_f32(x.to_f32() - y.to_f32())),
-        DType::F32 => build_ediff!(f32, Number::subtract),
-        DType::F64 => build_ediff!(f64, Number::subtract),
-        DType::C64 => build_ediff!(Complex<f32>, |x, y| x - y),
-        DType::C128 => build_ediff!(Complex<f64>, |x, y| x - y),
+        DType::I8 => build_ediff!(i8),
+        DType::U8 => build_ediff!(u8),
+        DType::I16 => build_ediff!(i16),
+        DType::U16 => build_ediff!(u16),
+        DType::I32 => build_ediff!(i32),
+        DType::U32 => build_ediff!(u32),
+        DType::I64 => build_ediff!(i64),
+        DType::U64 => build_ediff!(u64),
+        DType::F16 => build_ediff!(f16),
+        DType::F32 => build_ediff!(f32),
+        DType::F64 => build_ediff!(f64),
+        DType::C64 => build_ediff!(Complex<f32>),
+        DType::C128 => build_ediff!(Complex<f64>),
         DType::Bool | crate::dtype::not_numeric!() => unreachable!(),
     }
 }

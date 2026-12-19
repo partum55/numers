@@ -550,10 +550,7 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
         ($t:ty) => {{
             let sa = c_slice::<$t>(&a_c)?;
             let sb = c_slice::<$t>(&b_c)?;
-            let mut acc = <$t>::default();
-            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                acc = acc.add(x.multiply(y));
-            }
+            let acc = crate::kernels::reduce::dot(sa, sb);
             out.set_scalar(&[], ScalarItemExt::from_item(acc))?;
         }};
     }
@@ -1585,6 +1582,12 @@ fn real_scalar_to_array(val: f64, dt: DType, shape: &[usize], data: Vec<f64>) ->
 
 /// `numpy.linalg.vector_norm`: vector norm along `axes` (`None` => all axes).
 pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) -> Result<Array> {
+    if axes.is_none()
+        && ord == 2.0
+        && let Some(out) = real_norm(x, keepdims, false)?
+    {
+        return Ok(out);
+    }
     if x.dtype() == DType::F16 {
         return vector_norm(&x.astype(DType::F32)?, axes, keepdims, ord)?.astype(DType::F16);
     }
@@ -1879,6 +1882,18 @@ pub fn norm(
     keepdims: bool,
 ) -> Result<Array> {
     ensure_numeric(x.dtype())?;
+    let two_norm = match ord {
+        None => true,
+        Some(NormOrd::Fro) => x.ndim() == 2,
+        Some(NormOrd::P(p)) => p == 2.0 && x.ndim() == 1,
+        Some(NormOrd::Nuc) => false,
+    };
+    if axis.is_none()
+        && two_norm
+        && let Some(out) = real_norm(x, keepdims, true)?
+    {
+        return Ok(out);
+    }
     match axis {
         None => match ord {
             None => vector_norm(x, None, keepdims, 2.0),
@@ -1930,6 +1945,44 @@ pub fn norm(
         }
         Some(_) => Err(Error::value("Improper number of dimensions to norm.")),
     }
+}
+
+/// The 2-norm of all of `x` as NumPy computes it, for float32 and float64 (and integers and bools,
+/// which it takes as float64): `sqrt(dot(x, x))` of `x` in memory order for `norm` (`by_dot`),
+/// `sqrt(add.reduce(x * x))` of `x` flattened in C order, which sums pairwise, for `vector_norm`.
+/// None for other dtypes and empty arrays, which the general code takes.
+fn real_norm(x: &Array, keepdims: bool, by_dot: bool) -> Result<Option<Array>> {
+    let x = match x.dtype() {
+        DType::F32 | DType::F64 => x.clone(),
+        d if d.is_integer() || d == DType::Bool => x.astype(DType::F64)?,
+        _ => return Ok(None),
+    };
+    if x.is_empty() {
+        return Ok(None);
+    }
+    let shape = if keepdims { vec![1; x.ndim()] } else { vec![] };
+    let flat = if x.is_c_contiguous() {
+        x
+    } else if by_dot && x.is_f_contiguous() {
+        x.transpose(None)?
+    } else {
+        x.copy(Order::C)
+    };
+    macro_rules! go {
+        ($t:ty) => {{
+            let s = c_slice::<$t>(&flat)?;
+            let sq = if by_dot {
+                crate::kernels::reduce::dot(s, s)
+            } else {
+                crate::reduce::pairwise_slice(s, true, 0.0, |v| v * v, |a, b| a + b)
+            };
+            Array::from_vec(vec![sq.sqrt()], &shape)?
+        }};
+    }
+    Ok(Some(match flat.dtype() {
+        DType::F64 => go!(f64),
+        _ => go!(f32),
+    }))
 }
 
 /// `numpy.linalg.cond`: condition number of a matrix (or stack of matrices).

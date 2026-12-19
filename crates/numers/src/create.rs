@@ -722,14 +722,14 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
         .ok()
         .filter(|&n| n <= MAX_ARANGE_LEN)
         .ok_or(Error::Overflow)?;
-    // When both ends fit the dtype, so does every element: wrapping arithmetic in the dtype
-    // itself gives each one exactly.
-    let last = s + (len.max(1) as i128 - 1) * st;
+    // NumPy casts the first two values to the dtype and adds their difference in the dtype from
+    // there, so past its range the values wrap around.
+    let second = if len > 1 { s + st } else { s };
     macro_rules! direct {
         ($($dt:ident $t:ty),*) => {
             match target {
-                $(DType::$dt if <$t>::try_from(s).is_ok() && <$t>::try_from(last).is_ok() => {
-                    let (s, st) = (s as $t, st as $t);
+                $(DType::$dt if <$t>::try_from(s).is_ok() && <$t>::try_from(second).is_ok() => {
+                    let (s, st) = (s as $t, (second - s) as $t);
                     let v: Vec<$t> =
                         (0..len).map(|i| s.wrapping_add((i as $t).wrapping_mul(st))).collect();
                     return Array::from_vec(v, &[len]);

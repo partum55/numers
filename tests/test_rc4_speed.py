@@ -203,3 +203,41 @@ def test_float_errors(code, cut):
         assert not isinstance(theirs, FloatingPointError) or str(ours) == str(theirs)
     else:
         same(ours, theirs)
+
+
+ZEROS = np.zeros(5000)
+ONE = ZEROS.copy()
+ONE[4321] = -0.5
+
+
+@pytest.mark.parametrize("code", [
+    "z.any()", "z.all()", "o.any()", "o.all()", "u.any()", "u.all()", "n.any()", "n.all()", "b.any()", "b.all()",
+    "xp.any(o, where=o > 0)", "o.any(initial=True)" if False else "o.any(keepdims=True)", "z[::3].any()",
+    "xp.arange(7)", "xp.arange(-5, 300, 7, dtype=xp.int8)", "xp.arange(250, 0, -3, dtype=xp.uint8)",
+    "xp.arange(2**62, 2**62 + 10)", "xp.arange(0, 2**64 - 1, 2**61, dtype=xp.uint64)", "xp.arange(5, dtype=xp.int16)",
+    "xp.arange(300, dtype=xp.int8)", "xp.arange(3, -3)", "xp.arange(0)",
+])
+def test_any_all_arange(code):
+    check(code, **data(z=ZEROS, o=ONE, u=U, n=NAN, b=M))
+
+
+@pytest.mark.parametrize("code", [
+    "xp.linalg.vector_norm(x)", "xp.linalg.vector_norm(f)", "xp.linalg.vector_norm(i)", "xp.linalg.vector_norm(X)",
+    "xp.linalg.vector_norm(X.T)", "xp.linalg.vector_norm(x, keepdims=True)", "xp.linalg.vector_norm(X, keepdims=True)",
+    "xp.dot(i, i)", "xp.vdot(i, b)", "xp.dot(b, b)",
+    "xp.linalg.norm(xp.zeros(0))", "xp.linalg.norm(X, 'fro').shape", "xp.linalg.norm(x, keepdims=True).shape",
+])
+def test_norm_dot(code):
+    """vector_norm sums the squares pairwise, as NumPy does, so it is the same to the bit, and so
+    are integer dots."""
+    check(code, **data(x=BIG[:10_001], f=BIG32[:20_000], i=I, X=BIG[:10_000].reshape(100, 100), b=M.astype(np.int64)))
+
+
+@pytest.mark.parametrize("n", [1, 31, 33, 1000, 65_537, 100_003])
+def test_float_dot_close(n):
+    """Float dots sum in another order than NumPy's BLAS, so they agree to rounding, no further."""
+    for v in (BIG[:n], BIG32[:n]):
+        ours, theirs = nr.dot(nr.asarray(v), nr.asarray(v[::-1].copy())), np.dot(v, v[::-1])
+        assert np.asarray(ours).dtype == theirs.dtype
+        np.testing.assert_allclose(np.asarray(ours), theirs, rtol=1e-12 if v.dtype == np.float64 else 2e-5)
+        np.testing.assert_allclose(float(nr.linalg.norm(nr.asarray(v))), np.linalg.norm(v), rtol=1e-6)

@@ -134,19 +134,20 @@ pub(crate) fn map_pieces<R: Send>(
     let count = (n / grain).min(pool.current_num_threads());
     let mine = take_errors();
     let errors = AtomicU32::new(0);
-    let mut out: Vec<Option<R>> = (0..count).map(|_| None).collect();
-    pool.scope(|s| {
-        for (i, slot) in out.iter_mut().enumerate() {
-            let (f, errors) = (&f, &errors);
-            s.spawn(move |_| {
-                take_errors();
-                *slot = Some(f(n * i / count, n * (i + 1) / count));
-                errors.fetch_or(take_errors(), Ordering::Relaxed);
-            });
-        }
+    // Thread `i` of the pool takes piece `i`, the same piece on every call, so that a large input
+    // used again finds its part still in that processor's cache.
+    let out: Vec<Option<R>> = pool.broadcast(|ctx| {
+        let i = ctx.index();
+        (i < count).then(|| {
+            take_errors();
+            let r = f(n * i / count, n * (i + 1) / count);
+            errors.fetch_or(take_errors(), Ordering::Relaxed);
+            r
+        })
     });
     raise(mine | errors.into_inner());
     out.into_iter()
+        .take(count)
         .map(|r| r.expect("every piece ran"))
         .collect()
 }

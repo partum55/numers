@@ -13,8 +13,8 @@
 <p align="center">
   <a href="https://pypi.org/project/numers/"><img src="https://img.shields.io/pypi/v/numers?label=pypi" alt="PyPI"></a>
   <a href="https://crates.io/crates/numers"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fcrates.io%2Fapi%2Fv1%2Fcrates%2Fnumers&amp;query=%24.crate.max_stable_version&amp;label=crates.io&amp;prefix=v" alt="crates.io"></a>
-  <a href="https://pypi.org/project/numers/"><img src="https://img.shields.io/pypi/pyversions/numers" alt="Python versions"></a>
-  <a href="https://crates.io/crates/numers"><img src="https://img.shields.io/crates/msrv/numers" alt="Minimum Rust version"></a>
+  <a href="https://pypi.org/project/numers/"><img src="https://img.shields.io/badge/python-3.12%2B-3776ab" alt="Python 3.12+"></a>
+  <a href="https://crates.io/crates/numers"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fcrates.io%2Fapi%2Fv1%2Fcrates%2Fnumers%2Fversions&amp;query=%24.versions%5B0%5D.rust_version&amp;label=rust&amp;suffix=%2B&amp;color=b7410e" alt="Rust 1.89+"></a>
   <a href="https://docs.rs/numers"><img src="https://img.shields.io/docsrs/numers" alt="docs.rs"></a>
   <a href="https://github.com/partum55/numers/actions/workflows/ci.yml"><img src="https://github.com/partum55/numers/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/partum55/numers/blob/main/LICENSE"><img src="https://img.shields.io/pypi/l/numers" alt="License"></a>

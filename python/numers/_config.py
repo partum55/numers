@@ -43,7 +43,7 @@ class errstate(_contextlib.ContextDecorator):
 
     def __init__(self, *, call=_unset, all=None, divide=None, over=None, under=None, invalid=None):
         self._call = call
-        self._kw = dict(all=all, divide=divide, over=over, under=under, invalid=invalid)
+        self._kw = {"all": all, "divide": divide, "over": over, "under": under, "invalid": invalid}
 
     def __enter__(self):
         self._old = seterr(**self._kw)
@@ -123,7 +123,7 @@ def set_printoptions(precision=None, threshold=None, edgeitems=None, linewidth=N
         raise ValueError("numers: legacy printing modes are not supported")
     if override_repr is not None:
         raise NotImplementedError("numers: override_repr= is not supported")
-    if threshold is not None and threshold != threshold:  # NaN, as NumPy's 'never summarize'
+    if threshold is not None and threshold != threshold:  # noqa: PLR0124 (NaN)
         raise ValueError("threshold must be non-NAN, try sys.maxsize for untruncated representation")
     _n._set_printoptions(precision, threshold, edgeitems, linewidth, suppress, nanstr, infstr, sign, floatmode,
                          formatter)

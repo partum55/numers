@@ -1,8 +1,7 @@
 """The print option formatter= (and suffix= of array2string), compared with NumPy."""
 
-import pytest
-
 import numers as nr
+import pytest
 
 np = pytest.importorskip("numpy")
 
@@ -10,7 +9,7 @@ ARRAYS = [[1, -2, 30], [1.5, float("nan"), -2.0], [True, False], [1 + 2j, 3j], [
 
 
 @pytest.mark.parametrize("formatter", [
-    {"all": lambda x: f"<{x}>"}, {"int": lambda x: f"{x:04d}"}, {"int_kind": hex, "float_kind": lambda x: "%.2f" % x},
+    {"all": lambda x: f"<{x}>"}, {"int": lambda x: f"{x:04d}"}, {"int_kind": hex, "float_kind": lambda x: f"{x:.2f}"},
     {"all": str, "bool": lambda x: "yes" if x else "no"}, {"complexfloat": lambda z: f"{z.real}"}, {"float": None},
     {"complex_kind": lambda z: "c", "str_kind": repr}, {"int": lambda x: "i", "int_kind": lambda x: "k"}, {}])
 def test_formatter(formatter):

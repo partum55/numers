@@ -1,8 +1,7 @@
 """Statistics and nan* functions (expected values checked against NumPy 2.x)."""
 
-import pytest
-
 import numers as nr
+import pytest
 
 NAN = float("nan")
 

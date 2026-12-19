@@ -80,7 +80,8 @@ pub enum NanOp {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReduceOptions<'a> {
     pub keepdims: bool,
-    pub ddof: i64,
+    /// What `Var` and `Std` subtract from the count before they divide by it.
+    pub ddof: f64,
     pub dtype: Option<DType>,
     pub out: Option<&'a Array>,
     pub initial: Option<Scalar>,
@@ -342,7 +343,7 @@ pub fn reduce(
     what: Reduction,
     axes: Option<&[isize]>,
     keepdims: bool,
-    ddof: i64,
+    ddof: impl Into<f64>,
 ) -> Result<Array> {
     reduce_with(
         a,
@@ -350,7 +351,7 @@ pub fn reduce(
         axes,
         ReduceOptions {
             keepdims,
-            ddof,
+            ddof: ddof.into(),
             ..Default::default()
         },
     )
@@ -423,9 +424,9 @@ fn reduce_f16(
             let total = reduce_with(&sq, Sum, axes, keep)?;
             let free = ufunc(
                 Ufunc::Subtract,
-                &[Input::Array(&count), Input::Int(opts.ddof)],
+                &[Input::Array(&count), Input::Float(opts.ddof)],
             )?;
-            let free = ufunc(Ufunc::Maximum, &[Input::Array(&free), Input::Int(0)])?;
+            let free = ufunc(Ufunc::Maximum, &[Input::Array(&free), Input::Float(0.0)])?;
             let var = divide_f16(&total, &free)?
                 .copy(Order::C)
                 .reshape(&shape)
@@ -1100,7 +1101,7 @@ fn reduce_0d(
     val: Scalar,
     active: bool,
     initial: Option<Scalar>,
-    ddof: i64,
+    ddof: f64,
     dtype: DType,
 ) -> Result<(Scalar, FpFlags)> {
     let mut flags = FpFlags::NONE;
@@ -1138,7 +1139,7 @@ fn reduce_0d(
         },
         Mean => val.cast_unsafe(dtype)?,
         Var | Std => {
-            if ddof >= 1 || !val.is_finite() {
+            if ddof >= 1.0 || !val.is_finite() {
                 if !val.is_nan() {
                     flags.insert(FpFlags::INVALID);
                 }
@@ -1323,7 +1324,7 @@ fn dispatch_reduce(
     results: usize,
     n_kept: usize,
     inner_rows: usize,
-    ddof: i64,
+    ddof: f64,
     initial: Option<Scalar>,
     mask_rows: Option<&[RawBool]>,
 ) -> Result<(Array, FpFlags)> {
@@ -1437,7 +1438,7 @@ fn run_real<T: Reduce + Item>(
     results: usize,
     n_kept: usize,
     inner_rows: usize,
-    ddof: i64,
+    ddof: f64,
     initial: Option<Scalar>,
     mask_rows: Option<&[RawBool]>,
 ) -> Result<(Array, FpFlags)>
@@ -1612,12 +1613,17 @@ where
             )?;
             let mut out = Vec::with_capacity(results);
             for (&sq, &cnt) in sq_sums.iter().zip(counts.iter()) {
-                let denom = cnt as i64 - ddof;
-                if cnt == 0 || denom <= 0 {
-                    flags.insert(FpFlags::INVALID);
-                    out.push(T::Mean::from_f64(f64::NAN));
+                let denom = cnt as f64 - ddof;
+                if cnt == 0 || denom <= 0.0 {
+                    // Divided by 0: infinite, or NaN if there is no deviation.
+                    let var = T::average(sq, 0.0);
+                    flags.insert(match var.isinf() {
+                        true => FpFlags::DIVIDE,
+                        false => FpFlags::INVALID,
+                    });
+                    out.push(var);
                 } else {
-                    let var = T::average(sq, denom as f64);
+                    let var = T::average(sq, denom);
                     out.push(if what == Std { var.sqrt() } else { var });
                 }
             }
@@ -1778,7 +1784,7 @@ fn run_complex<T: ComplexFloat + Item + Default>(
     results: usize,
     n_kept: usize,
     inner_rows: usize,
-    ddof: i64,
+    ddof: f64,
     initial: Option<Scalar>,
     mask_rows: Option<&[RawBool]>,
 ) -> Result<(Array, FpFlags)>
@@ -1789,7 +1795,6 @@ where
     let zero_c = Complex::new(T::ZERO, T::ZERO);
     let one_c = Complex::new(T::ONE, T::ZERO);
     let nan_c = Complex::new(T::from_f64_val(f64::NAN), T::from_f64_val(f64::NAN));
-    let nan_r = T::from_f64_val(f64::NAN);
 
     match what {
         Sum => {
@@ -1916,12 +1921,16 @@ where
             )?;
             let mut out = Vec::with_capacity(results);
             for (&sq, &c) in sq_sums.iter().zip(counts.iter()) {
-                let denom = c as i64 - ddof;
-                if c == 0 || denom <= 0 {
-                    flags.insert(FpFlags::INVALID);
-                    out.push(nan_r);
+                let denom = c as f64 - ddof;
+                if c == 0 || denom <= 0.0 {
+                    let var = sq / T::ZERO;
+                    flags.insert(match var.isinf() {
+                        true => FpFlags::DIVIDE,
+                        false => FpFlags::INVALID,
+                    });
+                    out.push(var);
                 } else {
-                    let var = sq / T::from_f64_val(denom as f64);
+                    let var = sq / T::from_f64_val(denom);
                     out.push(if what == Std { var.sqrt() } else { var });
                 }
             }
@@ -3008,8 +3017,9 @@ pub fn nan_reduce(
     what: NanOp,
     axes: Option<&[isize]>,
     keepdims: bool,
-    ddof: i64,
+    ddof: impl Into<f64>,
 ) -> Result<Array> {
+    let ddof = ddof.into();
     let dtype = a.dtype();
     dtype.numeric("nan functions")?;
     if dtype == DType::F16 {
@@ -3089,7 +3099,7 @@ pub fn nan_reduce(
                 s
             }
             NanOp::Var | NanOp::Std => {
-                if s.is_nan() || ddof >= 1 {
+                if s.is_nan() || ddof >= 1.0 {
                     flags.insert(FpFlags::INVALID);
                     Scalar::from_nan_of(out_dtype)?
                 } else {
@@ -3203,7 +3213,7 @@ fn nan_moment_f16(
     what: NanOp,
     axes: Option<&[isize]>,
     keepdims: bool,
-    ddof: i64,
+    ddof: f64,
 ) -> Result<Array> {
     use crate::ufunc::{Arg, Ufunc, call};
     let name = nan_op_name(what);
@@ -3235,7 +3245,7 @@ fn nan_moment_f16(
         let dev = binary(Ufunc::Subtract, &x, Arg::Array(&r))?;
         let dev = included.where_select(&dev, Scalar::zero(DType::F16)?)?;
         let sq = binary(Ufunc::Multiply, &dev, Arg::Array(&dev))?;
-        count = binary(Ufunc::Subtract, &count, Arg::Int(ddof))?;
+        count = binary(Ufunc::Subtract, &count, Arg::Float(ddof))?;
         r = divide(&reduce_with(&sq, Sum, axes, keep)?, &count)?;
     }
     let bad = binary(Ufunc::LessEqual, &count, Arg::Int(0))?;
@@ -3325,7 +3335,7 @@ fn run_nan_float<T: Float + Reduce + Item>(
     results: usize,
     n_kept: usize,
     inner_rows: usize,
-    ddof: i64,
+    ddof: f64,
 ) -> Result<(Array, FpFlags)>
 where
     T::Mean: Item + Default,
@@ -3439,12 +3449,12 @@ where
             )?;
             let mut out = Vec::with_capacity(results);
             for (&sq, &c) in sq_sums.iter().zip(counts.iter()) {
-                let denom = c as i64 - ddof;
-                if c == 0 || denom <= 0 {
+                let denom = c as f64 - ddof;
+                if c == 0 || denom <= 0.0 {
                     flags.insert(FpFlags::INVALID);
                     out.push(T::Mean::from_f64(f64::NAN));
                 } else {
-                    let var = T::average(sq, denom as f64);
+                    let var = T::average(sq, denom);
                     out.push(if what == NanOp::Std { var.sqrt() } else { var });
                 }
             }
@@ -3460,7 +3470,7 @@ fn run_nan_complex<T: ComplexFloat + Item + Default>(
     results: usize,
     n_kept: usize,
     inner_rows: usize,
-    ddof: i64,
+    ddof: f64,
 ) -> Result<(Array, FpFlags)>
 where
     Complex<T>: Item,
@@ -3570,12 +3580,12 @@ where
             })?;
             let mut out = Vec::with_capacity(results);
             for (&sq, &c) in sq_sums.iter().zip(counts.iter()) {
-                let denom = c as i64 - ddof;
-                if c == 0 || denom <= 0 {
+                let denom = c as f64 - ddof;
+                if c == 0 || denom <= 0.0 {
                     flags.insert(FpFlags::INVALID);
                     out.push(nan_r);
                 } else {
-                    let var = sq / T::from_f64_val(denom as f64);
+                    let var = sq / T::from_f64_val(denom);
                     out.push(if what == NanOp::Std { var.sqrt() } else { var });
                 }
             }
@@ -4091,7 +4101,6 @@ mod tests {
         assert_eq!(r64.ndim(), 64);
         assert_eq!(r64.get_scalar(&[0; 64]).unwrap(), Scalar::I64(7));
 
-        // where_ + initial + out
         let x = arr(vec![1.0_f64, 100.0, 3.0, 200.0], &[4]);
         let mask = arr(vec![RawBool(1), RawBool(0), RawBool(1), RawBool(0)], &[4]);
         let out = Array::zeros(DType::F64, &[], Order::C).unwrap();
@@ -4181,7 +4190,6 @@ mod tests {
             assert!(r.to_vec::<f64>().unwrap()[0].is_nan());
         });
 
-        // Complex NaN reductions
         let z_nan = arr(
             vec![
                 Complex::new(1.0_f64, 2.0),
@@ -4218,7 +4226,6 @@ mod tests {
             ])
         );
 
-        // nanmedian / nanquantile / nanpercentile
         let q_arr = arr(vec![3.0_f64, f64::NAN, 1.0, 2.0], &[4]);
         let med = nan_median(&q_arr, None, false).unwrap();
         assert_eq!(med.get_scalar(&[]).unwrap(), Scalar::F64(2.0));
@@ -4227,7 +4234,6 @@ mod tests {
         let p = nan_percentile(&q_arr, &[50.0], false, None, false).unwrap();
         assert_eq!(p.get_scalar(&[]).unwrap(), Scalar::F64(2.0));
 
-        // weighted average
         let x = arr(vec![1.0_f64, 2.0, 3.0, 4.0], &[2, 2]);
         let w = arr(vec![1.0_f64, 3.0], &[2]);
         let (avg, sow) = average(&x, Some(&w), Some(&[1]), false).unwrap();

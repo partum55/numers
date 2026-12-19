@@ -23,6 +23,17 @@ pub unsafe fn copy_strided_c(
     }
     let last = shape[shape.len() - 1];
     let step = strides[shape.len() - 1];
+    if let Some(near) = nearest_axis(shape, strides) {
+        let copy = match elem_size {
+            1 => copy_tiles::<1>,
+            2 => copy_tiles::<2>,
+            4 => copy_tiles::<4>,
+            8 => copy_tiles::<8>,
+            16 => copy_tiles::<16>,
+            _ => copy_tiles::<0>,
+        };
+        return unsafe { copy(shape, src, strides, dst, elem_size, near) };
+    }
     walk::lines(shape, [strides], |_, [off]| unsafe {
         let row = src.offset(off);
         if step == elem_size as isize {
@@ -36,6 +47,77 @@ pub unsafe fn copy_strided_c(
             }
         }
     });
+}
+
+/// Rows and columns of the tiles of [`copy_tiles`].
+const TILE: usize = 32;
+
+/// The axis along which the elements of `src` are closest, if that is not the last one and the
+/// array is large enough for [`copy_tiles`]: transposed arrays, mostly.
+fn nearest_axis(shape: &[usize], strides: &[isize]) -> Option<usize> {
+    let last = shape.len() - 1;
+    let near = (0..last)
+        .filter(|&i| shape[i] > 1)
+        .min_by_key(|&i| strides[i].unsigned_abs())?;
+    let closer = strides[near].unsigned_abs() < strides[last].unsigned_abs();
+    (closer && shape[near] >= TILE && shape[last] >= TILE).then_some(near)
+}
+
+/// [`copy_strided_c`] in square tiles over axis `near` and the last one, so that each cache line
+/// of either side is used up before it is dropped, and on threads. `N` is as in `copy_elem`.
+///
+/// # Safety
+/// As for [`copy_strided_c`]; `shape` has no zeros, and `near` is not its last axis.
+unsafe fn copy_tiles<const N: usize>(
+    shape: &[usize],
+    src: *const u8,
+    strides: &[isize],
+    dst: *mut u8,
+    elem_size: usize,
+    near: usize,
+) {
+    let last = shape.len() - 1;
+    let mut out = vec![elem_size as isize; shape.len()];
+    for i in (0..last).rev() {
+        out[i] = out[i + 1] * shape[i + 1] as isize;
+    }
+    let outer: usize = (0..last).filter(|&i| i != near).map(|i| shape[i]).product();
+    // One unit of work: the tiles in `TILE` steps along `near`, at one place of the outer axes.
+    let bands = shape[near].div_ceil(TILE);
+    let grain = (1usize << 16).div_ceil(TILE * shape[last]);
+    let run = |from: usize, to: usize| {
+        for unit in from..to {
+            let (mut at, band) = (unit / bands, unit % bands);
+            let (mut s, mut d) = (0isize, 0isize);
+            for i in (0..last).rev().filter(|&i| i != near) {
+                let k = (at % shape[i]) as isize;
+                at /= shape[i];
+                s += k * strides[i];
+                d += k * out[i];
+            }
+            let rows = band * TILE..shape[near].min((band + 1) * TILE);
+            for left in (0..shape[last]).step_by(TILE) {
+                for row in rows.clone() {
+                    let s = s + row as isize * strides[near];
+                    let d = d + row as isize * out[near];
+                    for col in left..shape[last].min(left + TILE) {
+                        let col = col as isize;
+                        // SAFETY: every axis is indexed within `shape`, for which the caller
+                        // vouches on both sides.
+                        unsafe {
+                            super::gather::copy_elem::<N>(
+                                src.offset(s + col * strides[last]),
+                                dst.offset(d + col * elem_size as isize),
+                                elem_size,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    };
+    // SAFETY: each unit writes elements of `dst` of its own.
+    unsafe { super::par::pieces(outer * bands, grain, run) };
 }
 
 /// Copies elements of `src` into contiguous Fortran-order buffer `dst`.
@@ -400,4 +482,44 @@ pub(crate) fn tile_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Array, Order};
+
+    /// Copies in tiles give what indexing gives: any order of the axes, reversed ones and
+    /// elements of every size.
+    #[test]
+    fn transposed_copies() {
+        let shapes = [[33, 1, 40], [2, 35, 64], [40, 3, 32], [70, 33, 1]];
+        let dtypes = ["V3", "i1", "f2", "i4", "i8", "c16"];
+        // Miri is slow, and looks for bad memory accesses only.
+        let few = cfg!(miri);
+        for shape in &shapes[..if few { 1 } else { 4 }] {
+            let n: usize = shape.iter().product();
+            let ints = Array::from_vec((0..n as i64).collect::<Vec<_>>(), shape).unwrap();
+            for &dtype in &dtypes[..if few { 2 } else { 6 }] {
+                let a = match dtype {
+                    "V3" => {
+                        let bytes: Vec<u8> = (0..3 * n).map(|i| (i % 251) as u8).collect();
+                        Array::from_bytes(crate::DType::parse("V3").unwrap(), shape, &bytes)
+                    }
+                    d => ints.astype(crate::DType::parse(d).unwrap()),
+                }
+                .unwrap();
+                for axes in [[2, 1, 0], [0, 2, 1], [1, 2, 0], [2, 0, 1]] {
+                    let t = a.permute(&axes).unwrap();
+                    let flipped = t.flip(Some(&[0, 2])).unwrap();
+                    for x in [t, flipped] {
+                        for order in [Order::C, Order::F] {
+                            let y = x.copy(order);
+                            assert_eq!(y.shape(), x.shape());
+                            assert!(y.element_bytes() == x.element_bytes(), "{dtype} {axes:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

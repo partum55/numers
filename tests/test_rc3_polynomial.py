@@ -6,9 +6,8 @@ import subprocess
 import sys
 import warnings
 
-import pytest
-
 import numers as nr
+import pytest
 
 np = pytest.importorskip("numpy")
 
@@ -28,7 +27,7 @@ def same(ours, theirs, tol=1e-9):
         got, want = np.asarray(ours), np.asarray(theirs)
         assert got.shape == want.shape
         if want.dtype.kind == "c" and not want.imag.any():
-            want = want.real  # numers.linalg.eigvals gives real roots as real
+            want = want.real  # numers gives real roots as real
             got = got.real
         assert got.dtype == want.dtype, (got, want)
         np.testing.assert_allclose(got, want, rtol=tol, atol=tol)
@@ -54,19 +53,7 @@ def compare(code, tol=1e-9, **names):
         same(ours, theirs, tol)
 
 
-FUNCTIONS = """add(a,b) sub(a,b) sub(b,a) mul(a,b) mul(a,z) mul([0],a) div(a,b) div(b,a) div(a,[2]) div(a,[0]) div(a,z) pow(b,3) pow(b,0)
-pow(b,1) pow(b,-1) pow(b,1.5) pow(b,20) pow(b,20,maxpower=None) mulx(a) mulx([0]) mulx(z) line(2,3) line(2.,0) fromroots([1,2,-.5])
-fromroots([]) fromroots([1j,-1j]) trim([1,2,0,1e-9],1e-8) trim([0,0]) trim(a,-1) roots(a) roots([1]) roots([1,2]) roots([2,-3,.5,0]) companion(a)
-companion([1,2]) companion([1]) companion(z) der(a) der(a,2,3) der(a,0) der(a,9) der(c2,axis=1) der(c2,1,2) der(a,-1) der(a,1.5) der(a,axis=3)
-der(z,2,2j) int(a) int(a,2,[1,2],.5,3) int(a,1,4) int(a,0) int([0],2,[1,2]) int(c2,axis=1,k=3) int(c2) int(a,-1) int(a,1,[1,2]) int(a,1,lbnd=[1])
-int(a,1,scl=[1]) int(a,1.5) int(z,2,[1j]) val(x,a) val(.5,a) val(2,[1,2]) val(x,c2) val(x[:3],c2.T,tensor=False) val(x,z) val(1j,a) val([1,2],a)
-val([],a) val(x.astype('f4'),[1,2]) val(x,xp.ones(3,'f4')) val(.1,xp.ones(3,'f4')) val(x[:2],xp.ones((3,3)),tensor=False) val2d(x,x,c2)
-val2d(x,x[:2],c2) val3d(x,x,x,c3) valnd((x,x,x),c3) valnd((x,x[:1],x,x),c3) grid2d(x,x[:2],c2) grid3d(x,x[:2],x,c3) vander(x,3) vander(x,0)
-vander(.5,2) vander(x.reshape(2,2),2) vander(x*1j,3) vander(x,-1) vander(x,1.5) vander(x.astype('f4'),2) vander2d(x,x,[1,2]) vander3d(x,x,x,[1,2,1])
-vander2d(x,x,[1]) vander2d(x,x[:2],[1,2]) fit(xs,ys,3) fit(xs,ys,[0,2]) fit(xs,ys,2,w=xs+3) fit(xs,ys*1j,2) fit(xs*1j,ys,2) fit(xs,ys,2,full=True)[0]
-fit(xs,xp.stack([ys,xs],1),2) fit(xs,ys,2,full=True)[1][0] fit(xs,ys,[]) fit(xs,ys,-1) fit([[1]],[1],0) fit([],[],0) fit([1],[[[1]]],0)
-fit([1,2],[1],0) fit([1],[1],0,w=[[1]]) fit([1],[1],0,w=[1,2]) fit(xs,ys,1.) fit(xs.astype('f4'),ys.astype('f4'),1) zero one x domain
-add(xp.ones(2,'f4'),xp.ones(1,'f4')) mul(xp.ones(2,'F'),[1]) add([],a) add([[1]],a) add([True],a)""".split()
+FUNCTIONS = ["add(a,b)", "sub(a,b)", "sub(b,a)", "mul(a,b)", "mul(a,z)", "mul([0],a)", "div(a,b)", "div(b,a)", "div(a,[2])", "div(a,[0])", "div(a,z)", "pow(b,3)", "pow(b,0)", "pow(b,1)", "pow(b,-1)", "pow(b,1.5)", "pow(b,20)", "pow(b,20,maxpower=None)", "mulx(a)", "mulx([0])", "mulx(z)", "line(2,3)", "line(2.,0)", "fromroots([1,2,-.5])", "fromroots([])", "fromroots([1j,-1j])", "trim([1,2,0,1e-9],1e-8)", "trim([0,0])", "trim(a,-1)", "roots(a)", "roots([1])", "roots([1,2])", "roots([2,-3,.5,0])", "companion(a)", "companion([1,2])", "companion([1])", "companion(z)", "der(a)", "der(a,2,3)", "der(a,0)", "der(a,9)", "der(c2,axis=1)", "der(c2,1,2)", "der(a,-1)", "der(a,1.5)", "der(a,axis=3)", "der(z,2,2j)", "int(a)", "int(a,2,[1,2],.5,3)", "int(a,1,4)", "int(a,0)", "int([0],2,[1,2])", "int(c2,axis=1,k=3)", "int(c2)", "int(a,-1)", "int(a,1,[1,2])", "int(a,1,lbnd=[1])", "int(a,1,scl=[1])", "int(a,1.5)", "int(z,2,[1j])", "val(x,a)", "val(.5,a)", "val(2,[1,2])", "val(x,c2)", "val(x[:3],c2.T,tensor=False)", "val(x,z)", "val(1j,a)", "val([1,2],a)", "val([],a)", "val(x.astype('f4'),[1,2])", "val(x,xp.ones(3,'f4'))", "val(.1,xp.ones(3,'f4'))", "val(x[:2],xp.ones((3,3)),tensor=False)", "val2d(x,x,c2)", "val2d(x,x[:2],c2)", "val3d(x,x,x,c3)", "valnd((x,x,x),c3)", "valnd((x,x[:1],x,x),c3)", "grid2d(x,x[:2],c2)", "grid3d(x,x[:2],x,c3)", "vander(x,3)", "vander(x,0)", "vander(.5,2)", "vander(x.reshape(2,2),2)", "vander(x*1j,3)", "vander(x,-1)", "vander(x,1.5)", "vander(x.astype('f4'),2)", "vander2d(x,x,[1,2])", "vander3d(x,x,x,[1,2,1])", "vander2d(x,x,[1])", "vander2d(x,x[:2],[1,2])", "fit(xs,ys,3)", "fit(xs,ys,[0,2])", "fit(xs,ys,2,w=xs+3)", "fit(xs,ys*1j,2)", "fit(xs*1j,ys,2)", "fit(xs,ys,2,full=True)[0]", "fit(xs,xp.stack([ys,xs],1),2)", "fit(xs,ys,2,full=True)[1][0]", "fit(xs,ys,[])", "fit(xs,ys,-1)", "fit([[1]],[1],0)", "fit([],[],0)", "fit([1],[[[1]]],0)", "fit([1,2],[1],0)", "fit([1],[1],0,w=[[1]])", "fit([1],[1],0,w=[1,2])", "fit(xs,ys,1.)", "fit(xs.astype('f4'),ys.astype('f4'),1)", "zero", "one", "x", "domain", "add(xp.ones(2,'f4'),xp.ones(1,'f4'))", "mul(xp.ones(2,'F'),[1])", "add([],a)", "add([[1]],a)", "add([True],a)"]
 
 
 @pytest.mark.parametrize("module", MODULES)
@@ -113,14 +100,7 @@ def test_the_same_names():
     assert {n for n in np.polynomial.__all__ if not hasattr(nr.polynomial, n)} == set()
 
 
-METHODS = """p+q p-q p*q p//q p%q divmod(p,q) p**2 p+1 1+p 1-p [1,2]+p p-[1,2] 2*p p*[1,1] p/2 p/[1] p/True 1/p divmod([1,2,3,4,5],p) [1,2,3,4,5]//p
-[1,2,3]%p p//[0] -p +p p+other p+moved p(.5) p(xs) p([1,2]) p(q) p(other) p(1j) p.deriv() p.deriv(2) p.integ() p.integ(2,[1,2],.5) p.roots() p.degree()
-p.cutdeg(1) p.trim(10) p.truncate(2) p.truncate(0) p.truncate(1.5) p.linspace(5) p.linspace(5,[0,1]) p.convert() p.convert(kind=P)
-p.convert(domain=[0,1],window=[-2,2]) p.mapparms() p.copy() p==p p==q p!=q p==other p==p.copy() p.has_samecoef(q) p.has_samedomain(q)
-p.has_samewindow(q) p.has_sametype(q) len(p) list(p)[0] hash(p) p**-1 p**101 C.fit(xs,ys,3) C.fit(xs,ys,3,domain=[]) C.fit(xs,ys,[1,3],full=True)[0]
-C.fit([1,1],[2,2.1],0) C.fit(xs,ys,2,window=[0,1],symbol='t') C.fromroots([1,2,3]) C.fromroots([1,2,3],domain=None) C.fromroots([1,2],[0,4],[0,1])
-C.identity() C.identity([0,5]) C.basis(3) C.basis(-1) C.basis(2,[0,1]) C.cast(P([1,2,3])) C.cast(p,domain=[0,1]) C([1],domain=[1]) C([1],window=[1,2,3])
-C([1],symbol='1x') C([1],symbol=3) C([]) C([[1]]) C([1,2,3],domain=[0,1j])(2) p.domain p.window C.domain C.window C.basis_name C.maxpower""".split()
+METHODS = ["p+q", "p-q", "p*q", "p//q", "p%q", "divmod(p,q)", "p**2", "p+1", "1+p", "1-p", "[1,2]+p", "p-[1,2]", "2*p", "p*[1,1]", "p/2", "p/[1]", "p/True", "1/p", "divmod([1,2,3,4,5],p)", "[1,2,3,4,5]//p", "[1,2,3]%p", "p//[0]", "-p", "+p", "p+other", "p+moved", "p(.5)", "p(xs)", "p([1,2])", "p(q)", "p(other)", "p(1j)", "p.deriv()", "p.deriv(2)", "p.integ()", "p.integ(2,[1,2],.5)", "p.roots()", "p.degree()", "p.cutdeg(1)", "p.trim(10)", "p.truncate(2)", "p.truncate(0)", "p.truncate(1.5)", "p.linspace(5)", "p.linspace(5,[0,1])", "p.convert()", "p.convert(kind=P)", "p.convert(domain=[0,1],window=[-2,2])", "p.mapparms()", "p.copy()", "p==p", "p==q", "p!=q", "p==other", "p==p.copy()", "p.has_samecoef(q)", "p.has_samedomain(q)", "p.has_samewindow(q)", "p.has_sametype(q)", "len(p)", "list(p)[0]", "hash(p)", "p**-1", "p**101", "C.fit(xs,ys,3)", "C.fit(xs,ys,3,domain=[])", "C.fit(xs,ys,[1,3],full=True)[0]", "C.fit([1,1],[2,2.1],0)", "C.fit(xs,ys,2,window=[0,1],symbol='t')", "C.fromroots([1,2,3])", "C.fromroots([1,2,3],domain=None)", "C.fromroots([1,2],[0,4],[0,1])", "C.identity()", "C.identity([0,5])", "C.basis(3)", "C.basis(-1)", "C.basis(2,[0,1])", "C.cast(P([1,2,3]))", "C.cast(p,domain=[0,1])", "C([1],domain=[1])", "C([1],window=[1,2,3])", "C([1],symbol='1x')", "C([1],symbol=3)", "C([])", "C([[1]])", "C([1,2,3],domain=[0,1j])(2)", "p.domain", "p.window", "C.domain", "C.window", "C.basis_name", "C.maxpower"]
 
 
 @pytest.mark.parametrize("module", MODULES)

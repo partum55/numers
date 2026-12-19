@@ -39,7 +39,9 @@ pub enum SmallAxis<T: Copy + Default> {
     Heap(Box<[T]>),
 }
 
+/// The length of each axis.
 pub type Dims = SmallAxis<usize>;
+/// The bytes from one element to the next along each axis.
 pub type Strides = SmallAxis<isize>;
 
 impl<T: Copy + Default> Default for SmallAxis<T> {
@@ -52,10 +54,12 @@ impl<T: Copy + Default> Default for SmallAxis<T> {
 }
 
 impl<T: Copy + Default> SmallAxis<T> {
+    /// No axes.
     pub fn empty() -> Self {
         Self::default()
     }
 
+    /// A copy of `slice`; an error past the most dimensions an array can have.
     pub fn try_from_slice(slice: &[T]) -> Result<Self> {
         if slice.len() > MAX_NDIM {
             return Err(Error::TooManyDims(slice.len()));
@@ -72,6 +76,7 @@ impl<T: Copy + Default> SmallAxis<T> {
         }
     }
 
+    /// `len` times `value`.
     pub fn filled(len: usize, value: T) -> Result<Self> {
         if len > MAX_NDIM {
             return Err(Error::TooManyDims(len));
@@ -88,6 +93,7 @@ impl<T: Copy + Default> SmallAxis<T> {
         }
     }
 
+    /// The values, one for each axis.
     pub fn as_slice(&self) -> &[T] {
         match self {
             SmallAxis::Inline { len, data } => &data[..*len as usize],
@@ -95,6 +101,7 @@ impl<T: Copy + Default> SmallAxis<T> {
         }
     }
 
+    /// The values, one for each axis, to change.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         match self {
             SmallAxis::Inline { len, data } => &mut data[..*len as usize],
@@ -102,6 +109,7 @@ impl<T: Copy + Default> SmallAxis<T> {
         }
     }
 
+    /// Whether the values are stored in place and not on the heap.
     pub fn is_inline(&self) -> bool {
         matches!(self, SmallAxis::Inline { .. })
     }
@@ -142,6 +150,7 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// The layout with these lengths and byte strides, one of each for every axis.
     pub fn new(shape: &[usize], strides: &[isize]) -> Result<Self> {
         if shape.len() != strides.len() {
             return Err(Error::ShapeMismatch);
@@ -152,6 +161,7 @@ impl Layout {
         })
     }
 
+    /// The layout without gaps of `shape` in row- or column-major `order`.
     pub fn contiguous(shape: &[usize], itemsize: usize, order: Order) -> Result<Self> {
         let dims = Dims::try_from_slice(shape)?;
         let strides = contiguous_strides(&dims, itemsize, order)?;
@@ -161,30 +171,37 @@ impl Layout {
         })
     }
 
+    /// The number of axes.
     pub fn ndim(&self) -> usize {
         self.shape.len()
     }
 
+    /// The length of each axis.
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
 
+    /// The byte strides.
     pub fn strides(&self) -> &[isize] {
         &self.strides
     }
 
+    /// The number of elements.
     pub fn len(&self) -> usize {
         self.shape.iter().product()
     }
 
+    /// Whether there are no elements.
     pub fn is_empty(&self) -> bool {
         self.shape.contains(&0)
     }
 
+    /// Whether elements of `itemsize` bytes lie without gaps in row-major order.
     pub fn is_c_contiguous(&self, itemsize: usize) -> bool {
         is_contiguous(&self.shape, &self.strides, itemsize, Order::C)
     }
 
+    /// Whether elements of `itemsize` bytes lie without gaps in column-major order.
     pub fn is_f_contiguous(&self, itemsize: usize) -> bool {
         is_contiguous(&self.shape, &self.strides, itemsize, Order::F)
     }

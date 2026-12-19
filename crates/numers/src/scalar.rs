@@ -36,6 +36,7 @@ pub enum Scalar {
 const _: () = assert!(size_of::<Scalar>() <= 24);
 
 impl Scalar {
+    /// The dtype this is a value of.
     pub const fn dtype(self) -> DType {
         match self {
             Scalar::Bool(_) => DType::Bool,
@@ -57,6 +58,7 @@ impl Scalar {
         }
     }
 
+    /// Zero of `dtype`; an error for dtypes without numbers.
     pub fn zero(dtype: DType) -> Result<Self> {
         Ok(match dtype {
             DType::Bool => Scalar::Bool(false),
@@ -79,6 +81,7 @@ impl Scalar {
         })
     }
 
+    /// One of `dtype`; an error for dtypes without numbers.
     pub fn one(dtype: DType) -> Result<Self> {
         Ok(match dtype {
             DType::Bool => Scalar::Bool(true),
@@ -155,6 +158,7 @@ impl Scalar {
         }
     }
 
+    /// The truth value: anything but zero is true.
     pub fn to_bool(self) -> bool {
         match self {
             Scalar::Bool(v) => v,
@@ -234,6 +238,7 @@ impl Scalar {
         })
     }
 
+    /// Whether this is NaN, in either part of a complex number.
     pub fn is_nan(self) -> bool {
         match self {
             Scalar::F16(v) => v.is_nan(),
@@ -246,6 +251,7 @@ impl Scalar {
         }
     }
 
+    /// Whether this is neither infinite nor NaN, in both parts of a complex number.
     pub fn is_finite(self) -> bool {
         match self {
             Scalar::F16(v) => v.is_finite(),

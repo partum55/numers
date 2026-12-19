@@ -6,6 +6,43 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- The array API standard, version 2025.12: `__array_api_version__`, `__array_namespace_info__()`, `device=` for every
+  function that makes an array, and a `ValueError` for an unsupported `api_version`. SciPy and scikit-learn compute with
+  numers arrays through it.
+- `var`, `std`, `nanvar` and `nanstd` take a `ddof` that is not a whole number; in Rust `ReduceOptions::ddof` is an `f64`.
+- `fftfreq` and `rfftfreq` take `dtype=`; `finfo` and `iinfo` take arrays.
+- Computing with strings (`str_` and `bytes_`): casts to and from numbers, comparisons, joining with `+`, `sort`,
+  `argsort`, `searchsorted` and `unique`.
+
+### Changed
+
+- `linalg.eig` and `linalg.eigvals` always give complex arrays, as NumPy does since 2.5 and the standard asks.
+- Faster: `diff`, `ediff1d`, `modf` of contiguous float arrays, transforms whose length is a power of two up to 1024,
+  and calls on small arrays that looked up the thread pool without using it.
+- Faster: calls on fewer than 4096 elements and calls that make a view keep the GIL; copies of transposed arrays go in
+  tiles and on threads; large `full` and `ones` fill on threads.
+- Faster `sort`, `argsort` and `unique` (with `unique_all`, `unique_counts`, `unique_inverse`, `unique_values`) of
+  booleans, integers and floats: a radix sort by keys that order as the values do, on threads from 65,536 elements.
+  They were 2 to 12 times slower than NumPy. Now `argsort` from about 100,000 elements, `sort` from about 1M,
+  `unique` of integers, `unique_all` and `unique_inverse` match or beat NumPy; a float `sort` of 1,000 to 10,000
+  elements is still 2 to 3 times slower than NumPy's AVX-512 sort.
+  Every kind of `argsort` now gives the stable order, which is one of the orders NumPy's quicksort and heapsort may
+  give, and `sort(kind="stable")` keeps the order of `0.0` and `-0.0` and of NaNs as NumPy does.
+
+### Fixed
+
+- `diff` and `ediff1d` subtract with the ufunc, as NumPy does, so an overflow warns (or raises) as
+  "overflow encountered in subtract".
+- A Python `int` past `uint64` is a float next to floats and compares with any integer, instead of an `OverflowError`.
+- Complex `exp`, `sqrt`, `sin`, `cos`, `tan`, their hyperbolic and inverse forms and `reciprocal` have C99's values at
+  infinities, NaNs, zeros and where a part overflows; many were NaN.
+- `var` and `std` with `ddof` equal to or above the number of elements give infinity, as NumPy, not NaN.
+- `device=` refuses anything but `"cpu"` where it was ignored.
+- A boolean mask without elements selects nothing, whatever the length of the axis.
+- `trace` of a complex array takes an integer `dtype=`.
+
 ## [1.0.0-rc.4] - 2026-12-19
 
 ### Added

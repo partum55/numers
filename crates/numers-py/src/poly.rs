@@ -175,7 +175,7 @@ fn points_arg(x: &Obj<'_>, c: &Array) -> PyResult<Array> {
         DType::F64
     };
     let weak = match Operand::of(x)? {
-        Some(Operand::Int(_) | Operand::Float(_)) => dtype,
+        Some(Operand::Int(_) | Operand::BigInt(_) | Operand::Float(_)) => dtype,
         Some(Operand::Complex(_)) => numers::complex::complex_dtype(dtype).unwrap_or(dtype),
         _ => return Ok(a),
     };

@@ -519,6 +519,7 @@ impl RandomState {
         Array::from_vec(found, size)
     }
 
+    /// Draws from the uniform distribution, as `numpy.random.RandomState.uniform`.
     pub fn uniform(
         &mut self,
         low: Param<'_>,
@@ -532,10 +533,12 @@ impl RandomState {
         self.draw(size, params, |s, [l, h]| l + (h - l) * s.double())
     }
 
+    /// Draws from the standard normal distribution, as `numpy.random.RandomState.standard_normal`.
     pub fn standard_normal(&mut self, size: Option<&[usize]>) -> Result<Array> {
         self.draw(size, [], |s, []| s.legacy_gauss())
     }
 
+    /// Draws from the normal distribution, as `numpy.random.RandomState.normal`.
     pub fn normal(
         &mut self,
         loc: Param<'_>,
@@ -546,6 +549,7 @@ impl RandomState {
         self.draw(size, params, |s, [l, sc]| l + sc * s.legacy_gauss())
     }
 
+    /// Draws from the log-normal distribution, as `numpy.random.RandomState.lognormal`.
     pub fn lognormal(
         &mut self,
         mean: Param<'_>,
@@ -559,20 +563,24 @@ impl RandomState {
         self.draw(size, params, |s, [m, sg]| (m + sg * s.legacy_gauss()).exp())
     }
 
+    /// Draws from the standard exponential distribution, as `numpy.random.RandomState.standard_exponential`.
     pub fn standard_exponential(&mut self, size: Option<&[usize]>) -> Result<Array> {
         self.draw(size, [], |s, []| s.legacy_exponential())
     }
 
+    /// Draws from the exponential distribution, as `numpy.random.RandomState.exponential`.
     pub fn exponential(&mut self, scale: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let params = [(scale, "scale", Cons::NonNegative)];
         self.draw(size, params, |s, [sc]| sc * s.legacy_exponential())
     }
 
+    /// Draws from the standard gamma distribution, as `numpy.random.RandomState.standard_gamma`.
     pub fn standard_gamma(&mut self, shape: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let params = [(shape, "shape", Cons::NonNegative)];
         self.draw(size, params, |s, [k]| s.legacy_gamma(k))
     }
 
+    /// Draws from the gamma distribution, as `numpy.random.RandomState.gamma`.
     pub fn gamma(
         &mut self,
         shape: Param<'_>,
@@ -586,16 +594,19 @@ impl RandomState {
         self.draw(size, params, |s, [k, sc]| sc * s.legacy_gamma(k))
     }
 
+    /// Draws from the beta distribution, as `numpy.random.RandomState.beta`.
     pub fn beta(&mut self, a: Param<'_>, b: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let params = [(a, "a", Cons::Positive), (b, "b", Cons::Positive)];
         self.draw(size, params, |s, [a, b]| s.legacy_beta(a, b))
     }
 
+    /// Draws from the chi-square distribution, as `numpy.random.RandomState.chisquare`.
     pub fn chisquare(&mut self, df: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let params = [(df, "df", Cons::Positive)];
         self.draw(size, params, |s, [df]| s.legacy_chisquare(df))
     }
 
+    /// Draws from the noncentral chi-square distribution, as `numpy.random.RandomState.noncentral_chisquare`.
     pub fn noncentral_chisquare(
         &mut self,
         df: Param<'_>,
@@ -611,6 +622,7 @@ impl RandomState {
         })
     }
 
+    /// Draws from the F distribution, as `numpy.random.RandomState.f`.
     pub fn f(
         &mut self,
         dfnum: Param<'_>,
@@ -627,6 +639,7 @@ impl RandomState {
         })
     }
 
+    /// Draws from the noncentral F distribution, as `numpy.random.RandomState.noncentral_f`.
     pub fn noncentral_f(
         &mut self,
         dfnum: Param<'_>,
@@ -645,6 +658,7 @@ impl RandomState {
         })
     }
 
+    /// Draws from the standard Cauchy distribution, as `numpy.random.RandomState.standard_cauchy`.
     pub fn standard_cauchy(&mut self, size: Option<&[usize]>) -> Result<Array> {
         self.draw(size, [], |s, []| {
             let num = s.legacy_gauss();
@@ -652,6 +666,7 @@ impl RandomState {
         })
     }
 
+    /// Draws from the Student's t distribution, as `numpy.random.RandomState.standard_t`.
     pub fn standard_t(&mut self, df: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         self.draw(size, [(df, "df", Cons::Positive)], |s, [df]| {
             let num = s.legacy_gauss();
@@ -660,6 +675,7 @@ impl RandomState {
         })
     }
 
+    /// Draws from the von Mises distribution, as `numpy.random.RandomState.vonmises`.
     pub fn vonmises(
         &mut self,
         mu: Param<'_>,
@@ -670,12 +686,14 @@ impl RandomState {
         self.draw(size, params, |s, [mu, k]| s.legacy_vonmises(mu, k))
     }
 
+    /// Draws from the Pareto II (Lomax) distribution, as `numpy.random.RandomState.pareto`.
     pub fn pareto(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         self.draw(size, [(a, "a", Cons::Positive)], |s, [a]| {
             (s.legacy_exponential() / a).exp() - 1.0
         })
     }
 
+    /// Draws from the Weibull distribution, as `numpy.random.RandomState.weibull`.
     pub fn weibull(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         self.draw(size, [(a, "a", Cons::NonNegative)], |s, [a]| {
             if a == 0.0 {
@@ -685,12 +703,14 @@ impl RandomState {
         })
     }
 
+    /// Draws from the power distribution, as `numpy.random.RandomState.power`.
     pub fn power(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         self.draw(size, [(a, "a", Cons::Positive)], |s, [a]| {
             (1.0 - (-s.legacy_exponential()).exp()).powf(1.0 / a)
         })
     }
 
+    /// Draws from the Laplace distribution, as `numpy.random.RandomState.laplace`.
     pub fn laplace(
         &mut self,
         loc: Param<'_>,
@@ -710,6 +730,7 @@ impl RandomState {
         })
     }
 
+    /// Draws from the Gumbel distribution, as `numpy.random.RandomState.gumbel`.
     pub fn gumbel(
         &mut self,
         loc: Param<'_>,
@@ -727,6 +748,7 @@ impl RandomState {
         })
     }
 
+    /// Draws from the logistic distribution, as `numpy.random.RandomState.logistic`.
     pub fn logistic(
         &mut self,
         loc: Param<'_>,
@@ -744,6 +766,7 @@ impl RandomState {
         })
     }
 
+    /// Draws from the Rayleigh distribution, as `numpy.random.RandomState.rayleigh`.
     pub fn rayleigh(&mut self, scale: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let params = [(scale, "scale", Cons::NonNegative)];
         self.draw(size, params, |s, [sc]| {
@@ -751,6 +774,7 @@ impl RandomState {
         })
     }
 
+    /// Draws from the Wald (inverse Gaussian) distribution, as `numpy.random.RandomState.wald`.
     pub fn wald(
         &mut self,
         mean: Param<'_>,
@@ -764,6 +788,7 @@ impl RandomState {
         self.draw(size, params, |s, [m, sc]| s.legacy_wald(m, sc))
     }
 
+    /// Draws from the triangular distribution, as `numpy.random.RandomState.triangular`.
     pub fn triangular(
         &mut self,
         left: Param<'_>,
@@ -789,11 +814,13 @@ impl RandomState {
         })
     }
 
+    /// Draws from the Poisson distribution, as `numpy.random.RandomState.poisson`.
     pub fn poisson(&mut self, lam: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let params = [(lam, "lam", Cons::Poisson)];
         self.draw(size, params, |s, [lam]| s.generator.poisson_draw(lam))
     }
 
+    /// Draws from the negative binomial distribution, as `numpy.random.RandomState.negative_binomial`.
     pub fn negative_binomial(
         &mut self,
         n: Param<'_>,
@@ -807,20 +834,24 @@ impl RandomState {
         })
     }
 
+    /// Draws from the Zipf distribution, as `numpy.random.RandomState.zipf`.
     pub fn zipf(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         self.draw(size, [(a, "a", Cons::AboveOne)], |s, [a]| s.legacy_zipf(a))
     }
 
+    /// Draws from the geometric distribution, as `numpy.random.RandomState.geometric`.
     pub fn geometric(&mut self, p: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let params = [(p, "p", Cons::UnitNotZero)];
         self.draw(size, params, |s, [p]| s.legacy_geometric(p))
     }
 
+    /// Draws from the logarithmic series distribution, as `numpy.random.RandomState.logseries`.
     pub fn logseries(&mut self, p: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let params = [(p, "p", Cons::UnitNotOne)];
         self.draw(size, params, |s, [p]| s.legacy_logseries(p))
     }
 
+    /// Draws from the binomial distribution, as `numpy.random.RandomState.binomial`.
     pub fn binomial(
         &mut self,
         n: IntParam<'_>,
@@ -836,6 +867,7 @@ impl RandomState {
         Array::from_vec((0..len).map(one).collect::<Vec<_>>(), &shape)
     }
 
+    /// Draws from the hypergeometric distribution, as `numpy.random.RandomState.hypergeometric`.
     pub fn hypergeometric(
         &mut self,
         ngood: IntParam<'_>,

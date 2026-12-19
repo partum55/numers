@@ -28,7 +28,23 @@ differs from NumPy, and what is still missing.
 
 How these are checked:
 - `.npz` reading is tested on archives that NumPy wrote.
-- printf formatting, `savetxt` output, polynomial results, assertion messages and float formatting are compared against goldens that NumPy generated (`crates/numers/tests/data/gen_track_c_cases.py`). The tests do not need NumPy to run.
+- printf formatting, `savetxt` output, polynomial results, assertion messages and float formatting are compared against goldens that NumPy generated (`crates/numers/tests/data/gen_golden_cases.py`). The tests do not need NumPy to run.
+
+## Array API standard
+
+`numers` follows version 2025.12 of the [Python array API standard](https://data-apis.org/array-api/latest/):
+`Array.__array_namespace__()` gives the `numers` module, which has `__array_api_version__` and
+`__array_namespace_info__()`. Libraries that dispatch on it, such as SciPy (`SCIPY_ARRAY_API=1`) and scikit-learn
+(`array_api_dispatch=True`), then compute with numers and return its arrays.
+
+Where the standard and NumPy disagree, numers mostly does as NumPy:
+- 0-d results are scalars (`numers.float64`), not arrays, and cannot be assigned to. `scipy.stats.pearsonr` of two
+  1-d arrays does that and fails.
+- `floor_divide` of infinities gives NaN, and of a finite number by an infinity -1 or 0.
+- `clip` calls its bounds `a_min` and `a_max` first, and the limits in `finfo` are numers scalars.
+
+It does as the standard where NumPy 2.5 does not: `finfo` and `iinfo` take arrays, `fftfreq` and `rfftfreq` take `dtype=`,
+and `expm1` of complex infinities is not NaN throughout.
 
 ## Intentional differences
 
@@ -59,7 +75,7 @@ How these are checked:
 - **`typecodes`, `sctypeDict` and `ScalarType` list only the dtypes numers has.** `setbufsize` is accepted and changes nothing but `getbufsize()`.
 - **`trim_zeros` of nested lists returns an array**; a 1-d list or tuple gives a list or tuple.
 - **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `frompyfunc` returns a plain function over broadcast arrays (no object dtype).
-- **`linalg`:** `eigvals`/`eig` of a real matrix with real eigenvalues give real arrays (NumPy 2.5 gives complex); `svd(hermitian=True)` is the plain SVD.
+- **`linalg`:** `svd(hermitian=True)` is the plain SVD.
 - **I/O:** `load` reads whole files (no `mmap_mode=`) and `NpzFile` loads every entry at once; text encodings are UTF-8 and Latin-1.
 - **NumPy interop:** NumPy functions and ufuncs called on numers arrays run in numers, under NumPy's `errstate`, and return numers arrays. What numers lacks runs in NumPy on converted arguments. A NumPy ufunc called with `out=...` on 0-d numers arrays returns a scalar, because NumPy does not pass `out=...` on. `__array_namespace__` returns `numers`. DLPack export is versioned (1.0, with the read-only flag) when the consumer asks for it, else legacy.
 - **NumPy takes numers types as dtypes.** `numpy.dtype(numers.float64)` and `numpy.zeros(3, dtype=numers.dtype('f4'))` work through `__numpy_dtype__`, which looks NumPy up in `sys.modules` and never imports it. `metadata` is not passed on.
@@ -104,12 +120,12 @@ How these are checked:
 
 ## Not yet implemented
 
-**Strings (`U`, `S`), `datetime64`, `timedelta64`, `void` and structured dtypes can be stored and moved, but not yet
-computed with.** What works: dtypes in every spelling NumPy takes, promotion and `can_cast`, creating arrays, copying,
+**`datetime64`, `timedelta64`, `void` and structured dtypes can be stored and moved, but not yet computed with; strings
+(`U`, `S`) also cast to and from numbers, compare, join with `+`, sort and go through `searchsorted` and `unique`.** What works: dtypes in every spelling NumPy takes, promotion and `can_cast`, creating arrays, copying,
 shape manipulation, joining, indexing and assignment, `where`, `tolist`, printing, pickling, scalars, and exchange with
 NumPy without a copy where the data is aligned. What is missing raises `NotImplementedError`:
-- casts between strings and numbers or booleans (and so `nonzero`), comparisons, ufuncs, reductions, sorting, searching
-  and `unique` of these dtypes;
+- casts between strings and times; comparisons, ufuncs, sorting, searching and `unique` of times and records; reductions
+  of all these dtypes;
 - `numpy.strings` and `numpy.char`;
 - datetime arithmetic, `"now"` and `"today"`, objects with a time zone, and the business-day functions;
 - fields of arrays (`a["x"]`), `sort(order=)`, `genfromtxt(names=...)`, records and `recarray`;

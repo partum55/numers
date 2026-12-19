@@ -15,6 +15,10 @@ def allclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
 
 
 def array_equal(a1, a2, equal_nan=False):
+    from . import asarray
+    a1, a2 = asarray(a1), asarray(a2)
+    if a1.dtype.kind in "US" and a2.dtype.kind in "US":
+        return a1.shape == a2.shape and bool((a1 == a2).all())
     return _n._compare("array_equal", a1, a2, 0, 0, equal_nan)
 
 
@@ -86,6 +90,6 @@ def histogram2d(x, y, bins=10, range=None, density=None, weights=None):
     return h, ex, ey
 
 
-import builtins as _builtins  # noqa: E402
+import builtins as _builtins
 
 builtins_range = _builtins.range

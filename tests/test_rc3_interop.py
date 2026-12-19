@@ -8,7 +8,7 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-import numers as nr  # noqa: E402
+import numers as nr
 
 a = nr.arange(6.0).reshape(2, 3)
 n = np.arange(6.0).reshape(2, 3)

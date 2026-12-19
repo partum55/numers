@@ -1,8 +1,21 @@
 """Set routines, searching and indexing helpers."""
 
 from . import _numers as _n
-from ._numers import (argwhere, copyto, fill_diagonal, intersect1d, isin, ix_, lexsort, packbits, ravel_multi_index,
+from ._numers import (argwhere, copyto, fill_diagonal, isin, ix_, lexsort, packbits, ravel_multi_index,
                       select, unpackbits, unravel_index)
+
+
+def intersect1d(ar1, ar2, assume_unique=False, return_indices=False):
+    from . import asarray, concatenate
+    a, b = asarray(ar1), asarray(ar2)
+    if return_indices or a.dtype.kind not in "US" or b.dtype.kind not in "US":
+        return _n.intersect1d(a, b, assume_unique, return_indices)
+    # ponytail: strings go through sort and unique; move to the Rust intersect1d with the rest of C6.
+    if not assume_unique:
+        a, b = unique(a), unique(b)
+    aux = concatenate([a.ravel(), b.ravel()])
+    aux.sort()
+    return aux[:-1][aux[1:] == aux[:-1]]
 
 
 def unique(ar, return_index=False, return_inverse=False, return_counts=False, axis=None, *, equal_nan=True,

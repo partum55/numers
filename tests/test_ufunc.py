@@ -2,9 +2,8 @@
 
 import warnings
 
-import pytest
-
 import numers as nr
+import pytest
 
 
 def test_ufunc_objects():
@@ -44,7 +43,7 @@ def test_reduce_accumulate_outer_at():
     assert nr.add.reduce(a, axis=None) == 15
     assert nr.add.reduce(a, axis=1, keepdims=True).tolist() == [[3], [12]]
     assert nr.multiply.reduce([1, 2, 3], initial=10) == 60
-    assert nr.maximum.reduce([3, 1, 7]) == 7 and nr.logical_or.reduce([False, True]) == True  # noqa: E712
+    assert nr.maximum.reduce([3, 1, 7]) == 7 and nr.logical_or.reduce([False, True]) == True
     assert nr.add.reduce(a, axis=(0, 1)) == 15
     assert nr.subtract.reduce(a).tolist() == [-3, -3, -3]
     with pytest.raises(ValueError, match="not reorderable"):
@@ -80,9 +79,8 @@ def test_errstate():
             warnings.simplefilter("error")
             assert nr.divide(nr.array([1.0]), 0).tolist() == [float("inf")]
     assert nr.geterr()["divide"] == "warn"
-    with pytest.raises(FloatingPointError, match="divide by zero encountered in divide"):
-        with nr.errstate(all="raise"):
-            nr.array([1.0]) / 0
+    with pytest.raises(FloatingPointError, match="divide by zero encountered in divide"), nr.errstate(all="raise"):
+        nr.array([1.0]) / 0
     with pytest.warns(RuntimeWarning, match="invalid value encountered in sqrt"):
         nr.sqrt(nr.array([-1.0]))
     calls = []

@@ -140,14 +140,17 @@ struct Table {
 static TABLE: LazyLock<RwLock<Table>> = LazyLock::new(Default::default);
 
 impl StructId {
+    /// The bytes of one record, padding included.
     pub const fn size(self) -> usize {
         self.size as usize
     }
 
+    /// The alignment records have in memory.
     pub const fn align(self) -> usize {
         self.align as usize
     }
 
+    /// The fields and where they are.
     pub fn layout(self) -> &'static StructLayout {
         let table = TABLE.read().unwrap_or_else(|e| e.into_inner());
         table.layouts[self.id as usize]
@@ -271,6 +274,7 @@ impl StructLayout {
         made
     }
 
+    /// The fields in their order.
     pub fn fields(&self) -> &[Field] {
         &self.fields
     }

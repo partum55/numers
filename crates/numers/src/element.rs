@@ -102,9 +102,13 @@ impl Element {
                     out.extend_from_slice(one.element_bytes()[0]);
                     Ok(())
                 }
-                e => Err(Error::NotYet {
-                    op: "numbers made of strings and records",
-                    dtype: e.dtype(),
+                Element::Str(s) => Element::Scalar(strings::number(s, to)?).write(to, out),
+                Element::Bytes(b) => {
+                    Element::Scalar(strings::number(&strings::ascii(b)?, to)?).write(to, out)
+                }
+                Element::Record(r) => Err(Error::NotYet {
+                    op: "numbers made of records",
+                    dtype: r.dtype(),
                 }),
             },
         }
@@ -511,6 +515,8 @@ mod tests {
         a.set_element(&[0], &Element::Scalar(Scalar::F64(7.9)))
             .unwrap();
         assert_eq!(a.to_vec::<i32>(), Some(vec![7, 2]));
-        assert!(a.set_element(&[0], &Element::Str("7".into())).is_err());
+        a.set_element(&[0], &Element::Str(" 1_0 ".into())).unwrap();
+        assert_eq!(a.to_vec::<i32>(), Some(vec![10, 2]));
+        assert!(a.set_element(&[0], &Element::Str("x".into())).is_err());
     }
 }

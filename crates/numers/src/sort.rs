@@ -10,6 +10,7 @@ use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
 use crate::kernels::complex::{Complex, cmp_complex};
 use crate::kernels::element::RawBool;
+use crate::kernels::radix;
 use crate::layout::{CopyOrder, Order, normalize_axes, resolve_axis};
 use crate::scalar::Scalar;
 use crate::shape::cast_array;
@@ -169,6 +170,104 @@ trait Sortable: Item {
     fn to_f64_lossy(self) -> f64 {
         0.0
     }
+    /// Sorts `row` with the radix kernel, as `numpy_cmp`, or as `numpy_cmp_desc` when `desc`;
+    /// stably when `stable`. False, with `row` as it was, for a type without a key.
+    fn radix_sort(_row: &mut [Self], _desc: bool, _stable: bool) -> bool {
+        false
+    }
+    /// The positions that sort `row` as [`Sortable::radix_sort`] does, into `out`. False for a
+    /// type without a key.
+    fn radix_argsort<O: radix::Index>(_row: &[Self], _desc: bool, _out: &mut [O]) -> bool {
+        false
+    }
+}
+
+/// The radix sorts of a type, by an unsigned key that orders as `numpy_cmp` and one that orders
+/// as `numpy_cmp_desc`.
+macro_rules! radix_by {
+    ($key:expr, $desc:expr) => {
+        fn radix_sort(row: &mut [Self], desc: bool, stable: bool) -> bool {
+            if desc {
+                radix::sort(row, $desc, stable)
+            } else {
+                radix::sort(row, $key, stable)
+            }
+            true
+        }
+        fn radix_argsort<O: radix::Index>(row: &[Self], desc: bool, out: &mut [O]) -> bool {
+            if desc {
+                radix::argsort(row, $desc, out)
+            } else {
+                radix::argsort(row, $key, out)
+            }
+            true
+        }
+    };
+}
+
+/// The radix sorts of a float type `$u` the size of its bits, by the keys `$key` and `$desc` of
+/// [`float_keys`].
+macro_rules! radix_float {
+    ($u:ty, $key:ident, $desc:ident) => {
+        fn radix_sort(row: &mut [Self], desc: bool, stable: bool) -> bool {
+            if desc {
+                radix::sort(row, |v: Self| $desc(v.to_bits()), stable);
+            } else if stable {
+                radix::sort(row, |v: Self| $key(v.to_bits()), true);
+            } else {
+                // The bits themselves, in a one-to-one map that keeps the order of numbers: every
+                // NaN and zero stays as it was. NaNs with the sign bit come first, and go last.
+                const TOP: u32 = <$u>::BITS - 1;
+                let flip = |b: $u| b ^ ((b >> TOP).wrapping_neg() | 1 << TOP);
+                let unflip = |b: $u| b ^ (((b >> TOP) ^ 1).wrapping_neg() | 1 << TOP);
+                for v in row.iter_mut() {
+                    *v = Self::from_bits(flip(v.to_bits()));
+                }
+                radix::sort(row, |v: Self| v.to_bits(), false);
+                for v in row.iter_mut() {
+                    *v = Self::from_bits(unflip(v.to_bits()));
+                }
+                let nans = row.iter().take_while(|v| v.is_nan()).count();
+                row.rotate_left(nans);
+            }
+            true
+        }
+        fn radix_argsort<O: radix::Index>(row: &[Self], desc: bool, out: &mut [O]) -> bool {
+            if desc {
+                radix::argsort(row, |v: Self| $desc(v.to_bits()), out)
+            } else {
+                radix::argsort(row, |v: Self| $key(v.to_bits()), out)
+            }
+            true
+        }
+    };
+}
+
+/// Radix keys of floats from their bits: NaNs last and all equal, -0.0 equal to 0.0.
+macro_rules! float_keys {
+    ($($name:ident, $desc:ident: $u:ty, $inf:expr;)*) => {$(
+        #[inline(always)]
+        fn $name(bits: $u) -> $u {
+            const SIGN: $u = 1 << (<$u>::BITS - 1);
+            let abs = bits & !SIGN;
+            if abs > $inf {
+                return <$u>::MAX;
+            }
+            let bits = if abs == 0 { 0 } else { bits };
+            if bits & SIGN != 0 { !bits } else { bits | SIGN }
+        }
+        /// Never `MAX` but for a NaN, as the key of a number is never 0.
+        #[inline(always)]
+        fn $desc(bits: $u) -> $u {
+            let k = $name(bits);
+            if k == <$u>::MAX { k } else { !k }
+        }
+    )*};
+}
+float_keys! {
+    key_f16, key_f16_desc: u16, 0x7c00;
+    key_f32, key_f32_desc: u32, 0x7f80_0000;
+    key_f64, key_f64_desc: u64, 0x7ff0_0000_0000_0000;
 }
 
 impl Sortable for RawBool {
@@ -179,10 +278,13 @@ impl Sortable for RawBool {
     fn to_f64_lossy(self) -> f64 {
         f64::from(bool::from(self))
     }
+    radix_by!(|v: RawBool| u8::from(v.0 != 0), |v: RawBool| u8::from(
+        v.0 == 0
+    ));
 }
 
 macro_rules! impl_sortable_ord {
-    ($($t:ty),*) => {$(
+    ($($t:ty => $u:ty),*) => {$(
         impl Sortable for $t {
             #[inline]
             fn numpy_cmp(a: Self, b: Self) -> Ordering {
@@ -191,10 +293,15 @@ macro_rules! impl_sortable_ord {
             fn to_f64_lossy(self) -> f64 {
                 self as f64
             }
+            // The sign bit flipped: the order of signed integers as unsigned ones.
+            radix_by!(
+                |v: $t| (v as $u) ^ (<$t>::MIN as $u),
+                |v: $t| !((v as $u) ^ (<$t>::MIN as $u))
+            );
         }
     )*};
 }
-impl_sortable_ord!(i8, u8, i16, u16, i32, u32, i64, u64);
+impl_sortable_ord!(i8 => u8, u8 => u8, i16 => u16, u16 => u16, i32 => u32, u32 => u32, i64 => u64, u64 => u64);
 
 impl Sortable for crate::half::f16 {
     #[inline]
@@ -209,6 +316,7 @@ impl Sortable for crate::half::f16 {
     fn to_f64_lossy(self) -> f64 {
         self.to_f64()
     }
+    radix_float!(u16, key_f16, key_f16_desc);
 }
 
 impl Sortable for f32 {
@@ -224,6 +332,7 @@ impl Sortable for f32 {
     fn to_f64_lossy(self) -> f64 {
         f64::from(self)
     }
+    radix_float!(u32, key_f32, key_f32_desc);
 }
 
 impl Sortable for f64 {
@@ -239,6 +348,7 @@ impl Sortable for f64 {
     fn to_f64_lossy(self) -> f64 {
         self
     }
+    radix_float!(u64, key_f64, key_f64_desc);
 }
 
 impl Sortable for Complex<f32> {
@@ -366,7 +476,16 @@ fn resolve_kth(kth: &[isize], len: usize, empty: bool) -> Result<Vec<usize>> {
     Ok(at)
 }
 
-fn sort_slice<T: Sortable>(row: &mut [T], kind: SortKind, cmp: impl Fn(T, T) -> Ordering + Copy) {
+fn sort_slice<T: Sortable>(row: &mut [T], kind: SortKind, desc: bool) {
+    let stable = matches!(kind, SortKind::Mergesort | SortKind::Stable);
+    if T::radix_sort(row, desc, stable) {
+        return;
+    }
+    let cmp = if desc {
+        T::numpy_cmp_desc
+    } else {
+        T::numpy_cmp
+    };
     match kind {
         SortKind::Quicksort | SortKind::Heapsort => row.sort_unstable_by(|&a, &b| cmp(a, b)),
         SortKind::Mergesort | SortKind::Stable => row.sort_by(|&a, &b| cmp(a, b)),
@@ -406,7 +525,7 @@ pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
         return crate::element::sort_in_place(a, axis, kind, false);
     }
     with_numeric!(a.dtype(), T => {
-        a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, T::numpy_cmp))
+        a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, false))
     })
 }
 
@@ -427,7 +546,7 @@ pub fn sort_descending_in_place(a: &Array, axis: isize, kind: SortKind) -> Resul
         return crate::element::sort_in_place(a, axis, kind, true);
     }
     with_numeric!(a.dtype(), T => {
-        a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, T::numpy_cmp_desc))
+        a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, true))
     })
 }
 
@@ -451,6 +570,24 @@ fn argsort_impl(a: &Array, axis: Option<isize>, kind: SortKind, descending: bool
         return Array::zeros(INTP, src.shape(), Order::C);
     }
     let mut out = Array::zeros(INTP, src.shape(), Order::C)?;
+    with_numeric!(src.dtype(), T => {
+        if INTP == DType::I64 {
+            argsort_rows::<T, i64>(&src, ax, kind, descending, &mut out)?;
+        } else {
+            argsort_rows::<T, i32>(&src, ax, kind, descending, &mut out)?;
+        }
+    });
+    Ok(out)
+}
+
+/// The argsort of each row of `src` along `ax` into the C-contiguous `out` of its shape.
+fn argsort_rows<T: Sortable, O: radix::Index + Item>(
+    src: &Array,
+    ax: usize,
+    kind: SortKind,
+    descending: bool,
+    out: &mut Array,
+) -> Result<()> {
     let out_es = out.element_strides();
     let ax_stride = out_es[ax] as usize;
     let outer_strides: Vec<usize> = out_es
@@ -459,11 +596,24 @@ fn argsort_impl(a: &Array, axis: Option<isize>, kind: SortKind, descending: bool
         .filter(|&(i, _)| i != ax)
         .map(|(_, &s)| s as usize)
         .collect();
-    let mut pairs_buf = Vec::new();
-    with_numeric!(src.dtype(), T => {
-        let mut pairs: Vec<(usize, T)> = Vec::new();
-        let cmp = if descending { T::numpy_cmp_desc } else { T::numpy_cmp };
-        src.for_each_row::<T>(ax as isize, |idx, row| {
+    let slice = out.as_mut_slice::<O>().expect("C-contiguous");
+    let mut pairs: Vec<(usize, T)> = Vec::new();
+    let mut strided: Vec<O> = Vec::new();
+    src.for_each_row::<T>(ax as isize, |idx, row| {
+        let base: usize = idx.iter().zip(&outer_strides).map(|(&c, &s)| c * s).sum();
+        let dst = if ax_stride == 1 {
+            &mut slice[base..base + row.len()]
+        } else {
+            strided.clear();
+            strided.resize(row.len(), O::at(0));
+            &mut strided[..]
+        };
+        if !T::radix_argsort(row, descending, dst) {
+            let cmp = if descending {
+                T::numpy_cmp_desc
+            } else {
+                T::numpy_cmp
+            };
             pairs.clear();
             pairs.extend(row.iter().copied().enumerate());
             match kind {
@@ -476,26 +626,16 @@ fn argsort_impl(a: &Array, axis: Option<isize>, kind: SortKind, descending: bool
                     pairs.sort_by(|&(_, va), &(_, vb)| cmp(va, vb));
                 }
             }
-            let base: usize = idx.iter().zip(&outer_strides).map(|(&c, &s)| c * s).sum();
-            pairs_buf.push((base, pairs.iter().map(|&(i, _)| i).collect::<Vec<_>>()));
-        })?;
-    });
-    if INTP == DType::I64 {
-        let slice = out.as_mut_slice::<i64>().expect("C-contiguous");
-        for (base, idxs) in pairs_buf {
-            for (j, pos) in idxs.into_iter().enumerate() {
-                slice[base + j * ax_stride] = pos as i64;
+            for (o, &(i, _)) in dst.iter_mut().zip(&pairs) {
+                *o = O::at(i);
             }
         }
-    } else {
-        let slice = out.as_mut_slice::<i32>().expect("C-contiguous");
-        for (base, idxs) in pairs_buf {
-            for (j, pos) in idxs.into_iter().enumerate() {
-                slice[base + j * ax_stride] = pos as i32;
+        if ax_stride != 1 {
+            for (j, &p) in strided.iter().enumerate() {
+                slice[base + j * ax_stride] = p;
             }
         }
-    }
-    Ok(out)
+    })
 }
 
 /// Partitions `a` at `kth` along `axis`, returning a new array.
@@ -1220,13 +1360,27 @@ pub fn unique_with(a: &Array, opts: UniqueOptions) -> Result<UniqueResult> {
     let values: Array;
 
     with_numeric!(flat.dtype(), T => {
-        let data = flat.to_vec::<T>().expect("ravel matches dtype");
-        let mut pairs: Vec<(usize, T)> = data.into_iter().enumerate().collect();
-        pairs.sort_by(|&(ia, va), &(ib, vb)| T::numpy_cmp(va, vb).then_with(|| ia.cmp(&ib)));
+        let mut data = flat.to_vec::<T>().expect("ravel matches dtype");
+        // The stable order: the first of equal elements is the first in `a`.
+        let mut order: Vec<usize> = Vec::new();
+        if return_index || return_inverse {
+            order.resize(n, 0);
+            if !T::radix_argsort(&data, false, &mut order) {
+                let mut pairs: Vec<(usize, T)> = data.iter().copied().enumerate().collect();
+                pairs.sort_by(|&(_, va), &(_, vb)| T::numpy_cmp(va, vb));
+                for (o, (i, _)) in order.iter_mut().zip(pairs) {
+                    *o = i;
+                }
+            }
+            data = order.iter().map(|&i| data[i]).collect();
+        } else if !T::radix_sort(&mut data, false, true) {
+            data.sort_by(|&va, &vb| T::numpy_cmp(va, vb));
+        }
 
         let mut values_v: Vec<T> = Vec::new();
         let mut last: Option<T> = None;
-        for (idx, val) in pairs {
+        for (at, val) in data.into_iter().enumerate() {
+            let idx = order.get(at).copied().unwrap_or(0);
             let is_new = match last {
                 None => true,
                 // With equal_nan every NaN (complex: either part) collapses into one entry.
@@ -1401,7 +1555,6 @@ mod tests {
 
     #[test]
     fn sort_all_dtypes_and_complex_with_nans() {
-        // Bool
         let b = arr(vec![RawBool(1), RawBool(0), RawBool(1), RawBool(0)], &[4]);
         assert!(
             sort(&b, Some(0), SortKind::Quicksort)
@@ -1411,7 +1564,6 @@ mod tests {
                 == [RawBool(0), RawBool(0), RawBool(1), RawBool(1)]
         );
 
-        // Signed / unsigned integers
         let u = arr(vec![30u8, 10, 20], &[3]);
         assert_eq!(
             sort(&u, Some(0), SortKind::Heapsort)
@@ -1537,7 +1689,6 @@ mod tests {
         let sf = sort(&flipped, Some(0), SortKind::Quicksort).unwrap();
         assert_eq!(sf.to_vec::<i32>().unwrap(), [3, 1, 2, 9, 7, 8]);
 
-        // Argsort stability
         let dup = arr(vec![2i32, 1, 2, 1, 2], &[5]);
         assert_eq!(
             argsort(&dup, Some(0), SortKind::Stable)
@@ -1555,7 +1706,6 @@ mod tests {
             [4, 0, 1, 2, 3]
         );
 
-        // Read-only error on sort_in_place
         let mut ro = arr(vec![3i32, 1, 2], &[3]);
         ro.set_read_only();
         assert_eq!(
@@ -1563,7 +1713,6 @@ mod tests {
             Error::ReadOnly
         );
 
-        // 64D sort along axis -1
         let mut s64 = [1usize; crate::layout::MAX_NDIM];
         s64[0] = 2;
         s64[63] = 3;
@@ -1589,7 +1738,6 @@ mod tests {
         let ap = argpartition(&arr(vec![5i32, 1, 4, 2, 3], &[5]), &[2], Some(0)).unwrap();
         assert_eq!(ap.to_vec::<i64>().unwrap()[2], 4);
 
-        // searchsorted
         let sorted = arr(vec![10i32, 20, 20, 30], &[4]);
         let queries = arr(vec![20i32, 25], &[2]);
         assert_eq!(
@@ -1611,7 +1759,6 @@ mod tests {
         assert_eq!(s0.shape(), &[]);
         assert_eq!(s0.get_scalar(&[]).unwrap(), Scalar::I64(3));
 
-        // median / percentile / quantile
         let m_data = arr(vec![7i32, 1, 3, 2, 10, 20, 30, 40], &[2, 4]);
         let med = median(&m_data, Some(1), true).unwrap();
         assert_eq!(med.shape(), &[2, 1]);
@@ -1666,7 +1813,6 @@ mod tests {
                 .is_nan()
         );
 
-        // unique including C128
         let u = unique(&arr(vec![5i32, 2, 5, 2], &[2, 2]), true, true, true).unwrap();
         assert_eq!(u.values.to_vec::<i32>().unwrap(), [2, 5]);
         assert_eq!(u.indices.unwrap().to_vec::<i64>().unwrap(), [1, 0]);

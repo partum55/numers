@@ -12,7 +12,8 @@ use numers::{ErrAction, Error, capture_events};
 
 /// Runs a core call for the operation `op` (`"divide"`, `"scalar divide"`, `"sum"`) without the
 /// GIL, then reports its floating-point events per the thread's `ErrState` and maps its error.
-/// Every call into the core goes through here or [`run`], exactly once.
+/// Calls into the core that can raise floating-point errors go through here or [`run`], or their
+/// `_sized` forms, exactly once.
 pub fn guard<T: Send>(
     py: Python<'_>,
     op: &str,
@@ -21,13 +22,39 @@ pub fn guard<T: Send>(
     run(py, op, f)?.map_err(|e| to_py(py, e, op))
 }
 
+/// [`guard`] for a call that works on about `work` elements, 0 for one that only makes a view.
+pub fn guard_sized<T: Send>(
+    py: Python<'_>,
+    op: &str,
+    work: usize,
+    f: impl FnOnce() -> numers::Result<T> + Send,
+) -> PyResult<T> {
+    run_sized(py, op, work, f)?.map_err(|e| to_py(py, e, op))
+}
+
 /// [`guard`] for callers that turn core errors into exceptions themselves.
 pub fn run<T: Send>(
     py: Python<'_>,
     op: &str,
     f: impl FnOnce() -> numers::Result<T> + Send,
 ) -> PyResult<numers::Result<T>> {
-    let (out, events) = py.detach(|| capture_events(f));
+    run_sized(py, op, usize::MAX, f)
+}
+
+/// Calls on fewer elements keep the GIL: to release it and take it back costs more than they do.
+const RELEASE_GIL: usize = 4096;
+
+/// [`run`] for a call that works on about `work` elements.
+pub fn run_sized<T: Send>(
+    py: Python<'_>,
+    op: &str,
+    work: usize,
+    f: impl FnOnce() -> numers::Result<T> + Send,
+) -> PyResult<numers::Result<T>> {
+    let (out, events) = match work < RELEASE_GIL {
+        true => capture_events(f),
+        false => py.detach(|| capture_events(f)),
+    };
     // A failed call raises its error alone, as NumPy stops at the first problem.
     for e in events.into_iter().filter(|_| out.is_ok()) {
         let msg = format!("{} encountered in {op}", e.flags.label());
@@ -37,7 +64,7 @@ pub fn run<T: Send>(
                 print.call1((format!("Warning: {msg}"),))?;
             }
             ErrAction::Call => {
-                // `numers.seterrcall` (Phase C) keeps its function here; NumPy calls it like this.
+                // `numers.seterrcall` keeps its function here; NumPy calls it like this.
                 let call = py.import("numers")?.getattr("_errcall").ok();
                 match call.filter(|c| !c.is_none()) {
                     Some(c) => drop(c.call1((e.flags.label(), e.flags.bits()))?),

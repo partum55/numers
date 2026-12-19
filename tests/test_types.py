@@ -5,9 +5,8 @@ import gc
 import io
 from contextlib import redirect_stdout
 
-import pytest
-
 import numers as nr
+import pytest
 from test_tricks import check
 
 np = pytest.importorskip("numpy")

@@ -557,7 +557,6 @@ mod tests {
             }
         }
 
-        // Pad & crop with n
         let x = Array::from_vec(vec![1.0f64, 2.0, 3.0], &[3]).unwrap();
         let pad = fft(&x, Some(5), 0, Norm::Backward).unwrap();
         assert_eq!(pad.shape(), &[5]);
@@ -569,7 +568,6 @@ mod tests {
         let crop = fft(&x, Some(2), 0, Norm::Backward).unwrap();
         assert_eq!(crop.shape(), &[2]);
 
-        // rfft / irfft
         let r = rfft(&x, None, -1, Norm::Backward).unwrap();
         assert_eq!(r.shape(), &[2]);
         let back = irfft(&r, Some(3), -1, Norm::Backward).unwrap();
@@ -577,7 +575,6 @@ mod tests {
             assert!(approx_eq(g, w, 1e-11));
         }
 
-        // hfft / ihfft
         let sig = Array::from_vec(vec![1.0f64, 2.0, 3.0, 4.0, 5.0], &[5]).unwrap();
         let hs = ihfft(&sig, None, -1, Norm::Ortho).unwrap();
         let rec = hfft(&hs, Some(5), -1, Norm::Ortho).unwrap();
@@ -630,7 +627,6 @@ mod tests {
         assert_eq!(unchanged.to_vec::<f64>().unwrap(), data);
         assert!(rfftn(&a, Some(&[]), Some(&[]), Norm::Backward).is_err());
 
-        // 10D fftn round-trip
         let d10 = Array::ones(DType::C64, &[1, 2, 1, 1, 1, 1, 1, 1, 1, 3], Order::C).unwrap();
         let fn10 = fftn(&d10, None, Some(&[1, -1]), Norm::Ortho).unwrap();
         assert_eq!(fn10.dtype(), DType::C64);
@@ -654,7 +650,6 @@ mod tests {
             DType::C128
         );
 
-        // Negative-stride reversed view
         let rev = f32a.slice(0, 3, -1, 4).unwrap();
         let rev_r = rfft(&rev, None, 0, Norm::Backward).unwrap();
         let rev_back = irfft(&rev_r, Some(4), 0, Norm::Backward).unwrap();
@@ -668,14 +663,12 @@ mod tests {
             [4.0, 3.0, 2.0, 1.0]
         );
 
-        // Empty array safety
         let e20 = Array::zeros(DType::F64, &[2, 0], Order::C).unwrap();
         let f_pad = fft(&e20, Some(4), 1, Norm::Backward).unwrap();
         assert_eq!(f_pad.shape(), &[2, 4]);
         let e04 = Array::zeros(DType::F64, &[0, 4], Order::C).unwrap();
         assert_eq!(fft(&e04, None, 1, Norm::Backward).unwrap().shape(), &[0, 4]);
 
-        // fftfreq / rfftfreq
         assert_eq!(
             fftfreq(4, 0.5).unwrap().to_vec::<f64>().unwrap(),
             [0.0, 0.5, -1.0, -0.5]
@@ -687,7 +680,6 @@ mod tests {
         assert_eq!(fftfreq(0, 1.0).unwrap_err(), Error::InvalidValue);
         assert_eq!(rfftfreq(4, 0.0).unwrap_err(), Error::InvalidValue);
 
-        // fftshift / ifftshift on 10D
         let grid10 = Array::from_vec((0..6i32).collect(), &[1, 1, 1, 1, 1, 1, 1, 1, 2, 3]).unwrap();
         let sh = fftshift(&grid10, None).unwrap();
         assert_eq!(sh.to_vec::<i32>().unwrap(), [5, 3, 4, 2, 0, 1]);
@@ -696,7 +688,6 @@ mod tests {
         let sh_ax = fftshift(&grid10, Some(&[-1])).unwrap();
         assert_eq!(sh_ax.to_vec::<i32>().unwrap(), [2, 0, 1, 5, 3, 4]);
 
-        // Error paths
         let s0 = Array::from_scalar(Scalar::F64(1.0)).unwrap();
         assert!(matches!(
             fft(&s0, None, -1, Norm::Backward),

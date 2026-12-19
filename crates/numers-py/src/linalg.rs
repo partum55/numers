@@ -11,7 +11,7 @@ use numers::{Array, Casting};
 use crate::array::{PyArray, axes_of, result};
 use crate::convert::{parse_order, to_array};
 use crate::error::guard;
-use crate::methods::dtype_opt;
+use crate::methods::{dtype_opt, into_out};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -29,15 +29,6 @@ fn tuple(py: Python<'_>, parts: Vec<Array>) -> PyResult<Py<PyAny>> {
         .map(|p| Ok(Py::new(py, PyArray::new(p))?.into_any()))
         .collect::<PyResult<Vec<_>>>()?;
     Ok(PyTuple::new(py, items)?.into_any().unbind())
-}
-
-/// `r` into `out` if given (core products have no `out`).
-fn into_out(py: Python<'_>, r: Array, out: Option<Bound<'_, PyArray>>) -> PyResult<Py<PyAny>> {
-    if let Some(o) = &out {
-        let dst = o.borrow().inner.clone();
-        guard(py, "out", || numers::ufunc::assign(&dst, &r))?;
-    }
-    result(py, r, out)
 }
 
 /// Two-operand products: `dot`, `vdot`, `inner`, `outer`, `kron`, `matmul`, `solve`.

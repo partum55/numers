@@ -2918,14 +2918,17 @@ impl Pcg64 {
         }
     }
 
+    /// Seeded as `numpy.random.default_rng(seed)`.
     pub fn from_u64(seed: u64) -> Self {
         Self::from_seed_sequence(SeedSequence::from_u64(seed))
     }
 
+    /// Seeded as `numpy.random.default_rng(seed)`.
     pub fn from_u128(seed: u128) -> Self {
         Self::from_seed_sequence(SeedSequence::from_u128(seed))
     }
 
+    /// The next 64 random bits.
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_mul(PCG_MULT).wrapping_add(self.inc);
@@ -2934,6 +2937,7 @@ impl Pcg64 {
         xorshifted.rotate_right(rot)
     }
 
+    /// The next 32 random bits; of every 64 the low half comes first.
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
         if self.has_uint32 {
@@ -3015,6 +3019,7 @@ impl From<Mt19937> for BitGenerator {
 }
 
 impl BitGenerator {
+    /// The next 64 random bits.
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
         match self {
@@ -3023,6 +3028,7 @@ impl BitGenerator {
         }
     }
 
+    /// The next 32 random bits; of every 64 the low half comes first.
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
         match self {
@@ -3793,22 +3799,27 @@ impl Generator {
         Self { rng: rng.into() }
     }
 
+    /// A generator that draws its bits from `rng`.
     pub fn from_pcg64(rng: Pcg64) -> Self {
         Self::new(rng)
     }
 
+    /// Seeded as `numpy.random.default_rng(seed)`.
     pub fn from_u64(seed: u64) -> Self {
         Self::from_pcg64(Pcg64::from_u64(seed))
     }
 
+    /// Seeded as `numpy.random.default_rng(seed)`.
     pub fn from_u128(seed: u128) -> Self {
         Self::from_pcg64(Pcg64::from_u128(seed))
     }
 
+    /// Seeded by `seed_seq`, as `numpy.random.default_rng(seed_seq)`.
     pub fn from_seed_sequence(seed_seq: SeedSequence) -> Self {
         Self::from_pcg64(Pcg64::from_seed_sequence(seed_seq))
     }
 
+    /// Seeded by the operating system: different on every run.
     pub fn from_entropy() -> Self {
         Self::from_pcg64(Pcg64::from_seed_sequence(SeedSequence::from_words(
             None,
@@ -3835,15 +3846,14 @@ impl Generator {
         }
     }
 
+    /// `len` random bytes.
     pub fn bytes(&mut self, len: usize) -> Vec<u8> {
         let mut buf = vec![0u8; len];
         self.rng.fill_bytes(&mut buf);
         buf
     }
 
-    // ---------------------------------------------------------------------
     // Exact NumPy Ziggurat primitive samplers (f64 & f32)
-    // ---------------------------------------------------------------------
 
     /// Single `f64` standard normal `N(0, 1)` sample matching NumPy's Ziggurat bit-for-bit.
     #[inline]
@@ -4228,6 +4238,7 @@ impl Generator {
         }
     }
 
+    /// A random integer from `low` to `high`, which is included only with `endpoint`.
     pub fn integers_i64(&mut self, low: i64, high: i64, endpoint: bool) -> Result<i64> {
         let diff = i128::from(high) - i128::from(low);
         let span = if endpoint {
@@ -4244,6 +4255,7 @@ impl Generator {
         Ok(low.wrapping_add_unsigned(self.rng.bounded_u64(span)))
     }
 
+    /// A random integer from `low` to `high`, which is included only with `endpoint`.
     pub fn integers_u64(&mut self, low: u64, high: u64, endpoint: bool) -> Result<u64> {
         let span = if endpoint {
             high.checked_sub(low).ok_or(Error::InvalidValue)?
@@ -4257,9 +4269,7 @@ impl Generator {
         Ok(low + self.rng.bounded_u64(span))
     }
 
-    // ---------------------------------------------------------------------
     // Permutations, shuffling, and choice
-    // ---------------------------------------------------------------------
 
     /// Generates `k` sampled indices from `0..n` without or with replacement and optional weights.
     pub fn choice_indices(
@@ -4556,10 +4566,9 @@ impl Generator {
 }
 
 impl Generator {
-    // ---------------------------------------------------------------------
     // Scalar continuous & discrete distribution kernels
-    // ---------------------------------------------------------------------
 
+    /// One draw from the normal distribution.
     pub fn normal_scalar(&mut self, loc: f64, scale: f64) -> Result<f64> {
         if scale < 0.0 {
             return Err(Error::InvalidValue);
@@ -4567,6 +4576,7 @@ impl Generator {
         Ok(loc + scale * self.standard_normal_f64())
     }
 
+    /// One draw from the exponential distribution.
     pub fn exponential_scalar(&mut self, scale: f64) -> Result<f64> {
         if scale < 0.0 {
             return Err(Error::InvalidValue);
@@ -4574,6 +4584,7 @@ impl Generator {
         Ok(scale * self.standard_exponential_f64())
     }
 
+    /// One draw from the standard gamma distribution.
     pub fn standard_gamma_scalar(&mut self, shape: f64) -> Result<f64> {
         if shape < 0.0 {
             return Err(Error::InvalidValue);
@@ -4671,6 +4682,7 @@ impl Generator {
         }
     }
 
+    /// One draw from the gamma distribution.
     pub fn gamma_scalar(&mut self, shape: f64, scale: f64) -> Result<f64> {
         if scale < 0.0 {
             return Err(Error::InvalidValue);
@@ -4678,6 +4690,7 @@ impl Generator {
         Ok(scale * self.standard_gamma_scalar(shape)?)
     }
 
+    /// One draw from the beta distribution.
     pub fn beta_scalar(&mut self, a: f64, b: f64) -> Result<f64> {
         if a <= 0.0 || b <= 0.0 {
             return Err(Error::InvalidValue);
@@ -4718,6 +4731,7 @@ impl Generator {
         }
     }
 
+    /// One draw from the chi-square distribution.
     pub fn chisquare_scalar(&mut self, df: f64) -> Result<f64> {
         if df <= 0.0 {
             return Err(Error::InvalidValue);
@@ -4725,6 +4739,7 @@ impl Generator {
         Ok(2.0 * self.standard_gamma_scalar(0.5 * df)?)
     }
 
+    /// One draw, a vector, from the Dirichlet distribution.
     pub fn dirichlet_vec(&mut self, alpha: &[f64]) -> Result<Vec<f64>> {
         if alpha.is_empty() {
             return Err(Error::InvalidValue);
@@ -4765,6 +4780,7 @@ impl Generator {
         Ok(out)
     }
 
+    /// One draw from the F distribution.
     pub fn f_scalar(&mut self, dfnum: f64, dfden: f64) -> Result<f64> {
         if dfnum <= 0.0 || dfden <= 0.0 {
             return Err(Error::InvalidValue);
@@ -4774,6 +4790,7 @@ impl Generator {
         Ok(num / den)
     }
 
+    /// One draw from the Gumbel distribution.
     pub fn gumbel_scalar(&mut self, loc: f64, scale: f64) -> Result<f64> {
         if scale < 0.0 {
             return Err(Error::InvalidValue);
@@ -4786,6 +4803,7 @@ impl Generator {
         }
     }
 
+    /// One draw from the Laplace distribution.
     pub fn laplace_scalar(&mut self, loc: f64, scale: f64) -> Result<f64> {
         if scale < 0.0 {
             return Err(Error::InvalidValue);
@@ -4802,6 +4820,7 @@ impl Generator {
         }
     }
 
+    /// One draw from the logistic distribution.
     pub fn logistic_scalar(&mut self, loc: f64, scale: f64) -> Result<f64> {
         if scale < 0.0 {
             return Err(Error::InvalidValue);
@@ -4814,6 +4833,7 @@ impl Generator {
         }
     }
 
+    /// One draw from the log-normal distribution.
     pub fn lognormal_scalar(&mut self, mean: f64, sigma: f64) -> Result<f64> {
         if sigma < 0.0 {
             return Err(Error::InvalidValue);
@@ -4821,6 +4841,7 @@ impl Generator {
         Ok((mean + sigma * self.standard_normal_f64()).exp())
     }
 
+    /// One draw from the noncentral chi-square distribution.
     pub fn noncentral_chisquare_scalar(&mut self, df: f64, nonc: f64) -> Result<f64> {
         if df <= 0.0 || nonc < 0.0 {
             return Err(Error::InvalidValue);
@@ -4840,6 +4861,7 @@ impl Generator {
         self.chisquare_scalar(df + 2.0 * (i as f64))
     }
 
+    /// One draw from the noncentral F distribution.
     pub fn noncentral_f_scalar(&mut self, dfnum: f64, dfden: f64, nonc: f64) -> Result<f64> {
         if dfnum <= 0.0 || dfden <= 0.0 || nonc < 0.0 {
             return Err(Error::InvalidValue);
@@ -4849,6 +4871,7 @@ impl Generator {
         Ok(t / den)
     }
 
+    /// One draw from the Pareto II (Lomax) distribution.
     pub fn pareto_scalar(&mut self, a: f64) -> Result<f64> {
         if a <= 0.0 {
             return Err(Error::InvalidValue);
@@ -4856,6 +4879,7 @@ impl Generator {
         Ok((self.standard_exponential_f64() / a).exp_m1())
     }
 
+    /// One draw from the power distribution.
     pub fn power_scalar(&mut self, a: f64) -> Result<f64> {
         if a <= 0.0 {
             return Err(Error::InvalidValue);
@@ -4864,6 +4888,7 @@ impl Generator {
         Ok(x.powf(1.0 / a))
     }
 
+    /// One draw from the Rayleigh distribution.
     pub fn rayleigh_scalar(&mut self, scale: f64) -> Result<f64> {
         if scale < 0.0 {
             return Err(Error::InvalidValue);
@@ -4871,6 +4896,7 @@ impl Generator {
         Ok(scale * (2.0 * self.standard_exponential_f64()).sqrt())
     }
 
+    /// One draw from the standard Cauchy distribution.
     pub fn standard_cauchy_scalar(&mut self) -> f64 {
         let a = self.standard_normal_f64();
         let b = loop {
@@ -4882,6 +4908,7 @@ impl Generator {
         a / b
     }
 
+    /// One draw from the Student's t distribution.
     pub fn standard_t_scalar(&mut self, df: f64) -> Result<f64> {
         if df <= 0.0 {
             return Err(Error::InvalidValue);
@@ -4891,6 +4918,7 @@ impl Generator {
         Ok((df / 2.0).sqrt() * n / g.sqrt())
     }
 
+    /// One draw from the triangular distribution.
     pub fn triangular_scalar(&mut self, left: f64, mode: f64, right: f64) -> Result<f64> {
         if left > mode || mode > right || left == right {
             return Err(Error::InvalidValue);
@@ -4907,6 +4935,7 @@ impl Generator {
         }
     }
 
+    /// One draw from the uniform distribution.
     pub fn uniform_scalar(&mut self, low: f64, high: f64) -> Result<f64> {
         if !(high - low).is_finite() {
             return Err(Error::Overflow);
@@ -4917,6 +4946,7 @@ impl Generator {
         Ok(low + (high - low) * self.rng.next_f64())
     }
 
+    /// One draw from the von Mises distribution.
     pub fn vonmises_scalar(&mut self, mu: f64, kappa: f64) -> Result<f64> {
         if kappa < 0.0 {
             return Err(Error::InvalidValue);
@@ -4964,6 +4994,7 @@ impl Generator {
         Ok(if result < 0.0 { -m } else { m })
     }
 
+    /// One draw from the Wald (inverse Gaussian) distribution.
     pub fn wald_scalar(&mut self, mean: f64, scale: f64) -> Result<f64> {
         if mean <= 0.0 || scale <= 0.0 {
             return Err(Error::InvalidValue);
@@ -4980,6 +5011,7 @@ impl Generator {
         })
     }
 
+    /// One draw from the Weibull distribution.
     pub fn weibull_scalar(&mut self, a: f64) -> Result<f64> {
         if a < 0.0 {
             return Err(Error::InvalidValue);
@@ -4990,6 +5022,7 @@ impl Generator {
         Ok(self.standard_exponential_f64().powf(1.0 / a))
     }
 
+    /// One draw from the Bernoulli distribution.
     pub fn bernoulli_scalar(&mut self, p: f64) -> Result<bool> {
         if !p.is_finite() || !(0.0..=1.0).contains(&p) {
             return Err(Error::InvalidValue);
@@ -5161,6 +5194,7 @@ impl Generator {
         if p > 0.5 { n - y } else { y }
     }
 
+    /// One draw from the geometric distribution.
     pub fn geometric_scalar(&mut self, p: f64) -> Result<i64> {
         if !p.is_finite() || p <= 0.0 || p > 1.0 {
             return Err(Error::InvalidValue);
@@ -5183,6 +5217,7 @@ impl Generator {
         })
     }
 
+    /// One draw from the hypergeometric distribution.
     pub fn hypergeometric_scalar(&mut self, ngood: i64, nbad: i64, nsample: i64) -> Result<i64> {
         if ngood < 0 || nbad < 0 || nsample < 0 || nsample > ngood + nbad {
             return Err(Error::InvalidValue);
@@ -5266,6 +5301,7 @@ impl Generator {
         k
     }
 
+    /// One draw from the logarithmic series distribution.
     pub fn logseries_scalar(&mut self, p: f64) -> Result<i64> {
         if !(0.0..1.0).contains(&p) {
             return Err(Error::InvalidValue);
@@ -5291,6 +5327,7 @@ impl Generator {
         }
     }
 
+    /// One draw, a vector, from the multinomial distribution.
     pub fn multinomial_vec(&mut self, n: i64, pvals: &[f64]) -> Result<Vec<i64>> {
         if n < 0 {
             return Err(Error::InvalidValue);
@@ -5323,6 +5360,7 @@ impl Generator {
         Ok(out)
     }
 
+    /// One draw, a vector, from the multivariate hypergeometric distribution.
     pub fn multivariate_hypergeometric_vec(
         &mut self,
         colors: &[i64],
@@ -5371,6 +5409,7 @@ impl Generator {
         Ok(out)
     }
 
+    /// One draw from the negative binomial distribution.
     pub fn negative_binomial_scalar(&mut self, n: f64, p: f64) -> Result<i64> {
         if n.is_nan() || n <= 0.0 || !(p > 0.0 && p <= 1.0) {
             return Err(Error::InvalidValue);
@@ -5384,6 +5423,7 @@ impl Generator {
         Ok(self.poisson_draw(y))
     }
 
+    /// One draw from the Poisson distribution.
     pub fn poisson_scalar(&mut self, lam: f64) -> Result<i64> {
         if !lam.is_finite() || lam < 0.0 {
             return Err(Error::InvalidValue);
@@ -5434,6 +5474,7 @@ impl Generator {
         }
     }
 
+    /// One draw from the Zipf distribution.
     pub fn zipf_scalar(&mut self, a: f64) -> Result<i64> {
         if !a.is_finite() || a <= 1.0 {
             return Err(Error::InvalidValue);
@@ -5460,16 +5501,16 @@ impl Generator {
         }
     }
 
-    // ---------------------------------------------------------------------
     // Broadcastable Array-returning distribution methods (27 remaining of 29)
-    // ---------------------------------------------------------------------
 
+    /// Draws from the standard Cauchy distribution, as `numpy.random.Generator.standard_cauchy`.
     pub fn standard_cauchy(&mut self, size: &[usize]) -> Result<Array> {
         self.alloc_float_draws(size, DType::F64, Self::standard_cauchy_scalar, |g| {
             g.standard_cauchy_scalar() as f32
         })
     }
 
+    /// Draws from the standard gamma distribution, as `numpy.random.Generator.standard_gamma`.
     pub fn standard_gamma(&mut self, shape: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&shape)], size)?;
         let s = checked(shape, &out_shape, "shape", Cons::NonNegative)?;
@@ -5510,6 +5551,7 @@ impl Generator {
         a.map_unary_into::<f64, f64>(out, |x| x)
     }
 
+    /// Draws from the Student's t distribution, as `numpy.random.Generator.standard_t`.
     pub fn standard_t(&mut self, df: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&df)], size)?;
         let d = checked(df, &out_shape, "df", Cons::Positive)?;
@@ -5521,6 +5563,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the normal distribution, as `numpy.random.Generator.normal`.
     pub fn normal(
         &mut self,
         loc: Param<'_>,
@@ -5538,6 +5581,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the uniform distribution, as `numpy.random.Generator.uniform`.
     pub fn uniform(
         &mut self,
         low: Param<'_>,
@@ -5561,6 +5605,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the exponential distribution, as `numpy.random.Generator.exponential`.
     pub fn exponential(&mut self, scale: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&scale)], size)?;
         let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
@@ -5572,6 +5617,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the gamma distribution, as `numpy.random.Generator.gamma`.
     pub fn gamma(
         &mut self,
         shape: Param<'_>,
@@ -5589,6 +5635,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the beta distribution, as `numpy.random.Generator.beta`.
     pub fn beta(&mut self, a: Param<'_>, b: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&a), param_shape(&b)], size)?;
         let pa = checked(a, &out_shape, "a", Cons::Positive)?;
@@ -5601,6 +5648,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the chi-square distribution, as `numpy.random.Generator.chisquare`.
     pub fn chisquare(&mut self, df: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&df)], size)?;
         let d = checked(df, &out_shape, "df", Cons::Positive)?;
@@ -5612,6 +5660,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the F distribution, as `numpy.random.Generator.f`.
     pub fn f(
         &mut self,
         dfnum: Param<'_>,
@@ -5629,6 +5678,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the Gumbel distribution, as `numpy.random.Generator.gumbel`.
     pub fn gumbel(
         &mut self,
         loc: Param<'_>,
@@ -5646,6 +5696,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the Laplace distribution, as `numpy.random.Generator.laplace`.
     pub fn laplace(
         &mut self,
         loc: Param<'_>,
@@ -5663,6 +5714,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the logistic distribution, as `numpy.random.Generator.logistic`.
     pub fn logistic(
         &mut self,
         loc: Param<'_>,
@@ -5680,6 +5732,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the log-normal distribution, as `numpy.random.Generator.lognormal`.
     pub fn lognormal(
         &mut self,
         mean: Param<'_>,
@@ -5697,6 +5750,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the noncentral chi-square distribution, as `numpy.random.Generator.noncentral_chisquare`.
     pub fn noncentral_chisquare(
         &mut self,
         df: Param<'_>,
@@ -5714,6 +5768,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the noncentral F distribution, as `numpy.random.Generator.noncentral_f`.
     pub fn noncentral_f(
         &mut self,
         dfnum: Param<'_>,
@@ -5736,6 +5791,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the Pareto II (Lomax) distribution, as `numpy.random.Generator.pareto`.
     pub fn pareto(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&a)], size)?;
         let pa = checked(a, &out_shape, "a", Cons::Positive)?;
@@ -5747,6 +5803,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the power distribution, as `numpy.random.Generator.power`.
     pub fn power(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&a)], size)?;
         let pa = checked(a, &out_shape, "a", Cons::Positive)?;
@@ -5758,6 +5815,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the Rayleigh distribution, as `numpy.random.Generator.rayleigh`.
     pub fn rayleigh(&mut self, scale: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&scale)], size)?;
         let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
@@ -5769,6 +5827,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the triangular distribution, as `numpy.random.Generator.triangular`.
     pub fn triangular(
         &mut self,
         left: Param<'_>,
@@ -5792,6 +5851,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the von Mises distribution, as `numpy.random.Generator.vonmises`.
     pub fn vonmises(
         &mut self,
         mu: Param<'_>,
@@ -5809,6 +5869,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the Wald (inverse Gaussian) distribution, as `numpy.random.Generator.wald`.
     pub fn wald(
         &mut self,
         mean: Param<'_>,
@@ -5826,6 +5887,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the Weibull distribution, as `numpy.random.Generator.weibull`.
     pub fn weibull(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&a)], size)?;
         let pa = checked(a, &out_shape, "a", Cons::NonNegative)?;
@@ -5837,6 +5899,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the Dirichlet distribution, as `numpy.random.Generator.dirichlet`.
     pub fn dirichlet(&mut self, alpha: &Array, size: Option<&[usize]>) -> Result<Array> {
         if alpha.ndim() != 1 || alpha.is_empty() {
             return Err(Error::ShapeMismatch);
@@ -5984,6 +6047,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the Bernoulli distribution: true with probability `p`.
     pub fn bernoulli(&mut self, p: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&p)], size)?;
         let prob = checked(p, &out_shape, "p", Cons::Unit)?;
@@ -5995,6 +6059,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the binomial distribution, as `numpy.random.Generator.binomial`.
     pub fn binomial(
         &mut self,
         n: IntParam<'_>,
@@ -6012,6 +6077,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the geometric distribution, as `numpy.random.Generator.geometric`.
     pub fn geometric(&mut self, p: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&p)], size)?;
         let ps = checked(p, &out_shape, "p", Cons::UnitNotZero)?;
@@ -6023,6 +6089,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the hypergeometric distribution, as `numpy.random.Generator.hypergeometric`.
     pub fn hypergeometric(
         &mut self,
         ngood: IntParam<'_>,
@@ -6037,6 +6104,7 @@ impl Generator {
         Array::from_vec(draws?, &shape)
     }
 
+    /// Draws from the logarithmic series distribution, as `numpy.random.Generator.logseries`.
     pub fn logseries(&mut self, p: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&p)], size)?;
         let ps = checked(p, &out_shape, "p", Cons::UnitNotOne)?;
@@ -6048,6 +6116,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the negative binomial distribution, as `numpy.random.Generator.negative_binomial`.
     pub fn negative_binomial(
         &mut self,
         n: Param<'_>,
@@ -6074,6 +6143,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the Poisson distribution, as `numpy.random.Generator.poisson`.
     pub fn poisson(&mut self, lam: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&lam)], size)?;
         let ls = checked(lam, &out_shape, "lam", Cons::Poisson)?;
@@ -6085,6 +6155,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the Zipf distribution, as `numpy.random.Generator.zipf`.
     pub fn zipf(&mut self, a: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let out_shape = resolve_sample_shape(&[param_shape(&a)], size)?;
         let pa = checked(a, &out_shape, "a", Cons::AboveOne)?;
@@ -6096,6 +6167,7 @@ impl Generator {
         Array::from_vec(out, &out_shape)
     }
 
+    /// Draws from the multinomial distribution, as `numpy.random.Generator.multinomial`.
     pub fn multinomial(
         &mut self,
         n: IntParam<'_>,
@@ -6823,7 +6895,6 @@ mod tests {
                 .all(|&x| x >= 0.0)
         );
 
-        // Discrete distributions
         let bern = g
             .bernoulli(0.3.into(), sz)
             .unwrap()

@@ -17,8 +17,8 @@ use numers::{Array, CopyOrder, DType, Element, INTP, MAX_NDIM, Order, Scalar, Ti
 
 use crate::array::PyArray;
 use crate::dtype::to_dtype;
-use crate::error::{guard, unsupported};
-use crate::scalar::{builtin, coerce, element_builtin, element_of, infer, is_scalar};
+use crate::error::{guard, guard_sized, unsupported};
+use crate::scalar::{builtin, coerce, element_builtin, element_of, infer, is_number, is_scalar};
 
 /// `obj` as an array, without copying buffers and `__array_interface__` data; the second item is
 /// the object that owns the memory, if it is not the new array. `dtype` is only used for Python
@@ -42,12 +42,14 @@ pub fn to_array(
             None,
         ));
     }
-    if let Some(s) = infer(obj)? {
-        let s = match dtype {
-            Some(d) => coerce(obj, d)?,
-            None => s,
-        };
-        return Ok((guard(py, "array", || Array::from_scalar(s))?, None));
+    let number = match dtype {
+        Some(d) if is_number(obj)? => Some(coerce(obj, d)?),
+        Some(_) => None,
+        None => infer(obj)?,
+    };
+    if let Some(s) = number {
+        let a = Array::from_scalar(s).map_err(|e| numers_err(py, e))?;
+        return Ok((a, None));
     }
     if let Some(e) = element_of(obj)? {
         let a = match (dtype, e) {
@@ -752,45 +754,81 @@ fn new_array(py: Python<'_>, a: Array) -> PyResult<Py<PyArray>> {
     Py::new(py, PyArray::new(a))
 }
 
+fn size_of(shape: &[usize]) -> usize {
+    shape.iter().fold(1, |n, &d| n.saturating_mul(d))
+}
+
+/// `device=` of the functions that make arrays: `'cpu'` is the only one there is.
+pub struct Cpu;
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Cpu {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        match obj.extract::<String>() {
+            Ok(d) if d == "cpu" => Ok(Cpu),
+            _ => Err(PyValueError::new_err(format!(
+                "Device not understood. Only \"cpu\" is allowed, but received: {}",
+                obj.str()?
+            ))),
+        }
+    }
+}
+
 #[pyfunction]
-#[pyo3(signature = (shape, dtype=None, order="C"))]
+#[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
 pub fn zeros(
     py: Python<'_>,
     shape: &Bound<'_, PyAny>,
     dtype: Option<&Bound<'_, PyAny>>,
     order: &str,
+    device: Option<Cpu>,
 ) -> PyResult<Py<PyArray>> {
+    let _ = device;
     let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
     new_array(
         py,
-        guard(py, "zeros", || Array::zeros(dtype, &shape, order))?,
+        guard_sized(py, "zeros", size_of(&shape), || {
+            Array::zeros(dtype, &shape, order)
+        })?,
     )
 }
 
 #[pyfunction]
-#[pyo3(signature = (shape, dtype=None, order="C"))]
+#[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
 pub fn ones(
     py: Python<'_>,
     shape: &Bound<'_, PyAny>,
     dtype: Option<&Bound<'_, PyAny>>,
     order: &str,
+    device: Option<Cpu>,
 ) -> PyResult<Py<PyArray>> {
+    let _ = device;
     let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
-    new_array(py, guard(py, "ones", || Array::ones(dtype, &shape, order))?)
+    new_array(
+        py,
+        guard_sized(py, "ones", size_of(&shape), || {
+            Array::ones(dtype, &shape, order)
+        })?,
+    )
 }
 
 #[pyfunction]
-#[pyo3(signature = (shape, dtype=None, order="C"))]
+#[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
 pub fn empty(
     py: Python<'_>,
     shape: &Bound<'_, PyAny>,
     dtype: Option<&Bound<'_, PyAny>>,
     order: &str,
+    device: Option<Cpu>,
 ) -> PyResult<Py<PyArray>> {
+    let _ = device;
     let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
     new_array(
         py,
-        guard(py, "empty", || Array::empty(dtype, &shape, order))?,
+        guard_sized(py, "empty", size_of(&shape), || {
+            Array::empty(dtype, &shape, order)
+        })?,
     )
 }
 
@@ -799,22 +837,26 @@ fn dtype_or_float(dtype: Option<&Bound<'_, PyAny>>) -> PyResult<DType> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (shape, fill_value, dtype=None, order="C"))]
+#[pyo3(signature = (shape, fill_value, dtype=None, order="C", *, device=None))]
 pub fn full(
     py: Python<'_>,
     shape: &Bound<'_, PyAny>,
     fill_value: &Bound<'_, PyAny>,
     dtype: Option<&Bound<'_, PyAny>>,
     order: &str,
+    device: Option<Cpu>,
 ) -> PyResult<Py<PyArray>> {
+    let _ = device;
     let (shape, order) = (shape_of(shape)?, layout(order)?);
     let dtype = match dtype {
         Some(d) => to_dtype(d)?,
         None => to_array(fill_value, None)?.0.dtype(),
     };
-    if dtype.is_numeric() && infer(fill_value)?.is_some() {
+    if dtype.is_numeric() && is_number(fill_value)? {
         let value = coerce(fill_value, dtype)?;
-        let out = guard(py, "full", || Array::full(dtype, &shape, value, order))?;
+        let out = guard_sized(py, "full", size_of(&shape), || {
+            Array::full(dtype, &shape, value, order)
+        })?;
         return new_array(py, out);
     }
     let out = guard(py, "full", || Array::empty(dtype, &shape, order))?;
@@ -826,9 +868,9 @@ pub fn full(
 pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny>) -> PyResult<()> {
     use numers::index::IndexValue;
     let record = a.dtype().fields().is_some();
-    if a.dtype().is_numeric() && infer(value)?.is_some() {
+    if a.dtype().is_numeric() && is_number(value)? {
         let s = coerce(value, a.dtype())?;
-        return guard(py, "setitem", || a.set(key, IndexValue::Scalar(s)));
+        return guard_sized(py, "setitem", a.len(), || a.set(key, IndexValue::Scalar(s)));
     }
     let element = key.len() == a.ndim() && key.iter().all(|k| matches!(k, IndexItem::Int(_)));
     let nested = !element
@@ -876,14 +918,16 @@ pub fn axis_index(py: Python<'_>, axis: isize, ndim: usize) -> PyResult<usize> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (start=None, stop=None, step=None, dtype=None))]
+#[pyo3(signature = (start=None, stop=None, step=None, dtype=None, *, device=None))]
 pub fn arange(
     py: Python<'_>,
     start: Option<&Bound<'_, PyAny>>,
     stop: Option<&Bound<'_, PyAny>>,
     step: Option<&Bound<'_, PyAny>>,
     dtype: Option<&Bound<'_, PyAny>>,
+    device: Option<Cpu>,
 ) -> PyResult<Py<PyArray>> {
+    let _ = device;
     let number = |o: &Bound<'_, PyAny>| {
         let s = infer(o).map_err(|e| match e.is_instance_of::<PyOverflowError>(py) {
             true => PyValueError::new_err("Maximum allowed size exceeded"),

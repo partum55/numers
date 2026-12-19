@@ -1,2 +1,2 @@
-# Phase D: the compatibility suite targets the full NumPy API, which Phase C ports.
+# Written for 0.1, which took what it lacked from NumPy; numers has its own arrays now.
 collect_ignore = ["test_compat.py"]

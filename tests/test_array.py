@@ -7,10 +7,9 @@ import sys
 import textwrap
 import warnings
 
+import numers as nr
 import numpy as np
 import pytest
-
-import numers as nr
 
 
 def same(ours, theirs):
@@ -37,7 +36,7 @@ def test_no_numpy_needed():
         else:
             raise AssertionError
     """).replace("pickle_ok(a)", "__import__('pickle').loads(__import__('pickle').dumps(a)).tolist() == a.tolist()")
-    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    done = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
 
 
@@ -157,7 +156,7 @@ def test_dtype():
         assert (ours.name, ours.kind, ours.char, ours.itemsize, ours.str, ours.byteorder, ours.alignment) == (
             theirs.name, theirs.kind, theirs.char, theirs.itemsize, theirs.str, theirs.byteorder, theirs.alignment)
         assert ours.type is getattr(nr, name)
-    assert f8 != "f4" and f8 != None and hash(f8) == hash(nr.dtype("d"))  # noqa: E711
+    assert f8 != "f4" and f8 != None and hash(f8) == hash(nr.dtype("d"))
     assert pickle.loads(pickle.dumps(f8)) == f8
     with pytest.raises(TypeError, match="not understood"):
         nr.dtype("xyz")

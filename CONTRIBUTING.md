@@ -9,9 +9,9 @@ Thanks for taking the time. Issues and pull requests are welcome.
 
 ## Making a change
 
-1. Fork, then create a branch from `main`: `git switch -c fix/short-name`.
+1. Fork, then create a branch from `dev`: `git switch -c fix/short-name origin/dev`.
 2. Set up and run the checks as the README's **Development** section says. They must pass.
 3. Commit in [Conventional Commits](https://www.conventionalcommits.org) style: `fix: handle empty input`.
-4. Open a pull request against `main` and fill in the template.
+4. Open a pull request against `dev` and fill in the template.
 
 Keep a pull request to one change. Add a test for a fix, and a line to `CHANGELOG.md` under `Unreleased`.

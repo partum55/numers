@@ -2,9 +2,8 @@
 
 import io
 
-import pytest
-
 import numers as nr
+import pytest
 
 
 def test_npy_npz(tmp_path):

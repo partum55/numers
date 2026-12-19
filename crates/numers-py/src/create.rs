@@ -170,7 +170,7 @@ pub fn _space(
 }
 
 #[pyfunction]
-#[pyo3(signature = (N, M=None, k=0, dtype=None, order="C"))]
+#[pyo3(signature = (N, M=None, k=0, dtype=None, order="C", *, device=None))]
 #[allow(non_snake_case)]
 pub fn eye(
     py: Python<'_>,
@@ -179,7 +179,9 @@ pub fn eye(
     k: isize,
     dtype: Option<&Obj<'_>>,
     order: &str,
+    device: Option<crate::convert::Cpu>,
 ) -> PyResult<Py<PyAny>> {
+    let _ = device;
     let dtype = dt(dtype)?.unwrap_or(DType::F64);
     let order = if matches!(parse_order(Some(order))?, numers::CopyOrder::F) {
         Order::F

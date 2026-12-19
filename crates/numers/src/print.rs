@@ -56,6 +56,7 @@ pub enum FloatMode {
 pub struct Formatter(Arc<dyn Fn(Scalar) -> Option<String> + Send + Sync>);
 
 impl Formatter {
+    /// Wraps `f`, which gives the text of an element, or `None` for the usual one.
     pub fn new(f: impl Fn(Scalar) -> Option<String> + Send + Sync + 'static) -> Self {
         Formatter(Arc::new(f))
     }

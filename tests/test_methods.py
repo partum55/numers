@@ -1,8 +1,7 @@
 """numers.Array methods (expected values checked against NumPy 2.x)."""
 
-import pytest
-
 import numers as nr
+import pytest
 
 
 def x():
@@ -19,7 +18,7 @@ def test_reductions():
     assert x().mean() == 0.5 and x().mean(axis=0).tolist() == [-1.0, 0.0, 1.0, 2.0]
     assert x().var(ddof=1) == 13.0
     assert x().std(axis=1).tolist() == pytest.approx([1.118033988749895] * 3)
-    assert x().any() == True and i().all(axis=1).tolist() == [True, False]  # noqa: E712
+    assert x().any() == True and i().all(axis=1).tolist() == [True, False]
     assert i().argmax() == 3 and i().argmin(axis=0).tolist() == [0, 1, 0]
     assert i().argmax(keepdims=True).tolist() == [[3]]
     assert i().sum(where=i() > 2) == 16 and x().max(initial=100) == 100

@@ -54,7 +54,7 @@ def load(file, mmap_mode=None, allow_pickle=False, fix_imports=True, encoding="A
     if mmap_mode is not None:
         raise NotImplementedError("numers: load takes no mmap_mode=")
     data = _read(file)
-    if data.startswith(b"PK\x03\x04") or data.startswith(b"PK\x05\x06"):
+    if data.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         return NpzFile(_n._load_npz(data))
     if data.startswith(b"\x93NUMPY"):
         return _n._load_npy(data)

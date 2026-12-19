@@ -1,6 +1,8 @@
 //! NumPy's fixed-width strings: `str_` ([`DType::Str`], UTF-32 code points) and `bytes_`
 //! ([`DType::Bytes`]). Elements are padded with NULs, which reading strips, as NumPy does.
 //!
+//! Strings cast to and from numbers, compare, sort and join with `add`; other ufuncs do not take them.
+//!
 //! ```
 //! use numers::{Array, DType};
 //!
@@ -12,9 +14,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::cmp::Ordering;
+
 use crate::dtype::{Casting, DType};
 use crate::element::{Element, no_reduction, no_ufunc};
 use crate::error::{Error, Result};
+use crate::kernels::element::RawBool;
+use crate::layout::{Order, broadcast_many};
 use crate::print::{PrintOptions, Trim, complex_str, float_str};
 use crate::reduce::{ReduceOptions, Reduction};
 use crate::ufunc::{Input, Ufunc};
@@ -111,6 +117,62 @@ pub fn scalar_text(s: Scalar) -> String {
     }
 }
 
+/// The text of `bytes`, which must be ASCII.
+pub(crate) fn ascii(bytes: &[u8]) -> Result<String> {
+    if let Some(at) = bytes.iter().position(|b| !b.is_ascii()) {
+        return Err(Error::Value(format!(
+            "'ascii' codec can't decode byte 0x{:02x} in position {at}: ordinal not in range(128)",
+            bytes[at]
+        )));
+    }
+    Ok(bytes.iter().map(|&b| char::from(b)).collect())
+}
+
+/// `text` as an element of the numeric `to`, read as Python's `int()`, `float()` or `complex()`;
+/// `bool` is whether there is any text.
+pub(crate) fn number(text: &str, to: DType) -> Result<Scalar> {
+    if to == DType::Bool {
+        return Ok(Scalar::Bool(!text.is_empty()));
+    }
+    let bad = || {
+        Error::Value(match to {
+            _ if to.is_integer() => {
+                format!("invalid literal for int() with base 10: {}", quote(text))
+            }
+            _ if to.is_complex() => "complex() arg is a malformed string".to_string(),
+            _ => format!("could not convert string to float: {}", quote(text)),
+        })
+    };
+    let t = text.trim();
+    // Python takes `_` between two digits.
+    let b = t.as_bytes();
+    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    if (0..b.len()).any(|i| b[i] == b'_' && !(i > 0 && digit(i - 1) && digit(i + 1))) {
+        return Err(bad());
+    }
+    let t = t.replace('_', "");
+    if to.is_integer() {
+        let v: i128 = t.parse().map_err(|e: std::num::ParseIntError| {
+            use std::num::IntErrorKind::{NegOverflow, PosOverflow};
+            match e.kind() {
+                PosOverflow | NegOverflow => Error::Overflow,
+                _ => bad(),
+            }
+        })?;
+        let s = match (i64::try_from(v), u64::try_from(v)) {
+            (Ok(v), _) => Scalar::I64(v),
+            (_, Ok(v)) => Scalar::U64(v),
+            _ => return Err(Error::Overflow),
+        };
+        return s.cast_checked(to);
+    }
+    if to.is_complex() {
+        let z = crate::io_text::complex(&t).ok_or_else(bad)?;
+        return Scalar::C128(z).cast_unsafe(to);
+    }
+    Scalar::F64(t.parse().map_err(|_| bad())?).cast_unsafe(to)
+}
+
 /// Appends `e` as an element of the string dtype `to`, cut to its width.
 pub(crate) fn write(e: &Element, to: DType, out: &mut Vec<u8>) -> Result<()> {
     let held;
@@ -121,13 +183,7 @@ pub(crate) fn write(e: &Element, to: DType, out: &mut Vec<u8>) -> Result<()> {
         }
         Element::Str(s) => s,
         Element::Bytes(b) => {
-            if let Some(at) = b.iter().position(|b| !b.is_ascii()) {
-                return Err(Error::Value(format!(
-                    "'ascii' codec can't decode byte 0x{:02x} in position {at}: ordinal not in range(128)",
-                    b[at]
-                )));
-            }
-            held = b.iter().map(|&b| char::from(b)).collect();
+            held = ascii(b)?;
             &held
         }
         Element::Scalar(s) => {
@@ -205,15 +261,25 @@ fn unprintable(c: u32) -> bool {
 // What the rest of the library asks of this family; see `crate::element`.
 
 /// Every cast to or from string dtypes except those with records.
-/// Here: between widths, and between `str_` and `bytes_`. The work on strings adds numbers (read
-/// as Python's `int`, `float` and `complex` do), `bool` (an empty string is false) and datetimes.
+/// Numbers are read as Python's `int`, `float` and `complex` do. Datetimes are not there yet.
 pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
     let from = src.dtype();
-    if !(from.is_text() && to.is_text()) {
+    if from.is_time() || to.is_time() {
         return Err(Error::NotYet {
             op: "casts between strings and other dtypes",
             dtype: if from.is_text() { from } else { to },
         });
+    }
+    if to.is_numeric() {
+        let flat = Array::zeros(to, &[src.len()], Order::C)?;
+        for (i, b) in src.element_bytes().into_iter().enumerate() {
+            let text = match from {
+                DType::Str(_) => decode(b)?,
+                _ => ascii(trimmed(b))?,
+            };
+            flat.set_scalar(&[i], number(&text, to)?)?;
+        }
+        return flat.reshape(src.shape()).ok_or(Error::InvalidValue);
     }
     let to = match (to, width(from)) {
         (DType::Str(0), Some(n)) => DType::Str(n.max(1)),
@@ -221,6 +287,16 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         _ => to,
     };
     let mut bytes = Vec::with_capacity(src.len() * to.size());
+    if from.is_numeric() {
+        let mut done = Ok(());
+        src.for_each_scalar(|_, s| {
+            if done.is_ok() {
+                done = write(&Element::Scalar(s), to, &mut bytes);
+            }
+        })?;
+        done?;
+        return Array::from_bytes(to, src.shape(), &bytes);
+    }
     for b in src.element_bytes() {
         if from.kind_char() == to.kind_char() {
             pad(b, to.size(), &mut bytes);
@@ -263,8 +339,69 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Casting {
 
 /// `op` on operands of which at least one is of this family and none a record; `dtype` is the
 /// `dtype=` of the call. Returns a new array of the broadcast shape.
-pub(crate) fn ufunc(op: Ufunc, args: &[Input], _dtype: Option<DType>) -> Result<Array> {
-    no_ufunc(op, args)
+///
+/// Two strings of one kind compare and are joined by `add`, as in NumPy.
+pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<Array> {
+    let (None, [Input::Array(a), Input::Array(b)]) = (dtype, args) else {
+        return no_ufunc(op, args);
+    };
+    let kind = a.dtype();
+    if !kind.is_text() || kind.kind_char() != b.dtype().kind_char() {
+        return no_ufunc(op, args);
+    }
+    let shape = broadcast_many(&[a.shape(), b.shape()])?;
+    let (x, y) = (a.broadcast_to(&shape)?, b.broadcast_to(&shape)?);
+    let pairs = x.element_bytes().into_iter().zip(y.element_bytes());
+    let keep: fn(Ordering) -> bool = match op {
+        Ufunc::Equal => Ordering::is_eq,
+        Ufunc::NotEqual => Ordering::is_ne,
+        Ufunc::Less => Ordering::is_lt,
+        Ufunc::LessEqual => Ordering::is_le,
+        Ufunc::Greater => Ordering::is_gt,
+        Ufunc::GreaterEqual => Ordering::is_ge,
+        Ufunc::Add => {
+            let n = width(kind).zip(width(b.dtype()));
+            let n = n.and_then(|(n, m)| n.checked_add(m));
+            let n = n.ok_or(Error::Overflow)?;
+            let to = match kind {
+                DType::Str(_) => DType::Str(n),
+                _ => DType::Bytes(n),
+            };
+            let mut bytes = Vec::with_capacity(x.len() * to.size());
+            for (p, q) in pairs {
+                pad(
+                    &[content(kind, p), content(kind, q)].concat(),
+                    to.size(),
+                    &mut bytes,
+                );
+            }
+            return Array::from_bytes(to, &shape, &bytes);
+        }
+        _ => return no_ufunc(op, args),
+    };
+    let found = pairs.map(|(p, q)| RawBool::from(keep(compare(kind, p, q))));
+    Array::from_vec(found.collect(), &shape)
+}
+
+/// The bytes of an element of the string dtype `kind` without its padding.
+fn content(kind: DType, b: &[u8]) -> &[u8] {
+    match kind {
+        DType::Str(_) => &b[..trimmed(b).len().next_multiple_of(4)],
+        _ => trimmed(b),
+    }
+}
+
+/// The order of two elements of the string dtype `kind`, by code points or bytes. Their widths may
+/// differ: what is missing counts as padding.
+fn compare(kind: DType, a: &[u8], b: &[u8]) -> Ordering {
+    if !matches!(kind, DType::Str(_)) {
+        return trimmed(a).cmp(trimmed(b));
+    }
+    let chars = |s: &[u8]| -> Vec<u32> {
+        let (units, _) = content(kind, s).as_chunks::<4>();
+        units.iter().map(|&u| u32::from_ne_bytes(u)).collect()
+    };
+    chars(a).cmp(&chars(b))
 }
 
 /// `what` over `axes` of an array of this family.
@@ -288,10 +425,23 @@ pub(crate) fn cumulate(a: &Array, _axis: Option<isize>, _opts: ReduceOptions<'_>
 /// For each of `arrays`, which have one dtype, an array of numbers that compare as the elements
 /// do: sorting, searching and `unique` work on these.
 pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
-    Err(Error::NotYet {
-        op: "sorting and searching",
-        dtype: arrays[0].dtype(),
-    })
+    let kind = arrays[0].dtype();
+    let items: Vec<Vec<&[u8]>> = arrays.iter().map(|a| a.element_bytes()).collect();
+    let mut order: Vec<(usize, usize)> = (0..items.len())
+        .flat_map(|a| (0..items[a].len()).map(move |i| (a, i)))
+        .collect();
+    order.sort_by(|&(a, i), &(b, j)| compare(kind, items[a][i], items[b][j]));
+    let mut ranks: Vec<Vec<i64>> = items.iter().map(|v| vec![0; v.len()]).collect();
+    let mut rank = 0;
+    for (k, &(a, i)) in order.iter().enumerate() {
+        if k > 0 {
+            let (b, j) = order[k - 1];
+            rank += i64::from(compare(kind, items[a][i], items[b][j]).is_ne());
+        }
+        ranks[a][i] = rank;
+    }
+    let ranks = ranks.into_iter().zip(arrays);
+    ranks.map(|(v, a)| Array::from_vec(v, a.shape())).collect()
 }
 
 /// The elements of the 1-d `a` as `numpy.array2string` writes them.

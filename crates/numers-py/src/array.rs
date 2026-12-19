@@ -1,6 +1,6 @@
 //! `numers.Array`, the one array type of numers, on the core [`numers::Array`].
 //!
-//! # Adding a method (Phase C)
+//! # Adding a method
 //!
 //! A method converts its arguments, calls one core function inside [`guard`] (which releases
 //! the GIL, reports floating-point events and maps core errors), and wraps the result:
@@ -38,7 +38,7 @@ use numers::{Array, Casting, CopyOrder, DType, Element, Order};
 
 use crate::convert::{index_key, parse_order, tolist};
 use crate::dtype::{PyDType, to_dtype};
-use crate::error::guard;
+use crate::error::{guard, guard_sized};
 use crate::scalar::{self, Operand};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -126,7 +126,9 @@ pub fn result(py: Python<'_>, a: Array, out: Option<Bound<'_, PyArray>>) -> PyRe
         if !a.dtype().is_numeric() {
             return scalar::element_to_py(py, a, None);
         }
-        let s = guard(py, "item", || a.get_scalar(&[]))?;
+        let s = a
+            .get_scalar(&[])
+            .map_err(|e| crate::error::to_py(py, e, "item"))?;
         return scalar::to_py(py, s);
     }
     Ok(Py::new(py, PyArray::new(a))?.into_any())
@@ -167,7 +169,7 @@ pub fn ufunc_with(
     }
     if ops
         .iter()
-        .all(|o| matches!(o, Operand::Int(_) | Operand::Float(_) | Operand::Complex(_)))
+        .all(|o| !matches!(o, Operand::Array(_) | Operand::Scalar(_)))
     {
         ops = ops.into_iter().map(Operand::strong).collect();
     }
@@ -178,6 +180,9 @@ pub fn ufunc_with(
     };
     if foreign {
         for o in &ops {
+            if let Operand::BigInt(_) = *o {
+                return Err(crate::scalar::too_big());
+            }
             if let Operand::Int(v) = *o
                 && i64::try_from(v).is_err()
             {
@@ -220,7 +225,27 @@ pub fn ufunc_with(
     }
     let mut run = dtype.unwrap_or(run);
     let mut dtype = dtype;
-    for o in &ops {
+    for o in &mut ops {
+        let beyond = match *o {
+            Operand::Int(v) => (v > u64::MAX.into() || v < i64::MIN.into()).then_some(v as f64),
+            Operand::BigInt(v) => Some(v),
+            _ => None,
+        };
+        if let Some(v) = beyond {
+            if run.is_integer() && op.compares() && dtype.is_none() {
+                // Past every integer dtype: an infinity compares the same.
+                *o = Operand::Float(f64::INFINITY.copysign(v));
+                run = DType::F64;
+                dtype = Some(run);
+            } else if run.is_integer() {
+                return Err(crate::scalar::too_big());
+            } else if v.is_infinite() {
+                return Err(PyOverflowError::new_err(
+                    "int too large to convert to float",
+                ));
+            }
+            continue;
+        }
         if let Operand::Int(v) = *o
             && run.is_integer()
             && !run.holds_int(v)
@@ -256,7 +281,8 @@ pub fn ufunc_with(
         name.to_string()
     };
     let mut negative_power = false;
-    let done = guard(py, &what, || {
+    let work = elements(ops.iter().filter_map(Operand::as_array).chain(&out_arr));
+    let done = guard_sized(py, &what, work, || {
         let o = out_arr.as_ref();
         let done = match dtype {
             Some(d) => numers::ufunc::call_dtype(op, &inputs, d, o, where_, casting)?,
@@ -274,6 +300,29 @@ pub fn ufunc_with(
         ));
     }
     result(py, done?.array, out).map(Some)
+}
+
+/// About how many elements arrays broadcast together have, never fewer than they do.
+fn elements<'a>(arrays: impl Iterator<Item = &'a Array>) -> usize {
+    let mut shape: Option<&[usize]> = None;
+    arrays.filter(|a| a.len() != 1).fold(1, |n, a| {
+        if shape == Some(a.shape()) {
+            return n;
+        }
+        shape.get_or_insert(a.shape());
+        n.saturating_mul(a.len())
+    })
+}
+
+/// About how many elements `a[key]` touches: none if it is a view.
+fn indexed(a: &Array, key: &[IndexItem]) -> usize {
+    key.iter()
+        .filter_map(|k| match k {
+            IndexItem::BoolMask(i) | IndexItem::IntArray(i) => Some(i.len()),
+            _ => None,
+        })
+        .max()
+        .map_or(0, |n| n.saturating_mul(a.len()))
 }
 
 /// The result dtype of `op` run in `dtype` (comparisons give `bool` whatever the loop).
@@ -358,7 +407,7 @@ fn inplace(slf: &Bound<'_, PyArray>, other: &Bound<'_, PyAny>, op: Ufunc) -> PyR
     })
 }
 
-/// `numers._ufunc("add", a, b)`: the ufuncs by NumPy name, for the scalar types (and Phase C).
+/// `numers._ufunc("add", a, b)`: the ufuncs by NumPy name, for the scalar types.
 #[pyfunction]
 #[pyo3(signature = (name, *args))]
 pub fn _ufunc(py: Python<'_>, name: &str, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
@@ -730,7 +779,7 @@ impl PyArray {
         strides: Option<Vec<isize>>,
         order: &str,
     ) -> PyResult<Self> {
-        let a = crate::convert::empty(py, shape, dtype, order)?;
+        let a = crate::convert::empty(py, shape, dtype, order, None)?;
         let a = a.borrow(py).inner.clone();
         let Some(buffer) = buffer.filter(|b| !b.is_none()) else {
             return Ok(PyArray::new(a));
@@ -884,7 +933,7 @@ impl PyArray {
         let a = slf.borrow().inner.clone();
         no_fields(&a, key)?;
         let key = index_key(key)?;
-        match guard(py, "getitem", || a.get(&key))? {
+        match guard_sized(py, "getitem", indexed(&a, &key), || a.get(&key))? {
             IndexOutput::Scalar(s) => scalar::to_py(py, s),
             IndexOutput::Element(e) => scalar::element_to_py(py, e, Some(slf)),
             IndexOutput::Array(r) => Ok(Self::wrap_view(slf, r)?.into_any()),
@@ -1253,7 +1302,7 @@ impl PyArray {
         Self::__array__(slf, None, None)
     }
 
-    // Worked examples for Phase C: a reduction and a view, each forwarding to one core function.
+    // Worked examples: a reduction and a view, each forwarding to one core function.
 
     #[pyo3(signature = (*axes))]
     fn transpose(slf: &Bound<'_, Self>, axes: &Bound<'_, PyTuple>) -> PyResult<Py<PyArray>> {
@@ -1268,7 +1317,7 @@ impl PyArray {
         let a = slf.borrow().inner.clone();
         Self::wrap_view(
             slf,
-            guard(slf.py(), "transpose", || a.transpose(axes.as_deref()))?,
+            guard_sized(slf.py(), "transpose", 0, || a.transpose(axes.as_deref()))?,
         )
     }
 }

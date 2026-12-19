@@ -7,7 +7,7 @@ from .._config import get_printoptions
 from .._misc import format_float_positional, format_float_scientific
 from .._scalars import floating, generic
 
-__all__ = ["as_series", "trimseq", "trimcoef", "getdomain", "mapdomain", "mapparms", "format_float"]
+__all__ = ["as_series", "format_float", "getdomain", "mapdomain", "mapparms", "trimcoef", "trimseq"]
 
 
 def as_series(alist, trim=True):
@@ -64,7 +64,7 @@ def format_float(x, parens=False):
     if not isinstance(x, floating):
         return str(x)
     opts = get_printoptions()
-    if x != x:
+    if x != x:  # noqa: PLR0124 (NaN)
         return opts["nanstr"]
     if abs(x) == float("inf"):
         return opts["infstr"]

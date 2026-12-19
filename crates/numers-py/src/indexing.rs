@@ -14,7 +14,7 @@ use crate::array::{PyArray, result};
 use crate::convert::to_array;
 use crate::error::{cast_error, guard};
 use crate::methods::{common_arrays, index_mode};
-use crate::scalar::{coerce, infer};
+use crate::scalar::{coerce, is_number};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -249,6 +249,12 @@ pub fn putmask(
     values: &Obj<'_>,
 ) -> PyResult<()> {
     let x = target(a);
+    if !x.dtype().is_text() && to_array(values, None)?.0.dtype().is_text() {
+        return Err(PyTypeError::new_err(format!(
+            "Cannot cast array data from str/bytes to dtype({}) according to the rule 'safe'",
+            x.dtype().repr_text()
+        )));
+    }
     let (m, v) = (arr(mask)?, to_array(values, Some(x.dtype()))?.0);
     guard(py, "putmask", || manip::putmask(&x, &m, &v))
 }
@@ -404,7 +410,7 @@ pub fn fill_diagonal(
     wrap: bool,
 ) -> PyResult<()> {
     let x = target(a);
-    if x.dtype().is_numeric() && infer(val)?.is_some() {
+    if x.dtype().is_numeric() && is_number(val)? {
         let s = coerce(val, x.dtype())?;
         return guard(py, "fill_diagonal", || {
             manip::fill_diagonal_scalar(&x, s, wrap)

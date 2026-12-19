@@ -91,9 +91,7 @@ pub struct Eig {
 /// Eigenvalues returned by [`eigvals`].
 pub type EigVals = Array;
 
-// ============================================================================
 // Type Promotion & Casting Helpers (zero `crate::ufunc` / `kernels::typed`)
-// ============================================================================
 
 fn ensure_numeric(d: DType) -> Result<()> {
     d.number("linear algebra")
@@ -290,9 +288,7 @@ fn multiply_broadcast(a: &Array, b: &Array, run: DType) -> Result<Array> {
     }
 }
 
-// ============================================================================
 // Products & Contractions
-// ============================================================================
 
 /// Matrix / vector product (`matmul`, `dot`, `inner`, `vdot`).
 pub fn product(what: Product, a: &Array, b: &Array) -> Result<Array> {
@@ -1579,9 +1575,7 @@ pub fn einsum(
     einsum_with_spec(&spec, operands, optimize, order, dtype_override, casting)
 }
 
-// ============================================================================
 // Norms, Rank, Powers, Diagonal, Trace
-// ============================================================================
 
 fn real_scalar_to_array(val: f64, dt: DType, shape: &[usize], data: Vec<f64>) -> Result<Array> {
     let _ = val;
@@ -2299,14 +2293,12 @@ pub fn trace(
     } else {
         DType::I64
     };
-    let casted = cast_array(&diag, acc_dt)?;
+    let casted = diag.astype(acc_dt)?;
     let summed = sum_axes(&casted, &[casted.ndim() - 1])?;
     cast_array(&summed, out_dt)
 }
 
-// ============================================================================
 // Linear Solvers & Decompositions (`f64` and `faer::c64`, batched up to 64D)
-// ============================================================================
 
 fn times_pow2_f64(mut x: f64, mut e: i32) -> f64 {
     while e.abs() > 1000 {
@@ -3537,8 +3529,7 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
 
 /// `numpy.linalg.eig`: eigenvalues and right eigenvectors of a square matrix (or stack).
 ///
-/// For real inputs whose eigenvalues are all real, returns real dtype (`F32`/`F64`); otherwise
-/// returns complex dtype (`C64`/`C128`), matching NumPy 2.x.
+/// Both are complex, also when every eigenvalue is real, as in NumPy since 2.5.
 pub fn eig(a: &Array) -> Result<Eig> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
@@ -3549,8 +3540,8 @@ pub fn eig(a: &Array) -> Result<Eig> {
     val_shape.push(m);
     if a.is_empty() {
         return Ok(Eig {
-            eigenvalues: Array::zeros(work_dt, &val_shape, Order::C)?,
-            eigenvectors: Array::zeros(work_dt, a.shape(), Order::C)?,
+            eigenvalues: Array::zeros(complex_of(real_dt), &val_shape, Order::C)?,
+            eigenvectors: Array::zeros(complex_of(real_dt), a.shape(), Order::C)?,
         });
     }
 
@@ -3566,98 +3557,79 @@ pub fn eig(a: &Array) -> Result<Eig> {
         m: usize,
         big: bool,
         val_shape: &[usize],
-        work_dt: DType,
         real_dt: DType,
     ) -> Result<Eig> {
         let va = load_solver_vec::<T>(a, solver_dt, not_finite)?;
         let a_len = m * m;
-        let (vals, vecs, any_complex_eig) =
-            par::faer(big, || -> Result<(Vec<c64>, Vec<c64>, bool)> {
-                let mut vals = Vec::with_capacity(batch_count * m);
-                let mut vecs = Vec::with_capacity(batch_count * a_len);
-                let mut has_imag = false;
-                for idx in 0..batch_count {
-                    let (am, e) = balanced_mat(mat_from_row_major(
-                        &va[idx * a_len..(idx + 1) * a_len],
-                        m,
-                        m,
-                    ));
-                    let (w, u) = T::eigen_from_mat(&am)?;
-                    for wi in w {
-                        let scaled = wi.scale_pow2(e);
-                        if scaled.im != 0.0 {
-                            has_imag = true;
-                        }
-                        vals.push(scaled);
-                    }
-                    let mut col_norms = vec![1.0f64; m];
-                    for (j, cn) in col_norms.iter_mut().enumerate() {
-                        let mut n2 = 0.0f64;
-                        for i in 0..m {
-                            let c = u[(i, j)];
-                            n2 += c.re * c.re + c.im * c.im;
-                        }
-                        let nrm = n2.sqrt();
-                        if nrm > 0.0 {
-                            *cn = nrm;
-                        }
-                    }
+        let (vals, vecs) = par::faer(big, || -> Result<(Vec<c64>, Vec<c64>)> {
+            let mut vals = Vec::with_capacity(batch_count * m);
+            let mut vecs = Vec::with_capacity(batch_count * a_len);
+            for idx in 0..batch_count {
+                let (am, e) = balanced_mat(mat_from_row_major(
+                    &va[idx * a_len..(idx + 1) * a_len],
+                    m,
+                    m,
+                ));
+                let (w, u) = T::eigen_from_mat(&am)?;
+                for wi in w {
+                    vals.push(wi.scale_pow2(e));
+                }
+                let mut col_norms = vec![1.0f64; m];
+                for (j, cn) in col_norms.iter_mut().enumerate() {
+                    let mut n2 = 0.0f64;
                     for i in 0..m {
-                        for (j, &cn) in col_norms.iter().enumerate() {
-                            let c = u[(i, j)];
-                            vecs.push(c64::new(c.re / cn, c.im / cn));
-                        }
+                        let c = u[(i, j)];
+                        n2 += c.re * c.re + c.im * c.im;
+                    }
+                    let nrm = n2.sqrt();
+                    if nrm > 0.0 {
+                        *cn = nrm;
                     }
                 }
-                Ok((vals, vecs, has_imag))
-            })?;
-        if !work_dt.is_complex() && !any_complex_eig {
-            let rvals: Vec<f64> = vals.into_iter().map(|z| z.re).collect();
-            let rvecs: Vec<f64> = vecs.into_iter().map(|z| z.re).collect();
-            Ok(Eig {
-                eigenvalues: store_real_vec(rvals, val_shape, real_dt)?,
-                eigenvectors: store_real_vec(rvecs, a.shape(), real_dt)?,
-            })
-        } else {
-            let c_dt = if real_dt == DType::F32 {
-                DType::C64
-            } else {
-                DType::C128
-            };
-            Ok(Eig {
-                eigenvalues: store_solver_vec(vals, val_shape, c_dt)?,
-                eigenvectors: store_solver_vec(vecs, a.shape(), c_dt)?,
-            })
-        }
+                for i in 0..m {
+                    for (j, &cn) in col_norms.iter().enumerate() {
+                        let c = u[(i, j)];
+                        vecs.push(c64::new(c.re / cn, c.im / cn));
+                    }
+                }
+            }
+            Ok((vals, vecs))
+        })?;
+        let c_dt = complex_of(real_dt);
+        Ok(Eig {
+            eigenvalues: store_solver_vec(vals, val_shape, c_dt)?,
+            eigenvectors: store_solver_vec(vecs, a.shape(), c_dt)?,
+        })
     }
 
     if solver_dt == DType::C128 {
-        eig_impl::<c64>(
-            a,
-            solver_dt,
-            batch_count,
-            m,
-            big,
-            &val_shape,
-            work_dt,
-            real_dt,
-        )
+        eig_impl::<c64>(a, solver_dt, batch_count, m, big, &val_shape, real_dt)
     } else {
-        eig_impl::<f64>(
-            a,
-            solver_dt,
-            batch_count,
-            m,
-            big,
-            &val_shape,
-            work_dt,
-            real_dt,
-        )
+        eig_impl::<f64>(a, solver_dt, batch_count, m, big, &val_shape, real_dt)
     }
 }
 
-/// `numpy.linalg.eigvals`: eigenvalues of a square matrix (or stack).
+/// The complex dtype whose parts are `real`.
+fn complex_of(real: DType) -> DType {
+    if real == DType::F32 {
+        DType::C64
+    } else {
+        DType::C128
+    }
+}
+
+/// `numpy.linalg.eigvals`: eigenvalues of a square matrix (or stack), complex as those of [`eig`].
 pub fn eigvals(a: &Array) -> Result<EigVals> {
+    let w = real_or_complex_eigvals(a)?;
+    let dtype = w.dtype();
+    if dtype.is_complex() {
+        return Ok(w);
+    }
+    w.astype(complex_of(dtype))
+}
+
+/// [`eigvals`], with a real dtype if `a` and all of them are real: the roots of polynomials.
+pub(crate) fn real_or_complex_eigvals(a: &Array) -> Result<EigVals> {
     let (work_dt, real_dt) = linalg_float_dtype(&[a])?;
     let nd = a.ndim();
     check_square(a)?;
@@ -3710,12 +3682,7 @@ pub fn eigvals(a: &Array) -> Result<EigVals> {
             let rvals: Vec<f64> = vals.into_iter().map(|z| z.re).collect();
             store_real_vec(rvals, val_shape, real_dt)
         } else {
-            let c_dt = if real_dt == DType::F32 {
-                DType::C64
-            } else {
-                DType::C128
-            };
-            store_solver_vec(vals, val_shape, c_dt)
+            store_solver_vec(vals, val_shape, complex_of(real_dt))
         }
     }
 
@@ -4341,14 +4308,14 @@ mod tests {
             1e-11
         ));
 
-        // 4. eig / eigvals real-vs-complex output rule
+        // 4. eig / eigvals are complex, also for real eigenvalues
         let sym = Array::from_vec(vec![2.0f32, 0.0, 0.0, 5.0], &[2, 2]).unwrap();
         let eig_real = eig(&sym).unwrap();
         assert_eq!(
             (eig_real.eigenvalues.dtype(), eig_real.eigenvectors.dtype()),
-            (DType::F32, DType::F32)
+            (DType::C64, DType::C64)
         );
-        assert_eq!(eigvals(&sym).unwrap().dtype(), DType::F32);
+        assert_eq!(eigvals(&sym).unwrap().dtype(), DType::C64);
 
         let rot = Array::from_vec(vec![0.0f32, -1.0, 1.0, 0.0], &[2, 2]).unwrap();
         let eig_rot = eig(&rot).unwrap();

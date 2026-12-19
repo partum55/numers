@@ -1,8 +1,7 @@
 """Products and numers.linalg (expected values checked against NumPy 2.x)."""
 
-import pytest
-
 import numers as nr
+import pytest
 
 LA = nr.linalg
 
@@ -38,13 +37,15 @@ def test_linalg():
     q, r = LA.qr(A())
     assert (q @ r).ravel().tolist() == pytest.approx([4.0, 1.0, 1.0, 3.0])
     assert LA.svd(A(), compute_uv=False).tolist() == pytest.approx([4.618033988749895, 2.381966011250105])
-    u, s, vh = LA.svd(A())
+    u, _s, vh = LA.svd(A())
     assert u.shape == vh.shape == (2, 2)
     assert LA.eigvalsh(A()).tolist() == pytest.approx([2.381966011250105, 4.618033988749895])
     assert LA.eigh(A()).eigenvalues.tolist() == pytest.approx([2.381966011250105, 4.618033988749895])
-    assert sorted(LA.eig(A()).eigenvalues.tolist()) == pytest.approx([2.381966011250105, 4.618033988749895])
+    values = LA.eig(A()).eigenvalues
+    assert values.dtype == nr.complex128 and not values.imag.any()
+    assert sorted(values.real.tolist()) == pytest.approx([2.381966011250105, 4.618033988749895])
     assert LA.pinv(A()).ravel().tolist() == pytest.approx([3 / 11, -1 / 11, -1 / 11, 4 / 11])
-    x, res, rank, s = LA.lstsq(A(), [1, 2])
+    x, _res, rank, _s = LA.lstsq(A(), [1, 2])
     assert rank == 2 and x.tolist() == pytest.approx([0.09090909090909091, 0.6363636363636364])
     assert LA.norm([3, 4]) == 5.0 and LA.norm(A()) == pytest.approx(5.196152422706632)
     assert LA.norm(A(), "nuc") == pytest.approx(7.0) and LA.norm(A(), nr.inf) == 5.0

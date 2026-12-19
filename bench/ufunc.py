@@ -3,11 +3,12 @@
     python bench/ufunc.py log            inputs for the timing in [0.001, 100)
     python bench/ufunc.py tanh -10 10    inputs in [-10, 10)
 """
-import sys, time, warnings
-
-import numpy
+import sys
+import time
+import warnings
 
 import numers
+import numpy
 
 name, low, high = sys.argv[1], float(sys.argv[2]) if len(sys.argv) > 2 else 1e-3, float(sys.argv[3]) if len(sys.argv) > 3 else 100
 f = getattr(numpy, name)
@@ -33,10 +34,10 @@ with numpy.errstate(all="ignore"):
         for n in [1000, 100_000, 5_000_000]:
             a = rng.uniform(low, high, n).astype(dt)
             t1, t2 = best(a), best(ours(a))
-            print(dt, n, "numpy %.1f us  numers %.1f us  numpy / numers %.2f" % (t1 * 1e6, t2 * 1e6, t1 / t2))
+            print(dt, n, f"numpy {t1 * 1e6:.1f} us  numers {t2 * 1e6:.1f} us  numpy / numers {t1 / t2:.2f}")
     a = rng.uniform(0.5, 1.5, 5_000_000)
     a[123] = 0
-    print("5M with one zero: numpy %.0f us  numers %.0f us" % (best(a) * 1e6, best(ours(a)) * 1e6))
+    print(f"5M with one zero: numpy {best(a) * 1e6:.0f} us  numers {best(ours(a)) * 1e6:.0f} us")
 
 # Each special value inside arrays of a few lengths, so that it lands in vector loops and in their tails.
 specials = [0.0, -0.0, -1.0, 1.0, numpy.inf, -numpy.inf, numpy.nan, -numpy.nan, 5e-324, 1e-310, 1e-40, 3e38, 1e308, 1.7e308, 710.0, -746.0]

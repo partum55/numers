@@ -1,6 +1,6 @@
-//! Track C I/O against files and text NumPy produced (`data/gen_track_c_cases.py`).
+//! I/O against files and text NumPy produced (`data/gen_golden_cases.py`).
 
-mod track_c_io {
+mod golden_io {
     use std::fs::File;
     use std::path::PathBuf;
 
@@ -10,7 +10,7 @@ mod track_c_io {
 
     fn data(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/track_c")
+            .join("tests/data/golden")
             .join(name)
     }
 

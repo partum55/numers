@@ -1,8 +1,7 @@
 """Creation functions (expected values checked against NumPy 2.x)."""
 
-import pytest
-
 import numers as nr
+import pytest
 
 
 def test_like():

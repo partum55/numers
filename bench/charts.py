@@ -213,15 +213,15 @@ def head_size(s, head):
 def tables(results):
     m = results["machine"]
     out = ["# numers against NumPy", "",
-           f"Machine: {footer(m)}, {m['ram']} RAM, {m['os']}, Rust {m.get('rustc') or '?'}, numers built with "
-           f"`{m.get('build', 'maturin develop --release')}`.", ""]
+           (f"Machine: {footer(m)}, {m['ram']} RAM, {m['os']}, Rust {m.get('rustc') or '?'}, numers built with "
+           f"`{m.get('build', 'maturin develop --release')}`."), ""]
     if results.get("runs"):
         scores = ", ".join(f"{r['geomean_speedup']:.3f}{' (kept)' if r['kept'] else ''}" for r in results["runs"])
-        out += [f"{len(results['runs'])} full runs, each in a fresh process; the one whose geometric-mean speedup is the "
-                f"median was kept. Geometric means: {scores}.", ""]
-    out += ["Each cell is NumPy's median time divided by numers' on the same data; above 1× numers is faster. "
+        out += [(f"{len(results['runs'])} full runs, each in a fresh process; the one whose geometric-mean speedup is the "
+                f"median was kept. Geometric means: {scores}."), ""]
+    out += [("Each cell is NumPy's median time divided by numers' on the same data; above 1× numers is faster. "
             "Each result was checked against NumPy before it was timed. Inputs are float64 in [0.05, 0.95) "
-            "unless the name says otherwise (`i` int64, `m` bool, `z` complex128, `A` a square matrix).", ""]
+            "unless the name says otherwise (`i` int64, `m` bool, `z` complex128, `A` a square matrix)."), ""]
     rows = results["results"]
     for group in dict.fromkeys(r["group"] for r in rows):
         g = [r for r in rows if r["group"] == group]

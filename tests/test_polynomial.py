@@ -1,8 +1,7 @@
 """Polynomials (expected values checked against NumPy 2.x; legacy results are float64 here)."""
 
-import pytest
-
 import numers as nr
+import pytest
 from numers.polynomial import chebyshev, hermite, laguerre, legendre, polynomial
 
 
@@ -16,7 +15,7 @@ def test_legacy():
     assert nr.polyder([1, 2, 3]).tolist() == [2, 2] and nr.polyint([2, 2]).tolist() == [1.0, 2.0, 0.0]
     assert nr.polyint([1], 2, k=[1, 2]).tolist() == [0.5, 1.0, 2.0]
     assert nr.polyfit([0, 1, 2], [1, 3, 5], 1).tolist() == pytest.approx([2.0, 1.0])
-    coef, res, rank, sv, rcond = nr.polyfit([0, 1, 2, 3], [1, 3, 5, 8], 1, full=True)
+    coef, res, rank, _sv, _rcond = nr.polyfit([0, 1, 2, 3], [1, 3, 5, 8], 1, full=True)
     assert coef.tolist() == pytest.approx([2.3, 0.8]) and rank == 2 and res.tolist() == pytest.approx([0.3])
     _, cov = nr.polyfit([0, 1, 2, 3], [1, 3, 5, 8], 1, cov=True)
     assert cov.shape == (2, 2)

@@ -1,9 +1,8 @@
 """The functions that 1.0.0-rc.4 made faster give what NumPy gives: take, extremes, fft,
 quantiles and boolean masks, on the shapes, dtypes and layouts that took the new paths."""
 
-import pytest
-
 import numers as nr
+import pytest
 from test_tricks import check, same
 
 np = pytest.importorskip("numpy")
@@ -268,3 +267,53 @@ def test_insert_delete_of_new_dtypes(a, value):
     for mine, theirs in ((nr.delete(ours, [1]), np.delete(a, [1])), (nr.insert(ours, 1, nr.asarray(np.array(value))), np.insert(a, 1, value))):
         mine = np.asarray(mine)
         assert mine.dtype == theirs.dtype and mine.astype(str).tolist() == theirs.astype(str).tolist()
+
+
+MODF = np.array([0.0, -0.0, 1.5, -2.5, 3.0, -4.0, 1e300, -1e-310, np.inf, -np.inf, np.nan, 0.3])
+
+
+@pytest.mark.parametrize("code", [
+    "xp.diff(u)", "xp.diff(u, 3)", "xp.diff(U2, axis=0)", "xp.diff(U2, 2, axis=1)", "xp.diff(U2.T)",
+    "xp.diff(i)", "xp.diff(i.astype(xp.int8))", "xp.diff(m)", "xp.diff(u, 0)", "xp.diff(u[:1])",
+    "xp.diff(u, prepend=0.5, append=[1.0, 2.0])", "xp.ediff1d(U2)", "xp.ediff1d(i, to_begin=[9], to_end=7)",
+    "xp.ediff1d(u[:1])", "xp.modf(u * 100 - 50)", "xp.modf(xp.asarray(MODF))",
+    "xp.modf(xp.asarray(MODF).astype(xp.float32))", "xp.modf(U2.T)",
+])
+def test_diff_modf(code):
+    check(code, **data(u=U, i=I, m=M, U2=A, MODF=MODF))
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8"])
+@pytest.mark.parametrize("n", [3072, 3073, 6144, 6145, 300_000])
+def test_modf_sizes(n, dtype):
+    """Short arrays take one loop, long ones another."""
+    x = np.resize(np.concatenate([MODF, U * 100 - 50]), n).astype(dtype)
+    for ours, theirs in zip(nr.modf(nr.asarray(x)), np.modf(x)):
+        ours = np.asarray(ours)
+        assert ours.dtype == theirs.dtype
+        np.testing.assert_array_equal(ours, theirs)
+        np.testing.assert_array_equal(np.signbit(ours), np.signbit(theirs))
+
+
+def test_diff_overflow_warning():
+    """`diff` and `ediff1d` subtract with the ufunc, so they warn (or raise) as NumPy does."""
+    for xp in (nr, np):
+        x = xp.asarray([-1e308, 1e308])
+        for f in (xp.diff, xp.ediff1d):
+            with pytest.warns(RuntimeWarning, match="overflow encountered in subtract"):
+                f(x)
+            with xp.errstate(over="raise"), pytest.raises(FloatingPointError, match="in subtract"):
+                f(x)
+
+
+@pytest.mark.parametrize("n", [2, 4, 16, 32, 64, 512, 1024, 2048])
+def test_short_ffts(n):
+    """Powers of two up to 1024 take the radix-2 path; along either axis and in 2-D."""
+    z = R.random((3, n)) + 1j * R.random((3, n))
+    for code in ("xp.fft.fft(z)", "xp.fft.ifft(z, axis=0)", "xp.fft.fft2(z)", "xp.fft.rfft(z.real)",
+                 "xp.fft.irfft(z)", "xp.fft.fft(z.astype(xp.complex64))"):
+        ours = eval(code, {"xp": nr, "z": nr.asarray(z)})
+        theirs = eval(code, {"xp": np, "z": z})
+        assert (ours.shape, ours.dtype.name) == (theirs.shape, theirs.dtype.name), code
+        tol = 1e-5 if theirs.dtype == np.complex64 else 1e-12
+        np.testing.assert_allclose(np.asarray(ours), theirs, rtol=tol, atol=tol * n, err_msg=code)

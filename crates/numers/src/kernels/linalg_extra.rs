@@ -43,9 +43,7 @@ pub struct EinsumSpec {
     pub output_str: String,
 }
 
-// =========================================================================
 // Einstein summation (`einsum` and `einsum_path`)
-// =========================================================================
 
 /// The letters of `term` before and after its ellipsis; `place` ends the messages.
 fn parse_term_chars(term: &str, place: &str) -> Result<(Vec<char>, Vec<char>, bool)> {

@@ -2,10 +2,9 @@
 
 import warnings
 
+import numers as nr
 import numpy as np
 import pytest
-
-import numers as nr
 
 
 def outcome(xp, call):

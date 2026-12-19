@@ -2,9 +2,8 @@
 
 import sys
 
-import pytest
-
 import numers as nr
+import pytest
 from test_tricks import check
 
 np = pytest.importorskip("numpy")

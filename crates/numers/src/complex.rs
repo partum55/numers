@@ -510,7 +510,6 @@ mod tests {
         );
         conj(&ri, Some(&ri)).unwrap();
 
-        // Semantic errors on `out`.
         let mut ro = Array::zeros(DType::C128, &[2, 2], Order::C).unwrap();
         ro.set_read_only();
         assert_eq!(conj(&a, Some(&ro)).unwrap_err(), Error::ReadOnly);
@@ -587,11 +586,9 @@ mod tests {
         let ba = Array::from_vec(vec![RawBool::from(true), RawBool::from(false)], &[2]).unwrap();
         assert_eq!(sort_complex(&ba).unwrap().dtype(), DType::C128);
 
-        // 10D support
         let d10 = Array::ones(DType::C64, &[1, 2, 1, 1, 1, 1, 1, 1, 1, 3], Order::C).unwrap();
         assert_eq!(sort_complex(&d10).unwrap().ndim(), 10);
 
-        // 0D and Opaque errors
         let z0 = Array::from_scalar(Scalar::F64(1.0)).unwrap();
         assert!(sort_complex(&z0).is_err());
         let op = Array::zeros(DType::opaque(8, 8).unwrap(), &[2], Order::C).unwrap();

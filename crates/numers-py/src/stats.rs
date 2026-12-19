@@ -15,14 +15,14 @@ use numers::sort::{QuantileMethod, QuantileOptions};
 use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::to_array;
 use crate::error::{guard, run};
-use crate::methods::{dtype_opt, into_out, write_out};
+use crate::methods::{dtype_opt, into_out, no_numbers_in_text, write_out};
 use crate::scalar::infer;
 
 type Obj<'py> = Bound<'py, PyAny>;
 
 /// `nansum`, `nanprod`, `nanmin`, `nanmax`, `nanmean`, `nanvar`, `nanstd` and `ptp`.
 #[pyfunction]
-#[pyo3(signature = (kind, a, axis=None, keepdims=false, ddof=0, dtype=None, out=None, initial=None, r#where=None))]
+#[pyo3(signature = (kind, a, axis=None, keepdims=false, ddof=0.0, dtype=None, out=None, initial=None, r#where=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn _nan(
     py: Python<'_>,
@@ -30,7 +30,7 @@ pub fn _nan(
     a: &Obj<'_>,
     axis: Option<&Obj<'_>>,
     keepdims: bool,
-    ddof: i64,
+    ddof: f64,
     dtype: Option<&Obj<'_>>,
     out: Option<Obj<'_>>,
     initial: Option<&Obj<'_>>,
@@ -54,6 +54,9 @@ pub fn _nan(
         .transpose()?;
     let mask = crate::ufunc::mask_of(r#where)?;
     let out = crate::ufunc::out_of(out)?;
+    if let Some(o) = &out {
+        no_numbers_in_text(x.dtype(), o)?;
+    }
     let o = out.as_ref().map(|o| o.borrow().inner.clone());
     let opts = ReduceOptions {
         keepdims,

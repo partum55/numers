@@ -1,27 +1,33 @@
 """Array creation beyond ``zeros``/``ones``/``full``/``arange``."""
 
 from . import _numers as _n
+from ._array_api import _check_device
 from ._numers import (diag_indices, diag_indices_from, eye, identity, indices, meshgrid, tri, tril_indices,
                       tril_indices_from, triu_indices, triu_indices_from, vander)
 
 
 def zeros_like(a, dtype=None, order="K", subok=True, shape=None, *, device=None):
+    _check_device(device)
     return _n._like("zeros", a, dtype, order, shape)
 
 
 def ones_like(a, dtype=None, order="K", subok=True, shape=None, *, device=None):
+    _check_device(device)
     return _n._like("ones", a, dtype, order, shape)
 
 
 def empty_like(prototype, dtype=None, order="K", subok=True, shape=None, *, device=None):
+    _check_device(device)
     return _n._like("empty", prototype, dtype, order, shape)
 
 
 def full_like(a, fill_value, dtype=None, order="K", subok=True, shape=None, *, device=None):
+    _check_device(device)
     return _n._like("full", a, dtype, order, shape, fill_value)
 
 
 def linspace(start, stop, num=50, endpoint=True, retstep=False, dtype=None, axis=0, *, device=None):
+    _check_device(device)
     return _n._space("linspace", start, stop, num, endpoint, retstep, dtype, axis)
 
 
@@ -93,8 +99,7 @@ def astype(x, dtype, /, *, copy=True, device=None):
     from . import isscalar
     if not (isinstance(x, _n.Array) or isscalar(x)):
         raise TypeError(f"Input should be a NumPy array or scalar. It is a {type(x)} instead.")
-    if device is not None and device != "cpu":
-        raise ValueError(f'Device not understood. Only "cpu" is allowed, but received: {device}')
+    _check_device(device)
     return x.astype(dtype, copy=copy) if isinstance(x, _n.Array) else _n._asarray(x).astype(dtype)[()]
 
 

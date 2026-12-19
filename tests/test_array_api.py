@@ -90,8 +90,9 @@ def test_complex_special_values(name, dtype):
     free = np.isnan(theirs)
     for a, b in ((ours.real, theirs.real), (ours.imag, theirs.imag)):
         a, b = np.where(free, np.abs(a), a), np.where(free, np.abs(b), b)
-        np.testing.assert_allclose(a, b, rtol=1e-12 if dtype == "c16" else 1e-5)
-        number = ~np.isnan(b) & ~free
+        # A 0 may be off by the last digit of the C library's functions.
+        np.testing.assert_allclose(a, b, rtol=1e-12 if dtype == "c16" else 1e-5, atol=1e-15)
+        number = ~np.isnan(b) & ~free & ((a == 0) == (b == 0))
         np.testing.assert_array_equal(np.signbit(a[number]), np.signbit(b[number]))
 
 

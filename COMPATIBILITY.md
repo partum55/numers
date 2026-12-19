@@ -120,12 +120,12 @@ and `expm1` of complex infinities is not NaN throughout.
 
 ## Not yet implemented
 
-**Strings (`U`, `S`), `datetime64`, `timedelta64`, `void` and structured dtypes can be stored and moved, but not yet
-computed with.** What works: dtypes in every spelling NumPy takes, promotion and `can_cast`, creating arrays, copying,
+**`datetime64`, `timedelta64`, `void` and structured dtypes can be stored and moved, but not yet computed with; strings
+(`U`, `S`) also cast to and from numbers, compare, join with `+`, sort and go through `searchsorted` and `unique`.** What works: dtypes in every spelling NumPy takes, promotion and `can_cast`, creating arrays, copying,
 shape manipulation, joining, indexing and assignment, `where`, `tolist`, printing, pickling, scalars, and exchange with
 NumPy without a copy where the data is aligned. What is missing raises `NotImplementedError`:
-- casts between strings and numbers or booleans (and so `nonzero`), comparisons, ufuncs, reductions, sorting, searching
-  and `unique` of these dtypes;
+- casts between strings and times; comparisons, ufuncs, sorting, searching and `unique` of times and records; reductions
+  of all these dtypes;
 - `numpy.strings` and `numpy.char`;
 - datetime arithmetic, `"now"` and `"today"`, objects with a time zone, and the business-day functions;
 - fields of arrays (`a["x"]`), `sort(order=)`, `genfromtxt(names=...)`, records and `recarray`;

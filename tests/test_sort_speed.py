@@ -46,7 +46,12 @@ DTYPES = ["float64", "float32", "float16", "int64", "int32", "int16", "int8", "u
     "tuple(xp.unique_inverse(xp.where(a == a, a, 0)))", "xp.sort(xp.unique_values(a))", "xp.unique(a, equal_nan=False)",
 ])
 def test_sorts(code, dtype, n):
-    check(code, **data(a=values(dtype, n)))
+    a = values(dtype, n)
+    if dtype == "float16" and code == "xp.sort(a)":
+        # NumPy 2.5's AVX-512 quicksort of float16 leaves some elements out of order.
+        np.testing.assert_array_equal(np.asarray(nr.sort(nr.asarray(a))), np.sort(a, kind="stable"))
+        return
+    check(code, **data(a=a))
 
 
 @pytest.mark.parametrize("code", [

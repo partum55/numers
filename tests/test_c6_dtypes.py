@@ -748,7 +748,7 @@ def test_files(name):
 def test_errors_say_whose_they_are():
     s = numers.array(["a"])
     with pytest.raises(NotImplementedError, match="<U1"):
-        numers.sort(s)
+        s.max()
     with pytest.raises(TypeError):
         numers.linalg.svd(numers.array([["a"]]))
     with pytest.raises(NotImplementedError, match="fields"):

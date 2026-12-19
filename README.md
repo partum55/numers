@@ -240,7 +240,7 @@ python bench/charts.py
 
 ## Roadmap
 
-- **Data types:** computing with strings, dates and structured arrays, which can only be stored and indexed now; masked
+- **Data types:** computing with dates and structured arrays, which can only be stored and indexed now; more on strings; masked
   arrays.
 - **Speed:** sorting, short arrays, matrix products and decompositions.
 

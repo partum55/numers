@@ -13,6 +13,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   numers arrays through it.
 - `var`, `std`, `nanvar` and `nanstd` take a `ddof` that is not a whole number; in Rust `ReduceOptions::ddof` is an `f64`.
 - `fftfreq` and `rfftfreq` take `dtype=`; `finfo` and `iinfo` take arrays.
+- Computing with strings (`str_` and `bytes_`): casts to and from numbers, comparisons, joining with `+`, `sort`,
+  `argsort`, `searchsorted` and `unique`.
 
 ### Changed
 

@@ -212,7 +212,8 @@ ONE[4321] = -0.5
 
 @pytest.mark.parametrize("code", [
     "z.any()", "z.all()", "o.any()", "o.all()", "u.any()", "u.all()", "n.any()", "n.all()", "b.any()", "b.all()",
-    "xp.any(o, where=o > 0)", "o.any(initial=True)" if False else "o.any(keepdims=True)", "z[::3].any()",
+    "xp.any(o, where=o > 0)", "o.any(keepdims=True)", "z[::3].any()",
+    "(o * 1j).any()", "(o * 1j).all()", "(z + 0j).any()", "(b + 1j).all()",
     "xp.arange(7)", "xp.arange(-5, 300, 7, dtype=xp.int8)", "xp.arange(250, 0, -3, dtype=xp.uint8)",
     "xp.arange(2**62, 2**62 + 10)", "xp.arange(0, 2**64 - 1, 2**61, dtype=xp.uint64)", "xp.arange(5, dtype=xp.int16)",
     "xp.arange(300, dtype=xp.int8)", "xp.arange(3, -3)", "xp.arange(0)",

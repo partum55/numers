@@ -295,20 +295,23 @@ impl PyArray {
             .map_err(|_| PyValueError::new_err("negative dimensions not allowed"))?;
         // A call holds one reference besides the variable's own; from Python 3.14 on it borrows.
         let own = if py.version_info() >= (3, 14) { 1 } else { 2 };
-        let named = crate::ffi::refcount(slf.as_any()) > own;
+        let refs = crate::ffi::refcount(slf.as_any());
         let mut me = slf.borrow_mut();
+        let single = me.inner.is_c_contiguous() || me.inner.is_f_contiguous();
+        // There, two references can also be one variable and the call, and NumPy says so.
+        let unsure = own == 1
+            && refs == 2
+            && std::sync::Arc::strong_count(me.inner.storage()) == 1
+            && me.inner.storage().exports() == 0;
         let resizes = shape.iter().product::<usize>() != me.inner.len();
-        if resizes
-            && me.base.is_some()
-            && (me.inner.is_c_contiguous() || me.inner.is_f_contiguous())
-        {
+        if resizes && me.base.is_some() && single {
             return Err(PyValueError::new_err(
                 "cannot resize this array: it does not own its data",
             ));
         }
         let inner = &mut me.inner;
         let done = py.detach(|| {
-            if refcheck && resizes && named {
+            if refcheck && resizes && single && refs > own {
                 return Err(Error::Shared);
             }
             numers::manip::resize_in_place(inner, &shape, refcheck)
@@ -317,6 +320,11 @@ impl PyArray {
             Error::InvalidValue => {
                 PyValueError::new_err("resize only works on single-segment arrays")
             }
+            Error::Shared if unsure => PyValueError::new_err(
+                "cannot resize an array that may be referenced by another object.\nIt is possible \
+                 that this is a false positive.\nIf you are sure that the array is uniquely \
+                 referenced, set refcheck=False.",
+            ),
             Error::Shared => PyValueError::new_err(
                 "cannot resize an array that references or is referenced\nby another object in \
                  this way.\nUse the np.resize function to get a new resized copy or\n set \

@@ -360,23 +360,31 @@ trait RealLoopReport: Element + Sized {
     }
 }
 
+/// Whether a zero result of `op` can be an underflow.
+#[inline(always)]
+fn zero_may_underflow(op: Ufunc) -> bool {
+    matches!(
+        op,
+        Ufunc::Exp
+            | Ufunc::Exp2
+            | Ufunc::Square
+            | Ufunc::Multiply
+            | Ufunc::Divide
+            | Ufunc::TrueDivide
+            | Ufunc::Power
+            | Ufunc::FloatPower
+    )
+}
+
 impl RealLoopReport for f32 {
     const IS_REAL_FLOAT: bool = true;
     #[inline(always)]
     fn quiet(op: Ufunc, out: Self) -> bool {
-        out.is_normal()
-            || (out == 0.0
-                && !matches!(
-                    op,
-                    Ufunc::Exp
-                        | Ufunc::Exp2
-                        | Ufunc::Square
-                        | Ufunc::Multiply
-                        | Ufunc::Divide
-                        | Ufunc::TrueDivide
-                        | Ufunc::Power
-                        | Ufunc::FloatPower
-                ))
+        // On the bits and without branches: the loops vectorize, and no NaN is compared, which
+        // would raise an error of its own.
+        let (bits, inf) = (out.to_bits(), Self::INFINITY.to_bits());
+        let normal = (bits & inf != 0) & (bits & inf != inf);
+        normal | ((bits << 1 == 0) & !zero_may_underflow(op))
     }
     #[inline]
     fn check_unary_fp(op: Ufunc, a: Self, out: Self) -> u8 {
@@ -392,19 +400,11 @@ impl RealLoopReport for f64 {
     const IS_REAL_FLOAT: bool = true;
     #[inline(always)]
     fn quiet(op: Ufunc, out: Self) -> bool {
-        out.is_normal()
-            || (out == 0.0
-                && !matches!(
-                    op,
-                    Ufunc::Exp
-                        | Ufunc::Exp2
-                        | Ufunc::Square
-                        | Ufunc::Multiply
-                        | Ufunc::Divide
-                        | Ufunc::TrueDivide
-                        | Ufunc::Power
-                        | Ufunc::FloatPower
-                ))
+        // On the bits and without branches: the loops vectorize, and no NaN is compared, which
+        // would raise an error of its own.
+        let (bits, inf) = (out.to_bits(), Self::INFINITY.to_bits());
+        let normal = (bits & inf != 0) & (bits & inf != inf);
+        normal | ((bits << 1 == 0) & !zero_may_underflow(op))
     }
     #[inline]
     fn check_unary_fp(op: Ufunc, a: Self, out: Self) -> u8 {
@@ -479,15 +479,15 @@ macro_rules! ufuncs {
     (@loop $op:ident one $f:expr) => { |c| one::<T, _>(c, $f) };
     (@loop $op:ident two $f:expr) => { |c| two::<T, _>(c, $f) };
     (@loop $op:ident one_fp $f:expr) => {
-        |c| one_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
+        |c| one_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
     };
     (@loop $op:ident two_fp $f:expr) => {
-        |c| two_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+        |c| two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
     };
     (@loop $op:ident two_num_fp $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 two::<T, _>(c, $f)
             }
@@ -496,7 +496,7 @@ macro_rules! ufuncs {
     (@loop $op:ident one_num_fp $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                one_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
+                one_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
             } else {
                 one::<T, _>(c, $f)
             }
@@ -505,7 +505,7 @@ macro_rules! ufuncs {
     (@loop $op:ident division $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_div_flag, $f)
             }
@@ -514,7 +514,7 @@ macro_rules! ufuncs {
     (@loop $op:ident fmod $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_fmod_flag, $f)
             }
@@ -523,7 +523,7 @@ macro_rules! ufuncs {
     (@loop $op:ident power $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_power_flag, $f)
             }

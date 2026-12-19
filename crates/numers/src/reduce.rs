@@ -276,7 +276,7 @@ pub(crate) fn pairwise_slice<T: Copy + Sync, R: Copy + Send>(
                 })
                 .collect::<Vec<R>>()
         });
-        return sums.into_iter().flatten().fold(start, |acc, x| op(acc, x));
+        return sums.into_iter().flatten().fold(start, &op);
     }
     let depth = if s.len() >= 2 * PIECE { 4 } else { 0 };
     let mut nodes = Vec::new();
@@ -1962,7 +1962,7 @@ where
                 && results == 1
                 && n_kept == 0
                 && mask_rows.is_none()
-                && let Some(s) = perm_a.as_slice::<T>()
+                && let Some(s) = perm_a.as_slice::<Complex<T>>()
             {
                 out[0] = RawBool::from(any_truthy(s, false));
             } else if !init {
@@ -1995,7 +1995,7 @@ where
                 && results == 1
                 && n_kept == 0
                 && mask_rows.is_none()
-                && let Some(s) = perm_a.as_slice::<T>()
+                && let Some(s) = perm_a.as_slice::<Complex<T>>()
             {
                 out[0] = RawBool::from(!any_truthy(s, true));
             } else if init {
@@ -2478,22 +2478,22 @@ where
     T::Mean: Default + Send + Sync,
 {
     let mut sq = vec![T::Mean::default(); results];
-    if n_kept == 0 && mask_rows.is_none() {
-        if results > 0
-            && let Some(s) = perm_a.as_slice::<T>()
-        {
-            let m = means[0];
-            let dev = |x: T| {
-                if skip.as_ref().is_some_and(|f| f(x)) {
-                    return T::Mean::default();
-                }
-                let d = Cast::<T::Mean>::cast(x).subtract(m);
-                d.multiply(d)
-            };
-            // NumPy sums an array of the deviations (zero where skipped), which needs no cast.
-            sq[0] = pairwise_slice(s, true, T::Mean::default(), dev, T::Mean::add);
-            return Ok(sq);
-        }
+    if n_kept == 0
+        && mask_rows.is_none()
+        && results > 0
+        && let Some(s) = perm_a.as_slice::<T>()
+    {
+        let m = means[0];
+        let dev = |x: T| {
+            if skip.as_ref().is_some_and(|f| f(x)) {
+                return T::Mean::default();
+            }
+            let d = Cast::<T::Mean>::cast(x).subtract(m);
+            d.multiply(d)
+        };
+        // NumPy sums an array of the deviations (zero where skipped), which needs no cast.
+        sq[0] = pairwise_slice(s, true, T::Mean::default(), dev, T::Mean::add);
+        return Ok(sq);
     }
     let skip = |x| skip.as_ref().is_some_and(|f| f(x));
     if n_kept == 0 && mask_rows.is_none() {

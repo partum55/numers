@@ -133,9 +133,9 @@ fn varying<T: Copy + Sync, K: Key>(data: &[T], key: &(impl Fn(T) -> K + Sync)) -
     let parts = par::map_pieces(data.len(), GRAIN, |from, to| {
         data[from..to]
             .iter()
-            .fold(first ^ first, |d, &v| d | (key(v) ^ first))
+            .fold(K::default(), |d, &v| d | (key(v) ^ first))
     });
-    let (to, from) = parts.into_iter().fold(first ^ first, |a, b| a | b).span();
+    let (to, from) = parts.into_iter().fold(K::default(), |a, b| a | b).span();
     (from, to)
 }
 

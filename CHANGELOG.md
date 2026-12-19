@@ -12,8 +12,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   and calls on small arrays that looked up the thread pool without using it.
 - Faster `sort`, `argsort` and `unique` (with `unique_all`, `unique_counts`, `unique_inverse`, `unique_values`) of
   booleans, integers and floats: a radix sort by keys that order as the values do, on threads from 65,536 elements.
-  `argsort` and `unique` were 3 to 12 times slower than NumPy; `argsort` from about 1M elements and `unique` of
-  integers are now faster than NumPy, but a float `sort` below 1M elements is still about half NumPy's speed.
+  They were 2 to 12 times slower than NumPy. Now `argsort` from about 100,000 elements, `sort` from about 1M,
+  `unique` of integers, `unique_all` and `unique_inverse` match or beat NumPy; a float `sort` of 1,000 to 10,000
+  elements is still 2 to 3 times slower than NumPy's AVX-512 sort.
   Every kind of `argsort` now gives the stable order, which is one of the orders NumPy's quicksort and heapsort may
   give, and `sort(kind="stable")` keeps the order of `0.0` and `-0.0` and of NaNs as NumPy does.
 

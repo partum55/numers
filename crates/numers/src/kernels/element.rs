@@ -463,6 +463,36 @@ macro_rules! frexp_slice {
 frexp_slice!(frexp_f64, frexp_f64_part, f64);
 frexp_slice!(frexp_f32, frexp_f32_part, f32);
 
+macro_rules! modf_slice {
+    ($name:ident, $part:ident, $t:ty) => {
+        #[inline(always)]
+        fn $part(src: &[$t], frac: &mut [$t], int: &mut [$t]) {
+            for ((&x, f), i) in src.iter().zip(frac.iter_mut()).zip(int.iter_mut()) {
+                let t = x.trunc();
+                let d = x - t;
+                *i = t;
+                *f = if d == 0.0 || x.is_infinite() {
+                    (0.0 as $t).copysign(x)
+                } else {
+                    d
+                };
+            }
+        }
+
+        /// [`Float::modf`] of each of `src`, into `frac` and `int` (all of one length), in a loop
+        /// the compiler vectorizes.
+        pub(crate) fn $name(src: &[$t], frac: &mut [$t], int: &mut [$t]) {
+            crate::kernels::walk::simd(
+                #[inline(always)]
+                || $part(src, frac, int),
+            )
+        }
+    };
+}
+
+modf_slice!(modf_f64, modf_f64_part, f64);
+modf_slice!(modf_f32, modf_f32_part, f32);
+
 /// Chebyshev evaluation, matching NumPy's `i0` (`_chbevl`) for Cephes Bessel I0.
 #[inline]
 fn chbevl<T: Float>(x: T, vals: &[f64]) -> T {
@@ -857,6 +887,50 @@ mod tests {
     unsafe extern "C" {
         fn ldexp(x: f64, exp: std::ffi::c_int) -> f64;
         fn frexp(x: f64, exp: *mut std::ffi::c_int) -> f64;
+    }
+
+    /// The vectorized `modf` gives [`super::Float::modf`]'s bits on every kind of number.
+    #[test]
+    fn modf_slice_matches_scalar() {
+        use super::Float;
+        let src = [
+            0.0,
+            -0.0,
+            1.5,
+            -1.5,
+            2.0,
+            -3.0,
+            1e300,
+            -1e-310,
+            5e-324,
+            0.3,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+            4503599627370497.5,
+        ];
+        let (mut f, mut i) = ([0.0; 15], [0.0; 15]);
+        super::modf_f64(&src, &mut f, &mut i);
+        for (k, &x) in src.iter().enumerate() {
+            let (ef, ei) = x.modf();
+            assert_eq!(
+                (f[k].to_bits(), i[k].to_bits()),
+                (ef.to_bits(), ei.to_bits()),
+                "{x}"
+            );
+        }
+        let src32: Vec<f32> = src.iter().map(|&x| x as f32).collect();
+        let (mut f, mut i) = (vec![0.0f32; 15], vec![0.0f32; 15]);
+        super::modf_f32(&src32, &mut f, &mut i);
+        for (k, &x) in src32.iter().enumerate() {
+            let (ef, ei) = x.modf();
+            assert_eq!(
+                (f[k].to_bits(), i[k].to_bits()),
+                (ef.to_bits(), ei.to_bits()),
+                "{x}"
+            );
+        }
     }
 
     /// The bit-level `scalbn` and `frexp` give the C library's results, bit for bit, on

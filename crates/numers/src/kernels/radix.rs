@@ -8,6 +8,11 @@ use super::par;
 
 /// Up to this length a comparison sort of the keys is faster.
 const SMALL: usize = 1500;
+/// Fewer elements than this, with keys that take [`COMPARE_PASSES`] passes or more (the bits of
+/// float64 and of wide 64-bit integers), sort by comparison. Keys of 32 bits take fewer passes,
+/// which are faster than comparisons.
+const COMPARE_BELOW: usize = 1 << 15;
+const COMPARE_PASSES: u32 = 5;
 /// The same for a bucket of the first pass, whose keys have fewer bits left to sort by.
 const SMALL_BUCKET: usize = 256;
 /// From this length the first pass goes by the top 8 bits that vary, and the buckets it makes,
@@ -230,6 +235,16 @@ pub(crate) fn sort<T: Copy + Default + Send + Sync, K: Key>(
     key: impl Fn(T) -> K + Sync,
     stable: bool,
 ) {
+    sort_by(data, key, stable, true);
+}
+
+/// [`sort`], by comparison for few elements with wide keys only if `compare`.
+fn sort_by<T: Copy + Default + Send + Sync, K: Key>(
+    data: &mut [T],
+    key: impl Fn(T) -> K + Sync,
+    stable: bool,
+    compare: bool,
+) {
     let n = data.len();
     if n <= SMALL {
         if stable {
@@ -241,6 +256,16 @@ pub(crate) fn sort<T: Copy + Default + Send + Sync, K: Key>(
     }
     let (lo, hi) = varying(data, &key);
     if hi == 0 {
+        return;
+    }
+    // Keys whose varying bits take many passes (the bits of floats, wide integers) sort faster
+    // by comparison while the elements are few.
+    if compare && n < COMPARE_BELOW && Plan::new(lo, hi, n).passes >= COMPARE_PASSES {
+        if stable {
+            data.sort_by_key(|&v| key(v));
+        } else {
+            data.sort_unstable_by_key(|&v| key(v));
+        }
         return;
     }
     // Zeroed memory costs nothing until it is written.
@@ -343,7 +368,9 @@ fn argsort_as<T: Copy + Sync, K: Key, P: Index, O: Index>(
     if pairs.len() <= SMALL {
         pairs.sort_unstable();
     } else {
-        sort(&mut pairs, |(k, _)| k, true);
+        // Pairs of a key and a position sort no faster by comparison: the positions are
+        // compared too, and a stable comparison sort moves them more.
+        sort_by(&mut pairs, |(k, _)| k, true, false);
     }
     for (o, (_, p)) in out.iter_mut().zip(pairs) {
         *o = O::at(p.get());

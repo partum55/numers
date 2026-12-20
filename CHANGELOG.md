@@ -9,6 +9,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Changed
 
+- `sort` of fewer than 32,768 elements whose keys need five radix passes or more (float64, 64-bit integers that
+  vary in most of their bits) compares the same keys instead: 1.4x–2.3x faster from 1,500 elements, with the same
+  order. `argsort` and arrays of 32-bit keys keep the radix sort, which is faster for them.
 - `reduceat` of `add`, `maximum`, `minimum`, `fmax` and `fmin` on real numbers runs one loop for that function, in
   the same order (`maximum` and `minimum` in vector lanes), without a check of floating point errors per element:
   4x faster, as fast as NumPy. Results that are not finite, and zeros from `maximum` and `minimum`, are computed

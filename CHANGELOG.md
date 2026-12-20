@@ -6,6 +6,13 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- `argpartition` of numbers selects on one integer per element, the dtype's sort key and the position packed
+  together, instead of (position, value) pairs compared NaN-aware: 1.2x–3.8x faster for float32, bool, int32
+  and smaller, 1.2x–2.9x for float64 (unchanged for 64-bit integers). The order is the same as before: the same
+  comparisons with the same tie-break.
+
 ## [1.0.0] - 2026-12-19
 
 The first stable release of numers 1.x. Since 0.1.7, numers is no longer a layer over NumPy: it is a complete array

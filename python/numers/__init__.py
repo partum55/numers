@@ -37,13 +37,15 @@ from ._types import ScalarType, common_type, mintypecode, sctypeDict, typecodes,
 from ._tricks import broadcast, c_, index_exp, mgrid, ogrid, piecewise, r_, s_
 from ._poly import poly, poly1d, polyadd, polyder, polydiv, polyfit, polyint, polymul, polysub, polyval, roots
 from ._products import cross, dot, einsum, einsum_path, inner, kron, outer, tensordot, vdot
-from ._io import (frombuffer, fromfile, fromstring, genfromtxt, load, loadtxt, save, savetxt, savez,
+from ._io import (frombuffer, fromfile, fromregex, fromstring, genfromtxt, load, loadtxt, save, savetxt, savez,
                   savez_compressed)
 from ._numers import (Array, __version__, arange, dtype, empty, from_dlpack, full, may_share_memory, min_scalar_type,
                       ones, shares_memory, ufunc, zeros)
 from ._scalars import (bool, bytes_, character, complex64, complex128, complexfloating, datetime64, flexible, float16,
                        float32, float64, floating, generic, inexact, int8, int16, int32, int64, integer, number,
                        signedinteger, str_, timedelta64, uint8, uint16, uint32, uint64, unsignedinteger, void)
+from . import lib, rec
+from .rec import recarray, record
 
 bool_ = bool
 True_, False_ = bool(True), bool(False)

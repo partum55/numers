@@ -960,9 +960,22 @@ impl PyArray {
             .borrow()
             .__len__()
             .map_err(|_| PyTypeError::new_err("iteration over a 0-d array"))?;
-        let items = (0..n as isize)
-            .map(|i| Self::__getitem__(slf, &i.into_pyobject(slf.py())?.into_any()))
-            .collect::<PyResult<Vec<_>>>()?;
+        let a = slf.borrow().inner.clone();
+        let items = if a.ndim() == 1 && (a.dtype().is_numeric() || a.dtype().is_time()) {
+            // The elements themselves, without an index object each.
+            (0..n)
+                .map(|i| {
+                    let s = a
+                        .get_scalar(&[i])
+                        .map_err(|e| crate::error::to_py(slf.py(), e, "iter"))?;
+                    scalar::to_py(slf.py(), s)
+                })
+                .collect::<PyResult<Vec<_>>>()?
+        } else {
+            (0..n as isize)
+                .map(|i| Self::__getitem__(slf, &i.into_pyobject(slf.py())?.into_any()))
+                .collect::<PyResult<Vec<_>>>()?
+        };
         Ok(PyList::new(slf.py(), items)?
             .try_iter()?
             .into_any()

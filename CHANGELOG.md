@@ -8,6 +8,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Changed
 
+- A list or tuple of numers arrays of one shape (`asarray([x < 0, x >= 0])`) is stacked with one cast per array
+  instead of one per element: 1,000x faster at 1,000,000 elements, and `piecewise`, which makes its conditions
+  that way, 25x faster.
+- Iterating a 1-d array reads its elements directly (7x faster), and `ndenumerate` reads through `a.flat`
+  instead of indexing once per element (3x faster).
 - `a[i]` and `a[i, j]` with Python ints read the element directly, and numers scalars are made without their
   Python `__new__`: indexing one element is 4x faster (454 ns to about 100 ns), `a.item(i)` 2x.
 - `broadcast` makes its iterators only when they are first used: `broadcast(x, y).shape` is 4.5x faster.

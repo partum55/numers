@@ -117,8 +117,8 @@ def ndindex(*shape):
 
 def ndenumerate(arr):
     a = _asarray(arr)
-    for idx in ndindex(a.shape):
-        yield idx, a[idx]
+    # `a.flat` reads each element when it is reached, as `a[idx]` does, without the index.
+    yield from zip(ndindex(a.shape), a.flat)
 
 
 def apply_along_axis(func1d, axis, arr, *args, **kwargs):

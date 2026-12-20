@@ -29,6 +29,40 @@ enum Kind {
     Product(Gufunc),
 }
 
+/// NEP 13 for `numers` ufuncs: the first operand or `out` whose type has
+/// `__numers_ufunc__(name, args, kwargs)` (`numers.ma.MaskedArray`) takes the call; `None`
+/// if there is none or it gives `NotImplemented`.
+fn overridden<'py>(
+    name: &str,
+    py: Python<'py>,
+    args: &[Obj<'py>],
+    out: Option<&Obj<'py>>,
+    kw: &Bound<'py, PyDict>,
+) -> PyResult<Option<Py<PyAny>>> {
+    let Some(h) = args.iter().chain(out).find_map(hook) else {
+        return Ok(None);
+    };
+    if let Some(o) = out {
+        kw.set_item("out", o)?;
+    }
+    let r = h.call1((name, PyTuple::new(py, args)?, kw))?;
+    Ok((!r.is(py.NotImplemented())).then(|| r.unbind()))
+}
+
+/// The `__numers_ufunc__` of the type of `o`, for objects that are not arrays or numbers.
+fn hook<'py>(o: &Obj<'py>) -> Option<Obj<'py>> {
+    if o.is_instance_of::<PyArray>()
+        || o.is_none()
+        || o.is_exact_instance_of::<PyFloat>()
+        || o.is_exact_instance_of::<PyInt>()
+    {
+        return None;
+    }
+    o.get_type()
+        .getattr(pyo3::intern!(o.py(), "__numers_ufunc__"))
+        .ok()
+}
+
 #[pyclass(name = "ufunc", module = "numers", frozen)]
 pub struct PyUfunc(Kind);
 
@@ -77,6 +111,16 @@ const PER_OPERAND: &str = "must use `...` as `out=...` and not per-operand/in a 
 pub enum OutArg<'py> {
     Missing,
     Given(Obj<'py>),
+}
+
+impl<'py> OutArg<'py> {
+    /// The `out` given, unless it is `None`.
+    fn given(&self) -> Option<&Obj<'py>> {
+        match self {
+            OutArg::Given(o) if !o.is_none() => Some(o),
+            _ => None,
+        }
+    }
 }
 
 impl<'a, 'py> FromPyObject<'a, 'py> for OutArg<'py> {
@@ -752,7 +796,14 @@ impl PyUfunc {
         {
             let refs: Vec<&Obj<'py>> = args.iter().collect();
             let done = ufunc_with(py, op, &refs, None, None, casting_of(casting)?, None)?;
-            return done.ok_or_else(|| no_loop(op, &[]));
+            if let Some(r) = done {
+                return Ok(r);
+            }
+            let kw = PyDict::new(py);
+            return match overridden(self.__name__(), py, &args, None, &kw)? {
+                Some(r) => Ok(r),
+                None => Err(no_loop(op, &[])),
+            };
         }
         let name = self.__name__();
         let (nin, nargs) = (self.nin(), self.nargs());
@@ -782,6 +833,25 @@ impl PyUfunc {
                 given.resize(nargs - nin, py.None().into_bound(py));
                 PyTuple::new(py, given)?.into_any()
             });
+        }
+        if args.iter().chain(out.given()).any(|a| hook(a).is_some()) {
+            let kw = match kwargs {
+                Some(k) => k.copy()?,
+                None => PyDict::new(py),
+            };
+            if let Some(w) = &r#where {
+                kw.set_item("where", w)?;
+            }
+            if casting != "same_kind" {
+                kw.set_item("casting", casting)?;
+            }
+            if let Some(d) = &dtype {
+                kw.set_item("dtype", d)?;
+            }
+            if let Some(r) = overridden(self.__name__(), py, &args, out.given(), &kw)? {
+                return Ok(r);
+            }
+            return Err(no_types(name));
         }
         if kwargs.is_none()
             && dtype.is_none()

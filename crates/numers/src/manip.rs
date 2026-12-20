@@ -688,6 +688,7 @@ fn concat_axis(arrays: &[&Array], axis: usize) -> Result<Array> {
             .checked_add(arr.shape()[axis])
             .ok_or(Error::Overflow)?;
     }
+    crate::datetime::join_check(arrays, dtype, Casting::SameKind)?;
 
     let out = Array::zeros(dtype, &out_shape, Order::C)?;
     let mut offset = 0usize;

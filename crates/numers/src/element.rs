@@ -388,11 +388,15 @@ pub(crate) fn unique(a: &Array, opts: UniqueOptions) -> Result<UniqueResult> {
     )?;
     let first = found.indices.ok_or(Error::InvalidValue)?;
     let axis = opts.axis.filter(|_| a.ndim() > 1);
-    Ok(UniqueResult {
+    let found = UniqueResult {
         values: a.take(&first, axis)?,
         indices: opts.index.then_some(first),
         ..found
-    })
+    };
+    if !opts.equal_nan && axis.is_none() && matches!(a.dtype(), DType::Timedelta(_)) {
+        return crate::datetime::nat_apart(a, found);
+    }
+    Ok(found)
 }
 
 /// `numpy.where(cond, x, y)` where `x` or `y` is not numeric.

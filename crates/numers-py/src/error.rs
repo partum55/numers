@@ -116,6 +116,7 @@ pub fn to_py(py: Python<'_>, e: Error, op: &str) -> PyErr {
         }
         Error::NotImplemented(_) | Error::NotYet { .. } => PyNotImplementedError::new_err(msg),
         Error::Io(_) => PyOSError::new_err(msg),
+        Error::Runtime(_) => pyo3::exceptions::PyRuntimeError::new_err(msg),
         _ => PyValueError::new_err(msg),
     }
 }

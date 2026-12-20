@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 use crate::kernels::element::RawBool;
 use crate::print::PrintOptions;
 use crate::reduce::{ReduceOptions, Reduction};
+use crate::sort::UniqueResult;
 use crate::ufunc::{Input, Ufunc};
 use crate::{Array, Scalar};
 
@@ -429,7 +430,10 @@ pub fn convert_timedelta(value: i64, from: TimeUnit, to: TimeUnit) -> Result<i64
         return Ok(value);
     }
     let calendar = |u: TimeUnit| matches!(u.base, Year | Month);
-    if to.is_generic() || calendar(from) != calendar(to) {
+    if !to.is_generic() && calendar(from) != calendar(to) {
+        return nonlinear(value, from, to);
+    }
+    if to.is_generic() {
         return Err(Error::Type(format!(
             "Cannot cast NumPy timedelta64 scalar from metadata {from} to {} according to the rule \
              'same_kind'",
@@ -462,6 +466,37 @@ pub fn convert_timedelta(value: i64, from: TimeUnit, to: TimeUnit) -> Result<i64
             .ok_or(Error::Overflow)?;
         fits(n.div_euclid(d))
     }
+}
+
+/// A timedelta between years or months and the other units, which NumPy allows only as an unsafe
+/// cast: a year is 365.2425 days, a month a twelfth of that. Rounded down.
+fn nonlinear(value: i64, from: TimeUnit, to: TimeUnit) -> Result<i64> {
+    // A unit as a fraction of a day.
+    let days = |b: TimeBase| -> (i128, i128) {
+        match b {
+            Year => (146_097, 400),
+            Month => (146_097, 4800),
+            Week => (7, 1),
+            b => (
+                1,
+                BASES[Day as usize..b as usize]
+                    .iter()
+                    .map(|f| i128::from(f.0.step()))
+                    .product(),
+            ),
+        }
+    };
+    let ((p, q), (r, s)) = (days(from.base), days(to.base));
+    let num = p * s * i128::from(from.count);
+    let den = q * r * i128::from(to.count);
+    let (mut g, mut h) = (num, den);
+    while h != 0 {
+        (g, h) = (h, g % h);
+    }
+    let n = i128::from(value)
+        .checked_mul(num / g)
+        .ok_or(Error::Overflow)?;
+    fits(n.div_euclid(den / g))
 }
 
 /// The finest unit that both `a` and `b` are multiples of. Joining years or months with days is
@@ -888,7 +923,7 @@ pub(crate) fn cast_text(src: &Array, to: DType) -> Result<Array> {
             DType::Bytes(0) => DType::Bytes(width),
             t => t,
         };
-        let mut texts = Vec::with_capacity(src.len());
+        let mut texts: Vec<String> = Vec::with_capacity(src.len());
         src.for_each_scalar(|_, s| {
             texts.push(match s {
                 Scalar::Datetime(v, u) => format_iso(v, u),
@@ -896,6 +931,17 @@ pub(crate) fn cast_text(src: &Array, to: DType) -> Result<Array> {
                 s => s.to_string(),
             })
         })?;
+        // Timedeltas are cut to fit, datetimes are not.
+        let room = match to {
+            DType::Str(n) | DType::Bytes(n) => n as usize,
+            _ => usize::MAX,
+        };
+        if matches!(from, DType::Datetime(_)) && texts.iter().any(|t| t.len() > room) {
+            return Err(Error::Runtime(format!(
+                "The string provided for NumPy ISO datetime formatting was too short, with length \
+                 {room}"
+            )));
+        }
         let mut bytes = Vec::with_capacity(src.len() * to.size());
         for t in texts {
             crate::strings::write(&Element::Str(t), to, &mut bytes)?;
@@ -942,6 +988,26 @@ pub(crate) fn promote(a: DType, b: DType) -> Result<Option<DType>> {
         }
         _ => return Ok(None),
     }))
+}
+
+/// Refuses to join `arrays` as `common`, their promoted dtype, where one does not cast to it by
+/// `casting`: datetimes and timedeltas promote to datetimes, but do not cast to them `same_kind`.
+pub(crate) fn join_check(arrays: &[&Array], common: DType, casting: Casting) -> Result<()> {
+    if !common.is_time() {
+        return Ok(());
+    }
+    let bad = arrays
+        .iter()
+        .find(|a| !crate::can_cast(a.dtype(), common, casting));
+    match bad {
+        Some(a) => Err(Error::Type(format!(
+            "Cannot cast array data from dtype('{}') to dtype('{}') according to the rule '{}'",
+            a.dtype().typestr(),
+            common.typestr(),
+            casting.name()
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The least strict rule that allows the cast.
@@ -1002,7 +1068,13 @@ fn floats(a: &Array, shape: &[usize]) -> Result<Vec<f64>> {
 
 /// A number as a count of time: NaN and the infinities are NaT, the rest is cut toward zero.
 fn time_of(f: f64) -> i64 {
-    if f.is_finite() { f as i64 } else { NAT }
+    // 2**63 is the first float past `i64::MAX`; -2**63 is NaT itself.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if f > -LIMIT && f < LIMIT {
+        f as i64
+    } else {
+        NAT
+    }
 }
 
 fn floor_div(x: i64, y: i64) -> i64 {
@@ -1038,6 +1110,19 @@ fn no_loop(op: Ufunc, arrays: &[Array]) -> Error {
 /// `f` on pairs of values, with NaT in where either is NaT.
 fn pairs(x: &[i64], y: &[i64], f: impl Fn(i64, i64) -> i64) -> Vec<i64> {
     let f = |(&a, &b)| if a == NAT || b == NAT { NAT } else { f(a, b) };
+    x.iter().zip(y).map(f).collect()
+}
+
+/// `f` on pairs of values as [`pairs`] does; a result that does not fit, or lands on NaT, is
+/// NumPy's `OverflowError`.
+fn checked_pairs(x: &[i64], y: &[i64], f: impl Fn(i64, i64) -> Option<i64>) -> Result<Vec<i64>> {
+    let f = |(&a, &b)| {
+        if a == NAT || b == NAT {
+            Ok(NAT)
+        } else {
+            f(a, b).filter(|&v| v != NAT).ok_or(Error::Overflow)
+        }
+    };
     x.iter().zip(y).map(f).collect()
 }
 
@@ -1199,8 +1284,8 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                 DType::Timedelta(w)
             };
             let v = match op {
-                Ufunc::Add => pairs(&x, &y, i64::wrapping_add),
-                Ufunc::Subtract => pairs(&x, &y, i64::wrapping_sub),
+                Ufunc::Add => checked_pairs(&x, &y, i64::checked_add)?,
+                Ufunc::Subtract => checked_pairs(&x, &y, i64::checked_sub)?,
                 Ufunc::Maximum => pairs(&x, &y, i64::max),
                 Ufunc::Minimum => pairs(&x, &y, i64::min),
                 _ => {
@@ -1219,7 +1304,10 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
         Ufunc::Multiply => match (ka, kb) {
             (Delta(u), Int) | (Int, Delta(u)) => {
                 let (x, y) = joined(u)?;
-                done(pairs(&x, &y, i64::wrapping_mul), DType::Timedelta(u))
+                done(
+                    checked_pairs(&x, &y, i64::checked_mul)?,
+                    DType::Timedelta(u),
+                )
             }
             (Delta(u), Float) | (Float, Delta(u)) => {
                 let (t, f) = if matches!(ka, Delta(_)) {
@@ -1340,6 +1428,18 @@ fn combined(x: &Array, y: &Array, f: impl Fn(i64, i64) -> i64) -> Result<Array> 
     )
 }
 
+/// The sums that `f` makes of `x`, an `i64` array (a sum or a running sum), exactly: `f` adds
+/// the high and the low halves of the values apart, which cannot overflow.
+fn wide_sums(x: &Array, f: impl Fn(&Array) -> Result<Array>) -> Result<(Vec<usize>, Vec<i128>)> {
+    let hi = f(&mapped(x, |v| v >> 32)?)?;
+    let lo = f(&mapped(x, |v| v & 0xffff_ffff)?)?;
+    let p: Vec<i64> = hi.to_vec().ok_or(Error::InvalidValue)?;
+    let q: Vec<i64> = lo.to_vec().ok_or(Error::InvalidValue)?;
+    let wide = p.into_iter().zip(q);
+    let wide = wide.map(|(p, q)| (i128::from(p) << 32) + i128::from(q));
+    Ok((hi.shape().to_vec(), wide.collect()))
+}
+
 /// `what` over `axes` of an array of this family. NaT wins `min`, `max`, `sum` and `mean`, and
 /// is skipped by `fmin` and `fmax`; datetimes have no sum.
 pub(crate) fn reduce(
@@ -1352,11 +1452,7 @@ pub(crate) fn reduce(
     let dtype = a.dtype();
     let unit = unit_of(dtype);
     let dated = matches!(dtype, DType::Datetime(_));
-    if opts.dtype.is_some_and(|d| d != dtype) {
-        return Err(Error::Type(format!(
-            "Cannot reduce an array of {dtype} in another dtype"
-        )));
-    }
+    // NumPy keeps the dtype of times whatever `dtype=` says.
     let initial = match opts.initial {
         None => None,
         Some(Scalar::Datetime(v, u)) => Some(Scalar::I64(convert_datetime(v, u, unit)?)),
@@ -1402,8 +1498,23 @@ pub(crate) fn reduce(
             num,
         )?,
         Sum | Mean if !dated => {
-            let s = run(&mapped(a, |v| if v == NAT { 0 } else { v })?, Sum, num)?;
-            let s = combined(&s, &nat()?, |s, n| if n == NAT { NAT } else { s })?;
+            let zeroed = mapped(a, |v| if v == NAT { 0 } else { v })?;
+            let plain = ReduceOptions {
+                initial: None,
+                ..num
+            };
+            let (shape, wide) = wide_sums(&zeroed, |p| run(p, Sum, plain))?;
+            let first = match num.initial {
+                Some(s) => i128::from(s.to_i64().ok_or(Error::InvalidValue)?),
+                None => 0,
+            };
+            let nats: Vec<i64> = nat()?.to_vec().ok_or(Error::InvalidValue)?;
+            let s = wide
+                .into_iter()
+                .zip(nats)
+                .map(|(w, n)| fits(w + first).map(|s| if n == NAT { NAT } else { s }))
+                .collect::<Result<Vec<i64>>>()?;
+            let s = Array::from_vec(s, &shape)?;
             if what == Mean {
                 let ones = Array::from_vec(vec![1i64; a.len()], a.shape())?;
                 let count = run(
@@ -1441,7 +1552,7 @@ pub(crate) fn reduce(
 /// The running sum of an array of timedeltas; NaT from the first one on.
 pub(crate) fn cumulate(a: &Array, axis: Option<isize>, opts: ReduceOptions<'_>) -> Result<Array> {
     let dtype = a.dtype();
-    if matches!(dtype, DType::Datetime(_)) || opts.dtype.is_some_and(|d| d != dtype) {
+    if matches!(dtype, DType::Datetime(_)) {
         return Err(Error::Type(format!(
             "ufunc 'add' cannot use operands with types dtype('{}') and dtype('{}')",
             dtype.typestr(),
@@ -1450,9 +1561,16 @@ pub(crate) fn cumulate(a: &Array, axis: Option<isize>, opts: ReduceOptions<'_>) 
     }
     let zeroed = mapped(a, |v| if v == NAT { 0 } else { v })?;
     let nats = mapped(a, |v| i64::from(v == NAT))?;
-    let s = crate::reduce::cumsum(&zeroed, axis, None, None)?;
-    let n = crate::reduce::cumsum(&nats, axis, None, None)?;
-    let r = combined(&s, &n, |s, n| if n > 0 { NAT } else { s })?.view_as(dtype)?;
+    let (shape, wide) = wide_sums(&zeroed, |p| crate::reduce::cumsum(p, axis, None, None))?;
+    let n: Vec<i64> = crate::reduce::cumsum(&nats, axis, None, None)?
+        .to_vec()
+        .ok_or(Error::InvalidValue)?;
+    let s = wide
+        .into_iter()
+        .zip(n)
+        .map(|(w, n)| if n > 0 { Ok(NAT) } else { fits(w) })
+        .collect::<Result<Vec<i64>>>()?;
+    let r = Array::from_vec(s, &shape)?.view_as(dtype)?;
     match opts.out {
         Some(o) => {
             crate::manip::copyto(o, &r, Casting::SameKind, None)?;
@@ -1476,9 +1594,79 @@ pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
         .collect()
 }
 
+/// `found`, the `unique` of the timedeltas `a` with one NaT at the end, with every NaT apart as
+/// NumPy has them without `equal_nan`.
+pub(crate) fn nat_apart(a: &Array, found: UniqueResult) -> Result<UniqueResult> {
+    let ints = |x: &Array| -> Result<Vec<i64>> {
+        x.astype(DType::I64)?.to_vec().ok_or(Error::InvalidValue)
+    };
+    let flat = a.ravel(crate::Order::C)?.view_as(DType::I64)?;
+    let nats: Vec<i64> = (ints(&flat)?.iter().enumerate())
+        .filter(|&(_, &v)| v == NAT)
+        .map(|(i, _)| i as i64)
+        .collect();
+    if nats.len() < 2 {
+        return Ok(found);
+    }
+    let last = found.values.len() - 1;
+    // `v` without its last entry, then `more`, in the dtype and shape of `like`.
+    let swap = |like: &Array, more: &[i64]| -> Result<Array> {
+        let mut v = ints(like)?;
+        v.truncate(last);
+        v.extend_from_slice(more);
+        let n = v.len();
+        Array::from_vec(v, &[n])?.astype(like.dtype())
+    };
+    let values = swap(&found.values.view_as(DType::I64)?, &vec![NAT; nats.len()])?;
+    let inverse = match found.inverse {
+        Some(inv) => {
+            let mut v = ints(&inv)?;
+            for (j, &i) in nats.iter().enumerate() {
+                v[i as usize] = (last + j) as i64;
+            }
+            Some(Array::from_vec(v, inv.shape())?.astype(inv.dtype())?)
+        }
+        None => None,
+    };
+    Ok(UniqueResult {
+        values: values.view_as(a.dtype())?,
+        indices: found.indices.map(|x| swap(&x, &nats)).transpose()?,
+        counts: (found.counts)
+            .map(|x| swap(&x, &vec![1; nats.len()]))
+            .transpose()?,
+        inverse,
+    })
+}
+
+/// `a == b` or `a != b` (`op`) as NumPy's operators have it where one is a time: where the
+/// ufunc has no loop (dates and numbers, text or timedeltas), everything is unequal, in the
+/// broadcast shape. `None` if neither is a time or the error is another.
+pub fn unlike(op: Ufunc, a: &Array, b: &Array) -> Result<Option<Array>> {
+    let ne = match op {
+        Ufunc::Equal => false,
+        Ufunc::NotEqual => true,
+        _ => return Ok(None),
+    };
+    if !a.dtype().is_time() && !b.dtype().is_time() {
+        return Ok(None);
+    }
+    match ufunc(op, &[Input::Array(a), Input::Array(b)], None) {
+        Err(Error::Type(_)) => {
+            let shape = crate::layout::broadcast_many(&[a.shape(), b.shape()])?.to_vec();
+            let n = shape.iter().product();
+            Array::from_vec(vec![RawBool::from(ne); n], &shape).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Whether `a` and `b`, broadcast, are equal everywhere; NaT equals NaT only if `equal_nan`.
+/// Dates and numbers (or anything else `equal` has no loop for) are never equal.
 pub(crate) fn all_equal(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> {
-    let eq = ufunc(Ufunc::Equal, &[Input::Array(a), Input::Array(b)], None)?;
+    let eq = match ufunc(Ufunc::Equal, &[Input::Array(a), Input::Array(b)], None) {
+        Err(Error::Type(_)) => return Ok(false),
+        eq => eq?,
+    };
     let eq: Vec<i64> = eq.astype(DType::I64)?.to_vec().ok_or(Error::InvalidValue)?;
     if !equal_nan {
         return Ok(eq.iter().all(|&e| e != 0));
@@ -1577,13 +1765,7 @@ pub fn datetime_as_string(
                     "Cannot create a datetime string as units '{name}' from a NumPy datetime \
                      with units '{}' according to the rule '{}'",
                     own.base.symbol(),
-                    match casting {
-                        Casting::No => "no",
-                        Casting::Equiv => "equiv",
-                        Casting::Safe => "safe",
-                        Casting::SameKind => "same_kind",
-                        Casting::Unsafe => "unsafe",
-                    }
+                    casting.name()
                 )));
             }
             Some(to)
@@ -1607,6 +1789,11 @@ pub fn datetime_as_string(
                 base: lossless(Moment::new(v, own)),
                 count: 1,
             },
+            // NumPy writes weeks as the days they are, not the first day of their week.
+            Some(u) if u.base == Week => TimeUnit {
+                base: Day,
+                count: 1,
+            },
             Some(u) => u,
             None => own,
         };
@@ -1628,9 +1815,24 @@ pub fn datetime_as_string(
 }
 
 /// `numpy.arange` of datetimes or timedeltas: `start` and `stop` are times (or counts of the unit
-/// of `dtype`), `step` a timedelta or a count.
-pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Array> {
-    let dated = matches!(dtype, Some(DType::Datetime(_))) || matches!(start, Scalar::Datetime(..));
+/// of `dtype`), `step` a timedelta or a count. Without `start`, timedeltas start at 0; datetimes
+/// need one.
+pub fn arange(
+    start: Option<Scalar>,
+    stop: Scalar,
+    step: Scalar,
+    dtype: Option<DType>,
+) -> Result<Array> {
+    let dated = matches!(dtype, Some(DType::Datetime(_)))
+        || matches!(start.unwrap_or(stop), Scalar::Datetime(..));
+    let Some(start) = start else {
+        if dated {
+            return Err(Error::value(
+                "arange requires both a start and a stop for NumPy datetime64 ranges",
+            ));
+        }
+        return arange(Some(Scalar::I64(0)), stop, step, dtype);
+    };
     let mut unit = dtype.map_or(TimeUnit::GENERIC, unit_of);
     for s in [start, stop, step] {
         if let Scalar::Datetime(_, u) | Scalar::Timedelta(_, u) = s {
@@ -1666,7 +1868,7 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
     };
     let step = count(step, false)?;
     if step == 0 {
-        return Err(Error::ZeroStep);
+        return Err(Error::value("arange: step cannot be zero"));
     }
     if dated && unit.is_generic() {
         return Err(Error::value(
@@ -1791,21 +1993,55 @@ mod tests {
         assert_eq!(convert_datetime(7, unit("D"), unit("2W")).unwrap(), 0);
         assert_eq!(convert_timedelta(-90, unit("s"), unit("m")).unwrap(), -2);
         assert_eq!(convert_timedelta(3, unit("Y"), unit("M")).unwrap(), 36);
-        assert!(convert_timedelta(3, unit("Y"), unit("D")).is_err());
+        assert_eq!(convert_timedelta(3, unit("Y"), unit("D")).unwrap(), 1095);
+        assert_eq!(convert_timedelta(-1, unit("Y"), unit("D")).unwrap(), -366);
+        assert_eq!(
+            convert_timedelta(1, unit("M"), unit("s")).unwrap(),
+            2_629_746
+        );
+        assert_eq!(convert_timedelta(-1, unit("D"), unit("M")).unwrap(), -1);
         assert_eq!(convert_timedelta(NAT, unit("Y"), unit("D")).unwrap(), NAT);
+    }
+
+    #[test]
+    fn dates_and_numbers_are_unequal() {
+        let d = Array::from_vec(vec![0i64, 1], &[2]).unwrap();
+        let d = d.view_as(DType::Datetime(unit("D"))).unwrap();
+        let n = Array::from_vec(vec![0i64], &[1]).unwrap();
+        let eq = [Input::Array(&d), Input::Array(&n)];
+        assert!(ufunc(Ufunc::Equal, &eq, None).is_err());
+        let ne = unlike(Ufunc::NotEqual, &d, &n).unwrap().unwrap();
+        let ne: Vec<i64> = ne.astype(DType::I64).unwrap().to_vec().unwrap();
+        assert_eq!(ne, [1, 1]);
+        assert!(unlike(Ufunc::Less, &d, &n).unwrap().is_none());
+        assert!(!all_equal(&d, &n, false).unwrap());
     }
 
     #[test]
     fn arange_and_auto_text() {
         let days = DType::Datetime(unit("D"));
-        let a = arange(Scalar::I64(5), Scalar::I64(3), Scalar::I64(1), Some(days)).unwrap();
+        let a = arange(
+            Some(Scalar::I64(5)),
+            Scalar::I64(3),
+            Scalar::I64(1),
+            Some(days),
+        )
+        .unwrap();
+        assert!(arange(None, Scalar::I64(3), Scalar::I64(1), Some(days)).is_err());
+        let zero = arange(
+            Some(Scalar::I64(5)),
+            Scalar::I64(3),
+            Scalar::I64(0),
+            Some(days),
+        );
+        assert!(matches!(zero, Err(Error::Value(_))));
         assert_eq!(
             a.view_as(DType::I64).unwrap().to_vec::<i64>().unwrap(),
             [5, 6, 7]
         );
         let start = Scalar::Datetime(10, unit("D"));
         let a = arange(
-            start,
+            Some(start),
             Scalar::Timedelta(36, unit("h")),
             Scalar::Timedelta(12, unit("h")),
             None,

@@ -1841,6 +1841,9 @@ impl Ufunc {
         out: Option<&Array>,
     ) -> Result<Array> {
         self.check_binary("accumulate")?;
+        if self == Ufunc::Add && matches!(a.dtype(), DType::Timedelta(_)) {
+            return crate::reduce::cumsum(a, Some(axis), dtype, out);
+        }
         let out_dtype = out.map(Array::dtype);
         crate::element::numbers_only("accumulate", [Some(a.dtype()), dtype, out_dtype])?;
         let ax = resolve_axis(axis, a.ndim())?;

@@ -71,6 +71,8 @@ pub enum Error {
     Type(String),
     /// A matrix that the linear algebra cannot work with, with NumPy's message (its `LinAlgError`).
     LinAlg(String),
+    /// A failure that NumPy reports as its `RuntimeError`, with NumPy's message.
+    Runtime(String),
 }
 
 impl Error {
@@ -152,7 +154,8 @@ impl fmt::Display for Error {
             | Error::Index(msg)
             | Error::Type(msg)
             | Error::Promotion(msg)
-            | Error::LinAlg(msg) => f.write_str(msg),
+            | Error::LinAlg(msg)
+            | Error::Runtime(msg) => f.write_str(msg),
         }
     }
 }

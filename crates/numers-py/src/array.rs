@@ -372,6 +372,23 @@ fn binary(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<
     Ok(ufunc(py, op, &[a, b], None)?.unwrap_or_else(|| py.NotImplemented()))
 }
 
+/// `==` or `!=`: the ufunc, or where it has no loop for a time, [`numers::datetime::unlike`].
+fn compare(slf: &Bound<'_, PyArray>, other: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
+    let py = slf.py();
+    let e = match binary(slf.as_any(), other, op) {
+        Err(e) if e.is_instance_of::<PyTypeError>(py) => e,
+        r => return r,
+    };
+    let a = slf.borrow().inner.clone();
+    let Ok((b, _)) = crate::convert::to_array(other, None) else {
+        return Err(e);
+    };
+    match guard(py, ufunc_name(op), || numers::datetime::unlike(op, &a, &b))? {
+        Some(r) => result(py, r, None),
+        None => Err(e),
+    }
+}
+
 fn unary(a: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
     let py = a.py();
     Ok(ufunc(py, op, &[a], None)?.unwrap_or_else(|| py.NotImplemented()))
@@ -683,11 +700,11 @@ impl PyArray {
     }
 
     fn __eq__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
-        binary(slf.as_any(), other, Ufunc::Equal)
+        compare(slf, other, Ufunc::Equal)
     }
 
     fn __ne__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
-        binary(slf.as_any(), other, Ufunc::NotEqual)
+        compare(slf, other, Ufunc::NotEqual)
     }
 
     fn __lt__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {

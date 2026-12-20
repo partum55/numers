@@ -634,6 +634,17 @@ impl Casting {
             _ => return Err(Error::InvalidValue),
         })
     }
+
+    /// The name NumPy gives the rule: `"same_kind"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Casting::No => "no",
+            Casting::Equiv => "equiv",
+            Casting::Safe => "safe",
+            Casting::SameKind => "same_kind",
+            Casting::Unsafe => "unsafe",
+        }
+    }
 }
 
 /// An operand for [`result_type`], following NEP 50 weak scalar rules.

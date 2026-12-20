@@ -635,6 +635,14 @@ pub fn full_like(
     Ok(out)
 }
 
+/// [`arange`] from 0 to `stop`; datetimes have no such range.
+pub fn arange_to(stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Array> {
+    if dtype.is_some_and(DType::is_time) || [stop, step].iter().any(|s| s.dtype().is_time()) {
+        return crate::datetime::arange(None, stop, step, dtype);
+    }
+    arange(Scalar::I64(0), stop, step, dtype)
+}
+
 /// Maximum number of elements allowed in [`arange`] to prevent accidental OOM.
 const MAX_ARANGE_LEN: usize = 1 << 30;
 
@@ -645,7 +653,7 @@ const MAX_ARANGE_LEN: usize = 1 << 30;
 pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Array> {
     if dtype.is_some_and(DType::is_time) || [start, stop, step].iter().any(|s| s.dtype().is_time())
     {
-        return crate::datetime::arange(start, stop, step, dtype);
+        return crate::datetime::arange(Some(start), stop, step, dtype);
     }
     let target = match dtype {
         Some(dt) => dt,

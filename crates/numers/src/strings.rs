@@ -339,6 +339,11 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Casting {
 ///
 /// Two strings of one kind compare and are joined by `add`, as in NumPy.
 pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<Array> {
+    // Text and times only ever compare unequal; the times decide.
+    let dtypes = args.iter().map(|i| crate::element::dtype_of(Some(*i)));
+    if dtypes.flatten().any(DType::is_time) {
+        return crate::datetime::ufunc(op, args, dtype);
+    }
     let (None, [Input::Array(a), Input::Array(b)]) = (dtype, args) else {
         return no_ufunc(op, args);
     };

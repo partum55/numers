@@ -1841,6 +1841,9 @@ impl Ufunc {
         out: Option<&Array>,
     ) -> Result<Array> {
         self.check_binary("accumulate")?;
+        if self == Ufunc::Add && matches!(a.dtype(), DType::Timedelta(_)) {
+            return crate::reduce::cumsum(a, Some(axis), dtype, out);
+        }
         let out_dtype = out.map(Array::dtype);
         crate::element::numbers_only("accumulate", [Some(a.dtype()), dtype, out_dtype])?;
         let ax = resolve_axis(axis, a.ndim())?;
@@ -3493,6 +3496,15 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
 pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Array, bool)> {
     if args.len() != 2 {
         return Err(Error::InvalidValue);
+    }
+    if args
+        .iter()
+        .any(|a| matches!(a, Arg::Array(x) if x.dtype().is_time()))
+        && out.is_none()
+    {
+        let inputs: Vec<Input<'_>> = args.iter().map(|&a| Input::from(a)).collect();
+        let (q, r) = crate::datetime::divmod(&inputs)?;
+        return Ok((q, r, false));
     }
     for a in args {
         if let Arg::Array(x) = a {

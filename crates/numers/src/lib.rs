@@ -39,6 +39,7 @@ pub mod testing;
 
 mod kernels;
 
+pub mod busday;
 pub mod complex;
 pub mod fft;
 pub mod half;

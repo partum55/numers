@@ -261,14 +261,11 @@ fn unprintable(c: u32) -> bool {
 // What the rest of the library asks of this family; see `crate::element`.
 
 /// Every cast to or from string dtypes except those with records.
-/// Numbers are read as Python's `int`, `float` and `complex` do. Datetimes are not there yet.
+/// Numbers are read as Python's `int`, `float` and `complex` do; times by [`crate::datetime`].
 pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
     let from = src.dtype();
     if from.is_time() || to.is_time() {
-        return Err(Error::NotYet {
-            op: "casts between strings and other dtypes",
-            dtype: if from.is_text() { from } else { to },
-        });
+        return crate::datetime::cast_text(src, to);
     }
     if to.is_numeric() {
         let flat = Array::zeros(to, &[src.len()], Order::C)?;
@@ -342,6 +339,11 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Casting {
 ///
 /// Two strings of one kind compare and are joined by `add`, as in NumPy.
 pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<Array> {
+    // Text and times only ever compare unequal; the times decide.
+    let dtypes = args.iter().map(|i| crate::element::dtype_of(Some(*i)));
+    if dtypes.flatten().any(DType::is_time) {
+        return crate::datetime::ufunc(op, args, dtype);
+    }
     let (None, [Input::Array(a), Input::Array(b)]) = (dtype, args) else {
         return no_ufunc(op, args);
     };

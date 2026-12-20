@@ -24,6 +24,7 @@ mod random_legacy;
 mod scalar;
 mod shape;
 mod stats;
+mod strings;
 mod ufunc;
 
 use pyo3::prelude::*;
@@ -215,6 +216,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(io::fromstring, m)?)?;
     m.add_function(wrap_pyfunction!(io::_fromfile, m)?)?;
     m.add_function(wrap_pyfunction!(io::frombuffer, m)?)?;
+    m.add_function(wrap_pyfunction!(strings::_strings, m)?)?;
     random::register(m)?;
     Ok(())
 }

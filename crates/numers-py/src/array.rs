@@ -372,6 +372,28 @@ fn binary(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<
     Ok(ufunc(py, op, &[a, b], None)?.unwrap_or_else(|| py.NotImplemented()))
 }
 
+/// `a == b` and `a != b`: where the ufunc has no loop for the two (a string and a number, say),
+/// NumPy's operators say all unequal.
+fn equality(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
+    let py = a.py();
+    let e = match binary(a, b, op) {
+        Err(e) if e.is_instance_of::<PyTypeError>(py) => e,
+        r => return r,
+    };
+    let (Ok((x, _)), Ok((y, _))) = (
+        crate::convert::to_array(a, None),
+        crate::convert::to_array(b, None),
+    ) else {
+        return Err(e);
+    };
+    let shape = numers::layout::broadcast_many(&[x.shape(), y.shape()])
+        .map_err(|e| crate::error::to_py(py, e, ufunc_name(op)))?;
+    let all = Element::Scalar(numers::Scalar::Bool(op == Ufunc::NotEqual));
+    let r = Array::filled(DType::Bool, &shape, &all, Order::C)
+        .map_err(|e| crate::error::to_py(py, e, ufunc_name(op)))?;
+    result(py, r, None)
+}
+
 fn unary(a: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
     let py = a.py();
     Ok(ufunc(py, op, &[a], None)?.unwrap_or_else(|| py.NotImplemented()))
@@ -683,11 +705,11 @@ impl PyArray {
     }
 
     fn __eq__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
-        binary(slf.as_any(), other, Ufunc::Equal)
+        equality(slf.as_any(), other, Ufunc::Equal)
     }
 
     fn __ne__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
-        binary(slf.as_any(), other, Ufunc::NotEqual)
+        equality(slf.as_any(), other, Ufunc::NotEqual)
     }
 
     fn __lt__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {

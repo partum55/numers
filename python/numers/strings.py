@@ -1,0 +1,230 @@
+"""``numpy.strings`` on the Rust core: Python's ``str`` and ``bytes`` methods on ``str_`` and
+``bytes_`` arrays, element by element."""
+
+import sys as _sys
+
+from . import _numers as _n
+
+_ufuncs = _n._ufuncs()
+add = _ufuncs["add"]
+equal = _ufuncs["equal"]
+not_equal = _ufuncs["not_equal"]
+less = _ufuncs["less"]
+less_equal = _ufuncs["less_equal"]
+greater = _ufuncs["greater"]
+greater_equal = _ufuncs["greater_equal"]
+del _ufuncs
+
+_MAX = _sys.maxsize
+_NO_VALUE = object()
+
+
+def _out(r, out):
+    """``r``, written into ``out`` if one is given (the ``out=`` of NumPy's string ufuncs)."""
+    if out is None:
+        return r
+    _n.copyto(out, r)
+    return out
+
+
+def isalpha(x, /, out=None):
+    """Whether each string is all letters and not empty."""
+    return _out(_n._strings("isalpha", x), out)
+
+
+def isdigit(x, /, out=None):
+    """Whether each string is all digits and not empty."""
+    return _out(_n._strings("isdigit", x), out)
+
+
+def isdecimal(x, /, out=None):
+    """Whether each ``str_`` is all decimal characters and not empty."""
+    return _out(_n._strings("isdecimal", x), out)
+
+
+def isnumeric(x, /, out=None):
+    """Whether each ``str_`` is all numeric characters and not empty."""
+    return _out(_n._strings("isnumeric", x), out)
+
+
+def isspace(x, /, out=None):
+    """Whether each string is all whitespace and not empty."""
+    return _out(_n._strings("isspace", x), out)
+
+
+def isalnum(x, /, out=None):
+    """Whether each string is all letters and digits and not empty."""
+    return _out(_n._strings("isalnum", x), out)
+
+
+def islower(x, /, out=None):
+    """Whether each string has cased characters, all lower case."""
+    return _out(_n._strings("islower", x), out)
+
+
+def isupper(x, /, out=None):
+    """Whether each string has cased characters, all upper case."""
+    return _out(_n._strings("isupper", x), out)
+
+
+def istitle(x, /, out=None):
+    """Whether each string is title case: words start upper case and go on lower case."""
+    return _out(_n._strings("istitle", x), out)
+
+
+def str_len(x, /, out=None):
+    """The number of characters of each string."""
+    return _out(_n._strings("str_len", x), out)
+
+
+def upper(a):
+    """Each string in upper case."""
+    return _n._strings("upper", a)
+
+
+def lower(a):
+    """Each string in lower case."""
+    return _n._strings("lower", a)
+
+
+def swapcase(a):
+    """Each string with upper case made lower and lower case upper."""
+    return _n._strings("swapcase", a)
+
+
+def capitalize(a):
+    """Each string with its first character in title case and the rest lower case."""
+    return _n._strings("capitalize", a)
+
+
+def title(a):
+    """Each string with its words starting in title case, the rest lower case."""
+    return _n._strings("title", a)
+
+
+def find(a, sub, start=0, end=None):
+    """The lowest index of ``sub`` in each ``a[start:end]``, -1 where there is none."""
+    return _n._strings("find", a, sub, start, _MAX if end is None else end)
+
+
+def rfind(a, sub, start=0, end=None):
+    """The highest index of ``sub`` in each ``a[start:end]``, -1 where there is none."""
+    return _n._strings("rfind", a, sub, start, _MAX if end is None else end)
+
+
+def index(a, sub, start=0, end=None):
+    """``find`` that raises ``ValueError`` where there is no ``sub``."""
+    return _n._strings("index", a, sub, start, _MAX if end is None else end)
+
+
+def rindex(a, sub, start=0, end=None):
+    """``rfind`` that raises ``ValueError`` where there is no ``sub``."""
+    return _n._strings("rindex", a, sub, start, _MAX if end is None else end)
+
+
+def count(a, sub, start=0, end=None):
+    """How many times ``sub`` is in each ``a[start:end]``, not overlapping."""
+    return _n._strings("count", a, sub, start, _MAX if end is None else end)
+
+
+def startswith(a, prefix, start=0, end=None):
+    """Whether each ``a[start:end]`` starts with ``prefix``."""
+    return _n._strings("startswith", a, prefix, start, _MAX if end is None else end)
+
+
+def endswith(a, suffix, start=0, end=None):
+    """Whether each ``a[start:end]`` ends with ``suffix``."""
+    return _n._strings("endswith", a, suffix, start, _MAX if end is None else end)
+
+
+def strip(a, chars=None):
+    """Each string without the characters of ``chars`` (whitespace by default) at its ends."""
+    return _n._strings("strip", a, chars)
+
+
+def lstrip(a, chars=None):
+    """``strip`` at the start only."""
+    return _n._strings("lstrip", a, chars)
+
+
+def rstrip(a, chars=None):
+    """``strip`` at the end only."""
+    return _n._strings("rstrip", a, chars)
+
+
+def replace(a, old, new, count=-1):
+    """Each string with ``old`` replaced by ``new``, the first ``count`` times if it is not -1."""
+    return _n._strings("replace", a, old, new, count)
+
+
+def center(a, width, fillchar=" "):
+    """Each string centred in ``width`` characters of ``fillchar``."""
+    return _n._strings("center", a, width, fillchar)
+
+
+def ljust(a, width, fillchar=" "):
+    """Each string on the left of ``width`` characters of ``fillchar``."""
+    return _n._strings("ljust", a, width, fillchar)
+
+
+def rjust(a, width, fillchar=" "):
+    """Each string on the right of ``width`` characters of ``fillchar``."""
+    return _n._strings("rjust", a, width, fillchar)
+
+
+def zfill(a, width):
+    """Each string with zeros on the left to ``width`` characters, after its sign."""
+    return _n._strings("zfill", a, width)
+
+
+def partition(a, sep):
+    """Three arrays: the part of each string before the first ``sep``, ``sep``, the part after."""
+    return _n._strings("partition", a, sep)
+
+
+def rpartition(a, sep):
+    """``partition`` at the last ``sep``."""
+    return _n._strings("rpartition", a, sep)
+
+
+def multiply(a, i):
+    """Each string ``i`` times; none where ``i`` is negative."""
+    return _n._strings("multiply", a, i)
+
+
+def expandtabs(a, tabsize=8):
+    """Each string with its tabs as spaces to the next multiple of ``tabsize`` columns."""
+    return _n._strings("expandtabs", a, tabsize)
+
+
+def slice(a, start=None, stop=_NO_VALUE, step=None, /):
+    """``s[start:stop:step]`` of each string; ``slice(a, n)`` is ``s[:n]``, as with ``slice``."""
+    if stop is _NO_VALUE:
+        start, stop = None, start
+    return _n._strings("slice", a, start, stop, step)
+
+
+def translate(a, table, deletechars=None):
+    """Each string through ``table``: a ``str.maketrans`` dict for ``str_``, 256 bytes for
+    ``bytes_`` (which then lose the bytes of ``deletechars``)."""
+    return _n._strings("translate", a, table, deletechars)
+
+
+def encode(a, encoding=None, errors=None):
+    """``str_`` to ``bytes_``: utf-8 (the default), ascii or latin-1."""
+    # NumPy passes ``errors`` only with an ``encoding``.
+    return _n._strings("encode", a, encoding or "utf-8", (errors if encoding else None) or "strict")
+
+
+def decode(a, encoding=None, errors=None):
+    """``bytes_`` to ``str_``: utf-8 (the default), ascii or latin-1."""
+    return _n._strings("decode", a, encoding or "utf-8", (errors if encoding else None) or "strict")
+
+
+def mod(a, values):
+    """Each string as a ``%`` format of the matching value of ``values``."""
+    return _n._strings("mod", a, values)
+
+
+def __getattr__(name):
+    raise AttributeError(f"numers.strings.{name} is not implemented yet")

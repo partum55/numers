@@ -3,7 +3,7 @@
 import math as _math
 import sys as _sys
 
-from . import _interop, _numers, exceptions, fft, linalg, polynomial, random, testing
+from . import _docs, _interop, _missing, _numers, exceptions, fft, linalg, polynomial, random, testing
 from ._array_api import __array_api_version__, __array_namespace_info__, _check_device
 from ._config import (array2string, array_repr, array_str, errstate, getbufsize, geterr, geterrcall, get_printoptions,
                       printoptions, setbufsize, seterr, seterrcall, set_printoptions, show_config, show_runtime)
@@ -49,6 +49,7 @@ from ._datetime import (busday_count, busday_offset, busdaycalendar, datetime_as
 from . import lib, rec
 from .rec import recarray, record
 
+ndarray = Array
 bool_ = bool
 True_, False_ = bool(True), bool(False)
 byte, ubyte = int8, uint8
@@ -106,7 +107,9 @@ def _reconstruct(shape, typestr, data):
 
 
 def __getattr__(name):
-    raise AttributeError(f"numers.{name} is not implemented yet")
+    raise _missing.missing(__name__, name)
 
 
 from . import char, strings  # noqa: E402  (they use the names above)
+
+_docs.fill(globals())

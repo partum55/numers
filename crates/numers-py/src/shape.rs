@@ -213,6 +213,9 @@ pub fn _split<'py>(
     views(&p, parts)
 }
 
+/// The array split into a tuple of arrays along an axis.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.unstack.html
 #[pyfunction]
 #[pyo3(signature = (x, *, axis=0))]
 pub fn unstack<'py>(x: &Obj<'py>, axis: isize) -> PyResult<Bound<'py, PyTuple>> {
@@ -222,6 +225,9 @@ pub fn unstack<'py>(x: &Obj<'py>, axis: isize) -> PyResult<Bound<'py, PyTuple>> 
     PyTuple::new(x.py(), views(&p, parts)?)
 }
 
+/// The array with new axes of length one inserted.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.expand_dims.html
 #[pyfunction]
 pub fn expand_dims(a: &Obj<'_>, axis: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let p = arr(a)?;
@@ -250,6 +256,9 @@ fn check_axes(py: Python<'_>, axes: &[isize], ndim: usize, name: &str) -> PyResu
     }
 }
 
+/// The array with axes moved to new positions.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.moveaxis.html
 #[pyfunction]
 pub fn moveaxis(a: &Obj<'_>, source: &Obj<'_>, destination: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let p = arr(a)?;
@@ -264,6 +273,9 @@ pub fn moveaxis(a: &Obj<'_>, source: &Obj<'_>, destination: &Obj<'_>) -> PyResul
     view(&p, guard(a.py(), "moveaxis", || x.moveaxis(&s, &d))?)
 }
 
+/// The array with an axis rolled backwards to a position.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.rollaxis.html
 #[pyfunction]
 #[pyo3(signature = (a, axis, start=0))]
 pub fn rollaxis(a: &Obj<'_>, axis: isize, start: isize) -> PyResult<Py<PyAny>> {
@@ -272,6 +284,9 @@ pub fn rollaxis(a: &Obj<'_>, axis: isize, start: isize) -> PyResult<Py<PyAny>> {
     view(&p, guard(a.py(), "rollaxis", || x.rollaxis(axis, start))?)
 }
 
+/// The array with the order of elements reversed along the given axes.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.flip.html
 #[pyfunction]
 #[pyo3(signature = (m, axis=None))]
 pub fn flip(m: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
@@ -280,6 +295,9 @@ pub fn flip(m: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
     view(&p, guard(m.py(), "flip", || x.flip(axes.as_deref()))?)
 }
 
+/// The array rotated by 90 degrees in a plane.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.rot90.html
 #[pyfunction]
 #[pyo3(signature = (m, k=1, axes=vec![0, 1]))]
 pub fn rot90(m: &Obj<'_>, k: isize, axes: Vec<isize>) -> PyResult<Py<PyAny>> {
@@ -394,6 +412,9 @@ pub fn block(arrays: &Obj<'_>) -> PyResult<Py<PyArray>> {
     Py::new(arrays.py(), PyArray::new(r))
 }
 
+/// The arrays broadcast against each other, as views.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.broadcast_arrays.html
 #[pyfunction]
 #[pyo3(signature = (*args))]
 pub fn broadcast_arrays<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyTuple>> {
@@ -416,6 +437,9 @@ pub fn broadcast_arrays<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, 
     PyTuple::new(py, items)
 }
 
+/// The elements rolled along an axis.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.roll.html
 #[pyfunction]
 #[pyo3(signature = (a, shift, axis=None))]
 pub fn roll(a: &Obj<'_>, shift: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
@@ -436,6 +460,9 @@ pub fn roll(a: &Obj<'_>, shift: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py
     result(a.py(), r, None)
 }
 
+/// The array repeated the given number of times along each axis.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.tile.html
 #[pyfunction]
 #[pyo3(name = "tile")]
 pub fn tile(a: &Obj<'_>, reps: &Obj<'_>) -> PyResult<Py<PyAny>> {
@@ -461,6 +488,9 @@ pub fn _atleast(a: &Obj<'_>, n: usize) -> PyResult<Py<PyAny>> {
     }
 }
 
+/// The array with values appended at the end, along an axis.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.append.html
 #[pyfunction]
 #[pyo3(signature = (arr, values, axis=None))]
 pub fn append(arr: &Obj<'_>, values: &Obj<'_>, axis: Option<isize>) -> PyResult<Py<PyAny>> {
@@ -490,6 +520,9 @@ fn axis_len(py: Python<'_>, a: &Array, axis: Option<isize>) -> PyResult<(isize, 
     Ok((a.shape()[at] as isize, at as isize))
 }
 
+/// The array with sub-arrays along an axis deleted.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.delete.html
 #[pyfunction]
 #[pyo3(signature = (arr, obj, axis=None))]
 pub fn delete(arr: &Obj<'_>, obj: &Obj<'_>, axis: Option<isize>) -> PyResult<Py<PyAny>> {
@@ -571,6 +604,9 @@ fn index_list(
     Ok((at.collect::<PyResult<_>>()?, one))
 }
 
+/// The array with values inserted before the given indices.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.insert.html
 #[pyfunction]
 #[pyo3(signature = (arr, obj, values, axis=None))]
 pub fn insert(
@@ -589,6 +625,9 @@ pub fn insert(
     result(arr.py(), r, None)
 }
 
+/// A new array of the given shape, the input repeated to fill it.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.resize.html
 #[pyfunction]
 pub fn resize(a: &Obj<'_>, new_shape: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let (x, shape) = (to_array(a, None)?.0, sizes(new_shape)?);

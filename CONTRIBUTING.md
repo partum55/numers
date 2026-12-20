@@ -15,3 +15,5 @@ Thanks for taking the time. Issues and pull requests are welcome.
 4. Open a pull request against `dev` and fill in the template.
 
 Keep a pull request to one change. Add a test for a fix, and a line to `CHANGELOG.md` under `Unreleased`.
+A change to the public API also needs `python tools/gen_stubs.py` (after `maturin develop`, with NumPy installed),
+which rewrites the `.pyi` stubs; `tests/test_stubs.py` fails until it is run.

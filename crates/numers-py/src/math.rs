@@ -156,16 +156,25 @@ pub fn _unary(
     new(py, r)
 }
 
+/// Whether the input has a complex dtype.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.iscomplexobj.html
 #[pyfunction]
 pub fn iscomplexobj(x: &Obj<'_>) -> PyResult<bool> {
     Ok(numers::complex::iscomplexobj(&arr(x)?))
 }
 
+/// Whether the input does not have a complex dtype.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.isrealobj.html
 #[pyfunction]
 pub fn isrealobj(x: &Obj<'_>) -> PyResult<bool> {
     Ok(numers::complex::isrealobj(&arr(x)?))
 }
 
+/// The real part if all imaginary parts are close to zero, else the input.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.real_if_close.html
 #[pyfunction]
 #[pyo3(signature = (a, tol=100.0))]
 pub fn real_if_close(py: Python<'_>, a: &Obj<'_>, tol: f64) -> PyResult<Py<PyAny>> {
@@ -178,6 +187,9 @@ fn math_or_self(x: &Array, tol: f64) -> numers::Result<Array> {
     Ok(numers::complex::real_if_close(x, tol)?.unwrap_or_else(|| x.clone()))
 }
 
+/// The input with NaN, inf and -inf replaced by numbers.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.nan_to_num.html
 #[pyfunction]
 #[pyo3(signature = (x, copy=true, nan=0.0, posinf=None, neginf=None))]
 pub fn nan_to_num(
@@ -203,6 +215,9 @@ pub fn nan_to_num(
     )
 }
 
+/// The input with jumps larger than the period unwrapped.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.unwrap.html
 #[pyfunction]
 #[pyo3(signature = (p, discont=None, axis=-1, *, period=None))]
 pub fn unwrap(
@@ -229,6 +244,9 @@ pub fn unwrap(
     )
 }
 
+/// The n-th discrete difference along an axis.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.diff.html
 #[pyfunction]
 #[pyo3(signature = (a, n=1, axis=-1, prepend=None, append=None))]
 pub fn diff(
@@ -250,6 +268,9 @@ pub fn diff(
     )
 }
 
+/// The differences between consecutive elements of the flattened array.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.ediff1d.html
 #[pyfunction]
 #[pyo3(signature = (ary, to_end=None, to_begin=None))]
 pub fn ediff1d(
@@ -267,6 +288,9 @@ pub fn ediff1d(
     )
 }
 
+/// The gradient of an n-D array, by central differences.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.gradient.html
 #[pyfunction]
 #[pyo3(signature = (f, *varargs, axis=None, edge_order=1))]
 pub fn gradient(
@@ -315,6 +339,9 @@ pub fn gradient(
     tuple(py, parts)
 }
 
+/// The integral along an axis by the composite trapezoidal rule.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.trapezoid.html
 #[pyfunction]
 #[pyo3(signature = (y, x=None, dx=1.0, axis=-1))]
 pub fn trapezoid(
@@ -359,6 +386,9 @@ fn conv_mode(m: &Obj<'_>) -> PyResult<ConvolveMode> {
     })
 }
 
+/// The discrete linear convolution of two 1-D arrays.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.convolve.html
 #[pyfunction]
 #[pyo3(signature = (a, v, mode=ConvolveMode::Full))]
 pub fn convolve(
@@ -371,6 +401,9 @@ pub fn convolve(
     new(py, guard(py, "convolve", || math_fn::convolve(&x, &y, m))?)
 }
 
+/// The cross-correlation of two 1-D arrays.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.correlate.html
 #[pyfunction]
 #[pyo3(signature = (a, v, mode=ConvolveMode::Valid))]
 pub fn correlate(
@@ -386,6 +419,9 @@ pub fn correlate(
     )
 }
 
+/// The 1-D piecewise linear interpolant at the given points.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.interp.html
 #[pyfunction]
 #[pyo3(signature = (x, xp, fp, left=None, right=None, period=None))]
 pub fn interp(
@@ -450,6 +486,9 @@ fn covariance(py: Python<'_>, f: impl FnOnce() -> numers::Result<Array> + Send) 
     r.map_err(|e| crate::error::to_py(py, e, "divide"))
 }
 
+/// The covariance matrix of some variables.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.cov.html
 #[pyfunction]
 #[pyo3(signature = (m, y=None, rowvar=true, bias=false, ddof=None, fweights=None, aweights=None, *, dtype=None))]
 #[allow(clippy::too_many_arguments)]
@@ -528,6 +567,9 @@ pub fn cov(
     Ok(Py::new(py, crate::array::PyArray::new(r))?.into_any())
 }
 
+/// The Pearson correlation coefficients of some variables.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.corrcoef.html
 #[pyfunction]
 #[pyo3(signature = (x, y=None, rowvar=true, *, dtype=None))]
 pub fn corrcoef(
@@ -544,6 +586,9 @@ pub fn corrcoef(
     )
 }
 
+/// The indices of the bins each value falls in.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.digitize.html
 #[pyfunction]
 #[pyo3(signature = (x, bins, right=false))]
 pub fn digitize(py: Python<'_>, x: &Obj<'_>, bins: &Obj<'_>, right: bool) -> PyResult<Py<PyAny>> {
@@ -601,6 +646,9 @@ fn range_of(r: Option<&Obj<'_>>) -> PyResult<Option<(f64, f64)>> {
     }
 }
 
+/// The histogram of some data.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.histogram.html
 #[pyfunction]
 #[pyo3(signature = (a, bins=None, range=None, density=None, weights=None))]
 pub fn histogram(
@@ -624,6 +672,9 @@ pub fn histogram(
     tuple(py, vec![new(py, h)?, new(py, e)?])
 }
 
+/// The edges of the bins that histogram uses.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.histogram_bin_edges.html
 #[pyfunction]
 #[pyo3(signature = (a, bins=None, range=None, weights=None))]
 pub fn histogram_bin_edges(

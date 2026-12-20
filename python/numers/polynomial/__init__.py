@@ -7,6 +7,7 @@ import sys as _sys
 import types as _types
 import warnings as _warnings
 
+from .. import _docs
 from .. import _numers as _n
 from ..exceptions import RankWarning as _RankWarning
 from . import polyutils
@@ -186,16 +187,17 @@ def _module(name, p, cls, basis_name, domain, x, make_line):
     m = _types.ModuleType(f"{__name__}.{name}", f"Series in the basis of ``{cls}``: ``{p}val``, ``{p}add``, ...")
 
     def public(names):
-        for key, f in names.items():
+        for key, (suffix, f) in names.items():
             f.__name__ = f.__qualname__ = key
             f.__module__ = m.__name__
+            f.__doc__ = f.__doc__ or _docs.series(m.__name__, key, suffix)
             setattr(m, key, f)
 
     fs = _functions(p, make_line)
-    public({p + suffix: f for suffix, f in fs.items()})
+    public({p + suffix: (suffix, f) for suffix, f in fs.items()})
     if p != "poly":
-        public({f"{p}2poly": lambda c: _n._series_convert(p, c, "poly"),
-                f"poly2{p}": lambda pol: _n._series_convert("poly", pol, p)})
+        public({f"{p}2poly": ("2poly", lambda c: _n._series_convert(p, c, "poly")),
+                f"poly2{p}": ("poly2", lambda pol: _n._series_convert("poly", pol, p))})
     setattr(m, p + "trim", polyutils.trimcoef)
     for key, value in (("zero", [0]), ("one", [1]), ("x", x), ("domain", domain)):
         setattr(m, p + key, _n._asarray(value))

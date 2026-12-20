@@ -2,6 +2,7 @@
 
 from . import _numers as _n
 from ._array_api import _check_device
+from ._missing import missing as _missing
 
 
 def fft(a, n=None, axis=-1, norm=None, out=None):
@@ -99,4 +100,4 @@ def ifftshift(x, axes=None):
 
 
 def __getattr__(name):
-    raise AttributeError(f"numers.fft.{name} is not implemented yet")
+    raise _missing(__name__, name)

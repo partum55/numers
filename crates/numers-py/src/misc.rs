@@ -54,6 +54,9 @@ pub fn _assert(
     Ok(r.err().map(|e| e.to_string()))
 }
 
+/// The text of a number in the given base.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.base_repr.html
 #[pyfunction]
 #[pyo3(signature = (number, base=2, padding=0))]
 pub fn base_repr(number: i64, base: u32, padding: usize) -> PyResult<String> {
@@ -61,6 +64,9 @@ pub fn base_repr(number: i64, base: u32, padding: usize) -> PyResult<String> {
         .map_err(|_| PyValueError::new_err("Bases greater than 36 not handled in base_repr."))
 }
 
+/// The binary text of an integer, in two's complement with a width.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.binary_repr.html
 #[pyfunction]
 #[pyo3(signature = (num, width=None))]
 pub fn binary_repr(num: i64, width: Option<usize>) -> PyResult<String> {
@@ -82,6 +88,9 @@ fn trim(t: &str) -> PyResult<Trim> {
     })
 }
 
+/// The text of a float in positional notation.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.format_float_positional.html
 #[pyfunction]
 #[pyo3(signature = (x, precision=None, unique=true, fractional=true, trim="k", sign=false, pad_left=None, pad_right=None, min_digits=None))]
 #[allow(clippy::too_many_arguments)]
@@ -113,6 +122,9 @@ pub fn format_float_positional(
     })
 }
 
+/// The text of a float in scientific notation.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.format_float_scientific.html
 #[pyfunction]
 #[pyo3(signature = (x, precision=None, unique=true, trim="k", sign=false, pad_left=None, exp_digits=None, min_digits=None))]
 #[allow(clippy::too_many_arguments)]
@@ -316,6 +328,9 @@ pub fn _iinfo(dtype: &Obj<'_>) -> PyResult<Option<(i32, i128, i128, String)>> {
     Ok(info.map(|i| (i.bits, i.min, i.max, i.to_string())))
 }
 
+/// Whether a cast between dtypes can happen under the casting rule.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.can_cast.html
 #[pyfunction]
 #[pyo3(signature = (from_, to, casting="safe"))]
 pub fn can_cast(from_: &Obj<'_>, to: &Obj<'_>, casting: &str) -> PyResult<bool> {

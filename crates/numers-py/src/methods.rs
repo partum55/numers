@@ -325,9 +325,12 @@ fn layout_order(a: &Array, order: &str) -> PyResult<Order> {
 }
 
 macro_rules! reduction {
-    ($name:ident, $what:expr, $op:literal) => {
+    ($name:ident, $doc:literal, $what:expr, $op:literal) => {
         #[pymethods]
         impl PyArray {
+            #[doc = $doc]
+            #[doc = ""]
+            #[doc = concat!("See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.", stringify!($name), ".html")]
             #[pyo3(signature = (axis=None, dtype=None, out=None, keepdims=false, initial=None, r#where=None))]
             #[allow(clippy::too_many_arguments)]
             fn $name(
@@ -345,13 +348,26 @@ macro_rules! reduction {
     };
 }
 
-reduction!(sum, Reduction::Sum, "add");
-reduction!(prod, Reduction::Prod, "multiply");
+reduction!(
+    sum,
+    "The sum of the elements along the given axes.",
+    Reduction::Sum,
+    "add"
+);
+reduction!(
+    prod,
+    "The product of the elements along the given axes.",
+    Reduction::Prod,
+    "multiply"
+);
 
 macro_rules! extreme {
-    ($name:ident, $what:expr, $op:literal) => {
+    ($name:ident, $doc:literal, $what:expr, $op:literal) => {
         #[pymethods]
         impl PyArray {
+            #[doc = $doc]
+            #[doc = ""]
+            #[doc = concat!("See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.", stringify!($name), ".html")]
             #[pyo3(signature = (axis=None, out=None, keepdims=false, initial=None, r#where=None))]
             fn $name(
                 slf: &Bound<'_, Self>,
@@ -369,13 +385,26 @@ macro_rules! extreme {
     };
 }
 
-extreme!(max, Reduction::Max, "maximum");
-extreme!(min, Reduction::Min, "minimum");
+extreme!(
+    max,
+    "The maximum along the given axes.",
+    Reduction::Max,
+    "maximum"
+);
+extreme!(
+    min,
+    "The minimum along the given axes.",
+    Reduction::Min,
+    "minimum"
+);
 
 macro_rules! logical {
-    ($name:ident, $what:expr, $op:literal) => {
+    ($name:ident, $doc:literal, $what:expr, $op:literal) => {
         #[pymethods]
         impl PyArray {
+            #[doc = $doc]
+            #[doc = ""]
+            #[doc = concat!("See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.", stringify!($name), ".html")]
             #[pyo3(signature = (axis=None, out=None, keepdims=false, *, r#where=None))]
             fn $name(
                 slf: &Bound<'_, Self>,
@@ -392,13 +421,26 @@ macro_rules! logical {
     };
 }
 
-logical!(any, Reduction::Any, "logical_or");
-logical!(all, Reduction::All, "logical_and");
+logical!(
+    any,
+    "Whether any element along the given axes is true.",
+    Reduction::Any,
+    "logical_or"
+);
+logical!(
+    all,
+    "Whether all elements along the given axes are true.",
+    Reduction::All,
+    "logical_and"
+);
 
 macro_rules! moment {
-    ($name:ident, $what:expr) => {
+    ($name:ident, $doc:literal, $what:expr) => {
         #[pymethods]
         impl PyArray {
+            #[doc = $doc]
+            #[doc = ""]
+            #[doc = concat!("See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.", stringify!($name), ".html")]
             #[pyo3(signature = (axis=None, dtype=None, out=None, ddof=0.0, keepdims=false, *, r#where=None))]
             #[allow(clippy::too_many_arguments)]
             fn $name(
@@ -416,13 +458,20 @@ macro_rules! moment {
     };
 }
 
-moment!(var, Reduction::Var);
-moment!(std, Reduction::Std);
+moment!(var, "The variance along the given axes.", Reduction::Var);
+moment!(
+    std,
+    "The standard deviation along the given axes.",
+    Reduction::Std
+);
 
 macro_rules! arg_extreme {
-    ($name:ident, $what:expr, $op:literal) => {
+    ($name:ident, $doc:literal, $what:expr, $op:literal) => {
         #[pymethods]
         impl PyArray {
+            #[doc = $doc]
+            #[doc = ""]
+            #[doc = concat!("See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.", stringify!($name), ".html")]
             #[pyo3(signature = (axis=None, out=None, *, keepdims=false))]
             fn $name(
                 slf: &Bound<'_, Self>,
@@ -479,13 +528,26 @@ macro_rules! arg_extreme {
     };
 }
 
-arg_extreme!(argmax, Reduction::Argmax, "argmax");
-arg_extreme!(argmin, Reduction::Argmin, "argmin");
+arg_extreme!(
+    argmax,
+    "The indices of the maximum values along an axis.",
+    Reduction::Argmax,
+    "argmax"
+);
+arg_extreme!(
+    argmin,
+    "The indices of the minimum values along an axis.",
+    Reduction::Argmin,
+    "argmin"
+);
 
 macro_rules! cumulative {
-    ($name:ident, $f:path, $op:literal) => {
+    ($name:ident, $doc:literal, $f:path, $op:literal) => {
         #[pymethods]
         impl PyArray {
+            #[doc = $doc]
+            #[doc = ""]
+            #[doc = concat!("See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.", stringify!($name), ".html")]
             #[pyo3(signature = (axis=None, dtype=None, out=None))]
             fn $name(
                 slf: &Bound<'_, Self>,
@@ -501,11 +563,24 @@ macro_rules! cumulative {
     };
 }
 
-cumulative!(cumsum, numers::reduce::cumsum, "add");
-cumulative!(cumprod, numers::reduce::cumprod, "multiply");
+cumulative!(
+    cumsum,
+    "The cumulative sum along an axis.",
+    numers::reduce::cumsum,
+    "add"
+);
+cumulative!(
+    cumprod,
+    "The cumulative product along an axis.",
+    numers::reduce::cumprod,
+    "multiply"
+);
 
 #[pymethods]
 impl PyArray {
+    /// The mean along the given axes.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.mean.html
     #[pyo3(signature = (axis=None, dtype=None, out=None, keepdims=false, *, r#where=None))]
     fn mean(
         slf: &Bound<'_, Self>,
@@ -529,6 +604,9 @@ impl PyArray {
         )
     }
 
+    /// Sorts the array in place along an axis.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.sort.html
     #[pyo3(signature = (axis=-1, kind=None, order=None, *, stable=None, descending=None))]
     fn sort(
         slf: &Bound<'_, Self>,
@@ -546,6 +624,9 @@ impl PyArray {
         })
     }
 
+    /// The indices that sort the array along an axis.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.argsort.html
     #[pyo3(signature = (axis=Some(-1), kind=None, order=None, *, stable=None, descending=None))]
     fn argsort(
         slf: &Bound<'_, Self>,
@@ -564,6 +645,9 @@ impl PyArray {
         result(slf.py(), r, None)
     }
 
+    /// Partially sorts the array in place so that the kth element is where a sort puts it.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.partition.html
     #[pyo3(signature = (kth, axis=-1, kind="introselect", order=None))]
     fn partition(
         slf: &Bound<'_, Self>,
@@ -576,6 +660,9 @@ impl PyArray {
         guard(slf.py(), "partition", || a.partition_in_place(&kth, axis))
     }
 
+    /// The indices that partition the array around the kth element.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.argpartition.html
     #[pyo3(signature = (kth, axis=Some(-1), kind="introselect", order=None))]
     fn argpartition(
         slf: &Bound<'_, Self>,
@@ -589,6 +676,9 @@ impl PyArray {
         result(slf.py(), r, None)
     }
 
+    /// The indices where values go into this sorted 1-D array to keep it sorted.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.searchsorted.html
     #[pyo3(signature = (v, side="left", sorter=None))]
     fn searchsorted(
         slf: &Bound<'_, Self>,
@@ -616,6 +706,9 @@ impl PyArray {
         result(slf.py(), r, None)
     }
 
+    /// The array with its values limited to [min, max].
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.clip.html
     #[pyo3(signature = (min=None, max=None, out=None, *, casting=None))]
     fn clip(
         slf: &Bound<'_, Self>,
@@ -656,6 +749,9 @@ impl PyArray {
         }
     }
 
+    /// The array rounded to the given number of decimals.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.round.html
     #[pyo3(signature = (decimals=0, out=None))]
     fn round(
         slf: &Bound<'_, Self>,
@@ -667,6 +763,9 @@ impl PyArray {
         into_out(slf.py(), r, out)
     }
 
+    /// The array flattened to 1-D, a view where possible.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.ravel.html
     #[pyo3(signature = (order="C"))]
     fn ravel(slf: &Bound<'_, Self>, order: &str) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
@@ -677,6 +776,9 @@ impl PyArray {
         )
     }
 
+    /// A 1-D copy of the array.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.flatten.html
     #[pyo3(signature = (order="C"))]
     fn flatten(slf: &Bound<'_, Self>, order: &str) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
@@ -684,6 +786,9 @@ impl PyArray {
         result(slf.py(), a.flatten(order), None)
     }
 
+    /// The array without its axes of length one.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.squeeze.html
     #[pyo3(signature = (axis=None))]
     fn squeeze(slf: &Bound<'_, Self>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
         let (a, axes) = (inner(slf), axes_of(axis)?);
@@ -693,6 +798,9 @@ impl PyArray {
         )
     }
 
+    /// A view with two axes interchanged.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.swapaxes.html
     fn swapaxes(slf: &Bound<'_, Self>, axis1: isize, axis2: isize) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
         view(
@@ -701,6 +809,9 @@ impl PyArray {
         )
     }
 
+    /// The given diagonal of the array.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.diagonal.html
     #[pyo3(signature = (offset=0, axis1=0, axis2=1))]
     fn diagonal(
         slf: &Bound<'_, Self>,
@@ -717,6 +828,9 @@ impl PyArray {
         )
     }
 
+    /// The sum along the diagonal.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.trace.html
     #[pyo3(signature = (offset=0, axis1=0, axis2=1, dtype=None, out=None))]
     fn trace(
         slf: &Bound<'_, Self>,
@@ -733,6 +847,9 @@ impl PyArray {
         into_out(slf.py(), r, out)
     }
 
+    /// The dot product with another array.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dot.html
     #[pyo3(signature = (b, out=None))]
     fn dot(
         slf: &Bound<'_, Self>,
@@ -744,16 +861,25 @@ impl PyArray {
         into_out(slf.py(), r, out)
     }
 
+    /// The complex conjugate, element-wise.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.conj.html
     fn conj(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
         let r = guard(slf.py(), "conjugate", || numers::complex::conj(&a, None))?;
         result(slf.py(), r, None)
     }
 
+    /// The complex conjugate, element-wise.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.conjugate.html
     fn conjugate(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         Self::conj(slf)
     }
 
+    /// The elements at the given indices.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.take.html
     #[pyo3(signature = (indices, axis=None, out=None, mode="raise"))]
     fn take(
         slf: &Bound<'_, Self>,
@@ -769,6 +895,9 @@ impl PyArray {
         exact_out(slf.py(), r, out, "ndarray.take")
     }
 
+    /// Sets the elements at the given flat indices to values.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.put.html
     #[pyo3(signature = (indices, values, mode="raise"))]
     fn put(slf: &Bound<'_, Self>, indices: &Obj<'_>, values: &Obj<'_>, mode: &str) -> PyResult<()> {
         let (a, idx) = (inner(slf), index_array(indices)?);
@@ -779,6 +908,9 @@ impl PyArray {
         })
     }
 
+    /// The array with each element repeated.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.repeat.html
     #[pyo3(signature = (repeats, axis=None))]
     fn repeat(
         slf: &Bound<'_, Self>,
@@ -801,6 +933,9 @@ impl PyArray {
         result(slf.py(), r, None)
     }
 
+    /// An array built from a list of choices, picked by this index array.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.choose.html
     #[pyo3(signature = (choices, out=None, mode="raise"))]
     fn choose(
         slf: &Bound<'_, Self>,
@@ -818,6 +953,9 @@ impl PyArray {
         into_out(slf.py(), r, out)
     }
 
+    /// The slices along an axis where the condition is true.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.compress.html
     #[pyo3(signature = (condition, axis=None, out=None))]
     fn compress(
         slf: &Bound<'_, Self>,
@@ -875,6 +1013,9 @@ impl PyArray {
         Ok(slf.clone())
     }
 
+    /// The indices of the elements that are not zero, one array per axis.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.nonzero.html
     fn nonzero<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
         let a = inner(slf);
         let parts = guard(slf.py(), "nonzero", || a.nonzero())?;
@@ -888,6 +1029,9 @@ impl PyArray {
 
 #[pymethods]
 impl PyArray {
+    /// Sets the WRITEABLE, ALIGNED or WRITEBACKIFCOPY flags.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.setflags.html
     #[pyo3(signature = (write=None, align=None, uic=None))]
     fn setflags(
         slf: &Bound<'_, Self>,

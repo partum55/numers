@@ -800,6 +800,9 @@ impl PyGenerator {
         (slf.get_type(), (slf.get().bit_generator(slf.py()),))
     }
 
+    /// New independent generators.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.spawn.html
     fn spawn<'py>(slf: &Bound<'py, Self>, n_children: usize) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let bg = slf.get().bit_generator.bind(slf.py());
         PyBitGenerator::spawn(bg, n_children)?
@@ -808,6 +811,9 @@ impl PyGenerator {
             .collect()
     }
 
+    /// Uniform floats over [0, 1).
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.random.html
     #[pyo3(signature = (size=None, dtype=None, out=None))]
     fn random(
         &self,
@@ -827,6 +833,9 @@ impl PyGenerator {
         )
     }
 
+    /// Samples of the standard normal distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.standard_normal.html
     #[pyo3(signature = (size=None, dtype=None, out=None))]
     fn standard_normal(
         &self,
@@ -839,6 +848,9 @@ impl PyGenerator {
         self.floats(py, "standard_normal", size, dtype, out, new, into)
     }
 
+    /// Samples of the standard exponential distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.standard_exponential.html
     #[pyo3(signature = (size=None, dtype=None, method="zig", out=None))]
     fn standard_exponential(
         &self,
@@ -863,6 +875,9 @@ impl PyGenerator {
         self.floats(py, "standard_exponential", size, dtype, out, new, into)
     }
 
+    /// Random integers from low (inclusive) to high (exclusive).
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.integers.html
     #[pyo3(signature = (low, high=None, size=None, dtype=None, endpoint=false))]
     fn integers(
         &self,
@@ -885,11 +900,17 @@ impl PyGenerator {
         }
     }
 
+    /// Random bytes.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.bytes.html
     fn bytes<'py>(&self, py: Python<'py>, length: usize) -> PyResult<Bound<'py, PyBytes>> {
         let b = self.run(py, "bytes", |g| Ok(g.bytes(length)))?;
         Ok(PyBytes::new(py, &b))
     }
 
+    /// A random sample of the given array or range.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.choice.html
     #[pyo3(signature = (a, size=None, replace=true, p=None, axis=0, shuffle=true))]
     #[allow(clippy::too_many_arguments)]
     fn choice(
@@ -927,6 +948,9 @@ impl PyGenerator {
         }
     }
 
+    /// A randomly permuted sequence or range.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.permutation.html
     #[pyo3(signature = (x, axis=0))]
     fn permutation(&self, py: Python<'_>, x: &Obj<'_>, axis: isize) -> PyResult<PyArray> {
         let r = match int_like(x) {
@@ -957,6 +981,9 @@ impl PyGenerator {
         shuffle_items(x, |n| self.run(py, "shuffle", |g| g.permutation_range(n)))
     }
 
+    /// The array with each slice along an axis shuffled independently.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.permuted.html
     #[pyo3(signature = (x, *, axis=None, out=None))]
     fn permuted(
         &self,
@@ -973,6 +1000,9 @@ impl PyGenerator {
 
     // Continuous distributions.
 
+    /// Samples of a standard Gamma distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.standard_gamma.html
     #[pyo3(signature = (shape, size=None, dtype=None, out=None))]
     fn standard_gamma(
         &self,
@@ -999,6 +1029,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of the standard Cauchy distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.standard_cauchy.html
     #[pyo3(signature = (size=None))]
     fn standard_cauchy(&self, py: Python<'_>, size: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
         self.draw(py, "standard_cauchy", size, |g, s| {
@@ -1006,6 +1039,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a Student's t distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.standard_t.html
     #[pyo3(signature = (df, size=None))]
     fn standard_t(
         &self,
@@ -1017,6 +1053,9 @@ impl PyGenerator {
         self.draw(py, "standard_t", size, move |g, s| g.standard_t(d.p(), s))
     }
 
+    /// Samples of a normal (Gaussian) distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.normal.html
     #[pyo3(signature = (loc=None, scale=None, size=None))]
     fn normal(
         &self,
@@ -1029,6 +1068,9 @@ impl PyGenerator {
         self.draw(py, "normal", size, move |g, s| g.normal(l.p(), sc.p(), s))
     }
 
+    /// Samples of a uniform distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.uniform.html
     #[pyo3(signature = (low=None, high=None, size=None))]
     fn uniform(
         &self,
@@ -1041,6 +1083,9 @@ impl PyGenerator {
         self.draw(py, "uniform", size, move |g, s| g.uniform(l.p(), h.p(), s))
     }
 
+    /// Samples of an exponential distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.exponential.html
     #[pyo3(signature = (scale=None, size=None))]
     fn exponential(
         &self,
@@ -1054,6 +1099,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a Gamma distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.gamma.html
     #[pyo3(signature = (shape, scale=None, size=None))]
     fn gamma(
         &self,
@@ -1066,6 +1114,9 @@ impl PyGenerator {
         self.draw(py, "gamma", size, move |g, s| g.gamma(k.p(), sc.p(), s))
     }
 
+    /// Samples of a Beta distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.beta.html
     #[pyo3(signature = (a, b, size=None))]
     fn beta(
         &self,
@@ -1078,6 +1129,9 @@ impl PyGenerator {
         self.draw(py, "beta", size, move |g, s| g.beta(a.p(), b.p(), s))
     }
 
+    /// Samples of a chi-square distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.chisquare.html
     #[pyo3(signature = (df, size=None))]
     fn chisquare(
         &self,
@@ -1089,6 +1143,9 @@ impl PyGenerator {
         self.draw(py, "chisquare", size, move |g, s| g.chisquare(d.p(), s))
     }
 
+    /// Samples of an F distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.f.html
     #[pyo3(signature = (dfnum, dfden, size=None))]
     fn f(
         &self,
@@ -1101,6 +1158,9 @@ impl PyGenerator {
         self.draw(py, "f", size, move |g, s| g.f(n.p(), d.p(), s))
     }
 
+    /// Samples of a Gumbel distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.gumbel.html
     #[pyo3(signature = (loc=None, scale=None, size=None))]
     fn gumbel(
         &self,
@@ -1113,6 +1173,9 @@ impl PyGenerator {
         self.draw(py, "gumbel", size, move |g, s| g.gumbel(l.p(), sc.p(), s))
     }
 
+    /// Samples of a Laplace distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.laplace.html
     #[pyo3(signature = (loc=None, scale=None, size=None))]
     fn laplace(
         &self,
@@ -1125,6 +1188,9 @@ impl PyGenerator {
         self.draw(py, "laplace", size, move |g, s| g.laplace(l.p(), sc.p(), s))
     }
 
+    /// Samples of a logistic distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.logistic.html
     #[pyo3(signature = (loc=None, scale=None, size=None))]
     fn logistic(
         &self,
@@ -1139,6 +1205,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a log-normal distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.lognormal.html
     #[pyo3(signature = (mean=None, sigma=None, size=None))]
     fn lognormal(
         &self,
@@ -1153,6 +1222,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a noncentral chi-square distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.noncentral_chisquare.html
     #[pyo3(signature = (df, nonc, size=None))]
     fn noncentral_chisquare(
         &self,
@@ -1167,6 +1239,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a noncentral F distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.noncentral_f.html
     #[pyo3(signature = (dfnum, dfden, nonc, size=None))]
     fn noncentral_f(
         &self,
@@ -1182,18 +1257,27 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a Pareto II (Lomax) distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.pareto.html
     #[pyo3(signature = (a, size=None))]
     fn pareto(&self, py: Python<'_>, a: &Obj<'_>, size: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
         let a = fp(a)?;
         self.draw(py, "pareto", size, move |g, s| g.pareto(a.p(), s))
     }
 
+    /// Samples of a power distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.power.html
     #[pyo3(signature = (a, size=None))]
     fn power(&self, py: Python<'_>, a: &Obj<'_>, size: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
         let a = fp(a)?;
         self.draw(py, "power", size, move |g, s| g.power(a.p(), s))
     }
 
+    /// Samples of a Rayleigh distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.rayleigh.html
     #[pyo3(signature = (scale=None, size=None))]
     fn rayleigh(
         &self,
@@ -1205,6 +1289,9 @@ impl PyGenerator {
         self.draw(py, "rayleigh", size, move |g, s| g.rayleigh(sc.p(), s))
     }
 
+    /// Samples of a triangular distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.triangular.html
     #[pyo3(signature = (left, mode, right, size=None))]
     fn triangular(
         &self,
@@ -1220,6 +1307,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a von Mises distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.vonmises.html
     #[pyo3(signature = (mu, kappa, size=None))]
     fn vonmises(
         &self,
@@ -1234,6 +1324,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a Wald (inverse Gaussian) distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.wald.html
     #[pyo3(signature = (mean, scale, size=None))]
     fn wald(
         &self,
@@ -1246,12 +1339,18 @@ impl PyGenerator {
         self.draw(py, "wald", size, move |g, s| g.wald(m.p(), sc.p(), s))
     }
 
+    /// Samples of a Weibull distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.weibull.html
     #[pyo3(signature = (a, size=None))]
     fn weibull(&self, py: Python<'_>, a: &Obj<'_>, size: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
         let a = fp(a)?;
         self.draw(py, "weibull", size, move |g, s| g.weibull(a.p(), s))
     }
 
+    /// Samples of the Dirichlet distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.dirichlet.html
     #[pyo3(signature = (alpha, size=None))]
     fn dirichlet(
         &self,
@@ -1315,6 +1414,9 @@ impl PyGenerator {
 
     // Discrete distributions.
 
+    /// Samples of a binomial distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.binomial.html
     #[pyo3(signature = (n, p, size=None))]
     fn binomial(
         &self,
@@ -1329,6 +1431,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a negative binomial distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.negative_binomial.html
     #[pyo3(signature = (n, p, size=None))]
     fn negative_binomial(
         &self,
@@ -1343,6 +1448,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a Poisson distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.poisson.html
     #[pyo3(signature = (lam=None, size=None))]
     fn poisson(
         &self,
@@ -1354,12 +1462,18 @@ impl PyGenerator {
         self.draw(py, "poisson", size, move |g, s| g.poisson(l.p(), s))
     }
 
+    /// Samples of a Zipf distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.zipf.html
     #[pyo3(signature = (a, size=None))]
     fn zipf(&self, py: Python<'_>, a: &Obj<'_>, size: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
         let a = fp(a)?;
         self.draw(py, "zipf", size, move |g, s| g.zipf(a.p(), s))
     }
 
+    /// Samples of a geometric distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.geometric.html
     #[pyo3(signature = (p, size=None))]
     fn geometric(
         &self,
@@ -1371,6 +1485,9 @@ impl PyGenerator {
         self.draw(py, "geometric", size, move |g, s| g.geometric(p.p(), s))
     }
 
+    /// Samples of a hypergeometric distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.hypergeometric.html
     #[pyo3(signature = (ngood, nbad, nsample, size=None))]
     fn hypergeometric(
         &self,
@@ -1386,6 +1503,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a logarithmic series distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.logseries.html
     #[pyo3(signature = (p, size=None))]
     fn logseries(
         &self,
@@ -1397,6 +1517,9 @@ impl PyGenerator {
         self.draw(py, "logseries", size, move |g, s| g.logseries(p.p(), s))
     }
 
+    /// Samples of a multinomial distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.multinomial.html
     #[pyo3(signature = (n, pvals, size=None))]
     fn multinomial(
         &self,
@@ -1411,6 +1534,9 @@ impl PyGenerator {
         })
     }
 
+    /// Samples of a multivariate hypergeometric distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.multivariate_hypergeometric.html
     #[pyo3(signature = (colors, nsample, size=None, method="marginals"))]
     fn multivariate_hypergeometric(
         &self,

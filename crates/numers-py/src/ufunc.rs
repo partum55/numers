@@ -29,7 +29,10 @@ enum Kind {
     Product(Gufunc),
 }
 
-#[pyclass(name = "ufunc", module = "numers", frozen)]
+/// A function that works element by element on arrays, with broadcasting, like `numpy.ufunc`.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.ufunc.html
+#[pyclass(name = "ufunc", module = "numers", frozen, dict)]
 pub struct PyUfunc(Kind);
 
 /// Every ufunc by its NumPy name (`numers/__init__.py` puts them in the module).
@@ -39,8 +42,15 @@ pub fn _ufuncs(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     let plain = Ufunc::ALL.iter().map(|&op| Kind::Plain(op));
     let mixed = MixedUfunc::ALL.map(Kind::Mixed);
     for kind in plain.chain(mixed).chain(Gufunc::ALL.map(Kind::Product)) {
-        let op = PyUfunc(kind);
-        d.set_item(op.__name__(), op)?;
+        let name = PyUfunc(kind).__name__();
+        let op = Bound::new(py, PyUfunc(kind))?;
+        // In the instance's dict: a `__doc__` getter would hide the class's own.
+        let doc = format!(
+            "{}\n\nSee https://numpy.org/doc/stable/reference/generated/numpy.{name}.html",
+            summary(name)
+        );
+        op.setattr("__doc__", doc)?;
+        d.set_item(name, op)?;
     }
     Ok(d)
 }
@@ -1167,5 +1177,104 @@ impl PyUfunc {
         };
         let found = found.into_iter().map(|d| Bound::new(py, PyDType::from(d)));
         PyTuple::new(py, found.collect::<PyResult<Vec<_>>>()?)
+    }
+}
+
+/// What each ufunc computes, in one sentence (its `__doc__`).
+fn summary(name: &str) -> &'static str {
+    match name {
+        "absolute" => "The absolute value, element-wise.",
+        "add" => "The sum of the inputs, element-wise.",
+        "arccos" => "The inverse cosine, element-wise.",
+        "arccosh" => "The inverse hyperbolic cosine, element-wise.",
+        "arcsin" => "The inverse sine, element-wise.",
+        "arcsinh" => "The inverse hyperbolic sine, element-wise.",
+        "arctan" => "The inverse tangent, element-wise.",
+        "arctan2" => "The angle of the point (x2, x1), in the right quadrant, element-wise.",
+        "arctanh" => "The inverse hyperbolic tangent, element-wise.",
+        "bitwise_and" => "The bit-wise AND of the inputs, element-wise.",
+        "bitwise_count" => "The number of 1-bits in the absolute value, element-wise.",
+        "bitwise_or" => "The bit-wise OR of the inputs, element-wise.",
+        "bitwise_xor" => "The bit-wise XOR of the inputs, element-wise.",
+        "cbrt" => "The cube root, element-wise.",
+        "ceil" => "The smallest integer not below the input, element-wise.",
+        "conjugate" => "The complex conjugate, element-wise.",
+        "copysign" => "x1 with the sign of x2, element-wise.",
+        "cos" => "The cosine, element-wise.",
+        "cosh" => "The hyperbolic cosine, element-wise.",
+        "deg2rad" | "radians" => "Degrees converted to radians, element-wise.",
+        "degrees" | "rad2deg" => "Radians converted to degrees, element-wise.",
+        "divide" => "The true quotient of the inputs, element-wise.",
+        "divmod" => "The floor quotient and the remainder at once, element-wise.",
+        "equal" => "x1 == x2, element-wise.",
+        "exp" => "The exponential, element-wise.",
+        "exp2" => "2 to the power of the input, element-wise.",
+        "expm1" => "exp(x) - 1, accurate for small x, element-wise.",
+        "fabs" => "The absolute value of real input, element-wise.",
+        "float_power" => "x1 to the power x2 in at least float64, element-wise.",
+        "floor" => "The largest integer not above the input, element-wise.",
+        "floor_divide" => "The quotient rounded down, Python's //, element-wise.",
+        "fmax" => "The larger input, ignoring NaNs, element-wise.",
+        "fmin" => "The smaller input, ignoring NaNs, element-wise.",
+        "fmod" => {
+            "The remainder of division with the sign of the dividend (C's fmod), element-wise."
+        }
+        "frexp" => "The mantissa and the power-of-two exponent, element-wise.",
+        "gcd" => "The greatest common divisor of |x1| and |x2|, element-wise.",
+        "greater" => "x1 > x2, element-wise.",
+        "greater_equal" => "x1 >= x2, element-wise.",
+        "heaviside" => "The Heaviside step function, with x2 at zero, element-wise.",
+        "hypot" => "The hypotenuse of a right triangle with legs x1 and x2, element-wise.",
+        "invert" => "The bit-wise NOT, element-wise.",
+        "isfinite" => "Whether the input is neither infinite nor NaN, element-wise.",
+        "isinf" => "Whether the input is positive or negative infinity, element-wise.",
+        "isnan" => "Whether the input is NaN, element-wise.",
+        "isnat" => "Whether the input is NaT (not a time), element-wise.",
+        "lcm" => "The lowest common multiple of |x1| and |x2|, element-wise.",
+        "ldexp" => "x1 * 2**x2, element-wise.",
+        "left_shift" => "The bits of x1 shifted left by x2, element-wise.",
+        "less" => "x1 < x2, element-wise.",
+        "less_equal" => "x1 <= x2, element-wise.",
+        "log" => "The natural logarithm, element-wise.",
+        "log10" => "The base-10 logarithm, element-wise.",
+        "log1p" => "log(1 + x), accurate for small x, element-wise.",
+        "log2" => "The base-2 logarithm, element-wise.",
+        "logaddexp" => "log(exp(x1) + exp(x2)), without overflow, element-wise.",
+        "logaddexp2" => "log2(2**x1 + 2**x2), without overflow, element-wise.",
+        "logical_and" => "x1 AND x2 as truth values, element-wise.",
+        "logical_not" => "NOT x as a truth value, element-wise.",
+        "logical_or" => "x1 OR x2 as truth values, element-wise.",
+        "logical_xor" => "x1 XOR x2 as truth values, element-wise.",
+        "matmul" => "The matrix product of two arrays.",
+        "matvec" => "The matrix-vector product of two arrays.",
+        "maximum" => "The larger input, propagating NaNs, element-wise.",
+        "minimum" => "The smaller input, propagating NaNs, element-wise.",
+        "modf" => "The fractional and the integral parts, element-wise.",
+        "multiply" => "The product of the inputs, element-wise.",
+        "negative" => "The negation, element-wise.",
+        "nextafter" => "The next floating-point value after x1 towards x2, element-wise.",
+        "not_equal" => "x1 != x2, element-wise.",
+        "positive" => "The input itself (unary +), element-wise.",
+        "power" => "x1 to the power x2, element-wise.",
+        "reciprocal" => "1 / x, element-wise.",
+        "remainder" => {
+            "The remainder of division with the sign of the divisor (Python's %), element-wise."
+        }
+        "right_shift" => "The bits of x1 shifted right by x2, element-wise.",
+        "rint" => "The nearest integer, ties to even, element-wise.",
+        "sign" => "-1, 0 or 1 by the sign of the input, element-wise.",
+        "signbit" => "Whether the sign bit is set, element-wise.",
+        "sin" => "The sine, element-wise.",
+        "sinh" => "The hyperbolic sine, element-wise.",
+        "spacing" => "The distance to the nearest adjacent float, element-wise.",
+        "sqrt" => "The non-negative square root, element-wise.",
+        "square" => "The square, element-wise.",
+        "subtract" => "The difference of the inputs, element-wise.",
+        "tan" => "The tangent, element-wise.",
+        "tanh" => "The hyperbolic tangent, element-wise.",
+        "trunc" => "The input with its fractional part dropped, element-wise.",
+        "vecdot" => "The vector dot product of two arrays.",
+        "vecmat" => "The vector-matrix product of two arrays.",
+        _ => "A NumPy universal function.",
     }
 }

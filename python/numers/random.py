@@ -7,6 +7,7 @@
 ``PCG64DXSM``, ``Philox`` and ``SFC64`` are not ported: they raise ``AttributeError``.
 """
 
+from ._missing import missing as _missing
 from ._numers import MT19937, PCG64, BitGenerator, Generator, RandomState, SeedSequence
 
 _rand = RandomState()
@@ -58,4 +59,4 @@ def set_bit_generator(bitgen):
 
 
 def __getattr__(name):
-    raise AttributeError(f"numers.random.{name} is not implemented yet")
+    raise _missing(__name__, name)

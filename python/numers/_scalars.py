@@ -216,6 +216,8 @@ for _name in ("__array__", "__array_namespace__", "__copy__", "__deepcopy__"):
 
 
 class number(generic):
+    """Base of the numeric scalar types."""
+
     __slots__ = ()
     __class_getitem__ = classmethod(_types.GenericAlias)
 
@@ -226,6 +228,8 @@ def _round(self, ndigits=None):
 
 
 class integer(number):
+    """Base of the integer scalar types."""
+
     __slots__ = ()
     __round__ = _round
     numerator = property(lambda self: self)
@@ -243,18 +247,26 @@ class integer(number):
 
 
 class signedinteger(integer):
+    """Base of the signed integer scalar types."""
+
     __slots__ = ()
 
 
 class unsignedinteger(integer):
+    """Base of the unsigned integer scalar types."""
+
     __slots__ = ()
 
 
 class inexact(number):
+    """Base of the floating-point and complex scalar types."""
+
     __slots__ = ()
 
 
 class floating(inexact):
+    """Base of the floating-point scalar types."""
+
     __slots__ = ()
     __round__ = _round
 
@@ -266,11 +278,14 @@ class floating(inexact):
 
 
 class complexfloating(inexact):
+    """Base of the complex scalar types."""
+
     __slots__ = ()
 
 
 def _concrete(name, base, builtin=None):
-    ns = {"__slots__": () if builtin else ("_v",), "dtype": _n.dtype(name), "__module__": "numers"}
+    ns = {"__slots__": () if builtin else ("_v",), "dtype": _n.dtype(name), "__module__": "numers",
+          "__doc__": f"The scalar type of dtype ``{name}``.\n\nSee https://numpy.org/doc/stable/reference/arrays.scalars.html"}
     if builtin is not None:
         ns["__new__"] = lambda cls, value=0: builtin.__new__(cls, _n._scalar_value(cls.dtype, value))
         ns["_v"] = property(getattr(builtin, f"__{builtin.__name__}__"))  # the plain float or complex
@@ -293,10 +308,14 @@ complex64 = _concrete("complex64", complexfloating)
 complex128 = _concrete("complex128", complexfloating, complex)
 
 class flexible(generic):
+    """Base of the scalar types of flexible length (str_, bytes_, void)."""
+
     __slots__ = ()
 
 
 class character(flexible):
+    """Base of the str_ and bytes_ scalar types."""
+
     __slots__ = ()
 
 

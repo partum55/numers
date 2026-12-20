@@ -6,6 +6,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- `a[m]` and `a[m] = v` with a bool mask skip stretches of the mask that are all false and copy those that are
+  all true at once, and `a[m] = v` places few true elements one by one: masks of a range, sorted data or rare
+  values select 2x–3x and assign 4x–5x faster at 100,000 elements. Random masks keep their speed.
+
 ## [1.0.0] - 2026-12-19
 
 The first stable release of numers 1.x. Since 0.1.7, numers is no longer a layer over NumPy: it is a complete array

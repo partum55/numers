@@ -125,7 +125,14 @@ impl FlatIter {
 
     fn array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray>> {
         let (inner, base) = self.ravel(py)?;
-        Bound::new(py, PyArray { inner, base })
+        Bound::new(
+            py,
+            PyArray {
+                inner,
+                base,
+                writeback: None,
+            },
+        )
     }
 }
 

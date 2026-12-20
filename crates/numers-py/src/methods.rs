@@ -172,12 +172,27 @@ fn sort_args(
     Ok((kind, descending == Some(true)))
 }
 
-fn sort_kind(kind: Option<&str>, order: Option<&Obj<'_>>) -> PyResult<SortKind> {
-    if order.is_some_and(|o| !o.is_none()) {
+/// `a` with the fields of `order=` first, for sorting records by them.
+fn ordered(a: Array, order: Option<&Obj<'_>>) -> PyResult<Array> {
+    let Some(order) = order.filter(|o| !o.is_none()) else {
+        return Ok(a);
+    };
+    if a.dtype().fields().is_none() {
         return Err(PyValueError::new_err(
             "Cannot specify order when the array has no fields.",
         ));
     }
+    let names: Vec<String> = match order.extract::<String>() {
+        Ok(one) => vec![one],
+        Err(_) => order.extract()?,
+    };
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    guard(order.py(), "sort", || {
+        numers::structured::order_fields(&a, &names)
+    })
+}
+
+fn sort_kind(kind: Option<&str>, _order: Option<&Obj<'_>>) -> PyResult<SortKind> {
     // NumPy reads the first letter only: 'quick', 'quicksort' and 'Q' are the same.
     let k = kind.unwrap_or("quicksort");
     Ok(match k.as_bytes().first().map(u8::to_ascii_lowercase) {
@@ -523,7 +538,7 @@ impl PyArray {
         stable: Option<&Obj<'_>>,
         descending: Option<&Obj<'_>>,
     ) -> PyResult<()> {
-        let a = inner(slf);
+        let a = ordered(inner(slf), order)?;
         let (kind, descending) = sort_args(kind, order, stable, descending)?;
         guard(slf.py(), "sort", || match descending {
             true => numers::sort::sort_descending_in_place(&a, axis, kind),
@@ -540,7 +555,7 @@ impl PyArray {
         stable: Option<&Obj<'_>>,
         descending: Option<&Obj<'_>>,
     ) -> PyResult<Py<PyAny>> {
-        let a = inner(slf);
+        let a = ordered(inner(slf), order)?;
         let (kind, descending) = sort_args(kind, order, stable, descending)?;
         let r = guard(slf.py(), "argsort", || match descending {
             true => numers::sort::argsort_descending(&a, axis, kind),
@@ -557,8 +572,7 @@ impl PyArray {
         kind: &str,
         order: Option<&Obj<'_>>,
     ) -> PyResult<()> {
-        sort_kind(None, order)?;
-        let (a, kth) = (inner(slf), kth_of(kth, kind)?);
+        let (a, kth) = (ordered(inner(slf), order)?, kth_of(kth, kind)?);
         guard(slf.py(), "partition", || a.partition_in_place(&kth, axis))
     }
 
@@ -570,8 +584,7 @@ impl PyArray {
         kind: &str,
         order: Option<&Obj<'_>>,
     ) -> PyResult<Py<PyAny>> {
-        sort_kind(None, order)?;
-        let (a, kth) = (inner(slf), kth_of(kth, kind)?);
+        let (a, kth) = (ordered(inner(slf), order)?, kth_of(kth, kind)?);
         let r = guard(slf.py(), "argpartition", || a.argpartition(&kth, axis))?;
         result(slf.py(), r, None)
     }

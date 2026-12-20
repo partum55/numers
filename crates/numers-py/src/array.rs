@@ -43,17 +43,24 @@ use crate::scalar::{self, Operand};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
-#[pyclass(name = "Array", module = "numers")]
+#[pyclass(name = "Array", module = "numers", subclass)]
 pub struct PyArray {
     pub inner: Array,
     /// The object whose memory this array uses (`ndarray.base`): the array it is a view of, or
     /// the foreign object (a NumPy array, a `memoryview`) it was made on. `None` if it owns it.
     pub base: Option<Py<PyAny>>,
+    /// For a field that `a['x']` had to copy because it lies unaligned in the records: the
+    /// records and the field's name. Writes through `[]` to this array or its views go back there.
+    pub writeback: Option<(Py<PyArray>, String)>,
 }
 
 impl PyArray {
     pub fn new(inner: Array) -> Self {
-        PyArray { inner, base: None }
+        PyArray {
+            inner,
+            base: None,
+            writeback: None,
+        }
     }
 
     /// `inner`, made from `parent`: if they share memory, its base is `parent`, or the array
@@ -65,7 +72,54 @@ impl PyArray {
             Some(b) if b.bind(py).is_instance_of::<PyArray>() => b.clone_ref(py),
             _ => parent.clone().into_any().unbind(),
         });
-        PyArray { inner, base }
+        PyArray {
+            inner,
+            base,
+            writeback: None,
+        }
+    }
+
+    /// Copies a field that `a['x']` copied, or the one this array is a view of, back into its
+    /// records.
+    fn write_back(&self, py: Python<'_>) -> PyResult<()> {
+        let base = self
+            .base
+            .as_ref()
+            .and_then(|b| b.bind(py).cast::<PyArray>().ok().cloned());
+        let base = base.as_ref().map(|b| b.borrow());
+        let (field, (records, name)) = match (&self.writeback, &base) {
+            (Some(w), _) => (&self.inner, w),
+            (None, Some(b)) if b.writeback.is_some() => (&b.inner, b.writeback.as_ref().unwrap()),
+            _ => return Ok(()),
+        };
+        let records = records.bind(py).borrow().inner.clone();
+        guard(py, "setitem", || {
+            numers::structured::set_field(&records, name, field)
+        })
+    }
+
+    /// `a.view(dtype)`.
+    fn view_dtype(
+        slf: &Bound<'_, Self>,
+        dtype: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyArray>> {
+        let a = slf.borrow().inner.clone();
+        let to = dtype.map(to_dtype).transpose()?.unwrap_or(a.dtype());
+        if to.size() != a.itemsize() {
+            let refused = match (a.shape().last(), a.strides().last()) {
+                (Some(&n), Some(&s)) if n != 1 && !a.is_empty() && s != a.itemsize() as isize => {
+                    "To change to a dtype of a different size, the last axis must be contiguous"
+                }
+                (None, _) => {
+                    "Changing the dtype of a 0d array is only supported if the itemsize is unchanged"
+                }
+                _ => "",
+            };
+            if !refused.is_empty() {
+                return Err(PyValueError::new_err(refused));
+            }
+        }
+        Self::wrap_view(slf, guard(slf.py(), "view", || a.view_as(to))?)
     }
 
     fn wrap_view(slf: &Bound<'_, Self>, inner: Array) -> PyResult<Py<PyArray>> {
@@ -406,6 +460,24 @@ fn plain_object(x: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(x.is_none() || eq.is(&base))
 }
 
+/// `==` and `!=` of records and raw bytes, which have no ufunc loops; `None` for other arrays.
+fn compare_records(
+    slf: &Bound<'_, PyArray>,
+    other: &Obj<'_>,
+    not: bool,
+) -> PyResult<Option<Py<PyAny>>> {
+    let py = slf.py();
+    let a = slf.borrow().inner.clone();
+    if a.dtype().kind_char() != 'V' {
+        return Ok(None);
+    }
+    let b = crate::convert::to_array(other, None).map_err(|_| {
+        PyTypeError::new_err("Cannot compare structured or void to non-void arrays.")
+    })?;
+    let r = guard(py, "equal", || numers::structured::compare(&a, &b.0, not))?;
+    result(py, r, None).map(Some)
+}
+
 fn unary(a: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
     let py = a.py();
     Ok(ufunc(py, op, &[a], None)?.unwrap_or_else(|| py.NotImplemented()))
@@ -563,22 +635,38 @@ fn memory_order(a: &Array, order: CopyOrder) -> Order {
     }
 }
 
-/// Field names are no indices yet.
-fn no_fields(a: &Array, key: &Bound<'_, PyAny>) -> PyResult<()> {
-    if a.dtype().fields().is_none() {
-        return Ok(());
-    }
-    let name = |k: &Bound<'_, PyAny>| k.is_instance_of::<PyString>();
-    let names = match key.cast::<PyList>() {
-        Ok(l) => !l.is_empty() && l.iter().all(|k| name(&k)),
-        Err(_) => name(key),
+/// The names of a field key: `'x'` or `['x', 'y']`. `None` for other keys, or for an array
+/// without fields; a `KeyError` for a name in a list that is no field, as in NumPy.
+fn field_names(a: &Array, key: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<String>, bool)>> {
+    let Some(layout) = a.dtype().fields() else {
+        return Ok(None);
     };
-    if names {
-        return Err(PyNotImplementedError::new_err(
-            "numers does not support access to the fields of records yet",
-        ));
+    if let Ok(s) = key.cast::<PyString>() {
+        return Ok(Some((vec![s.to_str()?.into()], true)));
     }
-    Ok(())
+    let Ok(l) = key.cast::<PyList>() else {
+        return Ok(None);
+    };
+    if l.is_empty() || !l.iter().all(|k| k.is_instance_of::<PyString>()) {
+        return Ok(None);
+    }
+    let names: Vec<String> = l.extract()?;
+    if let Some(bad) = names.iter().find(|n| layout.field(n).is_none()) {
+        return Err(PyKeyError::new_err(bad.clone()));
+    }
+    Ok(Some((names, false)))
+}
+
+/// `a['x']` or `a[['x', 'y']]`.
+fn field_view(py: Python<'_>, a: &Array, names: &[String], one: bool) -> PyResult<Array> {
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    guard(py, "getitem", || {
+        if one {
+            numers::structured::field(a, refs[0])
+        } else {
+            numers::structured::select_fields(a, &refs)
+        }
+    })
 }
 
 // The operators, one ufunc each (`#[pymethods]` cannot come out of `macro_rules!`).
@@ -717,10 +805,16 @@ impl PyArray {
     }
 
     fn __eq__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
+        if let Some(r) = compare_records(slf, other, false)? {
+            return Ok(r);
+        }
         equality(slf.as_any(), other, Ufunc::Equal)
     }
 
     fn __ne__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
+        if let Some(r) = compare_records(slf, other, true)? {
+            return Ok(r);
+        }
         equality(slf.as_any(), other, Ufunc::NotEqual)
     }
 
@@ -832,6 +926,7 @@ impl PyArray {
         Ok(PyArray {
             inner,
             base: Some(buffer.clone().unbind()),
+            writeback: None,
         })
     }
 
@@ -965,7 +1060,17 @@ impl PyArray {
     fn __getitem__(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let a = slf.borrow().inner.clone();
-        no_fields(&a, key)?;
+        if let Some((names, one)) = field_names(&a, key)? {
+            let v = field_view(py, &a, &names, one)?;
+            if v.shares_storage(&a) {
+                return Ok(Self::wrap_view(slf, v)?.into_any());
+            }
+            let copy = PyArray {
+                writeback: Some((slf.clone().unbind(), names[0].clone())),
+                ..PyArray::new(v)
+            };
+            return Ok(Py::new(py, copy)?.into_any());
+        }
         let key = index_key(key)?;
         match guard_sized(py, "getitem", indexed(&a, &key), || a.get(&key))? {
             IndexOutput::Scalar(s) => scalar::to_py(py, s),
@@ -980,8 +1085,21 @@ impl PyArray {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        no_fields(&self.inner, key)?;
-        crate::convert::set(py, &self.inner, &index_key(key)?, value)
+        if let Some((names, one)) = field_names(&self.inner, key)? {
+            if one && let Some(f) = self.inner.dtype().fields().and_then(|l| l.field(&names[0])) {
+                let v = crate::convert::to_array(value, Some(f.dtype))?.0;
+                let a = &self.inner;
+                guard(py, "setitem", || {
+                    numers::structured::set_field(a, &names[0], &v)
+                })?;
+            } else {
+                let view = field_view(py, &self.inner, &names, one)?;
+                crate::convert::set(py, &view, &[], value)?;
+            }
+            return self.write_back(py);
+        }
+        crate::convert::set(py, &self.inner, &index_key(key)?, value)?;
+        self.write_back(py)
     }
 
     fn __contains__(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -1156,26 +1274,59 @@ impl PyArray {
         }
     }
 
-    /// `a.view()` or `a.view(dtype)`: the same memory, seen as `dtype`.
-    #[pyo3(signature = (dtype=None))]
-    fn view(slf: &Bound<'_, Self>, dtype: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyArray>> {
-        let a = slf.borrow().inner.clone();
-        let to = dtype.map(to_dtype).transpose()?.unwrap_or(a.dtype());
-        if to.size() != a.itemsize() {
-            let refused = match (a.shape().last(), a.strides().last()) {
-                (Some(&n), Some(&s)) if n != 1 && !a.is_empty() && s != a.itemsize() as isize => {
-                    "To change to a dtype of a different size, the last axis must be contiguous"
-                }
-                (None, _) => {
-                    "Changing the dtype of a 0d array is only supported if the itemsize is unchanged"
-                }
-                _ => "",
-            };
-            if !refused.is_empty() {
-                return Err(PyValueError::new_err(refused));
-            }
+    /// `a.view()`, `a.view(dtype)` or `a.view(type)`: the same memory, seen as `dtype`, as an
+    /// array of `type` (`numers.recarray`).
+    #[pyo3(signature = (dtype=None, r#type=None))]
+    fn view(
+        slf: &Bound<'_, Self>,
+        dtype: Option<&Bound<'_, PyAny>>,
+        r#type: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        let is_type = |t: &Bound<'_, PyAny>| {
+            t.cast::<pyo3::types::PyType>()
+                .is_ok_and(|t| t.is_subclass_of::<PyArray>().unwrap_or(false))
+        };
+        let (dtype, kind) = match dtype {
+            Some(d) if is_type(d) => (None, Some(d)),
+            d => (d, r#type),
+        };
+        let view = Self::view_dtype(slf, dtype)?;
+        let Some(kind) = kind.filter(|k| !k.is(py.get_type::<PyArray>())) else {
+            return Ok(view.into_any());
+        };
+        if !is_type(kind) {
+            return Err(PyTypeError::new_err("Cannot specify output type."));
         }
-        Self::wrap_view(slf, guard(slf.py(), "view", || a.view_as(to))?)
+        let out = py
+            .get_type::<PyArray>()
+            .call_method1("__new__", (kind, (0,)))?;
+        let view = view.bind(py).borrow();
+        let mut me = out.cast::<PyArray>()?.borrow_mut();
+        me.inner = view.inner.clone();
+        me.base = view.base.as_ref().map(|b| b.clone_ref(py));
+        drop(me);
+        Ok(out.unbind())
+    }
+
+    /// The single elements of the records as a new last axis, a view; `None` where they cannot
+    /// be one.
+    fn _unstructured_view(slf: &Bound<'_, Self>) -> PyResult<Option<Py<PyArray>>> {
+        let a = slf.borrow().inner.clone();
+        match guard(slf.py(), "structured_to_unstructured", || {
+            numers::structured::unstructured_view(&a)
+        })? {
+            Some(v) => Self::wrap_view(slf, v).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Makes this array, new and of a Python subclass (`numers.recarray`), a view of `other`.
+    fn _view_of(slf: &Bound<'_, Self>, other: &Bound<'_, PyArray>) {
+        let view = PyArray::derived(other, other.borrow().inner.clone());
+        let mut me = slf.borrow_mut();
+        me.inner = view.inner;
+        me.base = view.base;
     }
 
     fn fill(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {

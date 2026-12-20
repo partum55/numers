@@ -395,6 +395,12 @@ fn equal_broadcast_check(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> 
     if a.dtype().is_time() || b.dtype().is_time() {
         return crate::datetime::all_equal(a, b, equal_nan);
     }
+    if a.dtype().kind_char() == 'V' || b.dtype().kind_char() == 'V' {
+        let mut all = true;
+        crate::structured::compare(a, b, false)?
+            .for_each_strided::<RawBool>(|v| all &= bool::from(v))?;
+        return Ok(all);
+    }
     a.dtype().numeric("array_equal")?;
     b.dtype().numeric("array_equal")?;
     if (a.dtype() == DType::I64 && b.dtype() == DType::U64)
@@ -2182,7 +2188,7 @@ pub fn histogram2d(
 // Total-order RankKey for lexsort, isin, set ops, and unique_*
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct FloatKey(u64);
+pub(crate) struct FloatKey(u64);
 
 impl FloatKey {
     fn from_f64(v: f64) -> Self {
@@ -2201,7 +2207,7 @@ impl FloatKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum RankKey {
+pub(crate) enum RankKey {
     Bool(bool),
     Signed(i64),
     Unsigned(u64),
@@ -2210,7 +2216,7 @@ enum RankKey {
 }
 
 impl RankKey {
-    fn from_scalar(s: Scalar) -> (Self, bool) {
+    pub(crate) fn from_scalar(s: Scalar) -> (Self, bool) {
         match s {
             Scalar::Bool(v) => (Self::Bool(v), false),
             // Their callers refuse times, which `element::ranks` orders.

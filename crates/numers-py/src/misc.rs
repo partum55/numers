@@ -267,6 +267,7 @@ pub fn from_dlpack<'py>(
     Ok(PyArray {
         inner: crate::ffi::from_dlpack_capsule(&capsule)?,
         base: Some(capsule.unbind()),
+        writeback: None,
     })
 }
 

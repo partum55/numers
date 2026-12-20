@@ -26,7 +26,7 @@ def words(n, alphabet, lo=0, hi=6, prefix=""):
 
 def cases():
     yield "short", np.array(words(500, "abc", 0, 3))
-    yield "digits", np.array(["w%05d" % v for v in R.integers(0, 99999, 2000)])
+    yield "digits", np.array([f"w{v:05d}" for v in R.integers(0, 99999, 2000)])
     yield "long-prefix", np.array(words(800, "ab", 0, 12, prefix="shared/prefix/"))
     yield "past16", np.array(words(800, "ab", 15, 22))
     yield "wide", np.array(words(600, ALPHABETS["wide"], 0, 6))

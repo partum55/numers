@@ -18,7 +18,7 @@ _COMPARE = {"==": "equal", "!=": "not_equal", "<": "less", "<=": "less_equal", "
             ">=": "greater_equal"}
 
 
-def compare_chararrays(a1, a2, cmp, rstrip):
+def compare_chararrays(a1, a2, cmp, rstrip):  # noqa: F811  (NumPy's parameter name)
     """``a1 cmp a2`` for ``cmp`` one of ``== != < <= > >=``, without trailing whitespace if
     ``rstrip``."""
     if isinstance(cmp, bytes):

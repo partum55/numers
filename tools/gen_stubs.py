@@ -119,8 +119,12 @@ def module_stub(modname):
         if known and known != (modname, n):
             if known[0] == modname:
                 aliases.append(f"{n} = {known[1]}")
+            elif n == known[1]:
+                imports.add(f"from {known[0]} import {n} as {n}")
             else:
-                imports.add(f"from {known[0]} import {known[1]} as {n}")
+                # An import under another name is private in a stub: import it plainly, then alias it.
+                imports.add(f"from {known[0]} import {known[1]} as _{known[1]}")
+                aliases.append(f"{n} = _{known[1]}")
         elif o.__module__ == "builtins":
             aliases.append(f"{n} = builtins.{o.__name__}")
         elif not o.__module__.startswith("numers"):
@@ -133,12 +137,12 @@ def module_stub(modname):
             continue
         if isinstance(o, types.ModuleType):
             parent, _, leaf = o.__name__.rpartition(".")
-            if o.__name__ in MODULES and parent == modname:
+            if parent == modname:
                 imports.add(f"from . import {leaf} as {n}")
             else:
                 imports.add(f"import {o.__name__} as {n}")
         elif isinstance(o, numers.ufunc):
-            defs.append(f"{n}: ufunc")
+            defs.append(f"{n}: {ref(numers.ufunc, modname, imports)}")
         elif inspect.isroutine(o):
             defs.append(f"def {n}{signature(o)}: ...")
         elif o is None:

@@ -1,6 +1,7 @@
 """``numers.ma`` against ``numpy.ma``: masks, data where not masked, dtypes, scalars and ``masked``."""
 
 import inspect
+
 import numers
 import numpy
 import numpy.ma as nma

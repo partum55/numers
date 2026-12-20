@@ -110,6 +110,6 @@ def __getattr__(name):
     raise _missing.missing(__name__, name)
 
 
-from . import char, ma, strings  # noqa: E402  (they use the names above)
+from . import char, ma, strings
 
 _docs.fill(globals())

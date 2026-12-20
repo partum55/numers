@@ -4,6 +4,7 @@ from typing import Any
 from numers import bytes_ as bytes_
 from numers import character as character
 from numers import str_ as str_
+from numers import ufunc as ufunc
 
 add: ufunc
 def array(obj, itemsize=..., copy=..., unicode=..., order=...) -> Any: ...

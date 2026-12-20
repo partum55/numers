@@ -3,10 +3,9 @@ datetime and business day functions."""
 
 import warnings
 
+import numers
 import numpy
 import pytest
-
-import numers
 
 
 def D(np):
@@ -24,6 +23,10 @@ def show(x):
     if hasattr(x, "dtype") and hasattr(x, "tolist"):
         return str(x.dtype), x.shape, repr(x.tolist()), isinstance(x, (numpy.ndarray, numers.Array))
     return x
+
+
+def calendar_parts(c):
+    return c.weekmask, c.holidays
 
 
 CASES = {
@@ -107,7 +110,7 @@ CASES = {
     "is_busday": lambda np: np.is_busday(["2020-01-01", "2020-01-04", "2020-01-06"], holidays=["2020-01-01"]),
     "is_busday weekmask": lambda np: np.is_busday(np.arange("2020-01-01", "2020-01-08", dtype="M8[D]"),
                                                   weekmask=[1, 0, 1, 0, 1, 1, 0]),
-    "busdaycalendar": lambda np: (lambda c: (c.weekmask, c.holidays))(
+    "busdaycalendar": lambda np: calendar_parts(
         np.busdaycalendar(weekmask="Mon Tue", holidays=["2020-01-07", "2020-01-06", "NaT", "2020-01-08"])),
     "busdaycal": lambda np: np.busday_count("2020-01-01", "2020-03-01", busdaycal=np.busdaycalendar(weekmask="1010100")),
     "arange M8": lambda np: np.arange("2020-01-01", "2020-01-05", dtype="M8[D]"),
@@ -151,7 +154,7 @@ def outcome(call, np):
         warnings.simplefilter("ignore")
         try:
             return show(call(np)), None
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             return None, type(e)
 
 

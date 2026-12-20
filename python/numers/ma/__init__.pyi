@@ -2,11 +2,11 @@
 import builtins
 from typing import Any
 
-from numers import bool as MaskType
+from numers import bool as _bool
 from numers import bool as bool
-from numers import bool as bool_
-import numers.ma.core as core
-import numers.ma.extras as extras
+
+from . import core as core
+from . import extras as extras
 
 class MaskedArray:
     'An array with a mask: ``True`` in the mask marks an element as missing (invalid).'
@@ -415,3 +415,5 @@ def union1d(ar1, ar2) -> Any: ...
 def unique(ar1, return_index=..., return_inverse=...) -> Any: ...
 def vander(x, n=...) -> Any: ...
 def vstack(tup, axis=...) -> Any: ...
+MaskType = _bool
+bool_ = _bool

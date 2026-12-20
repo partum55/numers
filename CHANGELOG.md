@@ -6,6 +6,16 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- `correlate` and `convolve` compute the outputs whose window lies inside the longer input one tap at a time
+  across blocks of outputs (vector loops, threads for large inputs): 2.4x–5.8x faster. Each output adds the same
+  products in the same order as before, so the results are the same bits.
+- `cov` and `corrcoef` of real data without weights read the data as float64 once, instead of as complex numbers,
+  and multiply the rows with the dot kernel, on threads for large inputs: 1.5x–8.7x faster.
+- Integer index arrays (`take`, `put`, `choose`, `ravel_multi_index` and others) are read with one cast instead of
+  one scalar per element.
+
 ## [1.0.0] - 2026-12-19
 
 The first stable release of numers 1.x. Since 0.1.7, numers is no longer a layer over NumPy: it is a complete array

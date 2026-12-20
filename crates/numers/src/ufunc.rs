@@ -478,8 +478,10 @@ macro_rules! ufuncs {
     (@inputs $two:ident) => { 2 };
     (@loop $op:ident one $f:expr) => { |c| one::<T, _>(c, $f) };
     (@loop $op:ident two $f:expr) => { |c| two::<T, _>(c, $f) };
+    // The function in a closure that is always inlined: as a path it is called through a shim,
+    // which may stay a function of its own, compiled without the vector instructions.
     (@loop $op:ident one_fp $f:expr) => {
-        |c| one_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
+        |c| one_fp::<T, _>(c, #[inline(always)] |x| ($f)(x), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
     };
     (@loop $op:ident two_fp $f:expr) => {
         |c| two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))

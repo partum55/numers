@@ -200,6 +200,13 @@ macro_rules! float_trait {
             fn exp(self) -> Self;
             fn log(self) -> Self;
             fn tanh(self) -> Self;
+            fn exp2(self) -> Self;
+            fn log2(self) -> Self;
+            fn log10(self) -> Self;
+            fn expm1(self) -> Self;
+            fn log1p(self) -> Self;
+            fn sinh(self) -> Self;
+            fn cosh(self) -> Self;
             $(fn $name(self) -> Self;)*
             $(fn $odd(self) -> Self;)*
         }
@@ -344,12 +351,19 @@ macro_rules! float_trait {
             #[inline(always)] fn isfinite(self) -> bool { self.is_finite() }
             #[inline(always)] fn signbit(self) -> bool { self.is_sign_negative() }
             // SAFETY: these are plain C functions without preconditions.
-            fn arcsinh(self) -> Self { if float_trait!(@tiny $t self) { self } else { unsafe { asinh(self as f64) as $t } } }
-            fn arccosh(self) -> Self { unsafe { acosh(self as f64) as $t } }
-            fn arctanh(self) -> Self { if float_trait!(@tiny $t self) { self } else { unsafe { atanh(self as f64) as $t } } }
+            #[inline(always)] fn arcsinh(self) -> Self { crate::kernels::math::Vector::arcsinh_vector(self) }
+            #[inline(always)] fn arccosh(self) -> Self { crate::kernels::math::Vector::arccosh_vector(self) }
+            #[inline(always)] fn arctanh(self) -> Self { crate::kernels::math::Vector::arctanh_vector(self) }
             #[inline(always)] fn exp(self) -> Self { crate::kernels::math::Vector::exp_vector(self) }
             #[inline(always)] fn log(self) -> Self { crate::kernels::math::Vector::log_vector(self) }
             #[inline(always)] fn tanh(self) -> Self { crate::kernels::math::Vector::tanh_vector(self) }
+            #[inline(always)] fn exp2(self) -> Self { crate::kernels::math::Vector::exp2_vector(self) }
+            #[inline(always)] fn log2(self) -> Self { crate::kernels::math::Vector::log2_vector(self) }
+            #[inline(always)] fn log10(self) -> Self { crate::kernels::math::Vector::log10_vector(self) }
+            #[inline(always)] fn expm1(self) -> Self { crate::kernels::math::Vector::expm1_vector(self) }
+            #[inline(always)] fn log1p(self) -> Self { crate::kernels::math::Vector::log1p_vector(self) }
+            #[inline(always)] fn sinh(self) -> Self { crate::kernels::math::Vector::sinh_vector(self) }
+            #[inline(always)] fn cosh(self) -> Self { crate::kernels::math::Vector::cosh_vector(self) }
             $(#[inline(always)] fn $name(self) -> Self { float_trait!(@call $t self $name $($rust)?) })*
             $(#[inline(always)] fn $odd(self) -> Self {
                 if float_trait!(@tiny $t self) { self } else { float_trait!(@call $t self $odd $($odd_rust)?) }
@@ -372,12 +386,7 @@ macro_rules! float_trait {
     (@frexp f64 $x:ident) => { frexp_finite($x) };
 }
 
-// From the C library, like everything else here that is not exact. Rust has its own formulas for
-// these three, which overflow for large numbers.
 unsafe extern "C" {
-    fn asinh(x: f64) -> f64;
-    fn acosh(x: f64) -> f64;
-    fn atanh(x: f64) -> f64;
     fn nextafter(x: f64, y: f64) -> f64;
     fn nextafterf(x: f32, y: f32) -> f32;
 }
@@ -570,15 +579,13 @@ const I0_B: [f64; 25] = [
 
 float_trait! {
     sqrt, cbrt,
-    exp2, log2, log10,
     sin, cos, arccos = acos,
-    cosh,
     floor, ceil, trunc, rint = round_ties_even,
     radians = to_radians, degrees = to_degrees,
     ;
     // f(x) = x for zero and subnormal x: these give x itself there. The C library raises the
     // underflow error for them, NumPy does not.
-    expm1 = exp_m1, log1p = ln_1p, tan, arcsin = asin, arctan = atan, sinh,
+    tan, arcsin = asin, arctan = atan,
 }
 
 macro_rules! floats {

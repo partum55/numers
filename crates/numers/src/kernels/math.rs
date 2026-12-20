@@ -9,6 +9,16 @@ pub trait Vector {
     fn exp_vector(self) -> Self;
     fn log_vector(self) -> Self;
     fn tanh_vector(self) -> Self;
+    fn exp2_vector(self) -> Self;
+    fn log2_vector(self) -> Self;
+    fn log10_vector(self) -> Self;
+    fn expm1_vector(self) -> Self;
+    fn log1p_vector(self) -> Self;
+    fn sinh_vector(self) -> Self;
+    fn cosh_vector(self) -> Self;
+    fn arctanh_vector(self) -> Self;
+    fn arcsinh_vector(self) -> Self;
+    fn arccosh_vector(self) -> Self;
 }
 
 impl Vector for f64 {
@@ -24,6 +34,46 @@ impl Vector for f64 {
     fn tanh_vector(self) -> f64 {
         tanh(self)
     }
+    #[inline(always)]
+    fn exp2_vector(self) -> f64 {
+        exp2(self)
+    }
+    #[inline(always)]
+    fn log2_vector(self) -> f64 {
+        log2(self)
+    }
+    #[inline(always)]
+    fn log10_vector(self) -> f64 {
+        log10(self)
+    }
+    #[inline(always)]
+    fn expm1_vector(self) -> f64 {
+        expm1(self)
+    }
+    #[inline(always)]
+    fn log1p_vector(self) -> f64 {
+        log1p(self)
+    }
+    #[inline(always)]
+    fn sinh_vector(self) -> f64 {
+        sinh(self)
+    }
+    #[inline(always)]
+    fn cosh_vector(self) -> f64 {
+        cosh(self)
+    }
+    #[inline(always)]
+    fn arctanh_vector(self) -> f64 {
+        arctanh(self)
+    }
+    #[inline(always)]
+    fn arcsinh_vector(self) -> f64 {
+        arcsinh(self)
+    }
+    #[inline(always)]
+    fn arccosh_vector(self) -> f64 {
+        arccosh(self)
+    }
 }
 
 impl Vector for f32 {
@@ -38,6 +88,46 @@ impl Vector for f32 {
     #[inline(always)]
     fn tanh_vector(self) -> f32 {
         tanh_f32(self)
+    }
+    #[inline(always)]
+    fn exp2_vector(self) -> f32 {
+        exp2_f32(self)
+    }
+    #[inline(always)]
+    fn log2_vector(self) -> f32 {
+        log2_f32(self)
+    }
+    #[inline(always)]
+    fn log10_vector(self) -> f32 {
+        log10_f32(self)
+    }
+    #[inline(always)]
+    fn expm1_vector(self) -> f32 {
+        expm1_f32(self)
+    }
+    #[inline(always)]
+    fn log1p_vector(self) -> f32 {
+        log1p_f32(self)
+    }
+    #[inline(always)]
+    fn sinh_vector(self) -> f32 {
+        sinh_f32(self)
+    }
+    #[inline(always)]
+    fn cosh_vector(self) -> f32 {
+        cosh_f32(self)
+    }
+    #[inline(always)]
+    fn arctanh_vector(self) -> f32 {
+        arctanh_f32(self)
+    }
+    #[inline(always)]
+    fn arcsinh_vector(self) -> f32 {
+        arcsinh_f32(self)
+    }
+    #[inline(always)]
+    fn arccosh_vector(self) -> f32 {
+        arccosh_f32(self)
     }
 }
 
@@ -63,6 +153,18 @@ fn pow2(k: f64) -> f64 {
 /// 709.78, underflow below -708.4, none for infinities and NaN.
 #[inline(always)]
 pub fn exp(x: f64) -> f64 {
+    exp_scaled(x, false)
+}
+
+/// `e^x / 2`, within 1 ULP, finite up to 710.47 where `e^x` itself is not: for `sinh` and `cosh`.
+#[inline(always)]
+fn exp_half(x: f64) -> f64 {
+    exp_scaled(x, true)
+}
+
+/// [`exp`], or `e^x / 2` when `halved`.
+#[inline(always)]
+fn exp_scaled(x: f64, halved: bool) -> f64 {
     const LOG2E: f64 = std::f64::consts::LOG2_E;
     // ln 2 in two parts; `k * LN2_HI` is exact for the `k` that occur.
     const LN2_HI: f64 = 0.6931471803691238;
@@ -72,7 +174,8 @@ pub fn exp(x: f64) -> f64 {
     // Clamped after the select: max and min raise the invalid flag even for a quiet NaN.
     // e^x rounds to 1 for |x| < 2^-54; 0 there keeps r^2 from underflowing for subnormal x.
     let tiny = x.to_bits() << 1 < 2f64.powi(-60).to_bits() << 1;
-    let y = (if special || tiny { 0.0 } else { x }).clamp(-746.0, 710.0);
+    let y =
+        (if special || tiny { 0.0 } else { x }).clamp(-746.0, if halved { 711.0 } else { 710.0 });
     let k = (y * LOG2E + SHIFT) - SHIFT;
     let r_hi = y - k * LN2_HI; // exact
     let r_lo = -k * LN2_LO;
@@ -96,9 +199,14 @@ pub fn exp(x: f64) -> f64 {
     let r2 = r * r;
     let r4 = r2 * r2;
     // `mul_add` is one instruction with FMA, which the vector loops have.
-    let pair = |i: usize| Q[i + 1].mul_add(r, Q[i]);
-    let (a, b, c) = (pair(0), pair(2), pair(4));
-    let (d, e, f) = (pair(6), pair(8), pair(10));
+    // A macro, not a closure: a closure can end up a function of its own, compiled without FMA.
+    macro_rules! pair {
+        ($i:expr) => {
+            Q[$i + 1].mul_add(r, Q[$i])
+        };
+    }
+    let (a, b, c) = (pair!(0), pair!(2), pair!(4));
+    let (d, e, f) = (pair!(6), pair!(8), pair!(10));
     let q = r4.mul_add(d.mul_add(r2, c), b.mul_add(r2, a));
     let q = (r4 * r4).mul_add(f.mul_add(r2, e), q);
     // 1 + r_hi exactly as h + l (|r_hi| < 1), then the small terms, so that only the last
@@ -107,6 +215,7 @@ pub fn exp(x: f64) -> f64 {
     let l = (1.0 - h) + r_hi;
     let p = h + (l + r2.mul_add(q, r_lo));
     // 2^k in two steps, each a normal number, so that only the last step rounds.
+    let k = if halved { k - 1.0 } else { k };
     let half = (k * 0.5 + SHIFT) - SHIFT;
     let e = p * pow2(half) * pow2(k - half);
     // e^inf = inf, e^-inf = 0, e^NaN = NaN.
@@ -232,6 +341,494 @@ pub fn log_f32(x: f32) -> f32 {
     if special { edge } else { v }
 }
 
+/// `2^x`, within 1 ULP, with the floating point errors of the C library: overflow from 1024,
+/// underflow below -1022, none for infinities and NaN. [`exp`]'s method, with `x = k + r` exact
+/// and `r ln 2` carried in two parts.
+#[inline(always)]
+pub fn exp2(x: f64) -> f64 {
+    const LN2: f64 = std::f64::consts::LN_2;
+    // ln 2 - LN2.
+    const LN2_TAIL: f64 = 2.3190468138462996e-17;
+    let special = !finite(x);
+    // 2^x rounds to 1 for |x| < 2^-54; 0 there keeps r ln 2 from underflowing for subnormal x.
+    let tiny = x.to_bits() << 1 < 2f64.powi(-60).to_bits() << 1;
+    let y = (if special || tiny { 0.0 } else { x }).clamp(-1080.0, 1030.0);
+    let k = (y + SHIFT) - SHIFT;
+    let r = y - k; // exact, |r| <= 1/2
+    let r_hi = r * LN2;
+    let r_lo = r.mul_add(LN2, -r_hi) + r * LN2_TAIL;
+    let t = r_hi + r_lo;
+    const Q: [f64; 12] = [
+        1.0 / 2.0,
+        1.0 / 6.0,
+        1.0 / 24.0,
+        1.0 / 120.0,
+        1.0 / 720.0,
+        1.0 / 5040.0,
+        1.0 / 40320.0,
+        1.0 / 362880.0,
+        1.0 / 3628800.0,
+        1.0 / 39916800.0,
+        1.0 / 479001600.0,
+        1.0 / 6227020800.0,
+    ];
+    let t2 = t * t;
+    let t4 = t2 * t2;
+    // A macro, not a closure: a closure can end up a function of its own, compiled without FMA.
+    macro_rules! pair {
+        ($i:expr) => {
+            Q[$i + 1].mul_add(t, Q[$i])
+        };
+    }
+    let (a, b, c) = (pair!(0), pair!(2), pair!(4));
+    let (d, e, f) = (pair!(6), pair!(8), pair!(10));
+    let q = t4.mul_add(d.mul_add(t2, c), b.mul_add(t2, a));
+    let q = (t4 * t4).mul_add(f.mul_add(t2, e), q);
+    let h = 1.0 + r_hi;
+    let l = (1.0 - h) + r_hi;
+    let p = h + (l + t2.mul_add(q, r_lo));
+    let half = (k * 0.5 + SHIFT) - SHIFT;
+    let e = p * pow2(half) * pow2(k - half);
+    let edge = if x.to_bits() == f64::NEG_INFINITY.to_bits() {
+        0.0
+    } else {
+        x
+    };
+    if special { edge } else { e }
+}
+
+/// `x = 2^k (1 + f)` with `1 + f` in `[sqrt(2)/2, sqrt(2))`, for [`log2`], [`log10`] and
+/// [`log1p`]; and the result for zero, negative, infinite and NaN `x`, with the C library's
+/// errors (divide for zero, invalid for negative numbers), which is the answer when `special`.
+/// Returns `(k, f, edge, special)`.
+#[inline(always)]
+fn log_reduce(x: f64) -> (f64, f64, f64, bool) {
+    let bits = x.to_bits();
+    let special = bits.wrapping_sub(1) >= f64::MAX.to_bits();
+    let zero = bits << 1 == 0;
+    let subnormal = bits < f64::MIN_POSITIVE.to_bits();
+    const MANTISSA: u64 = 0x000f_ffff_ffff_ffff;
+    let whole = (bits & MANTISSA) as f64;
+    let y = if subnormal { whole.to_bits() } else { bits };
+    let hi = y.wrapping_add((0x3ff0_0000 - 0x3fe6_a09e) << 32);
+    let m = f64::from_bits((hi & MANTISSA) + (0x3fe6_a09e << 32));
+    const TWO52: u64 = 0x4330_0000_0000_0000;
+    let field = f64::from_bits((hi >> 52) | TWO52) - f64::from_bits(TWO52);
+    let k = field - if subnormal { 1023.0 + 1074.0 } else { 1023.0 };
+    let edge = -1.0 / (if zero { x.abs() } else { m }) + (if special { x } else { m }).sqrt();
+    (k, m - 1.0, edge, special)
+}
+
+/// `hfsq = f^2 / 2` and `s (hfsq + R)`, the rest of `ln(1 + f) = f - hfsq + s (hfsq + R)` for
+/// `1 + f` in `[sqrt(2)/2, sqrt(2))`: fdlibm's polynomial in `s = f / (2 + f)`.
+#[inline(always)]
+fn log_tail(f: f64) -> (f64, f64) {
+    const LG: [u64; 7] = [
+        0x3fe5_5555_5555_5593,
+        0x3fd9_9999_9997_fa04,
+        0x3fd2_4924_9422_9359,
+        0x3fcc_71c5_1d8e_78af,
+        0x3fc7_4664_96cb_03de,
+        0x3fc3_9a09_d078_c69f,
+        0x3fc2_f112_df3e_5244,
+    ];
+    let lg = |i: usize| f64::from_bits(LG[i]);
+    let hfsq = 0.5 * f * f;
+    let s = f / (2.0 + f);
+    let z = s * s;
+    let w = z * z;
+    let t1 = w * lg(5).mul_add(w, lg(3)).mul_add(w, lg(1));
+    let t2 = z * lg(6).mul_add(w, lg(4)).mul_add(w, lg(2)).mul_add(w, lg(0));
+    (hfsq, s * (hfsq + (t2 + t1)))
+}
+
+/// `log2 x`, within 1 ULP: fdlibm's `log2`, `ln(1 + f)` split into a high part of 32 bits and the
+/// rest, each multiplied by `1 / ln 2` in two parts. Exact for powers of 2. Errors as [`log`].
+#[inline(always)]
+pub fn log2(x: f64) -> f64 {
+    const IVLN2_HI: f64 = f64::from_bits(0x3ff7_1547_6520_0000);
+    const IVLN2_LO: f64 = f64::from_bits(0x3de7_05fc_2eef_a200);
+    let (k, f, edge, special) = log_reduce(x);
+    let (hfsq, tail) = log_tail(f);
+    let hi = f64::from_bits((f - hfsq).to_bits() & 0xffff_ffff_0000_0000);
+    let lo = (f - hi) - hfsq + tail;
+    let val_hi = hi * IVLN2_HI;
+    let val_lo = (lo + hi) * IVLN2_LO + lo * IVLN2_HI;
+    let w = k + val_hi;
+    let val_lo = val_lo + ((k - w) + val_hi);
+    let v = val_lo + w;
+    if special { edge } else { v }
+}
+
+/// `log10 x`, within 1 ULP: fdlibm's `log10`, as [`log2`] with `log10(2) k` in two parts too.
+#[inline(always)]
+pub fn log10(x: f64) -> f64 {
+    const IVLN10_HI: f64 = f64::from_bits(0x3fdb_cb7b_1520_0000);
+    const IVLN10_LO: f64 = f64::from_bits(0x3dbb_9438_ca9a_add5);
+    const LOG10_2_HI: f64 = f64::from_bits(0x3fd3_4413_509f_6000);
+    const LOG10_2_LO: f64 = f64::from_bits(0x3d59_fef3_11f1_2b36);
+    let (k, f, edge, special) = log_reduce(x);
+    let (hfsq, tail) = log_tail(f);
+    let hi = f64::from_bits((f - hfsq).to_bits() & 0xffff_ffff_0000_0000);
+    let lo = (f - hi) - hfsq + tail;
+    let val_hi = hi * IVLN10_HI;
+    let y = k * LOG10_2_HI;
+    let val_lo = k * LOG10_2_LO + (lo + hi) * IVLN10_LO + lo * IVLN10_HI;
+    let w = y + val_hi;
+    let val_lo = val_lo + ((y - w) + val_hi);
+    let v = val_lo + w;
+    if special { edge } else { v }
+}
+
+/// `q(r)` with `e^r = 1 + r + r^2 q(r)` for `|r| <= ln(2) / 2`: the Taylor series up to `r^13`,
+/// as in [`exp`].
+#[inline(always)]
+fn exp_q(r: f64) -> f64 {
+    const Q: [f64; 12] = [
+        1.0 / 2.0,
+        1.0 / 6.0,
+        1.0 / 24.0,
+        1.0 / 120.0,
+        1.0 / 720.0,
+        1.0 / 5040.0,
+        1.0 / 40320.0,
+        1.0 / 362880.0,
+        1.0 / 3628800.0,
+        1.0 / 39916800.0,
+        1.0 / 479001600.0,
+        1.0 / 6227020800.0,
+    ];
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    // A macro, not a closure: a closure can end up a function of its own, compiled without FMA.
+    macro_rules! pair {
+        ($i:expr) => {
+            Q[$i + 1].mul_add(r, Q[$i])
+        };
+    }
+    let (a, b, c) = (pair!(0), pair!(2), pair!(4));
+    let (d, e, f) = (pair!(6), pair!(8), pair!(10));
+    let q = r4.mul_add(d.mul_add(r2, c), b.mul_add(r2, a));
+    (r4 * r4).mul_add(f.mul_add(r2, e), q)
+}
+
+/// Whether `|x| < 2^-54`, on the bits: there `expm1`, `log1p`, `sinh` and the like are `x` itself,
+/// without the underflow error that NumPy does not report either.
+#[inline(always)]
+fn below_2_54(x: f64) -> bool {
+    x.to_bits() << 1 < 0x3c90_0000_0000_0000 << 1
+}
+
+/// `e^x - 1`, within 1 ULP: `x = k ln 2 + r` and `2^k (e^r - 1) + (2^k - 1)` added in two parts
+/// from -40 to 36; `e^x - 1` from [`exp`] above, where the 1 is below half an ULP of the
+/// result, and -1 below. Overflow from 709.79, as the C library; no errors otherwise.
+#[inline(always)]
+pub fn expm1(x: f64) -> f64 {
+    const LOG2E: f64 = std::f64::consts::LOG2_E;
+    const LN2_HI: f64 = 0.6931471803691238;
+    const LN2_LO: f64 = 1.9082149292705877e-10;
+    let special = !finite(x);
+    let tiny = below_2_54(x);
+    let safe = if special || tiny { 0.0 } else { x };
+    let y = safe.clamp(-40.0, 36.0);
+    let k = (y * LOG2E + SHIFT) - SHIFT;
+    let r_hi = y - k * LN2_HI; // exact
+    let r_lo = -k * LN2_LO;
+    let r = r_hi + r_lo;
+    // e^r - 1 = r_hi + (r_lo + r^2 q).
+    let p_lo = r_lo + (r * r) * exp_q(r);
+    // 2^k - 1 is exact for k >= -53, and off by less than a quarter ULP of the result below.
+    let s = pow2(k);
+    let (a, b) = (s - 1.0, s * r_hi);
+    let sum = a + b;
+    let bb = sum - a;
+    let err = (a - (sum - bb)) + (b - bb);
+    let mid = sum + (err + s * p_lo);
+    let big = exp(safe.max(36.0)) - 1.0;
+    let edge = if x.to_bits() == f64::NEG_INFINITY.to_bits() {
+        -1.0
+    } else {
+        x
+    };
+    let v = if safe > 36.0 {
+        big
+    } else if safe < -40.0 {
+        -1.0
+    } else {
+        mid
+    };
+    if special || tiny { edge } else { v }
+}
+
+/// `ln(1 + x)`, within 1 ULP: fdlibm's `log1p`, `1 + x = 2^k (1 + f)` with the rounding of `1 + x`
+/// carried as a correction `c`. -1 gives -inf and the divide error, below -1 NaN and the invalid
+/// error, as in the C library.
+#[inline(always)]
+pub fn log1p(x: f64) -> f64 {
+    const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
+    const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
+    let tiny = below_2_54(x);
+    // NaN, infinities and x <= -1 go to `log_reduce`'s edge through u.
+    let u = 1.0 + if tiny { 0.0 } else { x };
+    let (k, f_u, edge, special) = log_reduce(u);
+    let plain = k == 0.0;
+    // With k = 0, 1 + f is 1 + x itself, exactly; else f of u and the rounding of u as c.
+    let f = if plain { x } else { f_u };
+    // The exact one of the two differences: `u - 1` up to k = 1, `u - x` from k = 2 on.
+    let up = k >= 2.0;
+    // On numbers that raise no errors where c is not used: at the edges, and from k = 54 on,
+    // where 1 / u could be subnormal and raise the underflow error.
+    let (us, xs) = if special || k >= 54.0 {
+        (2.0, 1.0)
+    } else {
+        (u, x)
+    };
+    let c = (if up { 1.0 - (us - xs) } else { xs - (us - 1.0) }) / us;
+    // From k = 54 on, x is u.
+    let c = if plain || special || k >= 54.0 {
+        0.0
+    } else {
+        c
+    };
+    let f = if special || tiny { 0.0 } else { f };
+    let (hfsq, tail) = log_tail(f);
+    let v = k * LN2_HI + (f - (hfsq - (tail + (k * LN2_LO + c))));
+    if tiny {
+        x
+    } else if special {
+        edge
+    } else {
+        v
+    }
+}
+
+/// `sinh x`: its Taylor series below 1, fdlibm's `(t + t / (t + 1)) / 2` on `t = expm1(|x|)`
+/// below 22 and `e^|x| / 2` above, which overflows where `sinh` does.
+#[inline(always)]
+pub fn sinh(x: f64) -> f64 {
+    let special = !finite(x);
+    let tiny = below_2_54(x);
+    let a = if special || tiny { 1.0 } else { x.abs() };
+    // Below 1, the Taylor series up to x^21: x + x^3 P(x^2), rounded once.
+    let s = a.min(1.0);
+    let z = s * s;
+    const P: [f64; 10] = [
+        1.0 / 6.0,
+        1.0 / 120.0,
+        1.0 / 5040.0,
+        1.0 / 362880.0,
+        1.0 / 39916800.0,
+        1.0 / 6227020800.0,
+        1.0 / 1307674368000.0,
+        1.0 / 355687428096000.0,
+        1.0 / 121645100408832000.0,
+        1.0 / 51090942171709440000.0,
+    ];
+    let z2 = z * z;
+    // A macro, not a closure: a closure can end up a function of its own, compiled without FMA.
+    macro_rules! pair {
+        ($i:expr) => {
+            P[$i + 1].mul_add(z, P[$i])
+        };
+    }
+    let (p0, p1, p2, p3, p4) = (pair!(0), pair!(2), pair!(4), pair!(6), pair!(8));
+    let z4 = z2 * z2;
+    let p = z4.mul_add(z4.mul_add(p4, p3.mul_add(z2, p2)), p1.mul_add(z2, p0));
+    let small = (s * z).mul_add(p, s);
+    let t = expm1(a.clamp(1.0, 22.0));
+    let mid = 0.5 * (t + t / (t + 1.0));
+    let large = exp_half(a.max(22.0));
+    let v = if a < 1.0 {
+        small
+    } else if a < 22.0 {
+        mid
+    } else {
+        large
+    };
+    if special || tiny { x } else { v.copysign(x) }
+}
+
+/// `cosh x`: fdlibm's formulas, `1 + t^2 / (2 (1 + t))` with `t = expm1(|x|)` below ln(2)/2,
+/// `(e^|x| + 1/e^|x|) / 2` below 22 and `e^|x| / 2` above.
+#[inline(always)]
+pub fn cosh(x: f64) -> f64 {
+    let special = !finite(x);
+    let a = if special { 1.0 } else { x.abs() };
+    // Below 2^-27 the result is 1, which 2^-27 gives too, without underflow in t^2.
+    let t = expm1(a.clamp(7.450580596923828e-9, 0.35));
+    let small = 1.0 + t * t / (2.0 * (1.0 + t));
+    let e = exp(a.min(22.0));
+    let mid = 0.5 * e + 0.5 / e;
+    let large = exp_half(a.max(22.0));
+    let v = if a < 0.3465735902799726 {
+        small
+    } else if a < 22.0 {
+        mid
+    } else {
+        large
+    };
+    // cosh(±inf) = inf, cosh(NaN) = NaN.
+    if special { x.abs() } else { v }
+}
+
+/// `artanh x`: fdlibm's `0.5 log1p(2x + 2x^2 / (1 - x))` below 0.5 and `0.5 log1p(2x / (1 - x))`
+/// above. ±1 give ±inf and the divide error, beyond ±1 NaN and the invalid error.
+#[inline(always)]
+pub fn arctanh(x: f64) -> f64 {
+    let tiny = below_2_54(x);
+    let a = f64::from_bits(x.to_bits() & !(1 << 63));
+    let b = if tiny { 0.25 } else { a };
+    // On the bits: comparisons with NaN raise the invalid error. At 1, 2b / (1 - b) is inf with
+    // the divide error, beyond 1 a negative number or NaN that log1p meets with the invalid error.
+    let small = b.to_bits() < 0.5f64.to_bits();
+    let c = if small { b } else { 0.25 };
+    let near = 2.0 * c + 2.0 * c * c / (1.0 - c);
+    let far = 2.0 * b / (1.0 - b);
+    let arg = if small { near } else { far };
+    let v = 0.5 * log1p(arg);
+    if tiny { x } else { v.copysign(x) }
+}
+
+/// `arsinh x`: fdlibm's `log1p(|x| + x^2 / (1 + sqrt(1 + x^2)))` up to 2,
+/// `log(2|x| + 1 / (sqrt(x^2 + 1) + |x|))` up to 2^28 and `log(|x|) + ln 2` above.
+#[inline(always)]
+pub fn arcsinh(x: f64) -> f64 {
+    let special = !finite(x);
+    let tiny = below_2_54(x);
+    let a = if special || tiny { 1.0 } else { x.abs() };
+    // One log1p for all three: of `|x| + x^2 / (1 + sqrt(1 + x^2))` up to 2, of
+    // `2|x| + 1 / (sqrt(x^2 + 1) + |x|) - 1` (at least 3.2, so the 1 costs nothing) up to 2^28,
+    // and of `|x| - 1`, plus ln 2, above.
+    let s = a.min(2.0);
+    let small = s + s * s / (1.0 + (1.0 + s * s).sqrt());
+    let m = a.clamp(2.0, 268435456.0);
+    let mid = (2.0 * m + 1.0 / ((m * m + 1.0).sqrt() + m)) - 1.0;
+    let large = a - 1.0;
+    let arg = if a <= 2.0 {
+        small
+    } else if a < 268435456.0 {
+        mid
+    } else {
+        large
+    };
+    let v = log1p(arg)
+        + if a < 268435456.0 {
+            0.0
+        } else {
+            std::f64::consts::LN_2
+        };
+    if special || tiny { x } else { v.copysign(x) }
+}
+
+/// `arcosh x`: fdlibm's `log1p(t + sqrt(2t + t^2))` with `t = x - 1` up to 2,
+/// `log(2x - 1 / (x + sqrt(x^2 - 1)))` up to 2^28 and `log(x) + ln 2` above. NaN and the invalid
+/// error below 1.
+#[inline(always)]
+pub fn arccosh(x: f64) -> f64 {
+    let bits = x.to_bits();
+    // NaN, -inf, negative numbers and below 1 through sqrt, which raises invalid; +inf is itself.
+    let below = bits.wrapping_sub(1) >= f64::MAX.to_bits() || x.to_bits() < 1f64.to_bits();
+    let a = if below { 1.0 } else { x }.min(f64::MAX);
+    // One log1p for all three: of `t + sqrt(2t + t^2)` with `t = x - 1` up to 2, with the sum
+    // and the square root in two parts each, which the steep start of arcosh would otherwise
+    // magnify; of `2x - 1 / (x + sqrt(x^2 - 1)) - 1` up to 2^28; of `x - 1`, plus ln 2, above.
+    let t = a.min(2.0) - 1.0;
+    let q = t.mul_add(t, 2.0 * t);
+    let r = q.sqrt();
+    let r_lo = (-r).mul_add(r, q) / (2.0 * r).max(f64::MIN_POSITIVE);
+    let hi = t + r;
+    let lo = (r - (hi - t)) + r_lo;
+    let m = a.clamp(2.0, 268435456.0);
+    let mid = (2.0 * m - 1.0 / (m + (m * m - 1.0).sqrt())) - 1.0;
+    let large = a - 1.0;
+    let near = a <= 2.0;
+    let arg = if near {
+        hi
+    } else if a < 268435456.0 {
+        mid
+    } else {
+        large
+    };
+    let v = log1p(arg)
+        + if near {
+            lo / (1.0 + hi)
+        } else if a < 268435456.0 {
+            0.0
+        } else {
+            std::f64::consts::LN_2
+        };
+    let edge = if bits == f64::INFINITY.to_bits() {
+        x
+    } else {
+        (x - 1.0).sqrt() + x
+    };
+    if below || bits == f64::INFINITY.to_bits() {
+        edge
+    } else {
+        v
+    }
+}
+
+/// [`expm1`] for `f32`, through `f64`: within 1 ULP, and the errors of an `f32` result.
+#[inline(always)]
+pub fn expm1_f32(x: f32) -> f32 {
+    expm1(x as f64) as f32
+}
+
+/// [`log1p`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn log1p_f32(x: f32) -> f32 {
+    log1p(x as f64) as f32
+}
+
+/// [`sinh`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn sinh_f32(x: f32) -> f32 {
+    sinh(x as f64) as f32
+}
+
+/// [`cosh`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn cosh_f32(x: f32) -> f32 {
+    cosh(x as f64) as f32
+}
+
+/// [`arctanh`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn arctanh_f32(x: f32) -> f32 {
+    arctanh(x as f64) as f32
+}
+
+/// [`arcsinh`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn arcsinh_f32(x: f32) -> f32 {
+    arcsinh(x as f64) as f32
+}
+
+/// [`arccosh`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn arccosh_f32(x: f32) -> f32 {
+    arccosh(x as f64) as f32
+}
+
+/// [`exp2`] for `f32`, through `f64`: within 1 ULP, and the errors of an `f32` result.
+#[inline(always)]
+pub fn exp2_f32(x: f32) -> f32 {
+    exp2(x as f64) as f32
+}
+
+/// [`log2`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn log2_f32(x: f32) -> f32 {
+    log2(x as f64) as f32
+}
+
+/// [`log10`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn log10_f32(x: f32) -> f32 {
+    log10(x as f64) as f32
+}
+
 /// `tanh`: `x + x^3 P(x^2)` below 0.625, with `P` fitted at Chebyshev nodes (within 0.75 ULP),
 /// `1 - 2 / (e^2|x| + 1)` above, as in Cephes, and `x` itself below 2^-28.
 ///
@@ -330,7 +927,12 @@ mod tests {
         /// the middle of a long array and at its end: the first is in the vector part of the loop,
         /// which even 64 elements may not reach, the second in the scalar code after it.
         fn errors<T: Copy + From<i8>>(f: impl Fn(T) -> T + Copy + Sync, x: T) -> i32 {
-            let mut a = [T::from(2); 1000];
+            errors_among(f, x, T::from(2))
+        }
+
+        /// [`errors`] among elements that are `fill`.
+        fn errors_among<T: Copy>(f: impl Fn(T) -> T + Copy + Sync, x: T, fill: T) -> i32 {
+            let mut a = [fill; 1000];
             a[500] = x;
             a[999] = x;
             let mut o = a;
@@ -408,6 +1010,117 @@ mod tests {
                 assert_eq!(errors(crate::kernels::math::tanh_f32, x as f32), 0, "{x:e}");
             }
             assert_eq!(errors(crate::kernels::math::tanh_f32, 1e-45), 0);
+        }
+
+        /// Errors as the C library's, which NumPy reports.
+        #[test]
+        fn exp2_log2_log10_errors() {
+            const INVALID: i32 = 1;
+            const DIVIDE: i32 = 4;
+            const OVERFLOW: i32 = 8;
+            const UNDERFLOW: i32 = 16;
+            use crate::kernels::math::{exp2, log2, log10};
+            for x in [
+                5e-324,
+                -5e-324,
+                1e-310,
+                1e-20,
+                0.0,
+                -0.0,
+                3.0,
+                -1022.0,
+                1023.0,
+                f64::NAN,
+            ] {
+                assert_eq!(errors(exp2, x), 0, "{x:e}");
+            }
+            assert_eq!(errors(exp2, f64::INFINITY), 0);
+            assert_eq!(errors(exp2, f64::NEG_INFINITY), 0);
+            assert_eq!(errors(exp2, 1024.0), OVERFLOW);
+            assert_eq!(errors(exp2, 1e300), OVERFLOW);
+            assert_eq!(errors(exp2, -1050.3) & UNDERFLOW, UNDERFLOW);
+            assert_eq!(errors(exp2, -1e300) & UNDERFLOW, UNDERFLOW);
+            for f in [log2, log10] {
+                for x in [
+                    1e308,
+                    f64::MAX,
+                    5e-324,
+                    1e-310,
+                    3.0,
+                    1.0,
+                    f64::INFINITY,
+                    f64::NAN,
+                ] {
+                    assert_eq!(errors(f, x), 0, "{x:e}");
+                }
+                assert_eq!(errors(f, 0.0), DIVIDE);
+                assert_eq!(errors(f, -0.0), DIVIDE);
+                assert_eq!(errors(f, -1.0), INVALID);
+                assert_eq!(errors(f, f64::NEG_INFINITY), INVALID);
+            }
+        }
+
+        /// Errors as the C library's, and none for tiny inputs, where NumPy reports none either.
+        #[test]
+        fn hyperbolic_and_near_one_errors() {
+            const INVALID: i32 = 1;
+            const DIVIDE: i32 = 4;
+            const OVERFLOW: i32 = 8;
+            use crate::kernels::math::{arccosh, arcsinh, arctanh, cosh, expm1, log1p, sinh};
+            let quiet = [
+                0.0,
+                -0.0,
+                5e-324,
+                -5e-324,
+                1e-310,
+                1e-20,
+                0.3,
+                -0.3,
+                0.7,
+                3.0,
+                -3.0,
+                f64::NAN,
+            ];
+            for x in quiet {
+                for (i, f) in [expm1, sinh, cosh, arcsinh].into_iter().enumerate() {
+                    assert_eq!(errors(f, x), 0, "function {i} at {x:e}");
+                }
+                if x.is_nan() || x > -1.0 {
+                    assert_eq!(errors(log1p, x), 0, "log1p at {x:e}");
+                }
+                let x = x.clamp(-0.9, 0.9);
+                assert_eq!(errors_among(arctanh, x, 0.5), 0, "arctanh at {x:e}");
+            }
+            for x in [1.0, 1.5, 3.0, 1e300, f64::MAX, f64::INFINITY, f64::NAN] {
+                assert_eq!(errors(arccosh, x), 0, "arccosh {x:e}");
+            }
+            for f in [expm1, sinh, cosh, arcsinh] {
+                assert_eq!(errors(f, f64::INFINITY), 0);
+                assert_eq!(errors(f, f64::NEG_INFINITY), 0);
+            }
+            for x in [-40.0, -1000.0, 700.0, 709.7] {
+                assert_eq!(errors(expm1, x), 0, "{x}");
+            }
+            assert_eq!(errors(expm1, 709.8), OVERFLOW);
+            for x in [709.0, 710.4, -710.4] {
+                assert_eq!(errors(sinh, x), 0, "{x}");
+                assert_eq!(errors(cosh, x), 0, "{x}");
+            }
+            assert_eq!(errors(sinh, 710.6), OVERFLOW);
+            assert_eq!(errors(cosh, -710.6), OVERFLOW);
+            assert_eq!(errors(sinh, 1e300), OVERFLOW);
+            assert_eq!(errors(log1p, f64::INFINITY), 0);
+            assert_eq!(errors(log1p, 1e308), 0);
+            assert_eq!(errors(log1p, -1.0), DIVIDE);
+            assert_eq!(errors(log1p, -1.5), INVALID);
+            assert_eq!(errors(log1p, f64::NEG_INFINITY), INVALID);
+            assert_eq!(errors_among(arctanh, 1.0, 0.5), DIVIDE);
+            assert_eq!(errors_among(arctanh, -1.0, 0.5), DIVIDE);
+            assert_eq!(errors_among(arctanh, 1.5, 0.5), INVALID);
+            assert_eq!(errors_among(arctanh, f64::INFINITY, 0.5), INVALID);
+            assert_eq!(errors(arccosh, 0.5), INVALID);
+            assert_eq!(errors(arccosh, -2.0), INVALID);
+            assert_eq!(errors(arccosh, f64::NEG_INFINITY), INVALID);
         }
 
         /// No errors for tiny f64 inputs, where e^x is 1.
@@ -577,6 +1290,170 @@ mod tests {
         }
         assert!(worst <= 2, "{worst} ULP for f32");
         assert!(super::tanh(-0.0).is_sign_negative() && super::tanh(f64::NAN).is_nan());
+    }
+
+    /// Random bits, numbers in the range where the result is finite and not 0, and special values.
+    fn samples(seed: u64, low: f64, high: f64) -> impl Iterator<Item = f64> {
+        let mut seed = seed;
+        (0..2_000_000)
+            .map(move |i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                match i % 2 {
+                    0 => f64::from_bits(seed),
+                    _ => low + (seed >> 11) as f64 / (1u64 << 53) as f64 * (high - low),
+                }
+            })
+            .chain([
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                2.0,
+                0.5,
+                5e-324,
+                -5e-324,
+                f64::MIN_POSITIVE,
+                f64::MAX,
+                -f64::MAX,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+                -f64::NAN,
+            ])
+    }
+
+    fn worst(
+        f: impl Fn(f64) -> f64,
+        libm: impl Fn(f64) -> f64,
+        xs: impl Iterator<Item = f64>,
+    ) -> (u64, f64) {
+        let (mut worst, mut at) = (0, 0.0);
+        for x in xs {
+            let d = ulp(f(x), libm(x));
+            if d > worst {
+                (worst, at) = (d, x);
+            }
+        }
+        (worst, at)
+    }
+
+    /// Every f32 in `[low, high)`, by its bits, and the special values: worst ULP against the
+    /// f64 C library rounded to f32.
+    fn worst32(f: impl Fn(f32) -> f32, libm: impl Fn(f64) -> f64, step: usize) -> (u32, f32) {
+        let (mut worst, mut at) = (0, 0.0);
+        let all = (0..f32::INFINITY.to_bits())
+            .step_by(step)
+            .flat_map(|b| [b, b | 0x8000_0000]);
+        for bits in all.chain([0x7f80_0000, 0xff80_0000, 0x7fc0_0000]) {
+            let x = f32::from_bits(bits);
+            let d = ulp32(f(x), libm(x as f64) as f32);
+            if d > worst {
+                (worst, at) = (d, x);
+            }
+        }
+        (worst, at)
+    }
+
+    #[test]
+    fn exp2_log2_log10_are_within_one_ulp() {
+        let (w, at) = worst(super::exp2, f64::exp2, samples(7, -1080.0, 1030.0));
+        assert!(w <= 1, "exp2: {w} ULP at {at:e}");
+        let near_one = samples(8, 0.5, 2.0);
+        let (w, at) = worst(
+            super::log2,
+            f64::log2,
+            near_one.chain(samples(9, 0.0, 1e300)),
+        );
+        assert!(w <= 1, "log2: {w} ULP at {at:e}");
+        // glibc's log10 is up to 2 ULP off near 1, where this is within 1 of the exact value.
+        let near_one = samples(10, 0.5, 2.0);
+        let (w, at) = worst(
+            super::log10,
+            f64::log10,
+            near_one.chain(samples(11, 0.0, 1e300)),
+        );
+        assert!(w <= 2, "log10: {w} ULP at {at:e}");
+        // log10(0.9989024272610445), exactly to 200 bits by mpmath, rounded.
+        assert!(ulp(super::log10(0.9989024272610445), -0.00047693156546300486) <= 1);
+        for k in -1074..1024i64 {
+            let p = f64::from_bits(if k < -1022 {
+                1 << (k + 1074)
+            } else {
+                ((k + 1023) as u64) << 52
+            });
+            assert_eq!(super::log2(p), k as f64);
+            assert_eq!(super::exp2(k as f64), p);
+        }
+        for k in 0..23 {
+            assert_eq!(super::log10(10f64.powi(k)), k as f64, "10^{k}");
+        }
+        let (w, at) = worst32(super::exp2_f32, f64::exp2, 7);
+        assert!(w <= 1, "exp2_f32: {w} ULP at {at:e}");
+        let (w, at) = worst32(super::log2_f32, f64::log2, 7);
+        assert!(w <= 1, "log2_f32: {w} ULP at {at:e}");
+        let (w, at) = worst32(super::log10_f32, f64::log10, 7);
+        assert!(w <= 1, "log10_f32: {w} ULP at {at:e}");
+    }
+
+    unsafe extern "C" {
+        fn asinh(x: f64) -> f64;
+        fn acosh(x: f64) -> f64;
+        fn atanh(x: f64) -> f64;
+    }
+
+    #[test]
+    fn hyperbolic_and_near_one_functions_are_within_one_ulp() {
+        let c_asinh = |x| unsafe { asinh(x) };
+        let c_acosh = |x| unsafe { acosh(x) };
+        let c_atanh = |x| unsafe { atanh(x) };
+        type Libm<'a> = &'a dyn Fn(f64) -> f64;
+        type Case<'a> = (&'a str, fn(f64) -> f64, Libm<'a>, f64, f64);
+        let cases: [Case; 7] = [
+            ("expm1", super::expm1, &f64::exp_m1, -40.0, 710.0),
+            ("log1p", super::log1p, &f64::ln_1p, -1.0, 4.0),
+            ("sinh", super::sinh, &f64::sinh, -711.0, 711.0),
+            ("cosh", super::cosh, &f64::cosh, -711.0, 711.0),
+            ("arcsinh", super::arcsinh, &c_asinh, -5.0, 5.0),
+            ("arccosh", super::arccosh, &c_acosh, 1.0, 5.0),
+            ("arctanh", super::arctanh, &c_atanh, -1.0, 1.0),
+        ];
+        for (i, (name, f, libm, low, high)) in cases.into_iter().enumerate() {
+            let small = samples(20 + i as u64, -1.0, 1.0).take(400_000);
+            // glibc's are within 1 ULP of the exact values, as these are (checked with mpmath),
+            // sometimes on the other side.
+            let (w, at) = worst(f, libm, samples(30 + i as u64, low, high).chain(small));
+            assert!(w <= 2, "{name}: {w} ULP at {at:e}");
+        }
+        // Exact to 200 bits by mpmath, rounded: 1 ULP from each.
+        assert!(ulp(super::sinh(-1.9173445890992298), -3.3279366336748617) <= 1);
+        type Case32<'a> = (&'a str, fn(f32) -> f32, Libm<'a>);
+        let cases32: [Case32; 7] = [
+            ("expm1", super::expm1_f32, &f64::exp_m1),
+            ("log1p", super::log1p_f32, &f64::ln_1p),
+            ("sinh", super::sinh_f32, &f64::sinh),
+            ("cosh", super::cosh_f32, &f64::cosh),
+            ("arcsinh", super::arcsinh_f32, &c_asinh),
+            ("arccosh", super::arccosh_f32, &c_acosh),
+            ("arctanh", super::arctanh_f32, &c_atanh),
+        ];
+        for (name, f, libm) in cases32 {
+            let (w, at) = worst32(f, libm, 13);
+            assert!(w <= 1, "{name} f32: {w} ULP at {at:e}");
+        }
+        for x in [0.0, -0.0, 5e-324, -1e-300, 1e-17] {
+            for f in [
+                super::expm1,
+                super::log1p,
+                super::sinh,
+                super::arcsinh,
+                super::arctanh,
+            ] {
+                assert_eq!(f(x).to_bits(), x.to_bits(), "{x:e}");
+            }
+            assert_eq!(super::cosh(x), 1.0);
+        }
     }
 
     #[test]

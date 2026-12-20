@@ -314,6 +314,9 @@ pub fn _quantile(
     into_out(py, r, Some(out))
 }
 
+/// The weighted average along the given axes.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.average.html
 #[pyfunction]
 #[pyo3(signature = (a, axis=None, weights=None, returned=false, *, keepdims=false))]
 pub fn average(

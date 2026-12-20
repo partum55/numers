@@ -30,7 +30,7 @@ def test_no_numpy_needed():
         assert type(a[0, 0]) is nr.int8 and repr(nr.float64(2.5)) == "numers.float64(2.5)"
         assert a.sum() == 21 and pickle_ok(a)
         try:
-            nr.not_a_numpy_function
+            nr.memmap
         except AttributeError as e:
             assert "not implemented yet" in str(e)
         else:
@@ -379,10 +379,15 @@ def test_creation():
     assert nr.asanyarray is nr.asarray and nr.newaxis is None and nr.pi == np.pi and nr.euler_gamma == np.euler_gamma
     a = nr.Array((2, 3), dtype="int16")
     assert a.shape == (2, 3) and a.dtype == "int16"
-    with pytest.raises(AttributeError, match="not implemented yet"):
+    with pytest.raises(AttributeError, match="numers.memmap is not implemented yet"):
+        nr.memmap
+    with pytest.raises(AttributeError, match="^module 'numers' has no attribute 'not_a_numpy_function'$"):
         nr.not_a_numpy_function
-    with pytest.raises(AttributeError):
-        nr.ndarray
+    with pytest.raises(AttributeError, match="^module 'numers.linalg' has no attribute 'nrom'$"):
+        nr.linalg.nrom
+    with pytest.raises(AttributeError, match="numers.random.Philox is not implemented yet"):
+        nr.random.Philox
+    assert nr.ndarray is nr.Array and nr.Array.__name__ == "Array" and isinstance(nr.zeros(2), nr.ndarray)
 
 
 def test_repr_and_str_match_numpy():

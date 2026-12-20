@@ -262,6 +262,9 @@ impl FlatIter {
 
 #[pymethods]
 impl PyArray {
+    /// A 1-D iterator over the array.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.flat.html
     #[getter]
     fn flat(slf: &Bound<'_, Self>) -> FlatIter {
         FlatIter::new(slf)

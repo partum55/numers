@@ -169,6 +169,9 @@ pub fn _space(
     new(py, r)
 }
 
+/// A 2-D array with ones on a diagonal and zeros elsewhere.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.eye.html
 #[pyfunction]
 #[pyo3(signature = (N, M=None, k=0, dtype=None, order="C", *, device=None))]
 #[allow(non_snake_case)]
@@ -191,6 +194,9 @@ pub fn eye(
     new(py, guard(py, "eye", || create::eye(N, M, k, dtype, order))?)
 }
 
+/// The identity matrix.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.identity.html
 #[pyfunction]
 #[pyo3(signature = (n, dtype=None))]
 pub fn identity(py: Python<'_>, n: usize, dtype: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
@@ -198,6 +204,9 @@ pub fn identity(py: Python<'_>, n: usize, dtype: Option<&Obj<'_>>) -> PyResult<P
     new(py, guard(py, "identity", || create::identity(n, dtype))?)
 }
 
+/// An array with ones at and below a diagonal and zeros elsewhere.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.tri.html
 #[pyfunction]
 #[pyo3(signature = (N, M=None, k=0, dtype=None))]
 #[allow(non_snake_case)]
@@ -225,6 +234,9 @@ pub fn _offset(py: Python<'_>, kind: &str, m: &Obj<'_>, k: isize) -> PyResult<Py
     result(py, r, None)
 }
 
+/// The Vandermonde matrix of a vector.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.vander.html
 #[pyfunction]
 #[pyo3(signature = (x, N=None, increasing=false))]
 #[allow(non_snake_case)]
@@ -241,6 +253,9 @@ pub fn vander(
     )
 }
 
+/// The coordinate matrices of coordinate vectors.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.meshgrid.html
 #[pyfunction]
 #[pyo3(signature = (*xi, copy=true, sparse=false, indexing="xy"))]
 pub fn meshgrid(
@@ -271,6 +286,9 @@ pub fn meshgrid(
     )
 }
 
+/// An array of the indices of a grid.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.indices.html
 #[pyfunction]
 #[pyo3(signature = (dimensions, dtype=None, sparse=false))]
 pub fn indices(
@@ -292,6 +310,9 @@ pub fn indices(
     )
 }
 
+/// The indices of the lower triangle of an (n, m) array.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.tril_indices.html
 #[pyfunction]
 #[pyo3(signature = (n, k=0, m=None))]
 pub fn tril_indices(py: Python<'_>, n: usize, k: isize, m: Option<usize>) -> PyResult<Py<PyAny>> {
@@ -301,6 +322,9 @@ pub fn tril_indices(py: Python<'_>, n: usize, k: isize, m: Option<usize>) -> PyR
     )
 }
 
+/// The indices of the upper triangle of an (n, m) array.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.triu_indices.html
 #[pyfunction]
 #[pyo3(signature = (n, k=0, m=None))]
 pub fn triu_indices(py: Python<'_>, n: usize, k: isize, m: Option<usize>) -> PyResult<Py<PyAny>> {
@@ -310,6 +334,9 @@ pub fn triu_indices(py: Python<'_>, n: usize, k: isize, m: Option<usize>) -> PyR
     )
 }
 
+/// The indices of the lower triangle of the given array.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.tril_indices_from.html
 #[pyfunction]
 #[pyo3(signature = (arr, k=0))]
 pub fn tril_indices_from(py: Python<'_>, arr: &Obj<'_>, k: isize) -> PyResult<Py<PyAny>> {
@@ -320,6 +347,9 @@ pub fn tril_indices_from(py: Python<'_>, arr: &Obj<'_>, k: isize) -> PyResult<Py
     )
 }
 
+/// The indices of the upper triangle of the given array.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.triu_indices_from.html
 #[pyfunction]
 #[pyo3(signature = (arr, k=0))]
 pub fn triu_indices_from(py: Python<'_>, arr: &Obj<'_>, k: isize) -> PyResult<Py<PyAny>> {
@@ -330,6 +360,9 @@ pub fn triu_indices_from(py: Python<'_>, arr: &Obj<'_>, k: isize) -> PyResult<Py
     )
 }
 
+/// The indices of the main diagonal of an n-D array.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.diag_indices.html
 #[pyfunction]
 #[pyo3(signature = (n, ndim=2))]
 pub fn diag_indices(py: Python<'_>, n: usize, ndim: usize) -> PyResult<Py<PyAny>> {
@@ -339,6 +372,9 @@ pub fn diag_indices(py: Python<'_>, n: usize, ndim: usize) -> PyResult<Py<PyAny>
     )
 }
 
+/// The indices of the main diagonal of the given array.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.diag_indices_from.html
 #[pyfunction]
 pub fn diag_indices_from(py: Python<'_>, arr: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let a = to_array(arr, None)?.0;

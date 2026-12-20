@@ -43,6 +43,9 @@ use crate::scalar::{self, Operand};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
+/// An n-dimensional array of elements of one dtype: numers' `numpy.ndarray`, also named `numers.ndarray`.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.html
 #[pyclass(name = "Array", module = "numers")]
 pub struct PyArray {
     pub inner: Array,
@@ -801,6 +804,9 @@ impl PyArray {
         })
     }
 
+    /// The tuple of the array's dimensions.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.shape.html
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         PyTuple::new(py, self.inner.shape())
@@ -833,42 +839,66 @@ impl PyArray {
         Ok(())
     }
 
+    /// The number of dimensions.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.ndim.html
     #[getter]
     fn ndim(&self) -> usize {
         self.inner.ndim()
     }
 
+    /// The number of elements.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.size.html
     #[getter]
     fn size(&self) -> usize {
         self.inner.len()
     }
 
+    /// The data type of the elements.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dtype.html
     #[getter]
     fn dtype(&self) -> PyDType {
         self.inner.dtype().into()
     }
 
+    /// The length of one element in bytes.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.itemsize.html
     #[getter]
     fn itemsize(&self) -> usize {
         self.inner.itemsize()
     }
 
+    /// The bytes all the elements take.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.nbytes.html
     #[getter]
     fn nbytes(&self) -> usize {
         self.inner.nbytes()
     }
 
+    /// The bytes to step in each dimension.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.strides.html
     #[getter]
     fn strides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         PyTuple::new(py, self.inner.strides())
     }
 
+    /// The transposed array.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.T.html
     #[getter(T)]
     fn t(slf: &Bound<'_, Self>) -> PyResult<Py<PyArray>> {
         let t = slf.borrow().inner.t();
         Self::wrap_view(slf, t)
     }
 
+    /// The array with its last two axes transposed.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.mT.html
     #[getter(mT)]
     fn m_t(slf: &Bound<'_, Self>) -> PyResult<Py<PyArray>> {
         let a = slf.borrow().inner.clone();
@@ -880,28 +910,43 @@ impl PyArray {
         Self::wrap_view(slf, guard(slf.py(), "mT", || a.m_t())?)
     }
 
+    /// The object whose memory this array uses, or None.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.base.html
     #[getter]
     fn base(&self, py: Python<'_>) -> Option<Py<PyAny>> {
         self.base.as_ref().map(|b| b.clone_ref(py))
     }
 
+    /// The memory layout flags of the array.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.flags.html
     #[getter]
     fn flags(slf: &Bound<'_, Self>) -> Flags {
         Flags(slf.clone().unbind())
     }
 
+    /// The real part of the array.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.real.html
     #[getter]
     fn real(slf: &Bound<'_, Self>) -> PyResult<Py<PyArray>> {
         let a = slf.borrow().inner.clone();
         Self::wrap_view(slf, guard(slf.py(), "real", || numers::complex::real(&a))?)
     }
 
+    /// The imaginary part of the array.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.imag.html
     #[getter]
     fn imag(slf: &Bound<'_, Self>) -> PyResult<Py<PyArray>> {
         let a = slf.borrow().inner.clone();
         Self::wrap_view(slf, guard(slf.py(), "imag", || numers::complex::imag(&a))?)
     }
 
+    /// A memoryview of the array's data.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.data.html
     #[getter]
     fn data<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyMemoryView>> {
         PyMemoryView::from(slf.as_any())
@@ -1041,6 +1086,9 @@ impl PyArray {
         ))
     }
 
+    /// A copy of the array cast to the given dtype.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.astype.html
     #[pyo3(signature = (dtype, order="K", casting="unsafe", copy=true))]
     fn astype(
         slf: &Bound<'_, Self>,
@@ -1083,6 +1131,9 @@ impl PyArray {
         Ok(Py::new(py, PyArray::new(out))?.into_any())
     }
 
+    /// A copy of the array.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.copy.html
     #[pyo3(signature = (order="C"))]
     fn copy(&self, order: &str) -> PyResult<PyArray> {
         Ok(PyArray::new(
@@ -1098,6 +1149,9 @@ impl PyArray {
         self.__copy__()
     }
 
+    /// The array with a new shape and the same data.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.reshape.html
     #[pyo3(signature = (*shape, order="C", copy=None))]
     fn reshape(
         slf: &Bound<'_, Self>,
@@ -1144,14 +1198,23 @@ impl PyArray {
         Self::wrap_view(slf, guard(slf.py(), "view", || a.view_as(to))?)
     }
 
+    /// Sets every element to a scalar value.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.fill.html
     fn fill(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         crate::convert::set(py, &self.inner, &[IndexItem::Ellipsis], value)
     }
 
+    /// The array as nested Python lists of Python scalars.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.tolist.html
     fn tolist<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         tolist(py, &self.inner)
     }
 
+    /// One element as a Python scalar.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.item.html
     #[pyo3(signature = (*args))]
     fn item<'py>(
         &self,
@@ -1197,6 +1260,9 @@ impl PyArray {
         scalar::element_builtin(py, e)
     }
 
+    /// The raw bytes of the array's data.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.tobytes.html
     #[pyo3(signature = (order="C"))]
     fn tobytes<'py>(&self, py: Python<'py>, order: &str) -> PyResult<Bound<'py, PyBytes>> {
         let c = self
@@ -1304,6 +1370,9 @@ impl PyArray {
 
     // Worked examples: a reduction and a view, each forwarding to one core function.
 
+    /// A view with the axes permuted.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.transpose.html
     #[pyo3(signature = (*axes))]
     fn transpose(slf: &Bound<'_, Self>, axes: &Bound<'_, PyTuple>) -> PyResult<Py<PyArray>> {
         let axes: Option<Vec<isize>> = match axes.len() {

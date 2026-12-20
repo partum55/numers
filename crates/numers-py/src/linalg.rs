@@ -88,6 +88,9 @@ fn axis_list(o: &Obj<'_>, nd: usize) -> PyResult<Vec<usize>> {
         .collect()
 }
 
+/// The tensor dot product along the given axes.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.tensordot.html
 #[pyfunction]
 #[pyo3(signature = (a, b, axes=None))]
 pub fn tensordot(
@@ -178,6 +181,9 @@ fn einsum_args<'py>(args: &Bound<'py, PyTuple>) -> PyResult<(String, Vec<Array>)
     Ok((subscripts, all(operands)?))
 }
 
+/// The Einstein summation convention on the operands.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.einsum.html
 #[pyfunction]
 #[pyo3(signature = (*operands, out=None, dtype=None, order="K", casting="safe", optimize=None))]
 #[allow(clippy::too_many_arguments)]
@@ -232,6 +238,9 @@ pub fn einsum_path(
     Ok((path, p.report).into_pyobject(py)?.into_any().unbind())
 }
 
+/// The dot product of several arrays, in the cheapest order.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.linalg.multi_dot.html
 #[pyfunction]
 #[pyo3(signature = (arrays, *, out=None))]
 pub fn multi_dot(
@@ -265,6 +274,9 @@ fn matrix_ord(o: &Obj<'_>) -> PyResult<MatrixNormOrd> {
     })
 }
 
+/// The norm of a matrix or a vector.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.linalg.norm.html
 #[pyfunction]
 #[pyo3(signature = (x, ord=None, axis=None, keepdims=false))]
 pub fn norm(
@@ -296,6 +308,9 @@ pub fn norm(
     )
 }
 
+/// The norm of a vector, or a stack of vectors.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.linalg.vector_norm.html
 #[pyfunction]
 #[pyo3(signature = (x, axis=None, keepdims=false, ord=2.0))]
 pub fn vector_norm(
@@ -314,6 +329,9 @@ pub fn vector_norm(
     )
 }
 
+/// The norm of a matrix, or a stack of matrices.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.linalg.matrix_norm.html
 #[pyfunction]
 #[pyo3(signature = (x, keepdims=false, ord=None))]
 pub fn matrix_norm(
@@ -333,6 +351,9 @@ pub fn matrix_norm(
     )
 }
 
+/// The condition number of a matrix.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.linalg.cond.html
 #[pyfunction]
 #[pyo3(signature = (x, p=None))]
 pub fn cond(py: Python<'_>, x: &Obj<'_>, p: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
@@ -341,6 +362,9 @@ pub fn cond(py: Python<'_>, x: &Obj<'_>, p: Option<&Obj<'_>>) -> PyResult<Py<PyA
     new(py, guard(py, "cond", || la::cond(&a, p))?)
 }
 
+/// A square matrix raised to an integer power.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.linalg.matrix_power.html
 #[pyfunction]
 pub fn matrix_power(py: Python<'_>, a: &Obj<'_>, n: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let x = arr(a)?;
@@ -353,6 +377,9 @@ pub fn matrix_power(py: Python<'_>, a: &Obj<'_>, n: &Obj<'_>) -> PyResult<Py<PyA
     new(py, guard(py, "matrix_power", || la::matrix_power(&x, n))?)
 }
 
+/// The rank of a matrix, by SVD.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.linalg.matrix_rank.html
 #[pyfunction]
 #[pyo3(signature = (A, tol=None, hermitian=false, *, rtol=None))]
 #[allow(non_snake_case)]
@@ -450,6 +477,9 @@ pub fn lstsq(py: Python<'_>, a: &Obj<'_>, b: &Obj<'_>, rcond: Option<f64>) -> Py
     Ok(PyTuple::new(py, items)?.into_any().unbind())
 }
 
+/// The solution x of the tensor equation tensordot(a, x).
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.linalg.tensorsolve.html
 #[pyfunction]
 #[pyo3(signature = (a, b, axes=None))]
 pub fn tensorsolve(
@@ -467,6 +497,9 @@ pub fn tensorsolve(
     )
 }
 
+/// The inverse of an n-D array for tensordot.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.linalg.tensorinv.html
 #[pyfunction]
 #[pyo3(signature = (a, ind=2))]
 pub fn tensorinv(py: Python<'_>, a: &Obj<'_>, ind: isize) -> PyResult<Py<PyAny>> {

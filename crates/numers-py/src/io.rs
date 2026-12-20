@@ -331,6 +331,9 @@ pub fn _savetxt<'py>(
     Ok(PyBytes::new(py, &out))
 }
 
+/// A 1-D array of the numbers in a string.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.fromstring.html
 #[pyfunction]
 #[pyo3(signature = (string, dtype=None, count=-1, sep=" "))]
 pub fn fromstring(

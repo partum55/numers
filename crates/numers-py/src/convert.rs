@@ -775,6 +775,9 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Cpu {
     }
 }
 
+/// A new array of the given shape and dtype, filled with zeros.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.zeros.html
 #[pyfunction]
 #[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
 pub fn zeros(
@@ -794,6 +797,9 @@ pub fn zeros(
     )
 }
 
+/// A new array of the given shape and dtype, filled with ones.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.ones.html
 #[pyfunction]
 #[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
 pub fn ones(
@@ -813,6 +819,9 @@ pub fn ones(
     )
 }
 
+/// A new array of the given shape and dtype, without initializing the elements.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.empty.html
 #[pyfunction]
 #[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
 pub fn empty(
@@ -836,6 +845,9 @@ fn dtype_or_float(dtype: Option<&Bound<'_, PyAny>>) -> PyResult<DType> {
     dtype.map_or(Ok(DType::F64), to_dtype)
 }
 
+/// A new array of the given shape and dtype, filled with a value.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.full.html
 #[pyfunction]
 #[pyo3(signature = (shape, fill_value, dtype=None, order="C", *, device=None))]
 pub fn full(
@@ -917,6 +929,9 @@ pub fn axis_index(py: Python<'_>, axis: isize, ndim: usize) -> PyResult<usize> {
     numers::layout::resolve_axis(axis, ndim).map_err(|e| crate::error::to_py(py, e, ""))
 }
 
+/// Evenly spaced values within a half-open interval.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.arange.html
 #[pyfunction]
 #[pyo3(signature = (start=None, stop=None, step=None, dtype=None, *, device=None))]
 pub fn arange(

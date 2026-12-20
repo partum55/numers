@@ -1720,8 +1720,91 @@ impl Ufunc {
         let mut shape = a.shape().to_vec();
         shape[ax] = parts.len();
         let dst = Array::zeros(dtype, &shape, Order::C)?;
-        self.run_lanes(&cast_to(a, dtype)?, &dst, ax, Lanes::Segments(&parts))?;
+        let src = cast_to(a, dtype)?;
+        if !self.segments_fast(&src, &dst, ax, &parts)? {
+            self.run_lanes(&src, &dst, ax, Lanes::Segments(&parts))?;
+        }
         store(dst, out)
+    }
+
+    /// [`Ufunc::reduceat`] for `add`, `maximum`, `minimum`, `fmax` and `fmin` of real numbers,
+    /// with a loop for the one function and no check of floating point errors per element: the
+    /// same results. False, with `dst` to be written again, where a float result is not finite,
+    /// so that the loop that checks finds the errors, or is a zero from `maximum` or `minimum`,
+    /// whose sign depends on the order; and for the other functions and dtypes.
+    fn segments_fast(
+        self,
+        src: &Array,
+        dst: &Array,
+        axis: usize,
+        parts: &[(usize, usize)],
+    ) -> Result<bool> {
+        macro_rules! float {
+            ($t:ty) => {{
+                match self {
+                    Ufunc::Add => {
+                        segments::<$t>(src, dst, axis, parts, Fold::Pairwise, |a: $t, b: $t| {
+                            a.add(b)
+                        })?
+                    }
+                    Ufunc::Maximum => {
+                        segments::<$t>(src, dst, axis, parts, Fold::Extreme, |a: $t, b: $t| {
+                            Element::maximum(a, b)
+                        })?
+                    }
+                    Ufunc::Minimum => {
+                        segments::<$t>(src, dst, axis, parts, Fold::Extreme, |a: $t, b: $t| {
+                            Element::minimum(a, b)
+                        })?
+                    }
+                    Ufunc::Fmax => {
+                        segments::<$t>(src, dst, axis, parts, Fold::Extreme, |a: $t, b: $t| {
+                            a.fmax(b)
+                        })?
+                    }
+                    Ufunc::Fmin => {
+                        segments::<$t>(src, dst, axis, parts, Fold::Extreme, |a: $t, b: $t| {
+                            a.fmin(b)
+                        })?
+                    }
+                    _ => return Ok(false),
+                }
+                // A zero from `maximum` or `minimum` may have the other sign than in order.
+                let zero_ok = self == Ufunc::Add;
+                dst.as_slice::<$t>()
+                    .is_some_and(|v| v.iter().all(|x| x.is_finite() && (zero_ok || *x != 0.0)))
+            }};
+        }
+        macro_rules! integer {
+            ($t:ty) => {{
+                match self {
+                    Ufunc::Add => {
+                        segments::<$t>(src, dst, axis, parts, Fold::Left, |a, b| a.add(b))?
+                    }
+                    Ufunc::Maximum | Ufunc::Fmax => {
+                        segments::<$t>(src, dst, axis, parts, Fold::Extreme, |a, b| a.maximum(b))?
+                    }
+                    Ufunc::Minimum | Ufunc::Fmin => {
+                        segments::<$t>(src, dst, axis, parts, Fold::Extreme, |a, b| a.minimum(b))?
+                    }
+                    _ => return Ok(false),
+                }
+                true
+            }};
+        }
+        Ok(match src.dtype() {
+            DType::F32 => float!(f32),
+            DType::F64 => float!(f64),
+            DType::I8 => integer!(i8),
+            DType::U8 => integer!(u8),
+            DType::I16 => integer!(i16),
+            DType::U16 => integer!(u16),
+            DType::I32 => integer!(i32),
+            DType::U32 => integer!(u32),
+            DType::I64 => integer!(i64),
+            DType::U64 => integer!(u64),
+            _ => false,
+        })
     }
 
     fn check_binary(self, method: &str) -> Result<()> {
@@ -2262,6 +2345,46 @@ impl ScalarJob for LaneJob<'_> {
         )?;
         Ok(flags.into_inner())
     }
+}
+
+/// How [`segments`] folds a segment.
+#[derive(Clone, Copy, PartialEq)]
+enum Fold {
+    /// The first element, then the rest summed pairwise, as NumPy's float `add` does.
+    Pairwise,
+    /// From the left.
+    Left,
+    /// In any order, in vector lanes: for functions where it makes no difference.
+    Extreme,
+}
+
+/// `dst` along `axis` = `op` folded over `src[from..to]` along `axis`, for each of `parts`:
+/// [`LaneJob`] for segments, with one function.
+fn segments<T: Item + crate::kernels::element::Reduce>(
+    src: &Array,
+    dst: &Array,
+    axis: usize,
+    parts: &[(usize, usize)],
+    fold: Fold,
+    op: impl Fn(T, T) -> T + Copy + Sync,
+) -> Result<()> {
+    src.zip_lanes_into::<T, T, ()>(
+        dst,
+        axis,
+        src.shape()[axis],
+        || (),
+        |_, x, out| {
+            for (o, &(from, to)) in out.iter_mut().zip(parts) {
+                let (first, rest) = (x[from], &x[from + 1..to]);
+                *o = match fold {
+                    _ if rest.is_empty() => first,
+                    Fold::Pairwise => op(first, pairwise_fold(rest, op)),
+                    Fold::Left => rest.iter().fold(first, |a, &b| op(a, b)),
+                    Fold::Extreme => crate::kernels::extreme::fold(&x[from..to], op),
+                };
+            }
+        },
+    )
 }
 
 /// `work[slots[i]] = f(work[slots[i]], b[i])` for each `i` in order.

@@ -17,7 +17,7 @@
 use std::cmp::Ordering;
 
 use crate::dtype::{Casting, DType};
-use crate::element::{Element, no_reduction, no_ufunc};
+use crate::element::{Element, no_reduction};
 use crate::error::{Error, Result};
 use crate::kernels::element::RawBool;
 use crate::layout::{Order, broadcast_many};
@@ -270,6 +270,13 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
             dtype: if from.is_text() { from } else { to },
         });
     }
+    if to == DType::Bool {
+        let full = src
+            .element_bytes()
+            .into_iter()
+            .map(|b| b.iter().any(|&x| x != 0));
+        return Array::from_vec(full.map(RawBool::from).collect(), src.shape());
+    }
     if to.is_numeric() {
         let flat = Array::zeros(to, &[src.len()], Order::C)?;
         for (i, b) in src.element_bytes().into_iter().enumerate() {
@@ -342,12 +349,23 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Casting {
 ///
 /// Two strings of one kind compare and are joined by `add`, as in NumPy.
 pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<Array> {
+    // NumPy has no other loops for strings: its `TypeError`.
+    let text = args.iter().find_map(|a| match a {
+        Input::Array(a) if a.dtype().is_text() => Some(a.dtype()),
+        _ => None,
+    });
+    let refuse = || -> Result<Array> {
+        Err(Error::UnsupportedDType {
+            op: op.name().to_str().unwrap_or("this ufunc"),
+            dtype: text.unwrap_or(DType::Str(1)),
+        })
+    };
     let (None, [Input::Array(a), Input::Array(b)]) = (dtype, args) else {
-        return no_ufunc(op, args);
+        return refuse();
     };
     let kind = a.dtype();
     if !kind.is_text() || kind.kind_char() != b.dtype().kind_char() {
-        return no_ufunc(op, args);
+        return refuse();
     }
     let shape = broadcast_many(&[a.shape(), b.shape()])?;
     let (x, y) = (a.broadcast_to(&shape)?, b.broadcast_to(&shape)?);
@@ -377,7 +395,7 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
             }
             return Array::from_bytes(to, &shape, &bytes);
         }
-        _ => return no_ufunc(op, args),
+        _ => return refuse(),
     };
     let found = pairs.map(|(p, q)| RawBool::from(keep(compare(kind, p, q))));
     Array::from_vec(found.collect(), &shape)
@@ -405,13 +423,24 @@ fn compare(kind: DType, a: &[u8], b: &[u8]) -> Ordering {
 }
 
 /// `what` over `axes` of an array of this family.
+/// Only `argmax` and `argmin`: NumPy has no `maximum` and the like for strings.
 pub(crate) fn reduce(
     a: &Array,
     what: Reduction,
-    _axes: Option<&[isize]>,
-    _opts: ReduceOptions<'_>,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
 ) -> Result<Array> {
-    no_reduction(a, what)
+    if matches!(what, Reduction::Any | Reduction::All) {
+        return crate::reduce::reduce_with(&a.astype(DType::Bool)?, what, axes, opts);
+    }
+    if matches!(what, Reduction::Argmax | Reduction::Argmin) {
+        let rank = ranks(&[a])?.remove(0);
+        return crate::reduce::reduce_with(&rank, what, axes, opts);
+    }
+    no_reduction(a, what).map_err(|e| match e {
+        Error::NotYet { op, dtype } => Error::UnsupportedDType { op, dtype },
+        e => e,
+    })
 }
 
 /// The running sum of an array of this family; NumPy has none.

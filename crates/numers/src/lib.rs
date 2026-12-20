@@ -46,6 +46,7 @@ pub mod linalg;
 pub mod random;
 mod random_legacy;
 mod random_mt19937;
+pub mod string_ops;
 pub mod ufunc;
 
 pub use array::Array;

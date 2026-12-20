@@ -295,9 +295,12 @@ def _leaf_columns(arr):
 
 
 def structured_to_unstructured(arr, dtype=None, copy=False, casting="unsafe"):
-    """The fields of ``arr`` as a new last axis of one dtype (always a copy in numers)."""
+    """The fields of ``arr`` as a new last axis of one dtype: a view where they lie evenly."""
     if arr.dtype.names is None:
         raise ValueError("arr must be a structured array")
+    view = None if copy else arr._unstructured_view()
+    if view is not None and (dtype is None or _n.dtype(dtype) == view.dtype):
+        return view
     fields = _leaf_dtypes(arr.dtype)
     if not fields:
         if dtype is None:

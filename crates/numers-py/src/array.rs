@@ -98,6 +98,30 @@ impl PyArray {
         })
     }
 
+    /// `a.view(dtype)`.
+    fn view_dtype(
+        slf: &Bound<'_, Self>,
+        dtype: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyArray>> {
+        let a = slf.borrow().inner.clone();
+        let to = dtype.map(to_dtype).transpose()?.unwrap_or(a.dtype());
+        if to.size() != a.itemsize() {
+            let refused = match (a.shape().last(), a.strides().last()) {
+                (Some(&n), Some(&s)) if n != 1 && !a.is_empty() && s != a.itemsize() as isize => {
+                    "To change to a dtype of a different size, the last axis must be contiguous"
+                }
+                (None, _) => {
+                    "Changing the dtype of a 0d array is only supported if the itemsize is unchanged"
+                }
+                _ => "",
+            };
+            if !refused.is_empty() {
+                return Err(PyValueError::new_err(refused));
+            }
+        }
+        Self::wrap_view(slf, guard(slf.py(), "view", || a.view_as(to))?)
+    }
+
     fn wrap_view(slf: &Bound<'_, Self>, inner: Array) -> PyResult<Py<PyArray>> {
         Py::new(slf.py(), PyArray::derived(slf, inner))
     }
@@ -1216,26 +1240,51 @@ impl PyArray {
         }
     }
 
-    /// `a.view()` or `a.view(dtype)`: the same memory, seen as `dtype`.
-    #[pyo3(signature = (dtype=None))]
-    fn view(slf: &Bound<'_, Self>, dtype: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyArray>> {
-        let a = slf.borrow().inner.clone();
-        let to = dtype.map(to_dtype).transpose()?.unwrap_or(a.dtype());
-        if to.size() != a.itemsize() {
-            let refused = match (a.shape().last(), a.strides().last()) {
-                (Some(&n), Some(&s)) if n != 1 && !a.is_empty() && s != a.itemsize() as isize => {
-                    "To change to a dtype of a different size, the last axis must be contiguous"
-                }
-                (None, _) => {
-                    "Changing the dtype of a 0d array is only supported if the itemsize is unchanged"
-                }
-                _ => "",
-            };
-            if !refused.is_empty() {
-                return Err(PyValueError::new_err(refused));
-            }
+    /// `a.view()`, `a.view(dtype)` or `a.view(type)`: the same memory, seen as `dtype`, as an
+    /// array of `type` (`numers.recarray`).
+    #[pyo3(signature = (dtype=None, r#type=None))]
+    fn view(
+        slf: &Bound<'_, Self>,
+        dtype: Option<&Bound<'_, PyAny>>,
+        r#type: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        let is_type = |t: &Bound<'_, PyAny>| {
+            t.cast::<pyo3::types::PyType>()
+                .is_ok_and(|t| t.is_subclass_of::<PyArray>().unwrap_or(false))
+        };
+        let (dtype, kind) = match dtype {
+            Some(d) if is_type(d) => (None, Some(d)),
+            d => (d, r#type),
+        };
+        let view = Self::view_dtype(slf, dtype)?;
+        let Some(kind) = kind.filter(|k| !k.is(py.get_type::<PyArray>())) else {
+            return Ok(view.into_any());
+        };
+        if !is_type(kind) {
+            return Err(PyTypeError::new_err("Cannot specify output type."));
         }
-        Self::wrap_view(slf, guard(slf.py(), "view", || a.view_as(to))?)
+        let out = py
+            .get_type::<PyArray>()
+            .call_method1("__new__", (kind, (0,)))?;
+        let view = view.bind(py).borrow();
+        let mut me = out.cast::<PyArray>()?.borrow_mut();
+        me.inner = view.inner.clone();
+        me.base = view.base.as_ref().map(|b| b.clone_ref(py));
+        drop(me);
+        Ok(out.unbind())
+    }
+
+    /// The single elements of the records as a new last axis, a view; `None` where they cannot
+    /// be one.
+    fn _unstructured_view(slf: &Bound<'_, Self>) -> PyResult<Option<Py<PyArray>>> {
+        let a = slf.borrow().inner.clone();
+        match guard(slf.py(), "structured_to_unstructured", || {
+            numers::structured::unstructured_view(&a)
+        })? {
+            Some(v) => Self::wrap_view(slf, v).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Makes this array, new and of a Python subclass (`numers.recarray`), a view of `other`.

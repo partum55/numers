@@ -443,6 +443,9 @@ class void(flexible):
             raise TypeError("object of type 'numers.void' has no len()")
         return len(self.dtype)
 
+    def __iter__(self):
+        return iter([self[i] for i in range(len(self))])
+
     def _name(self, key):
         names = self.dtype.names
         if names is None:

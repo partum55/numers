@@ -392,6 +392,12 @@ pub fn allclose(a: &Array, b: &Array, rtol: f64, atol: f64, equal_nan: bool) -> 
 }
 
 fn equal_broadcast_check(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> {
+    if a.dtype().kind_char() == 'V' || b.dtype().kind_char() == 'V' {
+        let mut all = true;
+        crate::structured::compare(a, b, false)?
+            .for_each_strided::<RawBool>(|v| all &= bool::from(v))?;
+        return Ok(all);
+    }
     a.dtype().numeric("array_equal")?;
     b.dtype().numeric("array_equal")?;
     if (a.dtype() == DType::I64 && b.dtype() == DType::U64)

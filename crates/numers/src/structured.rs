@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{LazyLock, RwLock};
 
+use crate::datetime::NAT;
 use crate::dtype::{Casting, DType, promote_types};
 use crate::element::{self, Element};
 use crate::error::{Error, Result};
@@ -792,6 +793,10 @@ fn find<'a>(layout: &'a StructLayout, name: &str) -> Result<&'a Field> {
 /// The bytes of field `f` in every record of `a`, as raw bytes that need no alignment.
 fn raw_field(a: &Array, f: &Field) -> Result<Array> {
     let raw = DType::opaque(f.size(), 1)?;
+    if a.is_empty() {
+        // No records, perhaps no storage for the offset of the field to point into.
+        return Array::zeros(raw, a.shape(), Order::C);
+    }
     a.view_with_dtype(raw, f.offset as isize, a.shape(), a.strides())
 }
 
@@ -895,6 +900,45 @@ pub fn leaves(dtype: DType) -> Vec<(usize, DType)> {
     let mut out = Vec::new();
     walk(dtype, 0, &mut out);
     out
+}
+
+/// The single elements of the records of `a` as a new last axis, where they lie: a view, if they
+/// have one dtype and lie evenly spaced (`structured_to_unstructured` of NumPy). `None` if not.
+///
+/// ```
+/// use numers::{Array, DType, Order, Scalar, structured::unstructured_view};
+///
+/// let a = Array::zeros(DType::parse("f8,(2,)f8")?, &[2], Order::C)?;
+/// let v = unstructured_view(&a)?.unwrap();
+/// assert_eq!(v.shape(), &[2, 3]);
+/// v.set_scalar(&[1, 2], Scalar::F64(4.0))?;
+/// assert_eq!(a.element(&[1])?.text()?, "(0.0, [0.0, 4.0])");
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn unstructured_view(a: &Array) -> Result<Option<Array>> {
+    let all = leaves(layout_of(a).map(|_| a.dtype())?);
+    let Some(&(first, d)) = all.first() else {
+        return Ok(None);
+    };
+    let step = match all.get(1) {
+        None => d.size(),
+        Some(&(at, _)) => match at.checked_sub(first) {
+            Some(step) if step > 0 => step,
+            _ => return Ok(None),
+        },
+    };
+    let even = all
+        .iter()
+        .enumerate()
+        .all(|(i, &(at, e))| e == d && at == first + i * step);
+    if !even || a.is_empty() {
+        return Ok(None);
+    }
+    let mut shape = a.shape().to_vec();
+    shape.push(all.len());
+    let mut strides = a.strides().to_vec();
+    strides.push(step as isize);
+    Ok(a.view_with_dtype(d, first as isize, &shape, &strides).ok())
 }
 
 /// Records of `dtype` whose [`leaves`] hold `values`, one row of them per record.
@@ -1175,7 +1219,14 @@ pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
                 };
                 let mut i = 0;
                 column.for_each_scalar(|_, s| {
-                    keys[i / per.max(1)].push(RankKey::from_scalar(s).0);
+                    let key = match s {
+                        // NaT sorts last, after every time.
+                        Scalar::Datetime(NAT, _) | Scalar::Timedelta(NAT, _) => {
+                            RankKey::Unsigned(u64::MAX)
+                        }
+                        s => RankKey::from_scalar(s).0,
+                    };
+                    keys[i / per.max(1)].push(key);
                     i += 1;
                 })?;
             }
@@ -1308,6 +1359,28 @@ mod tests {
         let ne = compare(&a, &b, true).unwrap();
         let ne: Vec<_> = (0..3).map(|i| ne.get_scalar(&[i]).unwrap()).collect();
         assert_eq!(ne, [false, true, false].map(Scalar::Bool));
+    }
+
+    #[test]
+    fn empty_records_and_nat_order() {
+        let d = DType::parse("i4,f8").unwrap();
+        let e = Array::zeros(d, &[0], Order::C).unwrap();
+        assert_eq!(compare(&e, &e, false).unwrap().shape(), &[0]);
+        assert_eq!(field(&e, "f1").unwrap().shape(), &[0]);
+        let d = DType::parse("M8[D],i4").unwrap();
+        let a = Array::zeros(d, &[2], Order::C).unwrap();
+        let days = field(&a, "f0").unwrap();
+        let DType::Datetime(unit) = days.dtype() else {
+            unreachable!()
+        };
+        days.set_scalar(&[0], Scalar::Datetime(NAT, unit)).unwrap();
+        // Records of 12 bytes: the field is a copy, written back.
+        set_field(&a, "f0", &days).unwrap();
+        // NaT sorts after every time.
+        let r = ranks(&[&a]).unwrap().remove(0);
+        assert_eq!(r.to_vec::<i64>().unwrap(), [1, 0]);
+        let s = crate::sort::argpartition(&a, &[0], Some(0)).unwrap();
+        assert_eq!(s.to_vec::<i64>().unwrap(), [1, 0]);
     }
 
     #[test]

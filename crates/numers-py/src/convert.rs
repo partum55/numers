@@ -730,9 +730,13 @@ pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
 }
 
 pub fn shape_of(shape: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
-    let dims: Vec<i64> = match shape.extract::<i64>() {
-        Ok(n) => vec![n],
-        Err(_) => shape.extract()?,
+    // A tuple first: a failed `extract::<i64>` makes an exception, which costs more than the rest.
+    let dims: Vec<i64> = match shape.cast::<PyTuple>() {
+        Ok(t) => t.iter().map(|n| n.extract()).collect::<PyResult<_>>()?,
+        Err(_) => match shape.extract::<i64>() {
+            Ok(n) => vec![n],
+            Err(_) => shape.extract()?,
+        },
     };
     dims.into_iter()
         .map(|n| {

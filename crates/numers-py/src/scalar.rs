@@ -109,14 +109,109 @@ fn timedelta_object(py: Python<'_>, v: i64, unit: TimeUnit) -> PyResult<Bound<'_
 
 /// `s` as a numers scalar (`numers.int8(3)`): what indexing and full reductions give.
 pub fn to_py(py: Python<'_>, s: Scalar) -> PyResult<Py<PyAny>> {
-    let class = class_of(py, s.dtype())?;
+    let class = match number_slot(&s) {
+        Some(i) => number_classes(py)?[i].bind(py).clone(),
+        None => class_of(py, s.dtype())?,
+    };
     Ok(match s {
         Scalar::Datetime(v, _) | Scalar::Timedelta(v, _) => {
             class.call_method1("_of", (v, PyDType::from(s.dtype())))?
         }
-        _ => class.call1((builtin(py, s)?,))?,
+        // What `class(builtin(s))` makes, without the Python `__new__`: the value is already the
+        // one `_scalar_value` would give back for its own dtype.
+        _ => {
+            let (object_new, float_new, complex_new) = constructors(py)?;
+            if let Scalar::Bool(b) = s {
+                // `numers.True_` and `numers.False_`: one object each, as in NumPy.
+                return Ok(bools(py, &class)?[usize::from(b)].clone_ref(py));
+            }
+            let v = builtin(py, s)?;
+            match s {
+                Scalar::F64(_) => float_new.bind(py).call1((class, v))?,
+                Scalar::C128(_) => complex_new.bind(py).call1((class, v))?,
+                _ => {
+                    let obj = object_new.bind(py).call1((class,))?;
+                    obj.setattr(pyo3::intern!(py, "_v"), v)?;
+                    obj
+                }
+            }
+        }
     }
     .unbind())
+}
+
+/// The dtypes of the numbers, in the order of [`number_slot`].
+const NUMBER_DTYPES: [DType; 14] = [
+    DType::Bool,
+    DType::I8,
+    DType::U8,
+    DType::I16,
+    DType::U16,
+    DType::I32,
+    DType::U32,
+    DType::I64,
+    DType::U64,
+    DType::F16,
+    DType::F32,
+    DType::F64,
+    DType::C64,
+    DType::C128,
+];
+
+/// Where the class of a number `s` is in [`number_classes`].
+fn number_slot(s: &Scalar) -> Option<usize> {
+    Some(match s {
+        Scalar::Bool(_) => 0,
+        Scalar::I8(_) => 1,
+        Scalar::U8(_) => 2,
+        Scalar::I16(_) => 3,
+        Scalar::U16(_) => 4,
+        Scalar::I32(_) => 5,
+        Scalar::U32(_) => 6,
+        Scalar::I64(_) => 7,
+        Scalar::U64(_) => 8,
+        Scalar::F16(_) => 9,
+        Scalar::F32(_) => 10,
+        Scalar::F64(_) => 11,
+        Scalar::C64(_) => 12,
+        Scalar::C128(_) => 13,
+        _ => return None,
+    })
+}
+
+/// The numers scalar classes of [`NUMBER_DTYPES`], looked up once.
+fn number_classes(py: Python<'_>) -> PyResult<&Vec<Py<PyAny>>> {
+    static CLASSES: PyOnceLock<Vec<Py<PyAny>>> = PyOnceLock::new();
+    CLASSES.get_or_try_init(py, || {
+        NUMBER_DTYPES
+            .iter()
+            .map(|&d| Ok(class_of(py, d)?.unbind()))
+            .collect()
+    })
+}
+
+/// `numers.False_` and `numers.True_`, as `class` (`numers.bool`) makes them.
+fn bools(py: Python<'_>, class: &Bound<'_, PyAny>) -> PyResult<&'static [Py<PyAny>; 2]> {
+    static BOOLS: PyOnceLock<[Py<PyAny>; 2]> = PyOnceLock::new();
+    BOOLS.get_or_try_init(py, || {
+        Ok([
+            class.call1((false,))?.unbind(),
+            class.call1((true,))?.unbind(),
+        ])
+    })
+}
+
+/// `object.__new__`, `float.__new__` and `complex.__new__`.
+fn constructors(py: Python<'_>) -> PyResult<&(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
+    static NEW: PyOnceLock<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> = PyOnceLock::new();
+    NEW.get_or_try_init(py, || {
+        let new = |t: Bound<'_, PyType>| Ok::<_, PyErr>(t.getattr("__new__")?.unbind());
+        Ok((
+            new(py.get_type::<pyo3::types::PyAny>())?,
+            new(py.get_type::<PyFloat>())?,
+            new(py.get_type::<PyComplex>())?,
+        ))
+    })
 }
 
 /// The element of the 0-d `a` as a numers scalar. A record keeps the memory of `a`, as in NumPy;

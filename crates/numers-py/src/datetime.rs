@@ -4,10 +4,10 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use numers::busday::{self, BusdayCalendar, Roll};
+use numers::busday::{self, BusdayCalendar, Roll, Weekmask};
 use numers::{Array, Casting, DType, datetime};
 
-use crate::array::result;
+use crate::array::{PyArray, result};
 use crate::convert::to_array;
 use crate::dtype::to_dtype;
 use crate::error::guard;
@@ -77,131 +77,157 @@ pub fn datetime_data(dtype: &Obj<'_>) -> PyResult<(String, u32)> {
     }
 }
 
+/// `obj` as an array: arrays as they are, other objects made in `dtype`, as NumPy's business
+/// day functions read their arguments.
+fn arr_in(o: &Obj<'_>, dtype: &str) -> PyResult<Array> {
+    let dtype = DType::parse(dtype).expect("a valid dtype");
+    Ok(to_array(o, Some(dtype))?.0)
+}
+
+/// `numpy.busdaycalendar`.
+#[pyclass(name = "busdaycalendar", module = "numers", frozen)]
+pub struct PyBusdayCalendar {
+    inner: BusdayCalendar,
+}
+
+/// The weekmask argument as text or an array, and the holidays as dates.
+fn calendar_args(
+    weekmask: Option<&Obj<'_>>,
+    holidays: Option<&Obj<'_>>,
+) -> PyResult<(Option<String>, Option<Array>, Option<Array>)> {
+    let weekmask = weekmask.filter(|w| !w.is_none());
+    let text = weekmask.and_then(|w| w.extract::<String>().ok());
+    let mask = match (weekmask, &text) {
+        (Some(w), None) => Some(arr(w)?),
+        _ => None,
+    };
+    let days = holidays
+        .filter(|h| !h.is_none())
+        .map(|h| arr_in(h, "M8[D]"))
+        .transpose()?;
+    Ok((text, mask, days))
+}
+
+fn weekmask_of<'a>(text: &'a Option<String>, mask: &'a Option<Array>) -> Option<Weekmask<'a>> {
+    match (text, mask) {
+        (Some(t), _) => Some(Weekmask::Text(t)),
+        (None, Some(a)) => Some(Weekmask::Array(a)),
+        _ => None,
+    }
+}
+
+#[pymethods]
+impl PyBusdayCalendar {
+    #[new]
+    #[pyo3(signature = (weekmask=None, holidays=None))]
+    fn new(
+        py: Python<'_>,
+        weekmask: Option<&Obj<'_>>,
+        holidays: Option<&Obj<'_>>,
+    ) -> PyResult<Self> {
+        let (text, mask, days) = calendar_args(weekmask, holidays)?;
+        let inner = guard(py, "busdaycalendar", || {
+            BusdayCalendar::from_args(weekmask_of(&text, &mask), days.as_ref())
+        })?;
+        Ok(PyBusdayCalendar { inner })
+    }
+
+    #[getter]
+    fn weekmask(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let mask = self.inner.weekmask().map(numers::RawBool::from);
+        let a = guard(py, "busdaycalendar", || {
+            Array::from_vec(mask.to_vec(), &[7])
+        })?;
+        Ok(Py::new(py, crate::array::PyArray::new(a))?.into_any())
+    }
+
+    #[getter]
+    fn holidays(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let h = self.inner.holidays();
+        let a = guard(py, "busdaycalendar", || {
+            Array::from_vec(h.to_vec(), &[h.len()])?.view_as(DType::parse("M8[D]")?)
+        })?;
+        Ok(Py::new(py, crate::array::PyArray::new(a))?.into_any())
+    }
+}
+
+/// The calendar of a business day function, and its `out=`.
 fn calendar(
     py: Python<'_>,
-    weekmask: &Obj<'_>,
+    func: &str,
+    weekmask: Option<&Obj<'_>>,
     holidays: Option<&Obj<'_>>,
+    busdaycal: Option<&Bound<'_, PyBusdayCalendar>>,
 ) -> PyResult<BusdayCalendar> {
-    let err = |e| crate::error::to_py(py, e, "busdaycalendar");
-    let mask = if let Ok(text) = weekmask.extract::<String>() {
-        BusdayCalendar::parse_weekmask(&text).map_err(err)?
-    } else {
-        let m = arr(weekmask)?;
-        let v: Vec<i64> = m
-            .astype(DType::I64)
-            .map_err(err)?
-            .to_vec()
-            .unwrap_or_default();
-        let mut mask = [false; 7];
-        if m.ndim() != 1 || v.len() != 7 || v.iter().any(|&x| x != 0 && x != 1) {
-            return Err(PyValueError::new_err(
-                "A business day weekmask array must have length 7",
-            ));
-        }
-        for (m, x) in mask.iter_mut().zip(v) {
-            *m = x == 1;
-        }
-        mask
-    };
-    let days: Vec<i64> = match holidays.filter(|h| !h.is_none()) {
-        None => Vec::new(),
-        Some(h) => {
-            let a = arr(h)?;
-            let d = busday::days(&a).map_err(err)?;
-            d.view_as(DType::I64)
-                .map_err(err)?
-                .to_vec()
-                .unwrap_or_default()
-        }
-    };
-    BusdayCalendar::new(mask, &days).map_err(err)
+    let (text, mask, days) = calendar_args(weekmask, holidays)?;
+    let cal = busdaycal.map(|c| &c.get().inner);
+    guard(py, func, || {
+        BusdayCalendar::choose(weekmask_of(&text, &mask), days.as_ref(), cal, func)
+    })
 }
 
-/// The calendar: `(weekmask, holidays)` as a bool and an `M8[D]` array.
-#[pyfunction]
-#[pyo3(signature = (weekmask, holidays=None))]
-pub fn _busdaycalendar(
-    py: Python<'_>,
-    weekmask: &Obj<'_>,
-    holidays: Option<&Obj<'_>>,
-) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-    let cal = calendar(py, weekmask, holidays)?;
-    let err = |e| crate::error::to_py(py, e, "busdaycalendar");
-    let mask = Array::from_vec(
-        cal.weekmask()
-            .iter()
-            .map(|&b| numers::RawBool::from(b))
-            .collect(),
-        &[7],
-    )
-    .map_err(err)?;
-    let days = Array::from_vec(cal.holidays().to_vec(), &[cal.holidays().len()])
-        .and_then(|a| a.view_as(DType::parse("M8[D]")?))
-        .map_err(err)?;
-    let wrap =
-        |a| -> PyResult<Py<PyAny>> { Ok(Py::new(py, crate::array::PyArray::new(a))?.into_any()) };
-    Ok((wrap(mask)?, wrap(days)?))
+fn out_array(out: Option<&Bound<'_, PyArray>>) -> Option<Array> {
+    out.map(|o| o.borrow().inner.clone())
 }
 
 #[pyfunction]
-#[pyo3(signature = (dates, offsets, roll="raise", weekmask=None, holidays=None))]
-pub fn _busday_offset(
+#[pyo3(signature = (dates, offsets, roll="raise", weekmask=None, holidays=None, busdaycal=None, out=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn busday_offset(
     py: Python<'_>,
     dates: &Obj<'_>,
     offsets: &Obj<'_>,
     roll: &str,
     weekmask: Option<&Obj<'_>>,
     holidays: Option<&Obj<'_>>,
+    busdaycal: Option<&Bound<'_, PyBusdayCalendar>>,
+    out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
     let roll = Roll::parse(roll).map_err(|e| crate::error::to_py(py, e, "busday_offset"))?;
-    let cal = default_calendar(py, weekmask, holidays)?;
-    let (d, o) = (arr(dates)?, arr(offsets)?);
+    let cal = calendar(py, "busday_offset", weekmask, holidays, busdaycal)?;
+    let (d, o) = (arr_in(dates, "M8")?, arr_in(offsets, "i8")?);
+    let o_arr = out_array(out.as_ref());
     let r = guard(py, "busday_offset", || {
-        busday::busday_offset(&d, &o, roll, &cal)
+        busday::busday_offset(&d, &o, roll, &cal, o_arr.as_ref())
     })?;
-    result(py, r, None)
-}
-
-fn default_calendar(
-    py: Python<'_>,
-    weekmask: Option<&Obj<'_>>,
-    holidays: Option<&Obj<'_>>,
-) -> PyResult<BusdayCalendar> {
-    match weekmask {
-        Some(w) => calendar(py, w, holidays),
-        None => calendar(
-            py,
-            pyo3::types::PyString::new(py, "1111100").as_any(),
-            holidays,
-        ),
-    }
+    result(py, r, out)
 }
 
 #[pyfunction]
-#[pyo3(signature = (begindates, enddates, weekmask=None, holidays=None))]
-pub fn _busday_count(
+#[pyo3(signature = (begindates, enddates, weekmask=None, holidays=None, busdaycal=None, out=None))]
+pub fn busday_count(
     py: Python<'_>,
     begindates: &Obj<'_>,
     enddates: &Obj<'_>,
     weekmask: Option<&Obj<'_>>,
     holidays: Option<&Obj<'_>>,
+    busdaycal: Option<&Bound<'_, PyBusdayCalendar>>,
+    out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
-    let cal = default_calendar(py, weekmask, holidays)?;
-    let (b, e) = (arr(begindates)?, arr(enddates)?);
-    let r = guard(py, "busday_count", || busday::busday_count(&b, &e, &cal))?;
-    result(py, r, None)
+    let cal = calendar(py, "busday_count", weekmask, holidays, busdaycal)?;
+    let (b, e) = (arr_in(begindates, "M8")?, arr_in(enddates, "M8")?);
+    let o_arr = out_array(out.as_ref());
+    let r = guard(py, "busday_count", || {
+        busday::busday_count(&b, &e, &cal, o_arr.as_ref())
+    })?;
+    result(py, r, out)
 }
 
 #[pyfunction]
-#[pyo3(signature = (dates, weekmask=None, holidays=None))]
-pub fn _is_busday(
+#[pyo3(signature = (dates, weekmask=None, holidays=None, busdaycal=None, out=None))]
+pub fn is_busday(
     py: Python<'_>,
     dates: &Obj<'_>,
     weekmask: Option<&Obj<'_>>,
     holidays: Option<&Obj<'_>>,
+    busdaycal: Option<&Bound<'_, PyBusdayCalendar>>,
+    out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
-    let cal = default_calendar(py, weekmask, holidays)?;
-    let d = arr(dates)?;
-    let r = guard(py, "is_busday", || busday::is_busday(&d, &cal))?;
-    result(py, r, None)
+    let cal = calendar(py, "is_busday", weekmask, holidays, busdaycal)?;
+    let d = arr_in(dates, "M8")?;
+    let o_arr = out_array(out.as_ref());
+    let r = guard(py, "is_busday", || {
+        busday::is_busday(&d, &cal, o_arr.as_ref())
+    })?;
+    result(py, r, out)
 }

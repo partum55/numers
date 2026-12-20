@@ -220,9 +220,9 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(datetime::_isnat, m)?)?;
     m.add_function(wrap_pyfunction!(datetime::_datetime_as_string, m)?)?;
     m.add_function(wrap_pyfunction!(datetime::datetime_data, m)?)?;
-    m.add_function(wrap_pyfunction!(datetime::_busdaycalendar, m)?)?;
-    m.add_function(wrap_pyfunction!(datetime::_busday_offset, m)?)?;
-    m.add_function(wrap_pyfunction!(datetime::_busday_count, m)?)?;
-    m.add_function(wrap_pyfunction!(datetime::_is_busday, m)?)?;
+    m.add_class::<datetime::PyBusdayCalendar>()?;
+    m.add_function(wrap_pyfunction!(datetime::busday_offset, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::busday_count, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::is_busday, m)?)?;
     Ok(())
 }

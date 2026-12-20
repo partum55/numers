@@ -967,7 +967,10 @@ pub fn byteswap(a: &Array) -> Result<Array> {
         return Ok(a.copy_with(CopyOrder::K)); // single bytes have no order
     }
     let out = Array::alloc_k_order(a.dtype(), a.shape(), &[a])?;
-    copy_same_dtype(&number_bytes(&out)?, &number_bytes(a)?.flip(Some(&[-1]))?)?;
+    let size = number_bytes(a)?.shape().last().copied().unwrap_or(1);
+    if !crate::kernels::shape::byteswap_into(a, &out, size) {
+        copy_same_dtype(&number_bytes(&out)?, &number_bytes(a)?.flip(Some(&[-1]))?)?;
+    }
     Ok(out)
 }
 
@@ -1278,6 +1281,29 @@ pub fn choose(idx: &Array, choices: &[Array], mode: IndexMode) -> Result<Array> 
         }
         return pick(dtype, &out_shape, b_choices.iter().zip(picks));
     }
+    // Up to 8 choices: each C-contiguous in the output's shape (copied if needed), then the
+    // elements copied by bytes.
+    if b_choices.len() <= 8 {
+        let mut which = Vec::with_capacity(b_idx.len());
+        for &raw in read_indices_i64(&b_idx)?.iter() {
+            let c = resolve_index(raw, b_choices.len(), mode)
+                .map_err(|_| Error::value("invalid entry in choice array"))?;
+            which.push(c as u8);
+        }
+        let flat: Vec<Array> = b_choices
+            .iter()
+            .map(|c| {
+                if c.is_c_contiguous() {
+                    c.clone()
+                } else {
+                    c.copy(Order::C)
+                }
+            })
+            .collect();
+        let out = Array::empty(dtype, &out_shape, Order::C)?;
+        crate::kernels::shape::choose_flat(&out, &which, &flat);
+        return Ok(out);
+    }
     let mut out_scalars = Vec::with_capacity(b_idx.len());
     let mut err: Option<Error> = None;
     b_idx.for_each_scalar(|coord, s| {
@@ -1429,7 +1455,20 @@ fn values_for(a: &Array, vals: &Array) -> Result<Vec<Scalar>> {
 pub fn put(a: &Array, ind: &Array, vals: &Array, mode: IndexMode) -> Result<()> {
     check_writable(a)?;
     let flat_ind = read_indices_i64(ind)?;
-    let v = if a.dtype().is_numeric() {
+    // Numbers into a C-contiguous array: the values cast once into a C-contiguous array, then
+    // copied by bytes.
+    let fast = a.dtype().is_numeric() && a.is_c_contiguous();
+    let cast = if fast {
+        let c = cast_checked_array(&detach_if_shares(a, vals), a.dtype())?;
+        Some(if c.is_c_contiguous() {
+            c
+        } else {
+            c.copy(Order::C)
+        })
+    } else {
+        None
+    };
+    let v = if a.dtype().is_numeric() && !fast {
         values_for(a, vals)?
     } else {
         Vec::new()
@@ -1458,6 +1497,10 @@ pub fn put(a: &Array, ind: &Array, vals: &Array, mode: IndexMode) -> Result<()> 
         .collect::<Result<_>>()?;
     if !a.dtype().is_numeric() {
         return put_cyclic(a, &resolved, vals, |k, _| k);
+    }
+    if let Some(c) = cast {
+        crate::kernels::shape::put_flat(a, &resolved, &c);
+        return Ok(());
     }
     let mut coord = vec![0usize; a.ndim()];
     for (k, &pos) in resolved.iter().enumerate() {

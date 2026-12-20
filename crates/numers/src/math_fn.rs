@@ -401,6 +401,9 @@ fn equal_broadcast_check(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> 
             .for_each_strided::<RawBool>(|v| all &= bool::from(v))?;
         return Ok(all);
     }
+    if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
+        return all_equal(a, b);
+    }
     a.dtype().numeric("array_equal")?;
     b.dtype().numeric("array_equal")?;
     if (a.dtype() == DType::I64 && b.dtype() == DType::U64)
@@ -461,9 +464,6 @@ pub fn array_equal(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> {
     if a.shape() != b.shape() {
         return Ok(false);
     }
-    if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
-        return all_equal(a, b);
-    }
     equal_broadcast_check(a, b, equal_nan)
 }
 
@@ -472,9 +472,6 @@ pub fn array_equal(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> {
 pub fn array_equiv(a: &Array, b: &Array) -> Result<bool> {
     if broadcast_shapes(a.shape(), b.shape()).is_err() {
         return Ok(false);
-    }
-    if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
-        return all_equal(a, b);
     }
     equal_broadcast_check(a, b, false)
 }

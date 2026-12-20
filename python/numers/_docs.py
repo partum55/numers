@@ -58,7 +58,6 @@ TOP = {
     "i0": "The modified Bessel function of the first kind, order 0.",
     "imag": "The imaginary part of the complex argument.",
     "inner": "The inner product of two arrays.",
-    "intersect1d": "The sorted unique values that are in both arrays.",
     "isclose": "Whether two arrays are equal within a tolerance, element-wise.",
     "iscomplex": "Whether the input has a non-zero imaginary part, element-wise.",
     "isdtype": "Whether a dtype is of the given kind.",
@@ -199,7 +198,7 @@ def fill(namespace):
     """Gives the Python functions of ``namespace`` without a docstring the one of ``TOP``."""
     for name, sentence in TOP.items():
         f = namespace[name]
-        if not f.__doc__:
+        if not f.__doc__ and not isinstance(f, type(len)):  # Rust functions carry their own
             f.__doc__ = _doc(sentence, f"numpy.{name}")
 
 

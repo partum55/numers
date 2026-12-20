@@ -125,6 +125,9 @@ pub fn isin(
     )
 }
 
+/// The sorted unique values that are in both arrays.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.intersect1d.html
 #[pyfunction]
 #[pyo3(signature = (ar1, ar2, assume_unique=false, return_indices=false))]
 pub fn intersect1d(

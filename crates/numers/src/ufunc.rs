@@ -25,8 +25,8 @@ use crate::index::{IndexItem, IndexOutput};
 use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
 use crate::kernels::element::{Bits, Cast, Element, Float, Integer, Number, RawBool};
 use crate::kernels::ufunc_loops::{
-    Loop, Operand, Slot, binary2_into, checked, one, one_fp, one_fp_grain, one_fp_split, run_loop,
-    slot_get, slot_put, slot_put_scalar, two, two_fp, two_fp_grain, unary2_into, with_real,
+    Loop, Operand, Slot, binary2_into, checked, one, one_fp, one_fp_split, run_loop, slot_get,
+    slot_put, slot_put_scalar, two, two_fp, two_fp_grain, unary2_into, with_real,
 };
 use crate::layout::{
     Dims, MAX_NDIM, Order, axis_order, broadcast_many, broadcast_strides, normalize_axes,
@@ -474,7 +474,6 @@ macro_rules! ufuncs {
     };
     (@inputs one) => { 1 };
     (@inputs one_fp) => { 1 };
-    (@inputs one_fp_slow) => { 1 };
     (@inputs two_fp_slow) => { 2 };
     (@inputs trig) => { 1 };
     (@inputs one_num_fp) => { 1 };
@@ -498,9 +497,6 @@ macro_rules! ufuncs {
         )
     };
     // Through the C library, some 10 ns an element: threads from fewer elements.
-    (@loop $op:ident one_fp_slow $f:expr) => {
-        |c| one_fp_grain::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o), crate::kernels::walk::SLOW_GRAIN)
-    };
     (@loop $op:ident two_fp_slow $f:expr) => {
         |c| two_fp_grain::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::SLOW_GRAIN)
     };

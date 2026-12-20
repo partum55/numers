@@ -52,6 +52,13 @@ def test_sorts(code, dtype, n):
         # (on GitHub's runners, or with NPY_DISABLE_CPU_FEATURES=AVX512_SPR); its stable sort is right.
         same(nr.sort(nr.asarray(x)), np.sort(x, kind="stable"))
         return
+    if dtype == "float16" and "unique" in code:
+        # The same quicksort can miss a duplicate inside NumPy's unique; float32 holds every float16 exactly.
+        def back(r):
+            return tuple(map(back, r)) if isinstance(r, tuple) else r.astype(dtype) if r.dtype == "float32" else r
+        ours = eval(code, {"xp": nr, "a": nr.asarray(x)})
+        same(ours, back(eval(code, {"xp": np, "a": x.astype("float32")})))
+        return
     check(code, **data(a=x))
 
 

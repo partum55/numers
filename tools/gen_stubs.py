@@ -18,7 +18,8 @@ import numpy
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent / "python"
 MODULES = ["numers", "numers.exceptions", "numers.fft", "numers.linalg", "numers.random", "numers.testing",
-           "numers.polynomial", "numers.polynomial.polyutils",
+           "numers.polynomial", "numers.polynomial.polyutils", "numers.strings", "numers.char", "numers.rec",
+           "numers.lib", "numers.lib.recfunctions",
            *(f"numers.polynomial.{m}" for m in ("polynomial", "chebyshev", "legendre", "laguerre", "hermite",
                                                  "hermite_e"))]
 # Modules whose ``__getattr__`` says which NumPy names are still to come.

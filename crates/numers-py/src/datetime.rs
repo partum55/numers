@@ -170,6 +170,9 @@ fn out_array(out: Option<&Bound<'_, PyArray>>) -> Option<Array> {
     out.map(|o| o.borrow().inner.clone())
 }
 
+/// The dates moved by a number of business days, after rolling them to a business day.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.busday_offset.html
 #[pyfunction]
 #[pyo3(signature = (dates, offsets, roll="raise", weekmask=None, holidays=None, busdaycal=None, out=None))]
 #[allow(clippy::too_many_arguments)]
@@ -193,6 +196,9 @@ pub fn busday_offset(
     result(py, r, out)
 }
 
+/// The number of business days from each begin date up to, not including, each end date.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.busday_count.html
 #[pyfunction]
 #[pyo3(signature = (begindates, enddates, weekmask=None, holidays=None, busdaycal=None, out=None))]
 pub fn busday_count(
@@ -213,6 +219,9 @@ pub fn busday_count(
     result(py, r, out)
 }
 
+/// Whether each date is a business day.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.is_busday.html
 #[pyfunction]
 #[pyo3(signature = (dates, weekmask=None, holidays=None, busdaycal=None, out=None))]
 pub fn is_busday(

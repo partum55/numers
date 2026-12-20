@@ -928,7 +928,14 @@ pub fn arange(
     device: Option<Cpu>,
 ) -> PyResult<Py<PyArray>> {
     let _ = device;
+    let dtype = dtype.map(to_dtype).transpose()?;
     let number = |o: &Bound<'_, PyAny>| {
+        // Dates as text, for a datetime dtype.
+        if let (Some(DType::Datetime(_)), Ok(text)) = (dtype, o.cast::<PyString>()) {
+            let (v, unit) = numers::datetime::parse_iso(&text.to_cow()?, None)
+                .map_err(|e| crate::error::to_py(py, e, "arange"))?;
+            return Ok(Scalar::Datetime(v, unit));
+        }
         let s = infer(o).map_err(|e| match e.is_instance_of::<PyOverflowError>(py) {
             true => PyValueError::new_err("Maximum allowed size exceeded"),
             false => e,
@@ -950,7 +957,6 @@ pub fn arange(
         }
     };
     let step = step.map_or(Ok(Scalar::I64(1)), number)?;
-    let dtype = dtype.map(to_dtype).transpose()?;
     new_array(
         py,
         crate::error::run(py, "arange", || {

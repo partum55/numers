@@ -50,6 +50,14 @@ pub fn no_numbers_in_text(r: DType, out: &Bound<'_, PyArray>) -> PyResult<()> {
             to.repr_text()
         )));
     }
+    // Nor one between times and numbers.
+    if to.is_time() != r.is_time() {
+        return Err(PyTypeError::new_err(format!(
+            "Cannot cast ufunc output from dtype({}) to dtype({}) with casting rule 'same_kind'",
+            r.repr_text(),
+            to.repr_text()
+        )));
+    }
     Ok(())
 }
 

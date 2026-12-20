@@ -5,6 +5,7 @@
 mod array;
 mod convert;
 mod create;
+mod datetime;
 mod dtype;
 mod error;
 #[allow(unsafe_code)]
@@ -216,5 +217,12 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(io::_fromfile, m)?)?;
     m.add_function(wrap_pyfunction!(io::frombuffer, m)?)?;
     random::register(m)?;
+    m.add_function(wrap_pyfunction!(datetime::_isnat, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::_datetime_as_string, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::datetime_data, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::_busdaycalendar, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::_busday_offset, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::_busday_count, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::_is_busday, m)?)?;
     Ok(())
 }

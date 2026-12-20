@@ -44,6 +44,8 @@ from ._numers import (Array, __version__, arange, dtype, empty, from_dlpack, ful
 from ._scalars import (bool, bytes_, character, complex64, complex128, complexfloating, datetime64, flexible, float16,
                        float32, float64, floating, generic, inexact, int8, int16, int32, int64, integer, number,
                        signedinteger, str_, timedelta64, uint8, uint16, uint32, uint64, unsignedinteger, void)
+from ._datetime import (busday_count, busday_offset, busdaycalendar, datetime_as_string, datetime_data, is_busday,
+                        isnat)
 
 bool_ = bool
 True_, False_ = bool(True), bool(False)

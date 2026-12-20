@@ -27,7 +27,14 @@ fn opt(o: Option<&Obj<'_>>) -> PyResult<Option<Array>> {
 
 fn floats(o: &Obj<'_>) -> PyResult<Vec<f64>> {
     let a = arr(o)?;
-    let f = guard(o.py(), "astype", || a.astype(DType::F64))?;
+    // Times are no numbers here: NumPy reads these safely.
+    let casting = match a.dtype().is_time() {
+        true => numers::Casting::Safe,
+        false => numers::Casting::Unsafe,
+    };
+    let f = guard(o.py(), "astype", || {
+        numers::manip::astype_with(&a, DType::F64, numers::CopyOrder::C, casting, true)
+    })?;
     Ok(f.copy(numers::Order::C).to_vec::<f64>().unwrap_or_default())
 }
 
@@ -97,7 +104,7 @@ pub fn _compare(
         PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 1)?;
     }
     let close = guard(py, kind, || match (rt.ndim(), at.ndim()) {
-        (0, 0) => {
+        (0, 0) if !rt.dtype().is_time() && !at.dtype().is_time() => {
             let number = |t: &Array| {
                 t.astype(DType::F64)?
                     .get_scalar(&[])?

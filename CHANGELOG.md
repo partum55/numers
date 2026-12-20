@@ -6,6 +6,7 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+
 ### Changed
 
 - Faster `array`, `asarray` and `fromiter` of Python lists and tuples that hold only `float`, `int` and `bool`
@@ -15,18 +16,14 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   chosen once per call rather than once per element, float error checks run only for results that are not plain
   numbers, and `at` changes a contiguous array in place without copying it (`add.at` from 0.12x–0.16x to
   0.36x–0.66x).
-- The 21 ufuncs that call the C library one element at a time (`sinh`, `cosh`, `cbrt`, `exp2`, `expm1`, `log2`,
-  `log10`, `log1p`, the trigonometric and inverse hyperbolic functions, `arctan2`, `logaddexp`, `logaddexp2`,
-  `float_power`) use threads from 32,768 elements instead of 131,072: 2x–3.4x faster from 50,000 to 131,072
-  elements, with the same results to the bit.
+- `logaddexp`, `logaddexp2` and `float_power`, which call the C library one element at a time, use threads
+  from 32,768 elements instead of 131,072: 2x–3.4x faster from 50,000 to 131,072 elements, with the same
+  results to the bit.
 - `sum` over the first axis (or leading axes) of a contiguous array, with more than one result, adds whole rows
   into the results in turn, as NumPy does, instead of summing each strided column pairwise: 1.7x–7.5x faster
   (`sum(A, axis=0)` of a 316x316 float64 matrix from 0.29x of NumPy's speed to 1.16x, float32 from 0.17x to
   1.12x). float64 and float32 results are now the same bits as NumPy's there.
 - `vecdot` of floats uses the dot kernel's vector lanes for vectors of 32 elements or more: 1.2x–2.7x faster.
-
-### Changed
-
 - `roll`, `fft.fftshift`/`ifftshift`, `tile`, `repeat`, `byteswap`, `put` and `choose` copy whole runs of
   elements, or use typed loads and stores, instead of one `memcpy` call per element: 2x–10x faster (`roll` of
   100,000 floats from 0.11x of NumPy's speed to 0.83x, `byteswap` from 0.07x to 0.63x, `choose` from 0.28x to
@@ -71,6 +68,25 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   and 0.04x to 1.1x–2x).
 - Faster Frobenius `linalg.matrix_norm` of float32 and float64 matrices: `sqrt(add.reduce(x * x))` as NumPy computes
   it (from 0.07x–0.19x to 3.6x–19x). Like NumPy, it now overflows to `inf` where the sum of squares does.
+- `exp2`, `log2`, `log10`, `expm1`, `log1p`, `sinh`, `cosh`, `arcsinh`, `arccosh` and `arctanh` are computed with
+  numers' own vector code instead of the C library's, one element at a time: 1.3x–4.9x faster (`log10` from 0.12x of
+  NumPy to 0.44x on 100,000 elements, 1.45x on 1,000,000). Each is within 1 ULP of the exact value, as before, and
+  raises the same floating point errors; the last bit can differ from before. float32 goes through float64.
+- `cbrt`, `arctan`, `arcsin` and `arccos` are computed with numers' own vector code too: 1.5x–8.6x faster on
+  float64 (`arcsin` from 0.07x of NumPy to 0.33x on 100,000 elements, 1.17x on 1,000,000; `cbrt` 1.6x of NumPy on
+  1,000,000), 1.3x–4.9x on float32. Each is within 1 ULP of the exact value; float32 results are the float64 ones
+  rounded, where NumPy's own float32 versions can be up to 3 ULP off.
+- `arctan2` is computed with numers' own vector code too: 4.9x–5.4x faster from 10,000 elements (0.09x of NumPy
+  to 0.51x on 100,000, 1.72x on 1,000,000). The rounding error of `y / x` is added back, so each result is within
+  1 ULP of the exact value; zeros, infinities and NaN give the C library's results, and no ratio that would
+  overflow or divide by 0 is computed, so no spurious warnings.
+- `sin`, `cos` and `tan` are computed with numers' own vector code too, with a full argument reduction (Payne and
+  Hanek's, in 32-bit pieces so it stays vector code) for inputs from 2^20 pi/2 up, used only in blocks of 256 that
+  hold such an input. `sin` and `cos` are 2.5x–7.5x faster (1.7x–6x of NumPy's speed from 1,000 elements on),
+  `tan` 1.8x–5.5x; float32 1.4x–4.2x. Each is within 1 ULP of the exact value at every magnitude, including the
+  double closest to a multiple of pi/2, where the C library's `cos` is 8 ULP off.
+- Every float ufunc that reports floating point errors, unary or binary, is inlined into its vector loop; called through a function
+  pointer, a long one such as `sinh` could end up compiled without AVX and FMA.
 
 ## [1.0.0] - 2026-12-19
 

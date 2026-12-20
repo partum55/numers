@@ -904,6 +904,13 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
             Array::from_vec(sums.collect(), &batch)
         }};
     }
+    macro_rules! dot_lanes {
+        ($t:ty) => {{
+            let (x, y) = (c_slice::<$t>(&a_c)?, c_slice::<$t>(&b_c)?);
+            let starts: Vec<(usize, usize)> = sa.iter().copied().zip(sb.iter().copied()).collect();
+            Array::from_vec(crate::kernels::reduce::dots(x, y, &starts, k), &batch)
+        }};
+    }
     match run {
         DType::Bool => sum_lanes!(RawBool, |acc: RawBool, x: RawBool, y: RawBool| acc
             .add(x.multiply(y))),
@@ -915,8 +922,12 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
         DType::U32 => sum_lanes!(u32, |acc: u32, x: u32, y: u32| acc.add(x.multiply(y))),
         DType::I64 => sum_lanes!(i64, |acc: i64, x: i64, y: i64| acc.add(x.multiply(y))),
         DType::U64 => sum_lanes!(u64, |acc: u64, x: u64, y: u64| acc.add(x.multiply(y))),
-        DType::F32 => sum_lanes!(f32, |acc: f32, x: f32, y: f32| acc + x * y),
-        DType::F64 => sum_lanes!(f64, |acc: f64, x: f64, y: f64| acc + x * y),
+        // Floats: the dot kernel, with partial sums in vector lanes (as BLAS, which NumPy uses).
+        // Below 32 elements the dot kernel's order is the plain running sum anyway.
+        DType::F32 if k < 32 => sum_lanes!(f32, |acc: f32, x: f32, y: f32| acc + x * y),
+        DType::F64 if k < 32 => sum_lanes!(f64, |acc: f64, x: f64, y: f64| acc + x * y),
+        DType::F32 => dot_lanes!(f32),
+        DType::F64 => dot_lanes!(f64),
         DType::C64 => sum_lanes!(
             Complex<f32>,
             |acc: Complex<f32>, x: Complex<f32>, y: Complex<f32>| acc + x.conj() * y
@@ -1788,6 +1799,28 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
 
     let xc = c_copy_if_needed(&cast_array(x, work_dt)?);
     let mat_len = m * n;
+    if ord == MatrixNormOrd::Fro {
+        // NumPy: sqrt(add.reduce(x * x)) over both axes, which sums pairwise.
+        macro_rules! fro {
+            ($t:ty) => {{
+                let s = c_slice::<$t>(&xc)?;
+                let vals = s
+                    .chunks_exact(mat_len)
+                    .map(|mat| {
+                        let sq =
+                            crate::reduce::pairwise_slice(mat, true, 0.0, |v| v * v, |a, b| a + b);
+                        f64::from(sq.sqrt())
+                    })
+                    .collect();
+                return real_scalar_to_array(0.0, real_dt, &out_shape, vals);
+            }};
+        }
+        match xc.dtype() {
+            DType::F64 => fro!(f64),
+            DType::F32 => fro!(f32),
+            _ => {}
+        }
+    }
     let mut vals = Vec::with_capacity(batch_count);
     let mag_at = |slice_f32: Option<&[f32]>,
                   slice_f64: Option<&[f64]>,

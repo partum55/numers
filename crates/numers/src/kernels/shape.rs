@@ -174,6 +174,79 @@ pub unsafe fn copy_strided_to(
     });
 }
 
+/// Copies `n` elements of `es` bytes from `src` (byte stride `ss`) to `dst` (byte stride `sd`):
+/// one `memcpy` when both are contiguous, typed loads and stores for the usual sizes otherwise
+/// (a `memcpy` per element of a size known only at run time is a call each).
+///
+/// # Safety
+/// `src` and `dst` must be valid for `n` elements with their strides and not overlap.
+#[inline]
+unsafe fn copy_run(dst: *mut u8, sd: isize, src: *const u8, ss: isize, n: usize, es: usize) {
+    let e = es as isize;
+    // SAFETY: the caller's promises.
+    unsafe {
+        if sd == e && ss == e {
+            dst.copy_from_nonoverlapping(src, n * es);
+            return;
+        }
+        match es {
+            1 => copy_typed::<u8>(dst, sd, src, ss, n),
+            2 => copy_typed::<u16>(dst, sd, src, ss, n),
+            4 => copy_typed::<u32>(dst, sd, src, ss, n),
+            8 => copy_typed::<u64>(dst, sd, src, ss, n),
+            16 => copy_typed::<u128>(dst, sd, src, ss, n),
+            _ => {
+                for i in 0..n as isize {
+                    dst.offset(i * sd)
+                        .copy_from_nonoverlapping(src.offset(i * ss), es);
+                }
+            }
+        }
+    }
+}
+
+/// [`copy_run`] for elements of type `T`.
+///
+/// # Safety
+/// As for [`copy_run`], with `size_of::<T>()`-byte elements.
+#[inline(always)]
+unsafe fn copy_typed<T: Copy>(dst: *mut u8, sd: isize, src: *const u8, ss: isize, n: usize) {
+    for i in 0..n as isize {
+        // SAFETY: the caller's promises.
+        unsafe {
+            let v = src.offset(i * ss).cast::<T>().read_unaligned();
+            dst.offset(i * sd).cast::<T>().write_unaligned(v);
+        }
+    }
+}
+
+/// Each of `n` elements of `src` (byte stride `ss`), `r` times in a row, into `dst` (byte stride
+/// `sd`), for elements of type `T`.
+///
+/// # Safety
+/// `src` must be valid for `n` elements and `dst` for `n * r`, not overlapping.
+#[inline(always)]
+unsafe fn repeat_typed<T: Copy>(
+    dst: *mut u8,
+    sd: isize,
+    src: *const u8,
+    ss: isize,
+    n: usize,
+    r: usize,
+) {
+    let mut o = 0isize;
+    for j in 0..n as isize {
+        // SAFETY: the caller's promises.
+        unsafe {
+            let v = src.offset(j * ss).cast::<T>().read_unaligned();
+            for _ in 0..r {
+                dst.offset(o * sd).cast::<T>().write_unaligned(v);
+                o += 1;
+            }
+        }
+    }
+}
+
 /// Repeats elements along `axis` according to `repeats` (length 1 or `shape[axis]`).
 ///
 /// # Safety
@@ -201,13 +274,28 @@ pub unsafe fn repeat_raw(
             for i in 0..len as isize {
                 let sp = src.0.offset(at[1] + i * step[1]);
                 let dp = dst.0.offset(at[0] + i * step[0]);
+                if let [r] = *repeats {
+                    // One count for all: typed loops for the usual sizes.
+                    match elem_size {
+                        1 => repeat_typed::<u8>(dp, sd, sp, sa, n, r),
+                        2 => repeat_typed::<u16>(dp, sd, sp, sa, n, r),
+                        4 => repeat_typed::<u32>(dp, sd, sp, sa, n, r),
+                        8 => repeat_typed::<u64>(dp, sd, sp, sa, n, r),
+                        16 => repeat_typed::<u128>(dp, sd, sp, sa, n, r),
+                        _ => {
+                            for j in 0..n as isize {
+                                let src_elem = sp.offset(j * sa);
+                                for k in 0..r as isize {
+                                    dp.offset((j * r as isize + k) * sd)
+                                        .copy_from_nonoverlapping(src_elem, elem_size);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let mut out_j = 0isize;
-                for j in 0..n {
-                    let r = if repeats.len() == 1 {
-                        repeats[0]
-                    } else {
-                        repeats[j]
-                    };
+                for (j, &r) in repeats.iter().enumerate() {
                     let src_elem = sp.offset(j as isize * sa);
                     for _ in 0..r {
                         dp.offset(out_j * sd)
@@ -251,9 +339,10 @@ pub unsafe fn tile_raw(
         }
         let sp = src.0.offset(os);
         let dp = dst.0.offset(od);
-        for c in 0..last {
-            dp.offset(c as isize * sd_last)
-                .copy_from_nonoverlapping(sp.offset((c % last_src) as isize * ss_last), elem_size);
+        // The source line, whole, as many times as it fits.
+        for t in 0..last / last_src {
+            let at = (t * last_src) as isize * sd_last;
+            copy_run(dp.offset(at), sd_last, sp, ss_last, last_src, elem_size);
         }
     });
 }
@@ -360,18 +449,20 @@ pub(crate) fn roll_into(src: &crate::Array, dst: &crate::Array, shifts: &[isize]
             os += c as isize * sa[ax];
         }
         // SAFETY: `safe_src` and `dst` are valid, non-overlapping, and indices stay in `0..shape[ax]`.
+        // Two runs: the end of the source line, then its start.
         unsafe {
             let sp = sp_base.offset(os);
             let dp = dp_base.offset(od);
-            for c in 0..last {
-                let sc = if c < last_rem {
-                    c + last_off
-                } else {
-                    c - last_rem
-                };
-                dp.offset(c as isize * sd_last)
-                    .copy_from_nonoverlapping(sp.offset(sc as isize * ss_last), es);
-            }
+            let tail = sp.offset(last_off as isize * ss_last);
+            copy_run(dp, sd_last, tail, ss_last, last_rem, es);
+            copy_run(
+                dp.offset(last_rem as isize * sd_last),
+                sd_last,
+                sp,
+                ss_last,
+                last_off,
+                es,
+            );
         }
     });
     Ok(())
@@ -487,9 +578,256 @@ pub(crate) fn tile_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
     Ok(())
 }
 
+/// The bytes of every `size`-byte part of `src` in reverse order, into `dst`, when both are
+/// contiguous in the same order (a byte swap of whole numbers, or of the parts of complex
+/// numbers): typed swaps the compiler vectorizes. Returns false, doing nothing, otherwise.
+pub(crate) fn byteswap_into(src: &crate::Array, dst: &crate::Array, size: usize) -> bool {
+    let contiguous = (src.is_c_contiguous() && dst.is_c_contiguous())
+        || (src.is_f_contiguous() && dst.is_f_contiguous());
+    if !contiguous
+        || src.shape() != dst.shape()
+        || src.itemsize() != dst.itemsize()
+        || !dst.is_writeable()
+        || dst.may_overlap(src)
+        || !matches!(size, 1 | 2 | 4 | 8)
+        || !src.itemsize().is_multiple_of(size)
+    {
+        return false;
+    }
+    let n = src.nbytes() / size;
+    let (s, d) = (src.as_ptr().cast_const(), dst.as_ptr());
+    // SAFETY: both hold `n * size` contiguous bytes (checked above) and don't overlap.
+    unsafe {
+        match size {
+            1 => d.copy_from_nonoverlapping(s, n),
+            2 => swap_typed(s, d, n, u16::swap_bytes),
+            4 => swap_typed(s, d, n, u32::swap_bytes),
+            _ => swap_typed(s, d, n, u64::swap_bytes),
+        }
+    }
+    true
+}
+
+/// `dst.flat[pos[k]] = vals.flat[k % vals.len()]` for C-contiguous `dst` and `vals` of the same
+/// dtype, by bytes. The positions must be in range and `vals` non-empty and not overlapping `dst`.
+pub(crate) fn put_flat(dst: &crate::Array, pos: &[usize], vals: &crate::Array) {
+    let es = dst.itemsize();
+    assert!(dst.is_c_contiguous() && vals.is_c_contiguous() && vals.itemsize() == es);
+    assert!(!vals.is_empty() && !dst.may_overlap(vals) && dst.is_writeable());
+    let (n, len) = (vals.len(), dst.len());
+    assert!(pos.iter().all(|&p| p < len));
+    let (d, v) = (dst.as_ptr(), vals.as_ptr().cast_const());
+    // SAFETY: every position is in range (checked above), and so is `k % n`; contiguous, not
+    // overlapping.
+    unsafe {
+        match es {
+            1 => put_typed::<u8>(d, v, pos, n),
+            2 => put_typed::<u16>(d, v, pos, n),
+            4 => put_typed::<u32>(d, v, pos, n),
+            8 => put_typed::<u64>(d, v, pos, n),
+            16 => put_typed::<u128>(d, v, pos, n),
+            _ => {
+                for (k, &p) in pos.iter().enumerate() {
+                    d.add(p * es)
+                        .copy_from_nonoverlapping(v.add((k % n) * es), es);
+                }
+            }
+        }
+    }
+}
+
+/// `out.flat[k] = choices[which[k]].flat[k]` for C-contiguous `out` and `choices` of its shape
+/// and dtype, by bytes.
+pub(crate) fn choose_flat(out: &crate::Array, which: &[u8], choices: &[crate::Array]) {
+    let es = out.itemsize();
+    assert!(out.is_c_contiguous() && out.is_writeable() && which.len() == out.len());
+    assert!(choices.len() <= 8);
+    let mut ptrs = [std::ptr::null::<u8>(); 8];
+    for (p, c) in ptrs.iter_mut().zip(choices) {
+        assert!(c.is_c_contiguous() && c.shape() == out.shape() && c.itemsize() == es);
+        assert!(!out.may_overlap(c));
+        *p = c.as_ptr().cast_const();
+    }
+    assert!(which.iter().all(|&w| (w as usize) < choices.len()));
+    let d = out.as_ptr();
+    // SAFETY: every array holds `which.len()` elements (checked), each `which` names one of them,
+    // and `out` overlaps none.
+    unsafe {
+        match es {
+            1 => choose_typed::<u8>(d, which, &ptrs),
+            2 => choose_typed::<u16>(d, which, &ptrs),
+            4 => choose_typed::<u32>(d, which, &ptrs),
+            8 => choose_typed::<u64>(d, which, &ptrs),
+            16 => choose_typed::<u128>(d, which, &ptrs),
+            _ => {
+                for (k, &w) in which.iter().enumerate() {
+                    d.add(k * es)
+                        .copy_from_nonoverlapping(ptrs[w as usize].add(k * es), es);
+                }
+            }
+        }
+    }
+}
+
+/// [`choose_flat`] for elements of type `T`.
+///
+/// # Safety
+/// As for [`choose_flat`].
+#[inline(always)]
+unsafe fn choose_typed<T: Copy>(dst: *mut u8, which: &[u8], ptrs: &[*const u8; 8]) {
+    let d = dst.cast::<T>();
+    for (k, &w) in which.iter().enumerate() {
+        // SAFETY: the caller's promises.
+        unsafe {
+            d.add(k)
+                .write_unaligned(ptrs[w as usize & 7].cast::<T>().add(k).read_unaligned())
+        };
+    }
+}
+
+/// [`put_flat`] for elements of type `T`.
+///
+/// # Safety
+/// As for [`put_flat`].
+#[inline(always)]
+unsafe fn put_typed<T: Copy>(dst: *mut u8, vals: *const u8, pos: &[usize], n: usize) {
+    let (d, v) = (dst.cast::<T>(), vals.cast::<T>());
+    // SAFETY: the caller's promises.
+    unsafe {
+        if n == 1 {
+            let x = v.read_unaligned();
+            for &p in pos {
+                d.add(p).write_unaligned(x);
+            }
+        } else {
+            for (k, &p) in pos.iter().enumerate() {
+                d.add(p).write_unaligned(v.add(k % n).read_unaligned());
+            }
+        }
+    }
+}
+
+/// `n` values of `T` from `src` through `f` into `dst`, unaligned.
+///
+/// # Safety
+/// Both must be valid for `n` values and not overlap.
+#[inline(always)]
+unsafe fn swap_typed<T: Copy>(src: *const u8, dst: *mut u8, n: usize, f: fn(T) -> T) {
+    for i in 0..n {
+        // SAFETY: the caller's promises.
+        unsafe {
+            let v = src.cast::<T>().add(i).read_unaligned();
+            dst.cast::<T>().add(i).write_unaligned(f(v));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{Array, Order};
+
+    /// Rolls, tiles, repeats, byte swaps, puts and chooses, against element-by-element
+    /// definitions, for elements of 1, 2, 4, 8 and 16 bytes and of an odd size, contiguous or not.
+    #[test]
+    fn runs_of_elements() {
+        use crate::IndexMode;
+        let n = 24usize;
+        let ints = Array::from_vec((0..n as i64).collect::<Vec<_>>(), &[4, 6]).unwrap();
+        for dtype in ["i1", "i2", "f4", "i8", "c16", "V3"] {
+            let a = match dtype {
+                "V3" => {
+                    let bytes: Vec<u8> = (0..3 * n).map(|i| (i * 7 % 251) as u8).collect();
+                    Array::from_bytes(crate::DType::parse("V3").unwrap(), &[4, 6], &bytes)
+                }
+                d => ints.astype(crate::DType::parse(d).unwrap()),
+            }
+            .unwrap();
+            let es = a.itemsize();
+            for x in [a.clone(), a.t(), a.flip(Some(&[1])).unwrap()] {
+                let c = x.copy(Order::C);
+                let bytes = c.element_bytes().concat();
+                let (r, k) = (x.shape()[0], x.shape()[1]);
+                let at = |i: usize, j: usize| &bytes[(i * k + j) * es..(i * k + j + 1) * es];
+                let rolled = x
+                    .roll(&[1, -2], Some(&[0, 1]))
+                    .unwrap()
+                    .copy(Order::C)
+                    .element_bytes()
+                    .concat();
+                let tiled = x
+                    .tile(&[1, 2])
+                    .unwrap()
+                    .copy(Order::C)
+                    .element_bytes()
+                    .concat();
+                let repeated = x
+                    .repeat(&[3], Some(1))
+                    .unwrap()
+                    .copy(Order::C)
+                    .element_bytes()
+                    .concat();
+                for i in 0..r {
+                    for j in 0..k {
+                        let o = (i * k + j) * es;
+                        assert_eq!(
+                            &rolled[o..o + es],
+                            at((i + r - 1) % r, (j + 2) % k),
+                            "roll {dtype}"
+                        );
+                        for t in 0..2 {
+                            let o = (i * 2 * k + t * k + j) * es;
+                            assert_eq!(&tiled[o..o + es], at(i, j), "tile {dtype}");
+                        }
+                        for t in 0..3 {
+                            let o = (i * 3 * k + j * 3 + t) * es;
+                            assert_eq!(&repeated[o..o + es], at(i, j), "repeat {dtype}");
+                        }
+                    }
+                }
+            }
+            if dtype != "V3" {
+                let swapped = crate::manip::byteswap(&a).unwrap().element_bytes().concat();
+                let original = a.element_bytes().concat();
+                let part = if dtype == "c16" { 8 } else { es };
+                for (s, o) in swapped.chunks(part).zip(original.chunks(part)) {
+                    assert!(s.iter().eq(o.iter().rev()), "byteswap {dtype}");
+                }
+                let target = a.copy(Order::C);
+                let idx = Array::from_vec(vec![5i64, -1, 0, 5, 30], &[5]).unwrap();
+                let vals = a.flip(Some(&[1])).unwrap();
+                crate::manip::put(&target, &idx, &vals, IndexMode::Wrap).unwrap();
+                let (t, v) = (
+                    target.element_bytes().concat(),
+                    vals.copy(Order::C).element_bytes().concat(),
+                );
+                let val = |k: usize| &v[k * es..(k + 1) * es];
+                // Later puts win: 5 gets vals[3], 23 vals[1], 0 vals[2], 6 (30 wrapped) vals[4].
+                for (pos, k) in [(5, 3), (23, 1), (0, 2), (6, 4)] {
+                    assert_eq!(&t[pos * es..(pos + 1) * es], val(k), "put {dtype}");
+                }
+                let which =
+                    Array::from_vec((0..n as i64).map(|i| i % 3).collect::<Vec<_>>(), &[4, 6])
+                        .unwrap();
+                let choices = [
+                    a.clone(),
+                    a.t().copy(Order::C).reshape(&[4, 6]).unwrap(),
+                    a.flip(Some(&[0])).unwrap(),
+                ];
+                let chosen = crate::manip::choose(&which, &choices, IndexMode::Raise)
+                    .unwrap()
+                    .element_bytes()
+                    .concat();
+                for p in 0..n {
+                    let src = choices[p % 3].copy(Order::C).element_bytes().concat();
+                    assert_eq!(
+                        &chosen[p * es..(p + 1) * es],
+                        &src[p * es..(p + 1) * es],
+                        "choose {dtype}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Copies in tiles give what indexing gives: any order of the axes, reversed ones and
     /// elements of every size.

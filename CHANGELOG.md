@@ -6,7 +6,141 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
-### Added
+
+### Changed
+
+- Faster `array`, `asarray` and `fromiter` of Python lists and tuples that hold only `float`, `int` and `bool`
+  objects: they are read straight into the array (from about 0.1x of NumPy to 1.8x–3.2x, and 0.75x–1.5x for
+  `fromiter`).
+- Faster `ufunc.at` and the other single-element loops (`reduceat`, `accumulate` and the like): the operation is
+  chosen once per call rather than once per element, float error checks run only for results that are not plain
+  numbers, and `at` changes a contiguous array in place without copying it (`add.at` from 0.12x–0.16x to
+  0.36x–0.66x).
+- `logaddexp`, `logaddexp2` and `float_power`, which call the C library one element at a time, use threads
+  from 32,768 elements instead of 131,072: 2x–3.4x faster from 50,000 to 131,072 elements, with the same
+  results to the bit.
+- `sum` over the first axis (or leading axes) of a contiguous array, with more than one result, adds whole rows
+  into the results in turn, as NumPy does, instead of summing each strided column pairwise: 1.7x–7.5x faster
+  (`sum(A, axis=0)` of a 316x316 float64 matrix from 0.29x of NumPy's speed to 1.16x, float32 from 0.17x to
+  1.12x). float64 and float32 results are now the same bits as NumPy's there.
+- `vecdot` of floats uses the dot kernel's vector lanes for vectors of 32 elements or more: 1.2x–2.7x faster.
+- `roll`, `fft.fftshift`/`ifftshift`, `tile`, `repeat`, `byteswap`, `put` and `choose` copy whole runs of
+  elements, or use typed loads and stores, instead of one `memcpy` call per element: 2x–10x faster (`roll` of
+  100,000 floats from 0.11x of NumPy's speed to 0.83x, `byteswap` from 0.07x to 0.63x, `choose` from 0.28x to
+  1.1x). `put` into a C-contiguous array and `choose` with up to 8 choices write bytes directly instead of
+  going through scalars.
+- `real` and `imag` of an array skip the conversion and the import they made on every call: 2.5x faster.
+- `argpartition` of numbers selects on one integer per element, the dtype's sort key and the position packed
+  together, instead of (position, value) pairs compared NaN-aware: 1.2x–3.8x faster for float32, bool, int32
+  and smaller, 1.2x–2.9x for float64 (unchanged for 64-bit integers). The order is the same as before: the same
+  comparisons with the same tie-break.
+- `correlate` and `convolve` compute the outputs whose window lies inside the longer input one tap at a time
+  across blocks of outputs (vector loops, threads for large inputs): 2.4x–5.8x faster. Each output adds the same
+  products in the same order as before, so the results are the same bits.
+- `cov` and `corrcoef` of real data without weights read the data as float64 once, instead of as complex numbers,
+  and multiply the rows with the dot kernel, on threads for large inputs: 1.5x–8.7x faster.
+- Integer index arrays (`take`, `put`, `choose`, `ravel_multi_index` and others) are read with one cast instead of
+  one scalar per element.
+- A list or tuple of numers arrays of one shape (`asarray([x < 0, x >= 0])`) is stacked with one cast per array
+  instead of one per element: 1,000x faster at 1,000,000 elements, and `piecewise`, which makes its conditions
+  that way, 25x faster.
+- Iterating a 1-d array reads its elements directly (7x faster), and `ndenumerate` reads through `a.flat`
+  instead of indexing once per element (3x faster).
+- `a[i]` and `a[i, j]` with Python ints read the element directly, and numers scalars are made without their
+  Python `__new__`: indexing one element is 4x faster (454 ns to about 100 ns), `a.item(i)` 2x.
+- `broadcast` makes its iterators only when they are first used: `broadcast(x, y).shape` is 4.5x faster.
+  `broadcast_shapes`, `zeros`, `empty` and `reshape` read a tuple shape without a failed integer conversion first:
+  2x–3x faster for small arrays.
+- Reading one element through `a.flat` and `a.view()` no longer release the GIL.
+- `a[m]` and `a[m] = v` with a bool mask skip stretches of the mask that are all false and copy those that are
+  all true at once, and `a[m] = v` places few true elements one by one: masks of a range, sorted data or rare
+  values select 2x–3x and assign 4x–5x faster at 100,000 elements. Random masks keep their speed.
+- Comparisons of `str` arrays compare code points without making a list of them, and `==`/`!=` of strings of
+  one width compare their bytes: 6x faster. Sorting, `argsort`, `unique`, `searchsorted` and `isin` of `str` and
+  `bytes` arrays order the elements by a number made of their first 16 bytes after the prefix they all share,
+  and compare in full only where those are equal: 3x–5.5x faster.
+- Faster `shares_memory`: it solves for the strides of both arrays, as NumPy does, instead of listing every element
+  (from 0.01x of NumPy to about 0.5x on 100,000 elements and more, whatever the size).
+- Faster `isin` for integers, booleans and floats: a bit table over the range of the test values when it is small,
+  as NumPy's `kind='table'`, otherwise binary search, without converting each element (from 0.02x–0.04x to 1.2x–2.2x
+  for integers).
+- Faster `packbits` and `unpackbits` along the last axis of contiguous input, eight bits at a time (from about 0.01x
+  and 0.04x to 1.1x–2x).
+- Faster Frobenius `linalg.matrix_norm` of float32 and float64 matrices: `sqrt(add.reduce(x * x))` as NumPy computes
+  it (from 0.07x–0.19x to 3.6x–19x). Like NumPy, it now overflows to `inf` where the sum of squares does.
+- `exp2`, `log2`, `log10`, `expm1`, `log1p`, `sinh`, `cosh`, `arcsinh`, `arccosh` and `arctanh` are computed with
+  numers' own vector code instead of the C library's, one element at a time: 1.3x–4.9x faster (`log10` from 0.12x of
+  NumPy to 0.44x on 100,000 elements, 1.45x on 1,000,000). Each is within 1 ULP of the exact value, as before, and
+  raises the same floating point errors; the last bit can differ from before. float32 goes through float64.
+- `cbrt`, `arctan`, `arcsin` and `arccos` are computed with numers' own vector code too: 1.5x–8.6x faster on
+  float64 (`arcsin` from 0.07x of NumPy to 0.33x on 100,000 elements, 1.17x on 1,000,000; `cbrt` 1.6x of NumPy on
+  1,000,000), 1.3x–4.9x on float32. Each is within 1 ULP of the exact value; float32 results are the float64 ones
+  rounded, where NumPy's own float32 versions can be up to 3 ULP off.
+- `arctan2` is computed with numers' own vector code too: 4.9x–5.4x faster from 10,000 elements (0.09x of NumPy
+  to 0.51x on 100,000, 1.72x on 1,000,000). The rounding error of `y / x` is added back, so each result is within
+  1 ULP of the exact value; zeros, infinities and NaN give the C library's results, and no ratio that would
+  overflow or divide by 0 is computed, so no spurious warnings.
+- `sin`, `cos` and `tan` are computed with numers' own vector code too, with a full argument reduction (Payne and
+  Hanek's, in 32-bit pieces so it stays vector code) for inputs from 2^20 pi/2 up, used only in blocks of 256 that
+  hold such an input. `sin` and `cos` are 2.5x–7.5x faster (1.7x–6x of NumPy's speed from 1,000 elements on),
+  `tan` 1.8x–5.5x; float32 1.4x–4.2x. Each is within 1 ULP of the exact value at every magnitude, including the
+  double closest to a multiple of pi/2, where the C library's `cos` is 8 ULP off.
+- Every float ufunc that reports floating point errors, unary or binary, is inlined into its vector loop; called through a function
+  pointer, a long one such as `sinh` could end up compiled without AVX and FMA.
+
+## [1.0.0] - 2026-12-19
+
+The first stable release of numers 1.x. Since 0.1.7, numers is no longer a layer over NumPy: it is a complete array
+library with its own array type, written in Rust and used from both Python and Rust. This sums up what changed
+since 0.1.7; [CHANGELOG.md](https://github.com/partum55/numers/blob/main/CHANGELOG.md) lists every change of the
+release candidates one by one.
+
+### Highlights
+
+- **numers' own array, `numers.Array`.** It replaces the subclass of `numpy.ndarray` that 0.1 had, with numers' own
+  scalars (`numers.float64`) and dtypes (`numers.dtype`). NumPy still takes them: `numpy.asarray(x)` gives a NumPy view
+  of the same memory, `numers.asarray(x)` takes a NumPy array without a copy, and numers dtypes work as NumPy dtypes.
+- **One Rust core for Python and Rust.** Every array, dtype and function lives in the `numers` crate; the Python module
+  only converts arguments. The Rust API is one dynamic `Array` with a runtime `DType`, like NumPy's, and the
+  [Rust guide](https://github.com/partum55/numers/blob/main/docs/rust-guide.md) maps NumPy names to it.
+- **The array API standard, 2025.12.** SciPy, scikit-learn and other libraries that speak the standard compute with
+  numers arrays directly: `__array_namespace__`, `__array_namespace_info__()`, `device=` and DLPack 1.0.
+- **Works inside NumPy code.** `__array_ufunc__` and `__array_function__` run NumPy functions called on numers arrays
+  in numers, and arrays go between numers, NumPy, PyTorch and others without a copy (buffer protocol,
+  `__array_interface__`, DLPack).
+- **More of NumPy.** `float16`; computing with strings (`str_`, `bytes_`); `datetime64`, `timedelta64` and structured
+  dtypes that can be stored, indexed and exchanged; arrays of up to 64 dimensions; ufunc objects with `reduce`,
+  `accumulate`, `reduceat`, `outer` and `at`; the legacy `numpy.random` API with NumPy's streams (`RandomState`,
+  `MT19937`, `seed`, `rand`, …); the `numpy.polynomial` classes; all 13 methods of `quantile` and `percentile`;
+  `errstate`, print options, `.npy`, `.npz` and text files, `numers.testing`.
+- **The same answers as NumPy.** Values, dtypes, warnings, error types and messages follow NumPy 2.5, the same seed
+  gives the same random numbers, and complex functions have C99's values at infinities and NaNs. NumPy's own test
+  suite passes 29,308 of its 38,185 tests on numers (1.0.0-rc.4, 50 modules).
+- **Faster.** Loops are compiled for AVX-512, AVX2 and plain x86-64 and picked at start; arrays from 128K elements
+  are split between threads with results that are the same to the bit; `sort`, `argsort` and `unique` use a parallel
+  radix sort; reductions, indexing, masks, `fft`, `percentile` and many more were rewritten for speed. Over all 3,261
+  timings of the benchmark numers runs at 0.94x NumPy's speed on average (geometric mean) and is faster on 1,420 of
+  them; the [README](https://github.com/partum55/numers/blob/main/README.md#benchmarks) shows where it is faster and where it is slower.
+
+### Upgrading from 0.1
+
+- **Breaking:** arrays are `numers.Array`, not `numpy.ndarray`, so `isinstance(x, numpy.ndarray)` is false. Pass
+  them to code that needs a NumPy array with `numpy.asarray(x)`; it does not copy.
+- **Breaking:** a function numers does not have raises `AttributeError`; 0.1 called NumPy for it.
+  [COMPATIBILITY.md](https://github.com/partum55/numers/blob/main/COMPATIBILITY.md) lists what is missing.
+- **Breaking:** NumPy is no longer a dependency. Install `numers[numpy]` to exchange arrays with it.
+- **Breaking, Rust:** the generic `Array<T>` is replaced by one dynamic `Array` with a runtime `DType`; `Error`,
+  `DType` and `Scalar` have more variants.
+
+### Not yet supported
+
+Computing with `datetime64`, `timedelta64` and structured dtypes (they can be stored, indexed and moved),
+`numpy.strings`, `numpy.char` and `numpy.ma` raise `NotImplementedError`. The object dtype, `StringDType` and
+non-native byte order are not planned.
+
+### Since 1.0.0-rc.4
+
+#### Added
 
 - The array API standard, version 2025.12: `__array_api_version__`, `__array_namespace_info__()`, `device=` for every
   function that makes an array, and a `ValueError` for an unsupported `api_version`. SciPy and scikit-learn compute with
@@ -20,8 +154,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   generated by `tools/gen_stubs.py`.
 - Docstrings for the ufuncs, the functions and the `Array` methods that had none: one sentence and the link to NumPy's
   page.
+- `bench/` times strings too: sorting, searching, comparing, joining and casts.
 
-### Changed
+#### Changed
 
 - A name that NumPy does not have raises the usual `module 'numers' has no attribute ...`; only NumPy's names that
   numers lacks say `is not implemented yet`.
@@ -38,7 +173,7 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   Every kind of `argsort` now gives the stable order, which is one of the orders NumPy's quicksort and heapsort may
   give, and `sort(kind="stable")` keeps the order of `0.0` and `-0.0` and of NaNs as NumPy does.
 
-### Fixed
+#### Fixed
 
 - `diff` and `ediff1d` subtract with the ufunc, as NumPy does, so an overflow warns (or raises) as
   "overflow encountered in subtract".
@@ -232,7 +367,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0-rc.4...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/partum55/numers/compare/v1.0.0-rc.4...v1.0.0
 [1.0.0-rc.4]: https://github.com/partum55/numers/compare/v1.0.0-rc.3...v1.0.0-rc.4
 [1.0.0-rc.3]: https://github.com/partum55/numers/compare/v1.0.0-rc.2...v1.0.0-rc.3
 [1.0.0-rc.2]: https://github.com/partum55/numers/compare/v1.0.0-rc.1...v1.0.0-rc.2

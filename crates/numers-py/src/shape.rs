@@ -11,7 +11,7 @@ use numers::{Array, Casting, Error};
 
 use crate::array::{PyArray, axes_of, result};
 use crate::convert::to_array;
-use crate::error::{broadcast_error, cast_error, guard, run};
+use crate::error::{broadcast_error, cast_error, guard, guard_sized, run};
 use crate::methods::dtype_opt;
 use crate::scalar::Operand;
 
@@ -36,6 +36,10 @@ fn arrays(seq: &Obj<'_>) -> PyResult<Vec<Array>> {
 }
 
 fn ints(obj: &Obj<'_>) -> PyResult<Vec<isize>> {
+    // A tuple first: a failed `extract::<isize>` makes an exception, which costs more than the rest.
+    if let Ok(t) = obj.cast::<PyTuple>() {
+        return t.iter().map(|n| n.extract()).collect();
+    }
     obj.extract::<isize>()
         .map(|i| vec![i])
         .or_else(|_| obj.extract())
@@ -338,7 +342,7 @@ pub fn broadcast_shapes<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, 
     if let Some(e) = broadcast_error(&refs) {
         return Err(e);
     }
-    let out = guard(args.py(), "broadcast_shapes", || {
+    let out = guard_sized(args.py(), "broadcast_shapes", 0, || {
         numers::broadcast_many(&refs)
     })?;
     PyTuple::new(args.py(), out.as_slice())

@@ -31,6 +31,9 @@ pub fn to_array(
     if let Ok(a) = obj.cast::<PyArray>() {
         return Ok((a.borrow().inner.clone(), Some(obj.clone().unbind())));
     }
+    if let Some(a) = plain_numbers(obj, dtype)? {
+        return Ok((a, None));
+    }
     if let Some(d) = dtype.filter(|d| !d.is_numeric())
         && is_leaf(obj, Some(d))?
     {
@@ -81,6 +84,124 @@ pub fn to_array(
         "unsupported dtype: object (cannot make an array of {})",
         crate::error::repr(&obj.get_type().into_any())
     )))
+}
+
+/// The kind of Python number an array from lists holds so far: NumPy's `bool < int64 < float64`.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Plain {
+    Bool,
+    Int,
+    Float,
+}
+
+/// Nested lists and tuples of Python `float`, `int` (within int64) and `bool` objects only, of
+/// one shape, read straight into an array as NumPy reads them, when `dtype` is none or the dtype
+/// they make (or float64). None for anything else, which the general path takes, errors included.
+fn plain_numbers(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<Option<Array>> {
+    let nested = |o: &Bound<'_, PyAny>| {
+        o.is_exact_instance_of::<PyList>() || o.is_exact_instance_of::<PyTuple>()
+    };
+    if !nested(obj) || dtype.is_some_and(|d| !matches!(d, DType::F64 | DType::I64 | DType::Bool)) {
+        return Ok(None);
+    }
+    // The shape along the first items.
+    let mut shape = Vec::new();
+    let mut at = obj.clone();
+    while nested(&at) {
+        let n = at.len()?;
+        if n == 0 || shape.len() == MAX_NDIM {
+            return Ok(None);
+        }
+        shape.push(n);
+        at = at.get_item(0)?;
+    }
+    let mut kind = Plain::Bool;
+    // Bits of f64 or i64 by `kind`, or 0 and 1.
+    let mut bits: Vec<u64> = Vec::with_capacity(shape.iter().product());
+    if !gather(obj, &shape, &mut kind, &mut bits)? {
+        return Ok(None);
+    }
+    let made = match kind {
+        Plain::Bool => DType::Bool,
+        Plain::Int => DType::I64,
+        Plain::Float => DType::F64,
+    };
+    let want = dtype.unwrap_or(made);
+    let err = |e| numers_err(obj.py(), e);
+    let a = match (want, kind) {
+        (DType::F64, Plain::Float) => {
+            Array::from_vec(bits.into_iter().map(f64::from_bits).collect(), &shape)
+        }
+        (DType::F64, _) => {
+            Array::from_vec(bits.into_iter().map(|b| b as i64 as f64).collect(), &shape)
+        }
+        (DType::I64, Plain::Int | Plain::Bool) => {
+            Array::from_vec(bits.into_iter().map(|b| b as i64).collect(), &shape)
+        }
+        (DType::Bool, Plain::Bool) => Array::from_vec(
+            bits.into_iter().map(|b| numers::RawBool(b as u8)).collect(),
+            &shape,
+        ),
+        _ => return Ok(None),
+    };
+    a.map(Some).map_err(err)
+}
+
+/// Appends the numbers in `obj`, whose shape must be `shape`, to `bits`; false at anything else.
+fn gather(
+    obj: &Bound<'_, PyAny>,
+    shape: &[usize],
+    kind: &mut Plain,
+    bits: &mut Vec<u64>,
+) -> PyResult<bool> {
+    let Some((&n, inner)) = shape.split_first() else {
+        let (k, b) = if obj.is_exact_instance_of::<PyFloat>() {
+            (Plain::Float, obj.cast::<PyFloat>()?.value().to_bits())
+        } else if obj.is_exact_instance_of::<pyo3::types::PyBool>() {
+            (Plain::Bool, u64::from(obj.is_truthy()?))
+        } else if obj.is_exact_instance_of::<PyInt>() {
+            match obj.extract::<i64>() {
+                Ok(v) => (Plain::Int, v as u64),
+                Err(_) => return Ok(false),
+            }
+        } else {
+            return Ok(false);
+        };
+        if k > *kind {
+            // Widen what came before: bools and ints to ints, then to floats.
+            if k == Plain::Float {
+                for b in bits.iter_mut() {
+                    *b = (*b as i64 as f64).to_bits();
+                }
+            }
+            *kind = k;
+        }
+        bits.push(match (*kind, k) {
+            (Plain::Float, Plain::Bool | Plain::Int) => (b as i64 as f64).to_bits(),
+            _ => b,
+        });
+        return Ok(true);
+    };
+    macro_rules! each {
+        ($seq:expr) => {{
+            if $seq.len() != n {
+                return Ok(false);
+            }
+            for item in $seq.iter() {
+                if !gather(&item, inner, kind, bits)? {
+                    return Ok(false);
+                }
+            }
+        }};
+    }
+    if let Ok(l) = obj.cast_exact::<PyList>() {
+        each!(l)
+    } else if let Ok(t) = obj.cast_exact::<PyTuple>() {
+        each!(t)
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Whether `obj` is one element of an array of `dtype` and not a sequence of them: a number, `str`,
@@ -422,6 +543,9 @@ fn check_leaf(
 /// (`bool < int64 < uint64 < float64 < complex128` by promotion).
 fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>, ndmax: usize) -> PyResult<Array> {
     let py = obj.py();
+    if let Some(a) = stacked_arrays(obj, dtype, ndmax)? {
+        return Ok(a);
+    }
     let (mut shape, mut leaf_depth, mut leaves) = (Vec::new(), None, Vec::new());
     if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
         discover(
@@ -488,6 +612,65 @@ fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>, ndmax: usize) -> 
         flat.set_scalar(&[i], s).map_err(|e| numers_err(py, e))?;
     }
     Ok(out)
+}
+
+/// A list or tuple of numers arrays of one shape holding numbers (`[x < 0, x >= 0]`), stacked
+/// with one cast per array instead of one per element: what [`from_sequence`] makes of it.
+/// `None` for anything else.
+fn stacked_arrays(
+    obj: &Bound<'_, PyAny>,
+    dtype: Option<DType>,
+    ndmax: usize,
+) -> PyResult<Option<Array>> {
+    let items = match obj.cast::<PyList>() {
+        Ok(l) => l.iter().collect::<Vec<_>>(),
+        Err(_) => match obj.cast::<PyTuple>() {
+            Ok(t) => t.iter().collect(),
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut arrays = Vec::with_capacity(items.len());
+    for item in &items {
+        match item.cast_exact::<PyArray>() {
+            Ok(a) => arrays.push(a.borrow().inner.clone()),
+            Err(_) => return Ok(None),
+        }
+    }
+    let Some(first) = arrays.first() else {
+        return Ok(None);
+    };
+    let numeric = |a: &Array| a.dtype().is_numeric();
+    if first.ndim() + 1 > ndmax
+        || !arrays
+            .iter()
+            .all(|a| numeric(a) && a.shape() == first.shape())
+        || dtype.is_some_and(|d| !d.is_numeric())
+    {
+        return Ok(None);
+    }
+    let py = obj.py();
+    let target = match dtype {
+        Some(d) => d,
+        None => {
+            let mut d = first.dtype();
+            for a in &arrays[1..] {
+                if a.dtype() != d {
+                    d = numers::promote_types(d, a.dtype()).map_err(|e| numers_err(py, e))?;
+                }
+            }
+            d
+        }
+    };
+    let work = arrays.iter().map(Array::len).sum();
+    guard_sized(py, "array", work, || {
+        let cast = arrays
+            .iter()
+            .map(|a| a.astype(target))
+            .collect::<numers::Result<Vec<_>>>()?;
+        let refs: Vec<&Array> = cast.iter().collect();
+        numers::shape::stack(&refs, 0)
+    })
+    .map(Some)
 }
 
 /// [`from_sequence`] for dtypes without numbers.
@@ -738,9 +921,13 @@ pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
 }
 
 pub fn shape_of(shape: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
-    let dims: Vec<i64> = match shape.extract::<i64>() {
-        Ok(n) => vec![n],
-        Err(_) => shape.extract()?,
+    // A tuple first: a failed `extract::<i64>` makes an exception, which costs more than the rest.
+    let dims: Vec<i64> = match shape.cast::<PyTuple>() {
+        Ok(t) => t.iter().map(|n| n.extract()).collect::<PyResult<_>>()?,
+        Err(_) => match shape.extract::<i64>() {
+            Ok(n) => vec![n],
+            Err(_) => shape.extract()?,
+        },
     };
     dims.into_iter()
         .map(|n| {

@@ -465,8 +465,18 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
         }
         _ => return refuse(),
     };
-    let found = pairs.map(|(p, q)| RawBool::from(keep(compare(kind, p, q))));
-    Array::from_vec(found.collect(), &shape)
+    let found: Vec<RawBool> = match op {
+        Ufunc::Equal => pairs
+            .map(|(p, q)| RawBool::from(equal(kind, p, q)))
+            .collect(),
+        Ufunc::NotEqual => pairs
+            .map(|(p, q)| RawBool::from(!equal(kind, p, q)))
+            .collect(),
+        _ => pairs
+            .map(|(p, q)| RawBool::from(keep(compare(kind, p, q))))
+            .collect(),
+    };
+    Array::from_vec(found, &shape)
 }
 
 /// NumPy's `multiply(a, n, out=...)` of strings `a`, no wider than `out`: only what fits is made.
@@ -498,15 +508,37 @@ fn content(kind: DType, b: &[u8]) -> &[u8] {
 
 /// The order of two elements of the string dtype `kind`, by code points or bytes. Their widths may
 /// differ: what is missing counts as padding.
+#[inline]
 fn compare(kind: DType, a: &[u8], b: &[u8]) -> Ordering {
     if !matches!(kind, DType::Str(_)) {
         return trimmed(a).cmp(trimmed(b));
     }
-    let chars = |s: &[u8]| -> Vec<u32> {
-        let (units, _) = content(kind, s).as_chunks::<4>();
-        units.iter().map(|&u| u32::from_ne_bytes(u)).collect()
-    };
-    chars(a).cmp(&chars(b))
+    // Code point by code point, the shorter padded with 0: the same order as the code points
+    // without their padding, and nothing to allocate.
+    let (a, _) = a.as_chunks::<4>();
+    let (b, _) = b.as_chunks::<4>();
+    let n = a.len().min(b.len());
+    // The first unit that differs, found on the bytes; only it is read as a number.
+    if let Some(i) = (0..n).find(|&i| a[i] != b[i]) {
+        return u32::from_ne_bytes(a[i]).cmp(&u32::from_ne_bytes(b[i]));
+    }
+    let zero = |rest: &[[u8; 4]]| rest.iter().all(|u| *u == [0; 4]);
+    match (zero(&a[n..]), zero(&b[n..])) {
+        (true, true) => Ordering::Equal,
+        (false, _) => Ordering::Greater,
+        (_, false) => Ordering::Less,
+    }
+}
+
+/// Whether two elements of the string dtype `kind` are equal: their bytes, where both have the
+/// same width.
+#[inline]
+fn equal(kind: DType, a: &[u8], b: &[u8]) -> bool {
+    if a.len() == b.len() {
+        a == b
+    } else {
+        compare(kind, a, b).is_eq()
+    }
 }
 
 /// `what` over `axes` of an array of this family.
@@ -540,24 +572,79 @@ pub(crate) fn cumulate(a: &Array, _axis: Option<isize>, _opts: ReduceOptions<'_>
 
 /// For each of `arrays`, which have one dtype, an array of numbers that compare as the elements
 /// do: sorting, searching and `unique` work on these.
+///
+/// The elements sort by a number made of their first 16 bytes after the prefix they all share
+/// (four code points, or sixteen bytes), and only elements with the same number are compared in
+/// full.
 pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
     let kind = arrays[0].dtype();
     let items: Vec<Vec<&[u8]>> = arrays.iter().map(|a| a.element_bytes()).collect();
-    let mut order: Vec<(usize, usize)> = (0..items.len())
-        .flat_map(|a| (0..items[a].len()).map(move |i| (a, i)))
-        .collect();
-    order.sort_by(|&(a, i), &(b, j)| compare(kind, items[a][i], items[b][j]));
-    let mut ranks: Vec<Vec<i64>> = items.iter().map(|v| vec![0; v.len()]).collect();
-    let mut rank = 0;
-    for (k, &(a, i)) in order.iter().enumerate() {
-        if k > 0 {
-            let (b, j) = order[k - 1];
-            rank += i64::from(compare(kind, items[a][i], items[b][j]).is_ne());
+    let all: Vec<&[u8]> = items.iter().flatten().copied().collect();
+    let unit = if matches!(kind, DType::Str(_)) { 4 } else { 1 };
+    let skip = shared_prefix(&all) / unit * unit;
+    let key = |e: &[u8]| -> u128 {
+        let rest = e.get(skip..).unwrap_or(&[]);
+        let mut k = 0u128;
+        for i in (0..16).step_by(unit) {
+            let part: u128 = match unit {
+                4 => rest
+                    .get(i..i + 4)
+                    .map_or(0, |u| u32::from_ne_bytes([u[0], u[1], u[2], u[3]]).into()),
+                _ => rest.get(i).map_or(0, |&b| b.into()),
+            };
+            k = (k << (8 * unit)) | part;
         }
-        ranks[a][i] = rank;
+        k
+    };
+    let mut order: Vec<(u128, usize)> = all.iter().enumerate().map(|(i, e)| (key(e), i)).collect();
+    order.sort_unstable();
+    // Elements longer than the number are compared in full where their numbers are equal.
+    let longer = all.iter().any(|e| e.len() > skip + 16);
+    let mut from = 0;
+    while from < order.len() {
+        let key = order[from].0;
+        let to = from + order[from..].iter().take_while(|o| o.0 == key).count();
+        if longer && to - from > 1 {
+            order[from..to].sort_unstable_by(|x, y| compare(kind, all[x.1], all[y.1]));
+        }
+        from = to;
     }
-    let ranks = ranks.into_iter().zip(arrays);
-    ranks.map(|(v, a)| Array::from_vec(v, a.shape())).collect()
+    let mut ranks = vec![0i64; all.len()];
+    let mut rank = 0;
+    for k in 1..order.len() {
+        let (a, b) = (order[k - 1], order[k]);
+        let differ = a.0 != b.0 || (longer && compare(kind, all[a.1], all[b.1]).is_ne());
+        rank += i64::from(differ);
+        ranks[b.1] = rank;
+    }
+    let mut at = 0;
+    arrays
+        .iter()
+        .map(|a| {
+            let part = ranks[at..at + a.len()].to_vec();
+            at += a.len();
+            Array::from_vec(part, a.shape())
+        })
+        .collect()
+}
+
+/// How many leading bytes all of `elements` share.
+fn shared_prefix(elements: &[&[u8]]) -> usize {
+    let Some((first, rest)) = elements.split_first() else {
+        return 0;
+    };
+    let mut n = first.len();
+    for e in rest {
+        n = first[..n]
+            .iter()
+            .zip(*e)
+            .take_while(|(x, y)| x == y)
+            .count();
+        if n == 0 {
+            break;
+        }
+    }
+    n
 }
 
 /// The elements of the 1-d `a` as `numpy.array2string` writes them.

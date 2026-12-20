@@ -250,6 +250,7 @@ under `numers::`.
 | NumPy | numers |
 | --- | --- |
 | `np.array([[1., 2.], [3., 4.]])` | `Array::from_vec(vec![1.0, 2.0, 3.0, 4.0], &[2, 2])` |
+| `np.array(["apple", "fig"])` | `Array::from_strs(&["apple", "fig"], &[2])` (see `strings`) |
 | `np.zeros`, `np.ones`, `np.empty`, `np.full` | `Array::zeros`, `ones`, `empty`, `full(dtype, shape, value, order)` |
 | `np.zeros_like` and the other `*_like` | `create::zeros_like`, `ones_like`, `empty_like`, `full_like` |
 | `np.arange(0, 10, 2)` | `create::arange(Scalar::I64(0), Scalar::I64(10), Scalar::I64(2), None)` |

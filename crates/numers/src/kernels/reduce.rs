@@ -30,6 +30,39 @@ pub(crate) fn dot<T: super::element::Element>(a: &[T], b: &[T]) -> T {
         .fold(T::default(), |acc, s| acc.add(s))
 }
 
+/// [`dot`] of many pairs of `k`-element vectors: `x[i..i + k]` with `y[j..j + k]` for each
+/// `(i, j)` of `starts`. Short vectors are taken in one vector loop per thread, instead of one
+/// call of [`dot`] each.
+pub(crate) fn dots<T: super::element::Element + Send>(
+    x: &[T],
+    y: &[T],
+    starts: &[(usize, usize)],
+    k: usize,
+) -> Vec<T> {
+    if k >= DOT_PIECE {
+        return starts
+            .iter()
+            .map(|&(i, j)| dot(&x[i..i + k], &y[j..j + k]))
+            .collect();
+    }
+    let per = (DOT_PIECE / k.max(1)).max(1);
+    let pieces = starts.len().div_ceil(per);
+    super::par::map_pieces(pieces, 2, |from, to| {
+        let part = &starts[from * per..(to * per).min(starts.len())];
+        super::walk::simd(
+            #[inline(always)]
+            || {
+                part.iter()
+                    .map(|&(i, j)| dot_piece(&x[i..i + k], &y[j..j + k]))
+                    .collect::<Vec<T>>()
+            },
+        )
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 #[inline(always)]
 fn dot_piece<T: super::element::Element>(a: &[T], b: &[T]) -> T {
     let mut acc = [T::default(); 32];

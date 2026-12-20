@@ -38,6 +38,7 @@ pub mod structured;
 pub mod testing;
 
 mod kernels;
+mod overlap;
 
 pub mod busday;
 pub mod complex;

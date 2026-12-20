@@ -6,6 +6,7 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+
 ### Changed
 
 - Faster `array`, `asarray` and `fromiter` of Python lists and tuples that hold only `float`, `int` and `bool`
@@ -15,6 +16,77 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   chosen once per call rather than once per element, float error checks run only for results that are not plain
   numbers, and `at` changes a contiguous array in place without copying it (`add.at` from 0.12x–0.16x to
   0.36x–0.66x).
+- `logaddexp`, `logaddexp2` and `float_power`, which call the C library one element at a time, use threads
+  from 32,768 elements instead of 131,072: 2x–3.4x faster from 50,000 to 131,072 elements, with the same
+  results to the bit.
+- `sum` over the first axis (or leading axes) of a contiguous array, with more than one result, adds whole rows
+  into the results in turn, as NumPy does, instead of summing each strided column pairwise: 1.7x–7.5x faster
+  (`sum(A, axis=0)` of a 316x316 float64 matrix from 0.29x of NumPy's speed to 1.16x, float32 from 0.17x to
+  1.12x). float64 and float32 results are now the same bits as NumPy's there.
+- `vecdot` of floats uses the dot kernel's vector lanes for vectors of 32 elements or more: 1.2x–2.7x faster.
+- `roll`, `fft.fftshift`/`ifftshift`, `tile`, `repeat`, `byteswap`, `put` and `choose` copy whole runs of
+  elements, or use typed loads and stores, instead of one `memcpy` call per element: 2x–10x faster (`roll` of
+  100,000 floats from 0.11x of NumPy's speed to 0.83x, `byteswap` from 0.07x to 0.63x, `choose` from 0.28x to
+  1.1x). `put` into a C-contiguous array and `choose` with up to 8 choices write bytes directly instead of
+  going through scalars.
+- `real` and `imag` of an array skip the conversion and the import they made on every call: 2.5x faster.
+- `argpartition` of numbers selects on one integer per element, the dtype's sort key and the position packed
+  together, instead of (position, value) pairs compared NaN-aware: 1.2x–3.8x faster for float32, bool, int32
+  and smaller, 1.2x–2.9x for float64 (unchanged for 64-bit integers). The order is the same as before: the same
+  comparisons with the same tie-break.
+- `correlate` and `convolve` compute the outputs whose window lies inside the longer input one tap at a time
+  across blocks of outputs (vector loops, threads for large inputs): 2.4x–5.8x faster. Each output adds the same
+  products in the same order as before, so the results are the same bits.
+- `cov` and `corrcoef` of real data without weights read the data as float64 once, instead of as complex numbers,
+  and multiply the rows with the dot kernel, on threads for large inputs: 1.5x–8.7x faster.
+- Integer index arrays (`take`, `put`, `choose`, `ravel_multi_index` and others) are read with one cast instead of
+  one scalar per element.
+- A list or tuple of numers arrays of one shape (`asarray([x < 0, x >= 0])`) is stacked with one cast per array
+  instead of one per element: 1,000x faster at 1,000,000 elements, and `piecewise`, which makes its conditions
+  that way, 25x faster.
+- Iterating a 1-d array reads its elements directly (7x faster), and `ndenumerate` reads through `a.flat`
+  instead of indexing once per element (3x faster).
+- `a[i]` and `a[i, j]` with Python ints read the element directly, and numers scalars are made without their
+  Python `__new__`: indexing one element is 4x faster (454 ns to about 100 ns), `a.item(i)` 2x.
+- `broadcast` makes its iterators only when they are first used: `broadcast(x, y).shape` is 4.5x faster.
+  `broadcast_shapes`, `zeros`, `empty` and `reshape` read a tuple shape without a failed integer conversion first:
+  2x–3x faster for small arrays.
+- Reading one element through `a.flat` and `a.view()` no longer release the GIL.
+- `a[m]` and `a[m] = v` with a bool mask skip stretches of the mask that are all false and copy those that are
+  all true at once, and `a[m] = v` places few true elements one by one: masks of a range, sorted data or rare
+  values select 2x–3x and assign 4x–5x faster at 100,000 elements. Random masks keep their speed.
+- Comparisons of `str` arrays compare code points without making a list of them, and `==`/`!=` of strings of
+  one width compare their bytes: 6x faster. Sorting, `argsort`, `unique`, `searchsorted` and `isin` of `str` and
+  `bytes` arrays order the elements by a number made of their first 16 bytes after the prefix they all share,
+  and compare in full only where those are equal: 3x–5.5x faster.
+- Faster `shares_memory`: it solves for the strides of both arrays, as NumPy does, instead of listing every element
+  (from 0.01x of NumPy to about 0.5x on 100,000 elements and more, whatever the size).
+- Faster `isin` for integers, booleans and floats: a bit table over the range of the test values when it is small,
+  as NumPy's `kind='table'`, otherwise binary search, without converting each element (from 0.02x–0.04x to 1.2x–2.2x
+  for integers).
+- Faster `packbits` and `unpackbits` along the last axis of contiguous input, eight bits at a time (from about 0.01x
+  and 0.04x to 1.1x–2x).
+- Faster Frobenius `linalg.matrix_norm` of float32 and float64 matrices: `sqrt(add.reduce(x * x))` as NumPy computes
+  it (from 0.07x–0.19x to 3.6x–19x). Like NumPy, it now overflows to `inf` where the sum of squares does.
+- `exp2`, `log2`, `log10`, `expm1`, `log1p`, `sinh`, `cosh`, `arcsinh`, `arccosh` and `arctanh` are computed with
+  numers' own vector code instead of the C library's, one element at a time: 1.3x–4.9x faster (`log10` from 0.12x of
+  NumPy to 0.44x on 100,000 elements, 1.45x on 1,000,000). Each is within 1 ULP of the exact value, as before, and
+  raises the same floating point errors; the last bit can differ from before. float32 goes through float64.
+- `cbrt`, `arctan`, `arcsin` and `arccos` are computed with numers' own vector code too: 1.5x–8.6x faster on
+  float64 (`arcsin` from 0.07x of NumPy to 0.33x on 100,000 elements, 1.17x on 1,000,000; `cbrt` 1.6x of NumPy on
+  1,000,000), 1.3x–4.9x on float32. Each is within 1 ULP of the exact value; float32 results are the float64 ones
+  rounded, where NumPy's own float32 versions can be up to 3 ULP off.
+- `arctan2` is computed with numers' own vector code too: 4.9x–5.4x faster from 10,000 elements (0.09x of NumPy
+  to 0.51x on 100,000, 1.72x on 1,000,000). The rounding error of `y / x` is added back, so each result is within
+  1 ULP of the exact value; zeros, infinities and NaN give the C library's results, and no ratio that would
+  overflow or divide by 0 is computed, so no spurious warnings.
+- `sin`, `cos` and `tan` are computed with numers' own vector code too, with a full argument reduction (Payne and
+  Hanek's, in 32-bit pieces so it stays vector code) for inputs from 2^20 pi/2 up, used only in blocks of 256 that
+  hold such an input. `sin` and `cos` are 2.5x–7.5x faster (1.7x–6x of NumPy's speed from 1,000 elements on),
+  `tan` 1.8x–5.5x; float32 1.4x–4.2x. Each is within 1 ULP of the exact value at every magnitude, including the
+  double closest to a multiple of pi/2, where the C library's `cos` is 8 ULP off.
+- Every float ufunc that reports floating point errors, unary or binary, is inlined into its vector loop; called through a function
+  pointer, a long one such as `sinh` could end up compiled without AVX and FMA.
 
 ## [1.0.0] - 2026-12-19
 

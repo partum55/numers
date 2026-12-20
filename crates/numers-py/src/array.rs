@@ -29,12 +29,12 @@ use pyo3::exceptions::{
     PyAttributeError, PyKeyError, PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyMemoryView, PyString, PyTuple};
 
 use numers::index::{IndexItem, IndexOutput};
 use numers::reduce::Reduction;
 use numers::ufunc::{Gufunc, Input, Ufunc};
-use numers::{Array, Casting, CopyOrder, DType, Element, Order};
+use numers::{Array, Casting, CopyOrder, DType, Element, Order, Scalar};
 
 use crate::convert::{index_key, parse_order, tolist};
 use crate::dtype::{PyDType, to_dtype};
@@ -515,6 +515,9 @@ fn dims_of(args: &Bound<'_, PyTuple>) -> PyResult<Vec<i64>> {
     match args.len() {
         1 => {
             let a = args.get_item(0)?;
+            if let Ok(t) = a.cast::<PyTuple>() {
+                return t.iter().map(|n| n.extract()).collect();
+            }
             a.extract::<i64>().map(|n| vec![n]).or_else(|_| a.extract())
         }
         _ => args.extract(),
@@ -530,6 +533,44 @@ fn memory_order(a: &Array, order: CopyOrder) -> Order {
 }
 
 /// Field names are no indices yet.
+/// `a[key]` where `key` is a Python `int` (or a tuple of one per axis) inside the bounds and `a`
+/// holds numbers or times, without the general key: the common `a[i]` and `a[i, j]`. `None`
+/// for anything else, which takes the general path (and its errors).
+fn int_element(a: &Array, key: &Bound<'_, PyAny>) -> Option<Scalar> {
+    let dtype = a.dtype();
+    if !(dtype.is_numeric() || dtype.is_time()) {
+        return None;
+    }
+    let at = |k: &Bound<'_, PyAny>, len: usize| -> Option<usize> {
+        if !k.is_exact_instance_of::<PyInt>() {
+            return None;
+        }
+        let i = k.extract::<isize>().ok()?;
+        let i = if i < 0 {
+            i.checked_add_unsigned(len)?
+        } else {
+            i
+        };
+        usize::try_from(i).ok().filter(|&i| i < len)
+    };
+    let shape = a.shape();
+    let mut index = [0usize; 4];
+    match shape.len() {
+        1 => index[0] = at(key, shape[0])?,
+        n @ 2..=4 => {
+            let t = key.cast_exact::<PyTuple>().ok()?;
+            if t.len() != n {
+                return None;
+            }
+            for (d, k) in t.iter().enumerate() {
+                index[d] = at(&k, shape[d])?;
+            }
+        }
+        _ => return None,
+    }
+    a.get_scalar(&index[..shape.len()]).ok()
+}
+
 fn no_fields(a: &Array, key: &Bound<'_, PyAny>) -> PyResult<()> {
     if a.dtype().fields().is_none() {
         return Ok(());
@@ -919,9 +960,22 @@ impl PyArray {
             .borrow()
             .__len__()
             .map_err(|_| PyTypeError::new_err("iteration over a 0-d array"))?;
-        let items = (0..n as isize)
-            .map(|i| Self::__getitem__(slf, &i.into_pyobject(slf.py())?.into_any()))
-            .collect::<PyResult<Vec<_>>>()?;
+        let a = slf.borrow().inner.clone();
+        let items = if a.ndim() == 1 && (a.dtype().is_numeric() || a.dtype().is_time()) {
+            // The elements themselves, without an index object each.
+            (0..n)
+                .map(|i| {
+                    let s = a
+                        .get_scalar(&[i])
+                        .map_err(|e| crate::error::to_py(slf.py(), e, "iter"))?;
+                    scalar::to_py(slf.py(), s)
+                })
+                .collect::<PyResult<Vec<_>>>()?
+        } else {
+            (0..n as isize)
+                .map(|i| Self::__getitem__(slf, &i.into_pyobject(slf.py())?.into_any()))
+                .collect::<PyResult<Vec<_>>>()?
+        };
         Ok(PyList::new(slf.py(), items)?
             .try_iter()?
             .into_any()
@@ -931,6 +985,9 @@ impl PyArray {
     fn __getitem__(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let a = slf.borrow().inner.clone();
+        if let Some(s) = int_element(&a, key) {
+            return scalar::to_py(py, s);
+        }
         no_fields(&a, key)?;
         let key = index_key(key)?;
         match guard_sized(py, "getitem", indexed(&a, &key), || a.get(&key))? {
@@ -1141,7 +1198,7 @@ impl PyArray {
                 return Err(PyValueError::new_err(refused));
             }
         }
-        Self::wrap_view(slf, guard(slf.py(), "view", || a.view_as(to))?)
+        Self::wrap_view(slf, guard_sized(slf.py(), "view", 0, || a.view_as(to))?)
     }
 
     fn fill(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -1183,9 +1240,9 @@ impl PyArray {
                     _ => args.extract::<Vec<isize>>()?,
                 };
                 let key: Vec<IndexItem> = key.into_iter().map(IndexItem::Int).collect();
-                match guard(py, "item", || a.get(&key))? {
+                match guard_sized(py, "item", 0, || a.get(&key))? {
                     IndexOutput::Scalar(s) => Element::Scalar(s),
-                    IndexOutput::Element(e) => guard(py, "item", || e.element(&[]))?,
+                    IndexOutput::Element(e) => guard_sized(py, "item", 0, || e.element(&[]))?,
                     IndexOutput::Array(_) => {
                         return Err(PyValueError::new_err(
                             "incorrect number of indices for array",
@@ -1334,11 +1391,14 @@ impl PyArray {
     /// The element at a position in C order.
     fn flat_element(&self, py: Python<'_>, at: usize) -> PyResult<Element> {
         let a = &self.inner;
-        guard(py, "item", || {
+        guard_sized(py, "item", 0, || {
             let mut index = vec![0; a.ndim()];
             let mut rest = at;
             for (i, &n) in index.iter_mut().zip(a.shape()).rev() {
                 (*i, rest) = (rest % n.max(1), rest / n.max(1));
+            }
+            if a.dtype().is_numeric() || a.dtype().is_time() {
+                return a.get_scalar(&index).map(Element::Scalar);
             }
             a.element(&index)
         })

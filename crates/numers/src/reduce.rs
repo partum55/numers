@@ -1453,6 +1453,30 @@ where
                 Some(s) => extract_item::<T::Sum>(s)?,
                 None => T::Sum::default(),
             };
+            // One lost axis that comes first in memory (as `sum(a, axis=0)` of a C-contiguous
+            // array) and more than one result: rows added into the results in turn, as NumPy
+            // does, in a loop over contiguous results the compiler vectorizes. (With one result
+            // NumPy sums pairwise, as below.)
+            if mask_rows.is_none()
+                && n_kept > 0
+                && inner_rows == 1
+                && let Some(q) = lost_axis_first(perm_a, n_kept)
+                && let Some(s) = q.as_slice::<T>()
+                && results > 1
+            {
+                let mut out = vec![start; results];
+                for row in s.chunks_exact(results) {
+                    for (o, &x) in out.iter_mut().zip(row) {
+                        *o = T::Sum::add(*o, T::cast(x));
+                    }
+                }
+                if T::FLOAT {
+                    let out_nan = out.iter().any(|&x| Cast::<f64>::cast(x).is_nan());
+                    let out_inf = out.iter().any(|&x| Cast::<f64>::cast(x).is_infinite());
+                    check_float_sum_flags(perm_a, out_nan, out_inf, &mut flags)?;
+                }
+                return Ok((Array::from_vec(out, &[results])?, flags));
+            }
             let out = if T::FLOAT {
                 fold_permuted_pairwise::<T, T::Sum>(
                     perm_a,

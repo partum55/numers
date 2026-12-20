@@ -1134,9 +1134,8 @@ fn conv_corr_impl(a: &Array, v: &Array, mode: ConvolveMode, is_convolve: bool) -
                 }
                 ConvolveMode::Valid => nn.min(mm) - 1,
             };
-            let mut out = Vec::with_capacity(out_len);
-            for idx in 0..out_len {
-                let k = start + idx;
+            let mut out = vec![$zero; out_len];
+            let edge = |k: usize| {
                 let i_lo = (k + 1).saturating_sub(mm);
                 let i_hi = nn.min(k + 1);
                 let mut acc = $zero;
@@ -1144,7 +1143,47 @@ fn conv_corr_impl(a: &Array, v: &Array, mode: ConvolveMode, is_convolve: bool) -
                     let prod = $mul(av[i], vv[mm - 1 + i - k]);
                     acc = if i == i_lo { prod } else { $add(acc, prod) };
                 }
-                out.push(acc);
+                acc
+            };
+            // Outputs whose window lies wholly inside `a` (k from mm - 1 to nn - 1): one tap at a
+            // time across a block of outputs, a loop the compiler vectorizes. Each output adds the
+            // same products in the same order as above, so the results are the same bits.
+            let (lo, hi) = ((mm - 1).max(start), (nn.min(start + out_len)).max(mm - 1));
+            for (idx, o) in out.iter_mut().enumerate() {
+                let k = start + idx;
+                if k < lo || k >= hi {
+                    *o = edge(k);
+                }
+            }
+            if hi > lo {
+                let (av, vv) = (&av[..], &vv[..]);
+                crate::kernels::par::chunks(
+                    &mut out[lo - start..hi - start],
+                    1,
+                    1 << 14,
+                    true,
+                    |from, part| {
+                        for (b, block) in part.chunks_mut(2048).enumerate() {
+                            // The first input of the window of the block's first output.
+                            let first = lo + from + b * 2048 + 1 - mm;
+                            crate::kernels::walk::simd(
+                                #[inline(always)]
+                                || {
+                                    let len = block.len();
+                                    for (o, &x) in block.iter_mut().zip(&av[first..first + len]) {
+                                        *o = $mul(x, vv[0]);
+                                    }
+                                    for (s, &w) in vv.iter().enumerate().skip(1) {
+                                        let a = &av[first + s..first + s + len];
+                                        for (o, &x) in block.iter_mut().zip(a) {
+                                            *o = $add(*o, $mul(x, w));
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                    },
+                );
             }
             Array::from_vec(out, &[out_len])
         }};
@@ -1327,6 +1366,9 @@ fn cov_matrix_impl(
         });
     }
 
+    if !is_complex && fweights.is_none() && aweights.is_none() {
+        return real_cov(m, y, rowvar, ddof, dtype);
+    }
     let push_rows = |arr: &Array, buf: &mut Vec<Complex<f64>>| -> Result<(usize, usize)> {
         let vals = to_c128_vec(arr)?;
         let (r, c) = match *arr.shape() {
@@ -1443,6 +1485,81 @@ fn cov_matrix_impl(
         }
     }
 
+    finish_cov(cov_c, dtype, n_vars)
+}
+
+/// [`cov_matrix_impl`] of real data without weights: the rows read as float64 once, means summed
+/// pairwise (as NumPy's `average`), and the products of every pair of rows with the dot kernel
+/// (vector lanes, as NumPy's BLAS), the pairs on threads.
+fn real_cov(
+    m: &Array,
+    y: Option<&Array>,
+    rowvar: bool,
+    ddof: isize,
+    dtype: DType,
+) -> Result<(Array, bool)> {
+    let rows = |arr: &Array| -> Result<(Vec<f64>, usize, usize)> {
+        let f = cast_checked_array(arr, DType::F64)?;
+        let (r, c) = match *arr.shape() {
+            [] => (1, 1),
+            [n] => (1, n),
+            [r, c] => (r, c),
+            _ => unreachable!(),
+        };
+        if !rowvar && arr.ndim() == 2 {
+            let t = f.t().copy(Order::C);
+            Ok((t.to_vec::<f64>().ok_or(Error::InvalidValue)?, c, r))
+        } else {
+            Ok((f.to_vec::<f64>().ok_or(Error::InvalidValue)?, r, c))
+        }
+    };
+    let (mut data, mut n_vars, n_obs) = rows(m)?;
+    if n_vars == 0 {
+        return Ok((Array::zeros(dtype, &[0, 0], Order::C)?, false));
+    }
+    if let Some(yv) = y {
+        let (more, y_vars, y_obs) = rows(yv)?;
+        if y_obs != n_obs {
+            return Err(Error::ShapeMismatch);
+        }
+        n_vars += y_vars;
+        data.extend(more);
+    }
+    // No degrees of freedom: infinity or NaN, as NumPy's division by 0.
+    let fact = (n_obs as f64 - ddof as f64).max(0.0);
+    if fact == 0.0 {
+        report(FpFlags::DIVIDE, "divide")?;
+    }
+    for row in data.chunks_exact_mut(n_obs.max(1)) {
+        let avg = crate::reduce::pairwise_fold(row, |a, b| a + b) / n_obs as f64;
+        for x in row.iter_mut() {
+            *x -= avg;
+        }
+    }
+    let pairs: Vec<(usize, usize)> = (0..n_vars)
+        .flat_map(|i| (0..=i).map(move |j| (i, j)))
+        .collect();
+    let row = |i: usize| &data[i * n_obs..(i + 1) * n_obs];
+    // Threads only for pairs of 2^16 elements or more in all: waking them costs more below.
+    let grain = ((1 << 16) / n_obs.max(1)).max(1);
+    let dots = crate::kernels::par::map_pieces(pairs.len(), grain, |from, to| {
+        pairs[from..to]
+            .iter()
+            .map(|&(i, j)| crate::kernels::reduce::dot(row(i), row(j)))
+            .collect::<Vec<f64>>()
+    });
+    let inv_fact = 1.0 / fact;
+    let mut cov = vec![Complex::zero(); n_vars * n_vars];
+    for (&(i, j), d) in pairs.iter().zip(dots.into_iter().flatten()) {
+        let v = Complex::new(d * inv_fact, 0.0);
+        cov[i * n_vars + j] = v;
+        cov[j * n_vars + i] = v;
+    }
+    finish_cov(cov, dtype, n_vars)
+}
+
+/// The covariance matrix `cov_c` in `dtype`, and whether it is for one variable.
+fn finish_cov(cov_c: Vec<Complex<f64>>, dtype: DType, n_vars: usize) -> Result<(Array, bool)> {
     let arr = match dtype {
         DType::C128 => Array::from_vec(cov_c, &[n_vars, n_vars])?,
         DType::C64 => Array::from_vec(
@@ -2341,6 +2458,9 @@ pub fn isin(
     }
     let el = cast_checked_array(element, dt)?;
     let test = cast_checked_array(test_elements, dt)?;
+    if let Some(out) = isin_typed(&el, &test, invert)? {
+        return Ok(out);
+    }
     let (mut test_keys, _, _) = array_keys_and_scalars(&test)?;
     // Drop NaNs from `test_keys` since NaN != NaN.
     test_keys.retain(|&k| {
@@ -2362,6 +2482,103 @@ pub fn isin(
         flags.push(RawBool::from(hit ^ invert));
     })?;
     Array::from_vec(flags, element.shape())
+}
+
+/// [`isin`] for integers, booleans and floats already cast to one dtype, without going through
+/// scalars: a bit table over the range of `test` when that range is small, as NumPy's
+/// `kind='table'`, otherwise binary search in the sorted test values.
+fn isin_typed(el: &Array, test: &Array, invert: bool) -> Result<Option<Array>> {
+    macro_rules! int {
+        ($t:ty) => {
+            isin_int::<$t>(el, test, invert, |x| x as i128)
+        };
+    }
+    let out = match el.dtype() {
+        DType::Bool => isin_int::<RawBool>(el, test, invert, |x| i128::from(x.0 != 0))?,
+        DType::I8 => int!(i8)?,
+        DType::U8 => int!(u8)?,
+        DType::I16 => int!(i16)?,
+        DType::U16 => int!(u16)?,
+        DType::I32 => int!(i32)?,
+        DType::U32 => int!(u32)?,
+        DType::I64 => int!(i64)?,
+        DType::U64 => int!(u64)?,
+        DType::F32 => isin_float::<f32>(el, test, invert)?,
+        DType::F64 => isin_float::<f64>(el, test, invert)?,
+        _ => return Ok(None),
+    };
+    Ok(Some(out))
+}
+
+/// `el` in C order, so that the result is laid out as NumPy's.
+fn c_order(a: &Array) -> std::borrow::Cow<'_, Array> {
+    if a.is_c_contiguous() {
+        std::borrow::Cow::Borrowed(a)
+    } else {
+        std::borrow::Cow::Owned(a.copy(Order::C))
+    }
+}
+
+fn isin_int<T: crate::dtype::Item + Copy + Send + Sync>(
+    el: &Array,
+    test: &Array,
+    invert: bool,
+    wide: impl Fn(T) -> i128 + Sync,
+) -> Result<Array> {
+    let values: Vec<i128> = match test.as_slice::<T>() {
+        Some(s) => s.iter().map(|&x| wide(x)).collect(),
+        None => test
+            .to_vec::<T>()
+            .unwrap_or_default()
+            .into_iter()
+            .map(&wide)
+            .collect(),
+    };
+    let el = c_order(el);
+    let (Some(&low), Some(&high)) = (values.iter().min(), values.iter().max()) else {
+        return el.map_unary::<T, RawBool>(|_| RawBool::from(invert));
+    };
+    let span = high - low + 1;
+    // NumPy picks its table when the range is at most six times both sizes together.
+    let budget = (6 * (el.len() + values.len())).max(1 << 16) as i128;
+    if span <= budget {
+        let mut bits = vec![0u64; (span as usize).div_ceil(64)];
+        for &v in &values {
+            let i = (v - low) as usize;
+            bits[i / 64] |= 1 << (i % 64);
+        }
+        return el.map_unary::<T, RawBool>(|x| {
+            let v = wide(x);
+            let hit = v >= low && v <= high && {
+                let i = (v - low) as usize;
+                bits[i / 64] >> (i % 64) & 1 != 0
+            };
+            RawBool::from(hit ^ invert)
+        });
+    }
+    let mut sorted = values;
+    sorted.sort_unstable();
+    sorted.dedup();
+    el.map_unary::<T, RawBool>(|x| RawBool::from(sorted.binary_search(&wide(x)).is_ok() ^ invert))
+}
+
+fn isin_float<T: crate::dtype::Item + Float + Send + Sync>(
+    el: &Array,
+    test: &Array,
+    invert: bool,
+) -> Result<Array> {
+    let mut sorted: Vec<T> = test.to_vec::<T>().unwrap_or_default();
+    sorted.retain(|x| !x.isnan());
+    // No NaN is left, so the order is total and -0.0 finds 0.0.
+    sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let el = c_order(el);
+    el.map_unary::<T, RawBool>(|x| {
+        let hit = !x.isnan()
+            && sorted
+                .binary_search_by(|p| p.partial_cmp(&x).unwrap_or(Ordering::Equal))
+                .is_ok();
+        RawBool::from(hit ^ invert)
+    })
 }
 
 fn sorted_unique_with_indices(a: &Array) -> Result<Vec<(RankKey, Scalar, usize)>> {

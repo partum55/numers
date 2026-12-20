@@ -25,8 +25,8 @@ use crate::index::{IndexItem, IndexOutput};
 use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
 use crate::kernels::element::{Bits, Cast, Element, Float, Integer, Number, RawBool};
 use crate::kernels::ufunc_loops::{
-    Loop, Operand, Slot, binary2_into, checked, one, one_fp, run_loop, slot_get, slot_put,
-    slot_put_scalar, two, two_fp, unary2_into, with_real,
+    Loop, Operand, Slot, binary2_into, checked, one, one_fp, one_fp_grain, one_fp_split, run_loop,
+    slot_get, slot_put, slot_put_scalar, two, two_fp, two_fp_grain, unary2_into, with_real,
 };
 use crate::layout::{
     Dims, MAX_NDIM, Order, axis_order, broadcast_many, broadcast_strides, normalize_axes,
@@ -474,20 +474,43 @@ macro_rules! ufuncs {
     };
     (@inputs one) => { 1 };
     (@inputs one_fp) => { 1 };
+    (@inputs one_fp_slow) => { 1 };
+    (@inputs two_fp_slow) => { 2 };
+    (@inputs trig) => { 1 };
     (@inputs one_num_fp) => { 1 };
     (@inputs $two:ident) => { 2 };
     (@loop $op:ident one $f:expr) => { |c| one::<T, _>(c, $f) };
     (@loop $op:ident two $f:expr) => { |c| two::<T, _>(c, $f) };
+    // The function in a closure that is always inlined: as a path it is called through a shim,
+    // which may stay a function of its own, compiled without the vector instructions.
     (@loop $op:ident one_fp $f:expr) => {
-        |c| one_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
+        |c| one_fp::<T, _>(c, #[inline(always)] |x| ($f)(x), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
+    };
+    // sin, cos and tan: ($medium, $full), the medium version for blocks without huge inputs.
+    (@loop $op:ident trig $f:expr) => {
+        |c| one_fp_split::<T, _>(
+            c,
+            #[inline(always)] |x| (($f).0)(x),
+            #[inline(always)] |x| (($f).1)(x),
+            #[inline(always)] |x| T::trig_needs_full(x),
+            #[inline(always)] |o| T::quiet(Ufunc::$op, o),
+            |a, o| T::check_unary_fp(Ufunc::$op, a, o),
+        )
+    };
+    // Through the C library, some 10 ns an element: threads from fewer elements.
+    (@loop $op:ident one_fp_slow $f:expr) => {
+        |c| one_fp_grain::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o), crate::kernels::walk::SLOW_GRAIN)
+    };
+    (@loop $op:ident two_fp_slow $f:expr) => {
+        |c| two_fp_grain::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::SLOW_GRAIN)
     };
     (@loop $op:ident two_fp $f:expr) => {
-        |c| two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+        |c| two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
     };
     (@loop $op:ident two_num_fp $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 two::<T, _>(c, $f)
             }
@@ -505,7 +528,7 @@ macro_rules! ufuncs {
     (@loop $op:ident division $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_div_flag, $f)
             }
@@ -514,7 +537,7 @@ macro_rules! ufuncs {
     (@loop $op:ident fmod $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_fmod_flag, $f)
             }
@@ -523,7 +546,7 @@ macro_rules! ufuncs {
     (@loop $op:ident power $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_power_flag, $f)
             }
@@ -583,13 +606,13 @@ ufuncs! {
     FloatLoop float {
         Divide = c"divide" two_fp Same, float, reports: T::divide;
         TrueDivide = c"true_divide" two_fp Same, float, reports: T::divide;
-        FloatPower = c"float_power" two_fp Same, float, reports: T::power;
+        FloatPower = c"float_power" two_fp_slow Same, float, reports: T::power;
         Arctan2 = c"arctan2" two_fp Same, float, reports: T::arctan2;
         Hypot = c"hypot" two_fp Same, float, reports: T::hypot;
         Copysign = c"copysign" two Same, float: T::copysign;
         Heaviside = c"heaviside" two Same, float: T::heaviside;
-        Logaddexp = c"logaddexp" two_fp Same, float, reports: T::logaddexp;
-        Logaddexp2 = c"logaddexp2" two_fp Same, float, reports: T::logaddexp2;
+        Logaddexp = c"logaddexp" two_fp_slow Same, float, reports: T::logaddexp;
+        Logaddexp2 = c"logaddexp2" two_fp_slow Same, float, reports: T::logaddexp2;
         Nextafter = c"nextafter" two_fp Same, float, reports: T::nextafter;
         Spacing = c"spacing" one_fp Same, float, reports: T::spacing;
         Sqrt = c"sqrt" one_fp Same, float, reports: T::sqrt;
@@ -601,9 +624,9 @@ ufuncs! {
         Log2 = c"log2" one_fp Same, float, reports: T::log2;
         Log10 = c"log10" one_fp Same, float, reports: T::log10;
         Log1p = c"log1p" one_fp Same, float, reports: T::log1p;
-        Sin = c"sin" one_fp Same, float, reports: T::sin;
-        Cos = c"cos" one_fp Same, float, reports: T::cos;
-        Tan = c"tan" one_fp Same, float, reports: T::tan;
+        Sin = c"sin" trig Same, float, reports: (T::sin_medium, T::sin);
+        Cos = c"cos" trig Same, float, reports: (T::cos_medium, T::cos);
+        Tan = c"tan" trig Same, float, reports: (T::tan_medium, T::tan);
         Arcsin = c"arcsin" one_fp Same, float, reports: T::arcsin;
         Arccos = c"arccos" one_fp Same, float, reports: T::arccos;
         Arctan = c"arctan" one_fp Same, float, reports: T::arctan;

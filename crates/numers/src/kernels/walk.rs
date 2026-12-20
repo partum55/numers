@@ -54,7 +54,11 @@ pub(crate) fn walk<const N: usize>(
 }
 
 /// Elements per thread, at least: fewer take longer to hand over than to compute.
-const GRAIN: usize = 1 << 16;
+pub(crate) const GRAIN: usize = 1 << 16;
+
+/// [`GRAIN`] for functions that take some 10 ns an element, such as `sinh` or `arcsin` of the C
+/// library: handing a piece to a thread pays off with fewer of them.
+pub(crate) const SLOW_GRAIN: usize = 1 << 14;
 
 /// [`walk`], with pieces of large arrays on several threads, unless the first array, which is
 /// written, has the same element in several places.
@@ -83,6 +87,22 @@ pub(crate) unsafe fn walk_par_outs<const N: usize>(
     outs: usize,
     run: impl Fn([isize; N], usize, [isize; N]),
 ) {
+    // SAFETY: as the caller promises.
+    unsafe { walk_par_grain(shape, strides, outs, GRAIN, run) }
+}
+
+/// [`walk_par_outs`] in pieces of at least `grain` elements.
+///
+/// # Safety
+/// `run` may be called from several threads at once, for different elements.
+#[inline]
+pub(crate) unsafe fn walk_par_grain<const N: usize>(
+    shape: &[usize],
+    strides: [&[isize]; N],
+    outs: usize,
+    grain: usize,
+    run: impl Fn([isize; N], usize, [isize; N]),
+) {
     let Some(plan) = Plan::new(shape, strides) else {
         return;
     };
@@ -91,7 +111,7 @@ pub(crate) unsafe fn walk_par_outs<const N: usize>(
         return plan.range(0, n, run);
     }
     // SAFETY: as the caller promises.
-    unsafe { crate::kernels::par::pieces(n, GRAIN, |from, to| plan.range(from, to, &run)) };
+    unsafe { crate::kernels::par::pieces(n, grain, |from, to| plan.range(from, to, &run)) };
 }
 
 /// The axes of a walk, outermost first: in the order that walks memory best, without those of
@@ -446,11 +466,12 @@ pub unsafe fn unary_fp<A: Copy, O: Copy>(
     f: impl Fn(A) -> O + Sync,
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, O) -> u8 + Sync,
+    grain: usize,
 ) -> u8 {
     let flags = std::sync::atomic::AtomicU8::new(0);
     // SAFETY: the caller's promises; the closures are `Sync`.
     unsafe {
-        walk_par(shape, [out.1, a.1], |at, len, step| {
+        walk_par_grain(shape, [out.1, a.1], 1, grain, |at, len, step| {
             let (o, a) = (out.0.offset(at[0]), a.0.offset(at[1]));
             let fl = simd(
                 #[inline(always)]
@@ -533,12 +554,121 @@ unsafe fn unary_fp_run<A: Copy, O: Copy>(
     flags
 }
 
+/// The loop of [`unary_fp`] that computes a block with `fast` unless `full` is needed for one of its
+/// elements, as `needs_full` says: for a function whose general version is much slower and only
+/// needed for rare inputs.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unary_fp_split_run<A: Copy, O: Copy>(
+    o: *mut O,
+    a: *const A,
+    len: usize,
+    so: isize,
+    sa: isize,
+    fast: &impl Fn(A) -> O,
+    full: &impl Fn(A) -> O,
+    needs_full: &impl Fn(A) -> bool,
+    quiet: &impl Fn(O) -> bool,
+    fp: &impl Fn(A, O) -> u8,
+) -> u8 {
+    let mut flags = 0;
+    let mut i = 0;
+    while i < len {
+        let n = FP_BLOCK.min(len - i);
+        // SAFETY: the caller's promises: elements `i..i + n` are valid. The inputs are copied
+        // first, so that `out` may be `a` itself.
+        let first = unsafe { *a.offset(i as isize * sa) };
+        let mut xs = [first; FP_BLOCK];
+        for (k, x) in xs[..n].iter_mut().enumerate() {
+            *x = unsafe { *a.offset((i + k) as isize * sa) };
+        }
+        let mut any = false;
+        for &x in &xs[..n] {
+            any |= needs_full(x);
+        }
+        let mut ys = [fast(first); FP_BLOCK];
+        let mut ok = true;
+        if any {
+            for (y, &x) in ys[..n].iter_mut().zip(&xs[..n]) {
+                *y = full(x);
+                ok &= quiet(*y);
+            }
+        } else {
+            for (y, &x) in ys[..n].iter_mut().zip(&xs[..n]) {
+                *y = fast(x);
+                ok &= quiet(*y);
+            }
+        }
+        for (k, &y) in ys[..n].iter().enumerate() {
+            unsafe { o.offset((i + k) as isize * so).write(y) };
+        }
+        if !ok {
+            for (&x, &y) in xs[..n].iter().zip(&ys[..n]) {
+                flags |= fp(x, y);
+            }
+        }
+        i += n;
+    }
+    flags
+}
+
+/// [`unary_fp`] with a fast version of `f` for blocks where `needs_full` is false for every
+/// element: see [`unary_fp_split_run`].
+///
+/// # Safety
+/// As for [`unary`].
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn unary_fp_split<A: Copy, O: Copy>(
+    shape: &[usize],
+    a: (*const A, &[isize]),
+    out: (*mut O, &[isize]),
+    fast: impl Fn(A) -> O + Sync,
+    full: impl Fn(A) -> O + Sync,
+    needs_full: impl Fn(A) -> bool + Sync,
+    quiet: impl Fn(O) -> bool + Sync,
+    fp: impl Fn(A, O) -> u8 + Sync,
+) -> u8 {
+    let flags = std::sync::atomic::AtomicU8::new(0);
+    // SAFETY: the caller's promises; the closures are `Sync`.
+    unsafe {
+        walk_par(shape, [out.1, a.1], |at, len, step| {
+            let (o, a) = (out.0.offset(at[0]), a.0.offset(at[1]));
+            let fl = simd(
+                #[inline(always)]
+                || match step {
+                    [1, 1] => {
+                        unary_fp_split_run(o, a, len, 1, 1, &fast, &full, &needs_full, &quiet, &fp)
+                    }
+                    [so, sa] => unary_fp_split_run(
+                        o,
+                        a,
+                        len,
+                        so,
+                        sa,
+                        &fast,
+                        &full,
+                        &needs_full,
+                        &quiet,
+                        &fp,
+                    ),
+                },
+            );
+            if fl != 0 {
+                flags.fetch_or(fl, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+    }
+    flags.into_inner()
+}
+
 /// [`binary`] that also returns the floating-point flags `fp(a, b, out)` gives, checked as in
 /// [`unary_fp`].
 ///
 /// # Safety
 /// As for [`unary`], for both inputs.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
     shape: &[usize],
     a: (*const A, &[isize]),
@@ -547,11 +677,12 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
     f: impl Fn(A, B) -> O + Sync,
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, B, O) -> u8 + Sync,
+    grain: usize,
 ) -> u8 {
     let flags = std::sync::atomic::AtomicU8::new(0);
     // SAFETY: the caller's promises; the closures are `Sync`.
     unsafe {
-        walk_par(shape, [out.1, a.1, b.1], |at, len, step| {
+        walk_par_grain(shape, [out.1, a.1, b.1], 1, grain, |at, len, step| {
             let (o, a, b) = (out.0.offset(at[0]), a.0.offset(at[1]), b.0.offset(at[2]));
             let fl = simd(
                 #[inline(always)]

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::dtype::{DType, Item};
 use crate::error::{Error, Result};
 use crate::layout::{CopyOrder, Layout, Order, Strides, checked_count, contiguous_strides};
+use crate::overlap;
 use crate::scalar::Scalar;
 use crate::storage::Storage;
 
@@ -327,14 +328,36 @@ impl Array {
     /// # Ok::<(), numers::Error>(())
     /// ```
     pub fn shares_memory(&self, other: &Array) -> bool {
-        // ponytail: lists every run of both arrays; NumPy solves for the strides instead, which
-        // matters only for large arrays with gaps.
-        self.may_share_memory(other) && {
-            let ((a, a_len), (b, b_len)) = (self.byte_runs(), other.byte_runs());
-            b.iter().any(|&start| {
-                let first = a.partition_point(|&s| s + a_len <= start);
-                a.get(first).is_some_and(|&s| s < start + b_len)
-            })
+        if !self.may_share_memory(other) || self.dtype.size() == 0 || other.dtype.size() == 0 {
+            return false;
+        }
+        // Solves for the strides as NumPy does, which takes a few steps for the usual views. A
+        // search that runs long falls back to listing every run of both arrays.
+        let budget = 4 * (self.len() + other.len()) + 64;
+        if let Some(found) = overlap::solve(&self.stride_terms(), &other.stride_terms(), budget) {
+            return found;
+        }
+        let ((a, a_len), (b, b_len)) = (self.byte_runs(), other.byte_runs());
+        b.iter().any(|&start| {
+            let first = a.partition_point(|&s| s + a_len <= start);
+            a.get(first).is_some_and(|&s| s < start + b_len)
+        })
+    }
+
+    /// The address of the lowest element, the element size and each axis as (stride in bytes, length),
+    /// strides made positive, for [`overlap::solve`].
+    fn stride_terms(&self) -> overlap::Terms {
+        let (low, _) = self.byte_bounds();
+        overlap::Terms {
+            base: self.storage.as_ptr() as usize as i128 + low as i128,
+            size: self.dtype.size() as i128,
+            axes: self
+                .shape()
+                .iter()
+                .zip(self.strides())
+                .filter(|&(&n, &s)| n > 1 && s != 0)
+                .map(|(&n, &s)| (s.unsigned_abs() as i128, n as i128 - 1))
+                .collect(),
         }
     }
 

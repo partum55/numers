@@ -1,5 +1,6 @@
 //! Private low-level numeric kernels.
 
+pub(crate) mod bits;
 pub(crate) mod complex;
 pub(crate) mod create;
 pub(crate) mod element;

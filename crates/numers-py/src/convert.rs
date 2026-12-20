@@ -543,6 +543,9 @@ fn check_leaf(
 /// (`bool < int64 < uint64 < float64 < complex128` by promotion).
 fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>, ndmax: usize) -> PyResult<Array> {
     let py = obj.py();
+    if let Some(a) = stacked_arrays(obj, dtype, ndmax)? {
+        return Ok(a);
+    }
     let (mut shape, mut leaf_depth, mut leaves) = (Vec::new(), None, Vec::new());
     if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
         discover(
@@ -609,6 +612,65 @@ fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>, ndmax: usize) -> 
         flat.set_scalar(&[i], s).map_err(|e| numers_err(py, e))?;
     }
     Ok(out)
+}
+
+/// A list or tuple of numers arrays of one shape holding numbers (`[x < 0, x >= 0]`), stacked
+/// with one cast per array instead of one per element: what [`from_sequence`] makes of it.
+/// `None` for anything else.
+fn stacked_arrays(
+    obj: &Bound<'_, PyAny>,
+    dtype: Option<DType>,
+    ndmax: usize,
+) -> PyResult<Option<Array>> {
+    let items = match obj.cast::<PyList>() {
+        Ok(l) => l.iter().collect::<Vec<_>>(),
+        Err(_) => match obj.cast::<PyTuple>() {
+            Ok(t) => t.iter().collect(),
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut arrays = Vec::with_capacity(items.len());
+    for item in &items {
+        match item.cast_exact::<PyArray>() {
+            Ok(a) => arrays.push(a.borrow().inner.clone()),
+            Err(_) => return Ok(None),
+        }
+    }
+    let Some(first) = arrays.first() else {
+        return Ok(None);
+    };
+    let numeric = |a: &Array| a.dtype().is_numeric();
+    if first.ndim() + 1 > ndmax
+        || !arrays
+            .iter()
+            .all(|a| numeric(a) && a.shape() == first.shape())
+        || dtype.is_some_and(|d| !d.is_numeric())
+    {
+        return Ok(None);
+    }
+    let py = obj.py();
+    let target = match dtype {
+        Some(d) => d,
+        None => {
+            let mut d = first.dtype();
+            for a in &arrays[1..] {
+                if a.dtype() != d {
+                    d = numers::promote_types(d, a.dtype()).map_err(|e| numers_err(py, e))?;
+                }
+            }
+            d
+        }
+    };
+    let work = arrays.iter().map(Array::len).sum();
+    guard_sized(py, "array", work, || {
+        let cast = arrays
+            .iter()
+            .map(|a| a.astype(target))
+            .collect::<numers::Result<Vec<_>>>()?;
+        let refs: Vec<&Array> = cast.iter().collect();
+        numers::shape::stack(&refs, 0)
+    })
+    .map(Some)
 }
 
 /// [`from_sequence`] for dtypes without numbers.
@@ -851,9 +913,13 @@ pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
 }
 
 pub fn shape_of(shape: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
-    let dims: Vec<i64> = match shape.extract::<i64>() {
-        Ok(n) => vec![n],
-        Err(_) => shape.extract()?,
+    // A tuple first: a failed `extract::<i64>` makes an exception, which costs more than the rest.
+    let dims: Vec<i64> = match shape.cast::<PyTuple>() {
+        Ok(t) => t.iter().map(|n| n.extract()).collect::<PyResult<_>>()?,
+        Err(_) => match shape.extract::<i64>() {
+            Ok(n) => vec![n],
+            Err(_) => shape.extract()?,
+        },
     };
     dims.into_iter()
         .map(|n| {

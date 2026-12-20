@@ -180,12 +180,22 @@ trait Sortable: Item {
     fn radix_argsort<O: radix::Index>(_row: &[Self], _desc: bool, _out: &mut [O]) -> bool {
         false
     }
+    /// The radix key of `self` as a `u64`, ordering as `numpy_cmp`; `None` for a type without
+    /// one.
+    #[inline]
+    fn key_u64(self) -> Option<u64> {
+        None
+    }
 }
 
 /// The radix sorts of a type, by an unsigned key that orders as `numpy_cmp` and one that orders
 /// as `numpy_cmp_desc`.
 macro_rules! radix_by {
     ($key:expr, $desc:expr) => {
+        #[inline]
+        fn key_u64(self) -> Option<u64> {
+            Some(($key)(self) as u64)
+        }
         fn radix_sort(row: &mut [Self], desc: bool, stable: bool) -> bool {
             if desc {
                 radix::sort(row, $desc, stable)
@@ -209,6 +219,10 @@ macro_rules! radix_by {
 /// [`float_keys`].
 macro_rules! radix_float {
     ($u:ty, $key:ident, $desc:ident) => {
+        #[inline]
+        fn key_u64(self) -> Option<u64> {
+            Some($key(self.to_bits()) as u64)
+        }
         fn radix_sort(row: &mut [Self], desc: bool, stable: bool) -> bool {
             if desc {
                 radix::sort(row, |v: Self| $desc(v.to_bits()), stable);
@@ -506,6 +520,17 @@ fn partition_slice<T: Sortable>(row: &mut [T], positions: &[usize]) {
     }
 }
 
+/// `select_nth_unstable` at each of the ascending `positions`, each on what follows the last.
+fn select_all<K: Ord>(v: &mut [K], positions: &[usize]) {
+    let mut from = 0usize;
+    for &p in positions {
+        if p >= from && from < v.len() {
+            v[from..].select_nth_unstable(p - from);
+            from = p + 1;
+        }
+    }
+}
+
 /// Sorts `a` along `axis` (or flattened when `None`), returning a new array.
 pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
     let (src, ax) = match axis {
@@ -682,7 +707,31 @@ pub fn argpartition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Arr
     let mut rows_out = Vec::new();
     with_numeric!(src.dtype(), T => {
         let mut pairs: Vec<(usize, T)> = Vec::new();
+        let (mut narrow, mut wide): (Vec<u64>, Vec<u128>) = (Vec::new(), Vec::new());
         src.for_each_row::<T>(ax as isize, |idx, row| {
+            let base: usize = idx.iter().zip(&outer_strides).map(|(&c, &s)| c * s).sum();
+            // A type with a radix key: the key and the position in one integer, which orders as
+            // the comparison below with its tie-break (so the result is the same), and compares
+            // in one instruction.
+            // A type with a radix key: the key and the position in one integer, which orders as
+            // the comparison below with its tie-break (so the result is the same) and compares in
+            // one or two instructions: a u64 for keys of up to 32 bits, else a u128.
+            if row.len() > 16 && row.first().and_then(|&v| T::key_u64(v)).is_some() {
+                let key = |v: T| T::key_u64(v).unwrap_or(u64::MAX);
+                let order: Vec<usize> = if size_of::<T>() <= 4 && u32::try_from(row.len()).is_ok() {
+                    narrow.clear();
+                    narrow.extend(row.iter().enumerate().map(|(i, &v)| key(v) << 32 | i as u64));
+                    select_all(&mut narrow, &positions);
+                    narrow.iter().map(|&k| k as u32 as usize).collect()
+                } else {
+                    wide.clear();
+                    wide.extend(row.iter().enumerate().map(|(i, &v)| u128::from(key(v)) << 64 | i as u128));
+                    select_all(&mut wide, &positions);
+                    wide.iter().map(|&k| k as u64 as usize).collect()
+                };
+                rows_out.push((base, order));
+                return;
+            }
             pairs.clear();
             pairs.extend(row.iter().copied().enumerate());
             if pairs.len() <= 16 {
@@ -700,7 +749,6 @@ pub fn argpartition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Arr
                     }
                 }
             }
-            let base: usize = idx.iter().zip(&outer_strides).map(|(&c, &s)| c * s).sum();
             rows_out.push((base, pairs.iter().map(|&(i, _)| i).collect::<Vec<_>>()));
         })?;
     });

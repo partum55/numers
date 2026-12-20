@@ -637,7 +637,15 @@ pub fn _asarray<'py>(
         Ok(arr) => Ok(Bound::new(py, PyArray::derived(arr, out))?.into_any()),
         Err(_) => {
             let base = base.filter(|_| out.shares_storage(&a));
-            Ok(Bound::new(py, PyArray { inner: out, base })?.into_any())
+            Ok(Bound::new(
+                py,
+                PyArray {
+                    inner: out,
+                    base,
+                    writeback: None,
+                },
+            )?
+            .into_any())
         }
     }
 }

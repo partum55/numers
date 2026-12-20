@@ -2813,6 +2813,13 @@ pub fn assign(dst: &Array, src: &Array) -> Result<()> {
         return Ok(());
     }
     if !(dst.dtype().is_numeric() && src.dtype().is_numeric()) {
+        // NumPy has no loops that write numbers or text into an `out=` of records.
+        if dst.dtype().fields().is_some() && src.dtype().fields().is_none() {
+            return Err(Error::CastError {
+                from: src.dtype(),
+                to: dst.dtype(),
+            });
+        }
         let cast = crate::element::cast(src, dst.dtype())?;
         return crate::kernels::shape::copy_into(&cast, dst);
     }

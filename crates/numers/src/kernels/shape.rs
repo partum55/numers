@@ -278,6 +278,9 @@ pub(crate) fn copy_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
     if dst.is_empty() || dst.same_layout(src) {
         return Ok(());
     }
+    if let Some(done) = crate::structured::copy_fields(src, dst) {
+        return done;
+    }
     let owned;
     let safe_src = if dst.may_overlap(src) {
         owned = src.copy(crate::Order::C);

@@ -7,6 +7,7 @@ Python's ``float`` and ``complex``, as in NumPy.
 
 import builtins as _b
 import numbers as _numbers
+import operator as _operator
 import types as _types
 
 from . import _numers as _n
@@ -442,13 +443,28 @@ class void(flexible):
             raise TypeError("object of type 'numers.void' has no len()")
         return len(self.dtype)
 
-    def __getitem__(self, key):
-        if self.dtype.names is None:
+    def _name(self, key):
+        names = self.dtype.names
+        if names is None:
             raise IndexError("invalid index to scalar variable.")
-        raise NotImplementedError("numers does not support access to the fields of records yet")
+        if isinstance(key, (str, list)):
+            return key
+        try:
+            i = _operator.index(key)
+        except TypeError:
+            raise IndexError("invalid index") from None
+        if not -len(names) <= i < len(names):
+            raise IndexError(f"index {i} is out of bounds for size {len(names)}")
+        return names[i]
+
+    def __getitem__(self, key):
+        v = self._a[self._name(key)]
+        if isinstance(key, list):
+            return v[()]
+        return v[()] if v.ndim == 0 else v
 
     def __setitem__(self, key, value):
-        self[key]
+        self._a[self._name(key)] = value
 
     def __eq__(self, other):
         same = _n._same_element(self, other)

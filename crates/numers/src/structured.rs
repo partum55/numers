@@ -23,7 +23,9 @@ use std::sync::{LazyLock, RwLock};
 use crate::dtype::{Casting, DType, promote_types};
 use crate::element::{self, Element};
 use crate::error::{Error, Result};
-use crate::layout::{Order, checked_count};
+use crate::kernels::shape::copy_into;
+use crate::layout::{Order, broadcast_many, checked_count, contiguous_strides};
+use crate::math_fn::RankKey;
 use crate::print::PrintOptions;
 use crate::reduce::{ReduceOptions, Reduction};
 use crate::strings::quote;
@@ -86,7 +88,7 @@ impl Field {
     }
 }
 
-fn tuple_text(shape: &[usize]) -> String {
+pub(crate) fn tuple_text(shape: &[usize]) -> String {
     let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
     let comma = if shape.len() == 1 { "," } else { "" };
     format!("({}{comma})", dims.join(", "))
@@ -722,40 +724,236 @@ pub(crate) fn write(e: &Element, to: DType, out: &mut Vec<u8>) -> Result<()> {
 
 // What the rest of the library asks of this family; see `crate::element`.
 
-/// Every cast to or from void and structured dtypes.
-/// Here: void to void, cut or padded with zeros, and between layouts of the same fields. The work
-/// on records adds casts field by field and to and from other dtypes.
+/// Every cast to or from void and structured dtypes: void to void, cut or padded with zeros;
+/// records to records field by field, in order; numbers and strings to every field; a record of
+/// one field to what the field casts to.
 pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
     let from = src.dtype();
-    let mut bytes = Vec::with_capacity(src.len() * to.size());
+    let refuse = || Error::CastError { from, to };
     match (from.fields(), to.fields()) {
         (None, None) if from.kind_char() == 'V' && to.kind_char() == 'V' => {
+            let mut bytes = Vec::with_capacity(src.len() * to.size());
             for b in src.element_bytes() {
                 crate::strings::pad(b, to.size(), &mut bytes);
             }
+            Array::from_bytes(to, src.shape(), &bytes)
         }
-        (Some(a), Some(b))
-            if a.fields.len() == b.fields.len()
-                && a.fields
-                    .iter()
-                    .zip(&b.fields)
-                    .all(|(f, g)| f.dtype == g.dtype && f.shape == g.shape) =>
-        {
-            for r in src.element_bytes() {
-                let part = |f: &Field| r[f.offset..f.offset + f.size()].to_vec();
-                let parts: Vec<Vec<u8>> = a.fields.iter().map(part).collect();
-                write_record(b, &parts, &mut bytes)?;
+        (Some(a), Some(b)) if a.fields.len() == b.fields.len() => {
+            let out = Array::zeros(to, src.shape(), Order::C)?;
+            for (f, g) in a.fields.iter().zip(&b.fields) {
+                let v = field_of(src, f)?;
+                let v = match (&f.shape[..], &g.shape[..]) {
+                    (x, y) if x == y => v,
+                    ([], _) => trailing_ones(&v, g.shape.len())?,
+                    _ => return Err(refuse()),
+                };
+                put(&out, g, &v)?;
+            }
+            Ok(out)
+        }
+        (None, Some(b)) if from.kind_char() != 'V' => {
+            let out = Array::zeros(to, src.shape(), Order::C)?;
+            for g in &b.fields {
+                put(&out, g, &trailing_ones(src, g.shape.len())?)?;
+            }
+            Ok(out)
+        }
+        (Some(a), None) if a.fields.len() == 1 && a.fields[0].shape.is_empty() => {
+            if to.kind_char() == 'V' {
+                return Err(refuse());
+            }
+            field_of(src, &a.fields[0])?.astype(to)
+        }
+        _ => Err(refuse()),
+    }
+}
+
+/// `a` with `n` axes of length one after its own, to broadcast over the shape of a field.
+fn trailing_ones(a: &Array, n: usize) -> Result<Array> {
+    let mut shape = a.shape().to_vec();
+    let mut strides = a.strides().to_vec();
+    shape.resize(shape.len() + n, 1);
+    strides.resize(strides.len() + n, 0);
+    a.view(0, &shape, &strides)
+}
+
+fn layout_of(a: &Array) -> Result<&'static StructLayout> {
+    a.dtype()
+        .fields()
+        .ok_or_else(|| Error::Index("only integers, slices (`:`), ellipsis (`...`), numpy.newaxis (`None`) and integer or boolean arrays are valid indices".into()))
+}
+
+fn find<'a>(layout: &'a StructLayout, name: &str) -> Result<&'a Field> {
+    layout
+        .field(name)
+        .ok_or_else(|| Error::Value(format!("no field of name {name}")))
+}
+
+/// The bytes of field `f` in every record of `a`, as raw bytes that need no alignment.
+fn raw_field(a: &Array, f: &Field) -> Result<Array> {
+    let raw = DType::opaque(f.size(), 1)?;
+    a.view_with_dtype(raw, f.offset as isize, a.shape(), a.strides())
+}
+
+/// The field `name` of every record of `a` (`a['x']`): a view with the shape of the field after
+/// that of `a`. A field the kernels cannot reach where it lies (a `<f8` 4 bytes into records of
+/// 12) comes as a copy, which [`set_field`] writes back; check with [`Array::shares_storage`].
+///
+/// ```
+/// use numers::{Array, DType, Element, Order, Scalar, structured};
+///
+/// let a = Array::zeros(DType::parse("i4,(2,)f4")?, &[3], Order::C)?;
+/// let x = structured::field(&a, "f1")?;
+/// assert_eq!(x.shape(), &[3, 2]);
+/// x.set_scalar(&[1, 0], Scalar::F32(2.5))?;
+/// assert_eq!(a.element(&[1])?.text()?, "(0, [2.5, 0.0])");
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn field(a: &Array, name: &str) -> Result<Array> {
+    field_of(a, find(layout_of(a)?, name)?)
+}
+
+fn field_of(a: &Array, f: &Field) -> Result<Array> {
+    let mut shape = a.shape().to_vec();
+    shape.extend_from_slice(&f.shape);
+    let mut strides = a.strides().to_vec();
+    strides.extend_from_slice(&contiguous_strides(&f.shape, f.dtype.size(), Order::C)?);
+    if let Ok(v) = a.view_with_dtype(f.dtype, f.offset as isize, &shape, &strides) {
+        return Ok(v);
+    }
+    let bytes = raw_field(a, f)?.element_bytes().concat();
+    let mut out = Array::from_bytes(f.dtype, &shape, &bytes)?;
+    if !a.is_writeable() {
+        out.set_read_only();
+    }
+    Ok(out)
+}
+
+/// Writes `value`, broadcast and cast, into the field `name` of every record of `a`
+/// (`a['x'] = value`).
+pub fn set_field(a: &Array, name: &str, value: &Array) -> Result<()> {
+    put(a, find(layout_of(a)?, name)?, value)
+}
+
+fn put(a: &Array, f: &Field, value: &Array) -> Result<()> {
+    if !a.is_writeable() {
+        return Err(Error::ReadOnly);
+    }
+    let mut shape = a.shape().to_vec();
+    shape.extend_from_slice(&f.shape);
+    let v = value.astype(f.dtype)?.broadcast_to(&shape)?;
+    let raw = raw_field(a, f)?;
+    let v = Array::from_bytes(raw.dtype(), a.shape(), &v.element_bytes().concat())?;
+    copy_into(&v, &raw)
+}
+
+/// Copies `src` into `dst` field by field where whole records would also write bytes that are in no
+/// field of `dst` (a view of some fields, or padding), as NumPy leaves those alone. `None` if
+/// whole records will do.
+pub(crate) fn copy_fields(src: &Array, dst: &Array) -> Option<Result<()>> {
+    let layout = dst.dtype().fields()?;
+    if layout.pieces().is_some_and(|p| p.iter().all(|p| p.is_ok())) {
+        return None;
+    }
+    let owned;
+    let src = if dst.may_overlap(src) {
+        owned = src.copy(Order::C);
+        &owned
+    } else {
+        src
+    };
+    let each = || -> Result<()> {
+        for f in &layout.fields {
+            copy_into(&raw_field(src, f)?, &raw_field(dst, f)?)?;
+        }
+        Ok(())
+    };
+    Some(each())
+}
+
+/// The single elements of a record of `dtype` with their offsets, in order: each element of a
+/// field with a shape, and the fields of nested records. What a row of a text file fills.
+///
+/// ```
+/// use numers::{DType, structured::leaves};
+///
+/// let d = DType::parse("i2,(2,)f4")?;
+/// assert_eq!(leaves(d), [(0, DType::I16), (2, DType::F32), (6, DType::F32)]);
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn leaves(dtype: DType) -> Vec<(usize, DType)> {
+    fn walk(d: DType, at: usize, out: &mut Vec<(usize, DType)>) {
+        let Some(layout) = d.fields() else {
+            return out.push((at, d));
+        };
+        for f in &layout.fields {
+            for k in 0..f.shape.iter().product() {
+                walk(f.dtype, at + f.offset + k * f.dtype.size(), out);
             }
         }
-        _ => {
-            let dtype = if from.kind_char() == 'V' { from } else { to };
-            return Err(Error::NotYet {
-                op: "casts of records and raw bytes",
-                dtype,
-            });
+    }
+    let mut out = Vec::new();
+    walk(dtype, 0, &mut out);
+    out
+}
+
+/// Records of `dtype` whose [`leaves`] hold `values`, one row of them per record.
+pub fn from_leaves(dtype: DType, rows: &[Vec<Element>]) -> Result<Array> {
+    let leaves = leaves(dtype);
+    let size = dtype.size();
+    let mut bytes = vec![0u8; rows.len() * size];
+    let mut one = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        if row.len() != leaves.len() {
+            return Err(Error::Value(format!(
+                "a record of {dtype} needs {} values, not {}",
+                leaves.len(),
+                row.len()
+            )));
+        }
+        for (&(at, d), e) in leaves.iter().zip(row) {
+            one.clear();
+            e.write(d, &mut one)?;
+            let at = r * size + at;
+            bytes[at..at + one.len()].copy_from_slice(&one);
         }
     }
-    Array::from_bytes(to, src.shape(), &bytes)
+    Array::from_bytes(dtype, &[rows.len()], &bytes)
+}
+
+/// The records of `a` with only the fields `names`, in that order, where they lie (`a[['x',
+/// 'y']]`): a view, of records as large as those of `a`.
+pub fn select_fields(a: &Array, names: &[&str]) -> Result<Array> {
+    let layout = layout_of(a)?;
+    let mut fields: Vec<Field> = Vec::with_capacity(names.len());
+    for name in names {
+        let f = find(layout, name)?;
+        if fields.iter().any(|g| g.name == f.name) {
+            return Err(Error::Value(format!(
+                "duplicate field of name {}",
+                quote(name)
+            )));
+        }
+        fields.push(f.clone());
+    }
+    let d = StructLayout::placed(fields, Some(layout.size), false)?;
+    a.view_with_dtype(d, 0, a.shape(), a.strides())
+}
+
+/// The records of `a` with the fields `first` moved to the front, the others after them in their
+/// order: what `sort(order=...)` compares.
+pub fn order_fields(a: &Array, first: &[&str]) -> Result<Array> {
+    let layout = layout_of(a)?;
+    let mut names: Vec<&str> = first.to_vec();
+    for f in &layout.fields {
+        if !first
+            .iter()
+            .any(|n| layout.field(n).is_some_and(|g| g.name == f.name))
+        {
+            names.push(&f.name);
+        }
+    }
+    select_fields(a, &names)
 }
 
 /// The dtype that `a` and `b`, at least one of them of this family, promote to: field by field if
@@ -825,9 +1023,103 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Option<Casting> {
 }
 
 /// `op` on operands of which at least one is of this family; `dtype` is the `dtype=` of the
-/// call. Returns a new array of the broadcast shape.
+/// call. Returns a new array of the broadcast shape. NumPy has no ufunc loops for records: `==` and
+/// `!=` on them are [`compare`].
 pub(crate) fn ufunc(op: Ufunc, args: &[Input], _dtype: Option<DType>) -> Result<Array> {
     element::no_ufunc(op, args)
+}
+
+/// `x == y`, or `x != y` with `not`, on records or raw bytes (NumPy's operators, not its
+/// ufuncs): records of a common dtype are equal where all their fields are, broadcast.
+///
+/// ```
+/// use numers::{Array, DType, Order, Scalar, structured};
+///
+/// let a = Array::zeros(DType::parse("i4,f8")?, &[2], Order::C)?;
+/// let b = Array::zeros(DType::parse("i8,f4")?, &[], Order::C)?;
+/// let same = structured::compare(&a, &b, false)?;
+/// assert_eq!(same.shape(), &[2]);
+/// assert_eq!(same.get_scalar(&[1])?, Scalar::Bool(true));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn compare(x: &Array, y: &Array, not: bool) -> Result<Array> {
+    let same = equal(x, y)?;
+    if not {
+        return Ok(crate::ufunc::call_inputs(
+            Ufunc::LogicalNot,
+            &[Input::Array(&same)],
+            None,
+            None,
+            Casting::SameKind,
+        )?
+        .array);
+    }
+    Ok(same)
+}
+
+/// Whether the records of `x` and `y` are equal, field by field, broadcast.
+fn equal(x: &Array, y: &Array) -> Result<Array> {
+    let (dx, dy) = (x.dtype(), y.dtype());
+    if dx.kind_char() != 'V' || dy.kind_char() != 'V' {
+        return Err(Error::Type(
+            "Cannot compare structured or void to non-void arrays.".into(),
+        ));
+    }
+    let shape = broadcast_many(&[x.shape(), y.shape()])?;
+    let common = match (dx.fields(), dy.fields()) {
+        (Some(_), Some(_)) => promote(dx, dy).ok().flatten(),
+        (None, None) => (dx.size() == dy.size()).then_some(dx),
+        _ => None,
+    };
+    let Some(common) = common else {
+        return Err(Error::Type(
+            "Cannot compare structured arrays unless they have a common dtype.  I.e. \
+             `np.result_type(arr1, arr2)` must be defined."
+                .into(),
+        ));
+    };
+    let Some(layout) = common.fields() else {
+        let (a, b) = (x.broadcast_to(&shape)?, y.broadcast_to(&shape)?);
+        let same: Vec<bool> = a
+            .element_bytes()
+            .iter()
+            .zip(b.element_bytes())
+            .map(|(p, q)| *p == q)
+            .collect();
+        let same: Vec<u8> = same.into_iter().map(u8::from).collect();
+        return Array::from_vec(same, &shape)?.astype(DType::Bool);
+    };
+    let (x, y) = (x.astype(common)?, y.astype(common)?);
+    let mut all = Array::full(DType::Bool, &shape, Scalar::Bool(true), Order::C)?;
+    for f in &layout.fields {
+        let (a, b) = (field_of(&x, f)?, field_of(&y, f)?);
+        let mut same = if f.dtype.kind_char() == 'V' {
+            equal(&a, &b)?
+        } else {
+            crate::ufunc::call_inputs(
+                Ufunc::Equal,
+                &[Input::Array(&a), Input::Array(&b)],
+                None,
+                None,
+                Casting::SameKind,
+            )?
+            .array
+        };
+        if !f.shape.is_empty() {
+            let n = same.ndim() as isize;
+            let axes: Vec<isize> = (n - f.shape.len() as isize..n).collect();
+            same = crate::reduce::reduce(&same, Reduction::All, Some(&axes), false, 0)?;
+        }
+        all = crate::ufunc::call_inputs(
+            Ufunc::LogicalAnd,
+            &[Input::Array(&all), Input::Array(&same)],
+            None,
+            None,
+            Casting::SameKind,
+        )?
+        .array;
+    }
+    Ok(all)
 }
 
 /// `what` over `axes` of an array of this family.
@@ -849,12 +1141,59 @@ pub(crate) fn cumulate(a: &Array, _axis: Option<isize>, _opts: ReduceOptions<'_>
 }
 
 /// For each of `arrays`, which have one dtype, an array of numbers that compare as the elements
-/// do: sorting, searching and `unique` work on these.
+/// do: sorting, searching and `unique` work on these. Records compare field by field, in order;
+/// raw bytes as bytes.
 pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
-    Err(Error::NotYet {
-        op: "sorting and searching",
-        dtype: arrays[0].dtype(),
-    })
+    let dtype = arrays[0].dtype();
+    let flat: Vec<Array> = arrays
+        .iter()
+        .map(|a| {
+            a.reshape(&[a.len()])
+                .unwrap_or_else(|| a.copy(Order::C).reshape(&[a.len()]).expect("contiguous"))
+        })
+        .collect();
+    let refs: Vec<&Array> = flat.iter().collect();
+    let all = crate::shape::concatenate(&refs, Some(0))?;
+    let n = all.len();
+    // One row of keys per record.
+    let mut keys: Vec<Vec<RankKey>> = vec![Vec::new(); n];
+    match dtype.fields() {
+        None => {
+            for (k, b) in keys.iter_mut().zip(all.element_bytes()) {
+                k.extend(b.iter().map(|&v| RankKey::Unsigned(u64::from(v))));
+            }
+        }
+        Some(layout) => {
+            for f in &layout.fields {
+                let per: usize = f.shape.iter().product();
+                let column = field_of(&all, f)?.copy(Order::C);
+                let column = column.reshape(&[n * per]).ok_or(Error::InvalidValue)?;
+                let column = if f.dtype.is_numeric() || f.dtype.is_time() {
+                    column
+                } else {
+                    element::ranks(&[&column])?.remove(0)
+                };
+                let mut i = 0;
+                column.for_each_scalar(|_, s| {
+                    keys[i / per.max(1)].push(RankKey::from_scalar(s).0);
+                    i += 1;
+                })?;
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+    let mut rank = vec![0i64; n];
+    for k in 1..n {
+        rank[order[k]] = rank[order[k - 1]] + i64::from(keys[order[k]] != keys[order[k - 1]]);
+    }
+    let mut out = Vec::with_capacity(arrays.len());
+    let mut at = 0;
+    for a in arrays {
+        out.push(Array::from_vec(rank[at..at + a.len()].to_vec(), a.shape())?);
+        at += a.len();
+    }
+    Ok(out)
 }
 
 /// `b'\x00\xFF'`: raw bytes as NumPy prints them.
@@ -936,6 +1275,61 @@ pub(crate) fn text(record: &Array) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fields_views_and_copies() {
+        let d = StructLayout::packed(
+            vec![Field::new("x", DType::I32), Field::new("y", DType::F64)],
+            false,
+        )
+        .unwrap();
+        let a = Array::zeros(d, &[3], Order::C).unwrap();
+        // `x` lies aligned and is a view; `y` lies 4 bytes in and is a copy, written back.
+        let x = field(&a, "x").unwrap();
+        assert!(x.shares_storage(&a));
+        x.set_scalar(&[1], Scalar::I32(7)).unwrap();
+        let y = field(&a, "y").unwrap();
+        assert!(!y.shares_storage(&a));
+        y.set_scalar(&[2], Scalar::F64(2.5)).unwrap();
+        set_field(&a, "y", &y).unwrap();
+        assert_eq!(a.element(&[1]).unwrap().text().unwrap(), "(7, 0.0)");
+        assert_eq!(a.element(&[2]).unwrap().text().unwrap(), "(0, 2.5)");
+        // A view of `y` alone leaves `x` alone when written whole.
+        let only_y = select_fields(&a, &["y"]).unwrap();
+        let ones = Array::full(DType::F64, &[3], Scalar::F64(1.0), Order::C).unwrap();
+        let ones = ones.astype(only_y.dtype()).unwrap();
+        crate::kernels::shape::copy_into(&ones, &only_y).unwrap();
+        assert_eq!(a.element(&[1]).unwrap().text().unwrap(), "(7, 1.0)");
+        assert!(matches!(field(&a, "z"), Err(Error::Value(_))));
+        assert!(select_fields(&a, &["x", "x"]).is_err());
+        // Records compare field by field; NumPy's ufuncs have no loops for them.
+        let b = a.copy(Order::C);
+        set_field(&b, "x", &Array::from_scalar(Scalar::I32(0)).unwrap()).unwrap();
+        let ne = compare(&a, &b, true).unwrap();
+        let ne: Vec<_> = (0..3).map(|i| ne.get_scalar(&[i]).unwrap()).collect();
+        assert_eq!(ne, [false, true, false].map(Scalar::Bool));
+    }
+
+    #[test]
+    fn leaves_fill_records() {
+        let d = DType::parse("i2,(2,)u1").unwrap();
+        let inner =
+            StructLayout::packed(vec![Field::new("a", DType::I8), Field::new("b", d)], false);
+        let inner = inner.unwrap();
+        assert_eq!(
+            leaves(inner),
+            [
+                (0, DType::I8),
+                (1, DType::I16),
+                (3, DType::U8),
+                (4, DType::U8)
+            ]
+        );
+        let row = |v: [i64; 4]| v.map(|x| Element::Scalar(Scalar::I64(x))).to_vec();
+        let a = from_leaves(inner, &[row([1, 2, 3, 4]), row([5, 6, 7, 8])]).unwrap();
+        assert_eq!(a.element(&[1]).unwrap().text().unwrap(), "(5, (6, [7, 8]))");
+        assert!(from_leaves(inner, &[row([1, 2, 3, 4])[..3].to_vec()]).is_err());
+    }
 
     #[test]
     fn equal_layouts_are_one_dtype() {

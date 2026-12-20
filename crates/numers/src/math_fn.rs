@@ -2138,7 +2138,7 @@ pub fn histogram2d(
 // Total-order RankKey for lexsort, isin, set ops, and unique_*
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct FloatKey(u64);
+pub(crate) struct FloatKey(u64);
 
 impl FloatKey {
     fn from_f64(v: f64) -> Self {
@@ -2157,7 +2157,7 @@ impl FloatKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum RankKey {
+pub(crate) enum RankKey {
     Bool(bool),
     Signed(i64),
     Unsigned(u64),
@@ -2166,7 +2166,7 @@ enum RankKey {
 }
 
 impl RankKey {
-    fn from_scalar(s: Scalar) -> (Self, bool) {
+    pub(crate) fn from_scalar(s: Scalar) -> (Self, bool) {
         match s {
             Scalar::Bool(v) => (Self::Bool(v), false),
             // Their callers refuse times, which `element::ranks` orders.

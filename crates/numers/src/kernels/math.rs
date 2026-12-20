@@ -1471,10 +1471,18 @@ pub fn sin_f32(x: f32) -> f32 {
     sin(x as f64) as f32
 }
 
-/// [`sin_reduced`] for `f32`, through `f64`.
+/// [`sin_reduced`] for `f32`: through `f64` when `FULL`; without, below [`TRIG_MEDIUM`] (and
+/// infinities and NaN), with musl's `sinf`, in `f64` arithmetic.
 #[inline(always)]
 pub fn sin_reduced_f32<const FULL: bool>(x: f32) -> f32 {
-    sin_reduced::<FULL>(x as f64) as f32
+    if FULL {
+        return sin_reduced::<FULL>(x as f64) as f32;
+    }
+    let (y, n, keep, add) = trig_input_f32(x);
+    let (s, c) = (sin_f32_kernel(y), cos_f32_kernel(y));
+    let v = if n & 1 == 0 { s } else { c };
+    let v = if n & 2 == 0 { v } else { -v };
+    keep_sign(v.mul_add(keep, add), x, keep) as f32
 }
 
 /// [`cos`] for `f32`, through `f64`.
@@ -1483,10 +1491,16 @@ pub fn cos_f32(x: f32) -> f32 {
     cos(x as f64) as f32
 }
 
-/// [`cos_reduced`] for `f32`, through `f64`.
+/// [`cos_reduced`] for `f32`, as [`sin_reduced_f32`].
 #[inline(always)]
 pub fn cos_reduced_f32<const FULL: bool>(x: f32) -> f32 {
-    cos_reduced::<FULL>(x as f64) as f32
+    if FULL {
+        return cos_reduced::<FULL>(x as f64) as f32;
+    }
+    let (y, n, _, _) = trig_input_f32(x);
+    let (s, c) = (sin_f32_kernel(y), cos_f32_kernel(y));
+    let v = if n & 1 == 0 { c } else { s };
+    (if (n + 1) & 2 == 0 { v } else { -v }) as f32
 }
 
 /// [`tan`] for `f32`, through `f64`.
@@ -1495,10 +1509,76 @@ pub fn tan_f32(x: f32) -> f32 {
     tan(x as f64) as f32
 }
 
-/// [`tan_reduced`] for `f32`, through `f64`.
+/// [`tan_reduced`] for `f32`, as [`sin_reduced_f32`].
 #[inline(always)]
 pub fn tan_reduced_f32<const FULL: bool>(x: f32) -> f32 {
-    tan_reduced::<FULL>(x as f64) as f32
+    if FULL {
+        return tan_reduced::<FULL>(x as f64) as f32;
+    }
+    let (y, n, keep, add) = trig_input_f32(x);
+    // sin / cos, each well within `f32`'s precision (musl's tangent polynomial is not, and
+    // rounds one result in ten the other way); tan(y + pi/2) = -cos(y) / sin(y).
+    let (s, c) = (sin_f32_kernel(y), cos_f32_kernel(y));
+    let (num, den) = if n & 1 == 0 { (s, c) } else { (-c, s) };
+    keep_sign((num / den).mul_add(keep, add), x, keep) as f32
+}
+
+/// `v` with the sign of `x` where `keep` is 0: `0 * v + x` is +0 for `x = -0`.
+#[inline(always)]
+fn keep_sign(v: f64, x: f32, keep: f64) -> f64 {
+    let sign = if keep == 0.0 {
+        u64::from(x.to_bits() >> 31) << 63
+    } else {
+        0
+    };
+    f64::from_bits(v.to_bits() | sign)
+}
+
+/// `x` less the nearest multiple `n pi/2`, in `f64` (exact enough below 2^28 pi/2, as musl's
+/// `__rem_pio2f`), `n`, and the product and sum that keep the result or give `x` itself, for
+/// `|x|` below 2^-12, where sin and tan round to `x` and the polynomial would make it inexact.
+#[inline(always)]
+fn trig_input_f32(x: f32) -> (f64, u64, f64, f64) {
+    const INV_PIO2: f64 = f64::from_bits(0x3fe4_5f30_6dc9_c883);
+    const PIO2_1: f64 = f64::from_bits(0x3ff9_21fb_5000_0000); // the first 25 bits of pi/2
+    const PIO2_1T: f64 = f64::from_bits(0x3e51_10b4_611a_6263); // pi/2 - PIO2_1
+    let xd = x as f64;
+    let f = xd.mul_add(INV_PIO2, SHIFT);
+    let n = f.to_bits();
+    let f = f - SHIFT;
+    let y = xd - f * PIO2_1 - f * PIO2_1T;
+    let tiny = x.to_bits() & !(1 << 31) < 0x3980_0000;
+    let (keep, add) = if tiny { (0.0, xd) } else { (1.0, 0.0) };
+    // 0 for tiny `x`, whose powers would reach the subnormal numbers of `f64` and raise the
+    // underflow error; cos(0) = 1 is right for them too.
+    (if tiny { 0.0 } else { y }, n, keep, add)
+}
+
+/// musl's `__sindf`: sin on `[-pi/4, pi/4]`, within 0.5 ULP of `f32` once rounded.
+#[inline(always)]
+fn sin_f32_kernel(x: f64) -> f64 {
+    const S1: f64 = f64::from_bits(0xbfc5_5555_54cb_ac77);
+    const S2: f64 = f64::from_bits(0x3f81_1110_896e_fbb2);
+    const S3: f64 = f64::from_bits(0xbf2a_00f9_e2ca_e774);
+    const S4: f64 = f64::from_bits(0x3ec6_cd87_8c3b_46a7);
+    let z = x * x;
+    let w = z * z;
+    let r = z.mul_add(S4, S3);
+    let s = z * x;
+    s.mul_add(z.mul_add(S2, S1), x) + s * w * r
+}
+
+/// musl's `__cosdf`: cos on `[-pi/4, pi/4]`.
+#[inline(always)]
+fn cos_f32_kernel(x: f64) -> f64 {
+    const C0: f64 = f64::from_bits(0xbfdf_ffff_fd0c_5e81);
+    const C1: f64 = f64::from_bits(0x3fa5_5553_e105_3a42);
+    const C2: f64 = f64::from_bits(0xbf56_c087_e80f_1e27);
+    const C3: f64 = f64::from_bits(0x3ef9_9342_e0ee_5069);
+    let z = x * x;
+    let w = z * z;
+    let r = z.mul_add(C3, C2);
+    w.mul_add(C1, z.mul_add(C0, 1.0)) + (w * z) * r
 }
 
 /// [`arctan2`] for `f32`, through `f64`.

@@ -252,7 +252,7 @@ fn as_value_error(e: PyErr) -> PyErr {
 }
 
 #[pyfunction]
-#[pyo3(signature = (data, dtype, comments, delimiter, skip_header, skip_footer, usecols, missing_values, filling_values, ndmin, encoding_name, convert))]
+#[pyo3(signature = (data, dtype, comments, delimiter, skip_header, skip_footer, usecols, missing_values, filling_values, ndmin, encoding_name, convert, names=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn _genfromtxt(
     py: Python<'_>,
@@ -268,7 +268,18 @@ pub fn _genfromtxt(
     ndmin: usize,
     encoding_name: Option<&str>,
     convert: Option<&Obj<'_>>,
+    names: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    // `True` reads them from the file; a string has them between commas.
+    let flag = names.filter(|n| n.is_instance_of::<pyo3::types::PyBool>());
+    let from_header = flag.is_some_and(|n| n.is_truthy().unwrap_or(false));
+    let names = match names.filter(|n| !n.is_none() && flag.is_none()) {
+        None => None,
+        Some(n) => Some(match n.cast::<PyString>() {
+            Ok(s) => s.to_str()?.split(',').map(str::to_string).collect(),
+            Err(_) => n.extract::<Vec<String>>()?,
+        }),
+    };
     let fill = match filling_values.filter(|f| !f.is_none()) {
         Some(f) => Some(
             infer(f)?.ok_or_else(|| PyValueError::new_err("filling_values must be a number"))?,
@@ -286,6 +297,8 @@ pub fn _genfromtxt(
         filling_values: fill,
         ndmin,
         encoding: encoding(encoding_name)?,
+        names,
+        names_from_header: from_header,
     };
     let raised = Raised::default();
     let bytes = encoding_name == Some("bytes");
@@ -422,6 +435,7 @@ pub fn frombuffer(
         PyArray {
             inner,
             base: Some(buffer.clone().unbind()),
+            writeback: None,
         },
     )?
     .into_any())

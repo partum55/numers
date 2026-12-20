@@ -12,6 +12,7 @@ use crate::array::Array;
 use crate::dtype::DType;
 use crate::layout::{MAX_NDIM, Order, contiguous_strides};
 use crate::storage::Storage;
+use crate::strings::quote;
 
 const MAGIC: &[u8; 6] = b"\x93NUMPY";
 /// Where the data starts: a multiple of this, from the start of the file.
@@ -66,9 +67,16 @@ impl From<io::Error> for NpyError {
     }
 }
 
-/// Whether [`write_npy`] can write elements of `dtype`: an error for dtypes other than numbers.
+/// Whether [`write_npy`] can write elements of `dtype`: an error for records with overlapping
+/// fields, which NumPy pickles.
 pub fn check_npy(dtype: DType) -> crate::Result<()> {
-    dtype.numeric(".npy files")
+    match descr(dtype) {
+        Some(_) => Ok(()),
+        None => Err(crate::Error::NotYet {
+            op: ".npy files",
+            dtype,
+        }),
+    }
 }
 
 /// Writes `a` as `numpy.save` does, byte for byte: format 1.0, in native byte order. A C- or
@@ -77,7 +85,7 @@ pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
     let descr = descr(a.dtype()).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "numers writes only numbers to .npy files yet",
+            "numers cannot write records with overlapping fields to .npy files",
         )
     })?;
     // Test C first: 0-d, 1-d and empty arrays are both, and NumPy writes them as C.
@@ -105,7 +113,7 @@ pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
     };
     let fortran_word = if fortran { "True" } else { "False" };
     let mut header =
-        format!("{{'descr': '{descr}', 'fortran_order': {fortran_word}, 'shape': {dims}, }}");
+        format!("{{'descr': {descr}, 'fortran_order': {fortran_word}, 'shape': {dims}, }}");
     if let Some(&grow) = if fortran { shape.last() } else { shape.first() } {
         let digits = grow.to_string().len();
         header.extend(std::iter::repeat_n(
@@ -172,11 +180,10 @@ pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
     let header =
         std::str::from_utf8(&header).map_err(|_| NpyError::BadHeader("not UTF-8".into()))?;
     let Header {
-        descr,
+        dtype: (dtype, swap),
         fortran,
         shape,
     } = parse_header(header)?;
-    let (dtype, swap) = parse_descr(&descr).ok_or(NpyError::UnsupportedDtype(descr))?;
 
     if shape.len() > MAX_NDIM {
         return Err(NpyError::Array(crate::Error::TooManyDims(shape.len())));
@@ -224,24 +231,83 @@ pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
     .map_err(NpyError::Array)
 }
 
-/// NumPy's `dtype.str` in native byte order, or `None` for opaque elements.
+/// NumPy's `dtype.descr` as a Python literal: `'<f8'`, or a list of fields and padding for
+/// records, `[('x', '<i4'), ('', '|V4'), ('y', '<f8', (2,))]`. `None` for records with
+/// overlapping fields.
 fn descr(dtype: DType) -> Option<String> {
-    let code = match dtype {
-        DType::Bool => return Some("|b1".into()),
-        DType::I8 => return Some("|i1".into()),
-        DType::U8 => return Some("|u1".into()),
-        DType::I16 | DType::I32 | DType::I64 => 'i',
-        DType::U16 | DType::U32 | DType::U64 => 'u',
-        DType::F16 | DType::F32 | DType::F64 => 'f',
-        DType::C64 | DType::C128 => 'c',
-        crate::dtype::not_numeric!() => return None,
+    let Some(layout) = dtype.fields() else {
+        return Some(format!("'{}'", dtype.typestr()));
     };
-    let order = if cfg!(target_endian = "little") {
-        '<'
-    } else {
-        '>'
-    };
-    Some(format!("{order}{code}{}", dtype.size()))
+    let mut parts = Vec::new();
+    for p in layout.pieces()? {
+        parts.push(match p {
+            Err(gap) => format!("('', '|V{gap}')"),
+            Ok(f) => {
+                let name = match &f.title {
+                    Some(t) => format!("({}, {})", quote(t), quote(&f.name)),
+                    None => quote(&f.name),
+                };
+                let shape = match f.shape[..] {
+                    [] => String::new(),
+                    _ => format!(", {}", crate::structured::tuple_text(&f.shape)),
+                };
+                format!("({name}, {}{shape})", descr(f.dtype)?)
+            }
+        });
+    }
+    Some(format!("[{}]", parts.join(", ")))
+}
+
+/// The fields of a `descr` list, the `[` already read; fields named `''` of raw bytes are padding.
+fn parse_fields(p: &mut Parser<'_>) -> Option<DType> {
+    let (mut fields, mut at) = (Vec::new(), 0usize);
+    while !p.eat(b']') {
+        p.expect(b'(')?;
+        let (title, name) = if p.eat(b'(') {
+            let title = p.string()?.to_string();
+            p.expect(b',')?;
+            let name = p.string()?.to_string();
+            p.expect(b')')?;
+            (Some(title), name)
+        } else {
+            (None, p.string()?.to_string())
+        };
+        p.expect(b',')?;
+        let dtype = if p.eat(b'[') {
+            parse_fields(p)?
+        } else {
+            let (d, swap) = parse_descr(p.string()?)?;
+            if swap {
+                return None;
+            }
+            d
+        };
+        let shape = if p.eat(b',') && p.peek() == Some(b'(') {
+            p.tuple_any()?
+        } else {
+            Vec::new()
+        };
+        p.expect(b')')?;
+        let f = crate::structured::Field {
+            name,
+            title,
+            offset: at,
+            shape,
+            ..crate::structured::Field::new("", dtype)
+        };
+        at = at.checked_add(f.size())?;
+        if !(f.name.is_empty()
+            && f.title.is_none()
+            && dtype.kind_char() == 'V'
+            && dtype.fields().is_none())
+        {
+            fields.push(f);
+        }
+        if !p.eat(b',') && p.peek() != Some(b']') {
+            return None;
+        }
+    }
+    crate::structured::StructLayout::placed(fields, Some(at), false).ok()
 }
 
 /// The dtype of a descr string, and whether its bytes need swapping to native order.
@@ -262,7 +328,8 @@ fn parse_descr(descr: &str) -> Option<(DType, bool)> {
         "f8" => DType::F64,
         "c8" => DType::C64,
         "c16" => DType::C128,
-        _ => return None,
+        // Strings, raw bytes and times, in native order only.
+        _ => return DType::parse(descr).ok().map(|d| (d, false)),
     };
     let foreign = if cfg!(target_endian = "little") {
         ">"
@@ -277,7 +344,7 @@ fn parse_descr(descr: &str) -> Option<(DType, bool)> {
 }
 
 struct Header {
-    descr: String,
+    dtype: (DType, bool),
     fortran: bool,
     shape: Vec<usize>,
 }
@@ -293,12 +360,17 @@ fn parse_header(text: &str) -> Result<Header, NpyError> {
         p.expect(b':').ok_or_else(bad)?;
         let seen = match key {
             "descr" => {
-                if p.peek() == Some(b'[') {
-                    return Err(NpyError::UnsupportedDtype("a structured dtype".into()));
-                }
-                descr
-                    .replace(p.string().ok_or_else(bad)?.to_string())
-                    .is_some()
+                let d = if p.eat(b'[') {
+                    let d = parse_fields(&mut p);
+                    (
+                        d.ok_or_else(|| NpyError::UnsupportedDtype("this list of fields".into()))?,
+                        false,
+                    )
+                } else {
+                    let s = p.string().ok_or_else(bad)?;
+                    parse_descr(s).ok_or_else(|| NpyError::UnsupportedDtype(s.into()))?
+                };
+                descr.replace(d).is_some()
             }
             "fortran_order" => fortran.replace(p.boolean().ok_or_else(bad)?).is_some(),
             "shape" => shape.replace(p.tuple().ok_or_else(bad)?).is_some(),
@@ -312,8 +384,8 @@ fn parse_header(text: &str) -> Result<Header, NpyError> {
         return Err(bad());
     }
     match (descr, fortran, shape) {
-        (Some(descr), Some(fortran), Some(shape)) => Ok(Header {
-            descr,
+        (Some(dtype), Some(fortran), Some(shape)) => Ok(Header {
+            dtype,
             fortran,
             shape,
         }),
@@ -373,6 +445,20 @@ impl<'a> Parser<'a> {
         } else {
             None
         }
+    }
+
+    /// A tuple of integers, `(n)` too, as a field's shape may be.
+    fn tuple_any(&mut self) -> Option<Vec<usize>> {
+        let start = self.0;
+        self.tuple().or_else(|| {
+            self.0 = start;
+            self.expect(b'(')?;
+            let digits = self.0.iter().take_while(|b| b.is_ascii_digit()).count();
+            let n = std::str::from_utf8(&self.0[..digits]).ok()?.parse().ok()?;
+            self.0 = &self.0[digits..];
+            self.expect(b')')?;
+            Some(vec![n])
+        })
     }
 
     /// A tuple of integers: `()`, `(n,)` or `(a, b, ...)`, with an optional trailing comma.

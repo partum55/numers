@@ -6,12 +6,14 @@ use std::io::{Read, Write};
 
 use crate::array::Array;
 use crate::dtype::DType;
+use crate::element::Element;
 use crate::error::{Error, Result};
 use crate::io_binary::io_err;
 use crate::kernels::complex::Complex;
 use crate::layout::Order;
 use crate::print::{Trim, complex_str, float_str};
 use crate::scalar::Scalar;
+use crate::structured::{Field, StructLayout};
 
 // Parsing
 
@@ -415,7 +417,9 @@ pub fn loadtxt_with(
     o: &LoadTxt,
     converters: &mut [(Option<isize>, Converter<'_>)],
 ) -> Result<Array> {
-    o.dtype.numeric("reading text files")?;
+    if o.dtype.fields().is_none() {
+        o.dtype.numeric("reading text files")?;
+    }
     let text = read_text(r, o.encoding)?;
     if let Some(quote) = o.quotechar {
         return load_rows(&quoted_rows(&text, o, quote)?, o, converters);
@@ -441,6 +445,14 @@ fn load_rows<S: AsRef<str>>(
 ) -> Result<Array> {
     let usecols = o.usecols.as_deref();
     let width = check_width(rows)?;
+    if o.dtype.fields().is_some() {
+        if !converters.is_empty() {
+            return Err(Error::NotImplemented(
+                "loadtxt with converters and a structured dtype",
+            ));
+        }
+        return ensure_ndmin(records(rows, o.dtype, None)?, o.ndmin);
+    }
     let of = match rows.len() {
         0 => Vec::new(),
         _ => converter_of(converters, width, usecols)?,
@@ -467,6 +479,106 @@ fn load_rows<S: AsRef<str>>(
     Ok(if o.unpack { a.t() } else { a })
 }
 
+/// What fills a text field of a record that is missing or does not read: `None` to fail.
+type Fill<'a> = Option<&'a dyn Fn(DType, &str) -> Option<Element>>;
+
+/// The rows as records of `dtype`: a text field for each of its
+/// [`leaves`](crate::structured::leaves), nested records and fields with a shape flattened.
+fn records<S: AsRef<str>>(rows: &[(usize, Vec<S>)], dtype: DType, fill: Fill<'_>) -> Result<Array> {
+    let leaves = crate::structured::leaves(dtype);
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, (line, fields)) in rows.iter().enumerate() {
+        if fields.len() != leaves.len() {
+            return Err(Error::Value(format!(
+                "line {line}: {} columns for records of {} values",
+                fields.len(),
+                leaves.len()
+            )));
+        }
+        let mut row = Vec::with_capacity(leaves.len());
+        for (j, (t, &(_, d))) in fields.iter().zip(&leaves).enumerate() {
+            let t = t.as_ref();
+            if let Some(e) = fill.and_then(|f| f(d, t)) {
+                row.push(e);
+            } else if d.is_numeric() {
+                row.push(Element::Scalar(parse_token(t, d).ok_or_else(|| {
+                    Error::Value(format!(
+                        "could not convert string '{t}' to {} at row {i}, column {}.",
+                        d.name(),
+                        j + 1
+                    ))
+                })?));
+            } else {
+                row.push(Element::Str(t.to_string()));
+            }
+        }
+        out.push(row);
+    }
+    crate::structured::from_leaves(dtype, &out)
+}
+
+/// Field names as NumPy's `genfromtxt` cleans them: trimmed, spaces made `_`, the characters
+/// ``~!@#$%^&*()-=+\|]}[{';: /?.>,<`` dropped, `_` after `return`, `file` and `print`, `f{i}`
+/// for none left.
+fn clean_names(names: Vec<String>) -> Vec<String> {
+    let drop = "~!@#$%^&*()-=+\\|]}[{';: /?.>,<";
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let n: String = n
+                .trim()
+                .replace(' ', "_")
+                .chars()
+                .filter(|c| !drop.contains(*c))
+                .collect();
+            match n.as_str() {
+                "" => format!("f{i}"),
+                "return" | "file" | "print" => n + "_",
+                _ => n,
+            }
+        })
+        .collect()
+}
+
+/// The names in the first line after `skip` that has fields, the text after a comment marker
+/// included, and the number of lines up to it.
+fn header_names(
+    text: &str,
+    skip: usize,
+    comments: &str,
+    delimiter: Option<&str>,
+) -> (usize, Vec<String>) {
+    for (i, line) in text.lines().enumerate().skip(skip) {
+        let line = match line.find(comments) {
+            Some(k) if !comments.is_empty() => line[k + comments.len()..].replace(comments, ""),
+            _ => line.to_string(),
+        };
+        let names: Vec<String> = fields(&line, delimiter)
+            .iter()
+            .map(|s| s.trim().to_string())
+            .collect();
+        if !names.is_empty() {
+            return (i + 1, names);
+        }
+    }
+    (skip, Vec::new())
+}
+
+/// `dtype` with the fields `names`: its own renamed, or, for a dtype without fields, a field of
+/// it for each name.
+fn named_dtype(dtype: DType, names: &[String]) -> Result<DType> {
+    let Some(layout) = dtype.fields() else {
+        let fields = names.iter().map(|n| Field::new(n, dtype)).collect();
+        return StructLayout::packed(fields, false);
+    };
+    let mut fields = layout.fields().to_vec();
+    for (f, n) in fields.iter_mut().zip(names) {
+        f.name.clone_from(n);
+    }
+    StructLayout::placed(fields, Some(layout.size()), layout.is_aligned())
+}
+
 /// Options of [`genfromtxt`], with NumPy's defaults.
 #[derive(Clone, Debug)]
 pub struct GenFromTxt {
@@ -488,6 +600,12 @@ pub struct GenFromTxt {
     /// At least this many axes: 0, 1 or 2.
     pub ndmin: usize,
     pub encoding: Encoding,
+    /// The names of the fields of records, one per column (or per column of all, with
+    /// `usecols`). With names the result is records, also of a `dtype` without fields.
+    pub names: Option<Vec<String>>,
+    /// Read the names from the first line with fields after `skip_header`, comment or not
+    /// (NumPy's `names=True`).
+    pub names_from_header: bool,
 }
 
 impl Default for GenFromTxt {
@@ -503,6 +621,8 @@ impl Default for GenFromTxt {
             filling_values: None,
             ndmin: 0,
             encoding: Encoding::Utf8,
+            names: None,
+            names_from_header: false,
         }
     }
 }
@@ -511,8 +631,10 @@ impl Default for GenFromTxt {
 /// fields take the filling value instead of failing.
 ///
 /// With `dtype: None` each column takes the first of bool, int64, float64 and complex128 that
-/// reads all its fields, as NumPy's `dtype=None` does. NumPy gives a structured array when the
-/// columns differ or one needs a string or `longdouble`; that is [`Error::NotImplemented`] here.
+/// reads all its fields, else the narrowest `U` that holds it, as NumPy's `dtype=None` does.
+/// Columns of different types, or `names`, make records; a structured `dtype` reads a text field
+/// for each single element of a record. A column of hexadecimal floats, which NumPy reads as
+/// `longdouble`, is [`Error::NotImplemented`].
 pub fn genfromtxt(r: impl Read, o: &GenFromTxt) -> Result<Array> {
     genfromtxt_with(r, o, &mut [])
 }
@@ -527,17 +649,54 @@ pub fn genfromtxt_with(
     let text = read_text(r, o.encoding)?;
     let usecols = o.usecols.as_deref();
     let comments = [o.comments.clone()];
-    let mut rows = rows(
-        &text,
-        o.skip_header,
-        &comments,
-        o.delimiter.as_deref(),
-        usecols,
-    )?;
+    let (skip, mut names) = match o.names_from_header {
+        true => {
+            let (skip, names) =
+                header_names(&text, o.skip_header, &o.comments, o.delimiter.as_deref());
+            (skip, Some(names))
+        }
+        false => (o.skip_header, o.names.clone()),
+    };
+    if let (Some(n), Some(cols)) = (&names, usecols)
+        && n.len() > cols.len()
+    {
+        names = Some(pick(n.clone(), usecols, skip)?);
+    }
+    let names = names.map(clean_names);
+    let mut rows = rows(&text, skip, &comments, o.delimiter.as_deref(), usecols)?;
     let width = check_width(&rows)?;
     let Some(dtype) = o.dtype else {
-        return infer_table(rows, width, o, converters);
+        return infer_table(rows, width, o, names, converters);
     };
+    let dtype = match &names {
+        Some(n) => named_dtype(dtype, n)?,
+        None => dtype,
+    };
+    if dtype.fields().is_some() {
+        if !converters.is_empty() {
+            return Err(Error::NotImplemented(
+                "genfromtxt with converters and a structured dtype",
+            ));
+        }
+        rows.truncate(rows.len().saturating_sub(o.skip_footer));
+        let missing = |t: &str| t.is_empty() || o.missing_values.iter().any(|m| m.trim() == t);
+        let fill = |d: DType, t: &str| {
+            let t = t.trim();
+            if !missing(t) && (!d.is_numeric() || parse_token(t, d).is_some()) {
+                return None;
+            }
+            // As in NumPy, `filling_values` fills numbers only.
+            Some(match o.filling_values {
+                Some(v) if d.is_numeric() => Element::Scalar(v),
+                _ if d.is_float() || d.is_complex() => Element::Scalar(Scalar::F64(f64::NAN)),
+                _ if d == DType::Bool => Element::Scalar(Scalar::Bool(false)),
+                _ if d.is_numeric() => Element::Scalar(Scalar::I64(-1)),
+                _ if d.is_time() => Element::Str("NaT".into()),
+                _ => Element::Str(String::new()),
+            })
+        };
+        return ensure_ndmin(records(&rows, dtype, Some(&fill))?, o.ndmin);
+    }
     dtype.numeric("reading text files")?;
     rows.truncate(rows.len().saturating_sub(o.skip_footer));
     let fill = match o.filling_values {
@@ -624,6 +783,21 @@ impl Guess {
     }
 }
 
+/// Whether `t` is a float in hexadecimal, as `0x1.8p3`.
+fn hex_float(t: &str) -> bool {
+    let t = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let Some(body) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) else {
+        return false;
+    };
+    let (mantissa, exp) = body.split_once(['p', 'P']).unwrap_or((body, "0"));
+    let exp = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+    mantissa.bytes().any(|b| b.is_ascii_hexdigit())
+        && mantissa.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.')
+        && mantissa.matches('.').count() <= 1
+        && !exp.is_empty()
+        && exp.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// `t` without the underscores that Python allows between two digits of a number, or `None`
 /// if one stands anywhere else.
 fn python_digits(t: &str) -> Option<std::borrow::Cow<'_, str>> {
@@ -671,14 +845,15 @@ fn infer_table(
     mut rows: Vec<(usize, Vec<&str>)>,
     width: usize,
     o: &GenFromTxt,
+    names: Option<Vec<String>>,
     converters: &mut [(Option<isize>, Converter<'_>)],
 ) -> Result<Array> {
     const STRUCTURED: Error = Error::NotImplemented(
-        "genfromtxt(dtype=None) with no data, with columns of different types or with a column of \
-         strings or longdouble: NumPy returns a structured array there, which numers does not have",
+        "genfromtxt(dtype=None) with a converter that fails on the first row: NumPy returns a \
+         structured array of text there, which numers does not make",
     );
     if rows.is_empty() {
-        return Err(STRUCTURED);
+        return Array::zeros(StructLayout::packed(Vec::new(), false)?, &[0], Order::C);
     }
     let usecols = o.usecols.as_deref();
     let missing = |t: &str| t.is_empty() || o.missing_values.iter().any(|m| m.trim() == t);
@@ -721,6 +896,14 @@ fn infer_table(
                     .into_iter()
                     .find(|g| column().all(|t| g.read(t).is_some() || missing(t.trim())))
                     .unwrap_or(Guess::Other);
+                if guess == Guess::Other
+                    && column().all(|t| hex_float(t.trim()) || missing(t.trim()))
+                {
+                    return Err(Error::NotImplemented(
+                        "genfromtxt(dtype=None) of a column of hexadecimal floats, which NumPy reads \
+                         as longdouble",
+                    ));
+                }
                 let fill = match (o.filling_values, guess) {
                     (Some(v), _) => v,
                     (None, g) => g.missing(),
@@ -737,11 +920,45 @@ fn infer_table(
     }
     let mut kinds: Vec<_> = columns.iter().filter(|c| c.1).map(|c| c.0).collect();
     kinds.dedup();
-    let dtype = match kinds[..] {
-        [Some(d)] => d,
-        _ => return Err(STRUCTURED),
-    };
     rows.truncate(rows.len().saturating_sub(o.skip_footer));
+    let dtype = match kinds[..] {
+        [Some(d)] if names.is_none() => d,
+        _ => {
+            // Records, a field for each column; text in the narrowest `U` that holds it.
+            let mut fields = Vec::with_capacity(width);
+            for (j, c) in columns.iter().enumerate() {
+                let d = match c.0 {
+                    Some(d) => d,
+                    None => {
+                        let n = rows
+                            .iter()
+                            .map(|r| r.1[j].chars().count())
+                            .max()
+                            .unwrap_or(0);
+                        DType::Str(u32::try_from(n.max(1)).map_err(|_| Error::Overflow)?)
+                    }
+                };
+                let name = names
+                    .as_ref()
+                    .and_then(|n| n.get(j))
+                    .cloned()
+                    .unwrap_or_default();
+                fields.push(Field::new(&name, d));
+            }
+            let dtype = StructLayout::packed(fields, false)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (i, (_, texts)) in rows.iter().enumerate() {
+                let row = columns.iter().zip(texts).map(|(c, t)| match c.0 {
+                    Some(_) => Element::Scalar(c.2[i]),
+                    None if missing(t.trim()) => Element::Str(String::new()),
+                    None => Element::Str((*t).to_string()),
+                });
+                out.push(row.collect());
+            }
+            let a = crate::structured::from_leaves(dtype, &out)?;
+            return ensure_ndmin(a, o.ndmin);
+        }
+    };
     let mut values = Vec::with_capacity(rows.len() * width);
     for i in 0..rows.len() {
         for c in &columns {
@@ -1117,10 +1334,31 @@ impl Default for SaveTxt {
 /// `numpy.savetxt`: a 1-d array as one column, a 2-d array as rows. Complex elements are written as
 /// ` (re+imj)` with the format applied to each part.
 pub fn savetxt(mut w: impl Write, a: &Array, o: &SaveTxt) -> Result<()> {
-    a.dtype().numeric("savetxt")?;
-    let (rows, cols) = match *a.shape() {
-        [n] => (n, 1),
-        [n, m] => (n, m),
+    // Records are rows of their fields, each a number.
+    let fields = match a.dtype().fields() {
+        Some(layout) => {
+            let a = a.reshape(&[a.len()]).unwrap_or_else(|| a.flatten(Order::C));
+            let mut fields = Vec::with_capacity(layout.fields().len());
+            for f in layout.fields() {
+                if !f.shape.is_empty() || !f.dtype.is_numeric() {
+                    return Err(Error::NotYet {
+                        op: "savetxt of records with fields other than single numbers",
+                        dtype: f.dtype,
+                    });
+                }
+                fields.push(crate::structured::field(&a, &f.name)?);
+            }
+            Some(fields)
+        }
+        None => {
+            a.dtype().numeric("savetxt")?;
+            None
+        }
+    };
+    let (rows, cols) = match (&fields, a.shape()) {
+        (Some(f), _) => (a.len(), f.len()),
+        (None, &[n]) => (n, 1),
+        (None, &[n, m]) => (n, m),
         _ => return Err(Error::InvalidValue),
     };
     let complex = matches!(a.dtype(), DType::C64 | DType::C128);
@@ -1157,7 +1395,9 @@ pub fn savetxt(mut w: impl Write, a: &Array, o: &SaveTxt) -> Result<()> {
     for i in 0..rows {
         row.clear();
         for j in 0..cols {
-            let x = if a.ndim() == 1 {
+            let x = if let Some(f) = &fields {
+                f[j].get_scalar(&[i])?
+            } else if a.ndim() == 1 {
                 a.get_scalar(&[i])?
             } else {
                 a.get_scalar(&[i, j])?
@@ -1284,6 +1524,61 @@ mod tests {
     }
 
     #[test]
+    fn records_from_text() {
+        let d = DType::parse("i4,(2,)f8,U2").unwrap();
+        let o = LoadTxt {
+            dtype: d,
+            ..Default::default()
+        };
+        let a = loadtxt("1 2 3 ab\n4 5 6 c".as_bytes(), &o).unwrap();
+        assert_eq!(a.shape(), &[2]);
+        assert_eq!(
+            a.element(&[1]).unwrap().text().unwrap(),
+            "(4, [5.0, 6.0], 'c')"
+        );
+        // A field that does not read is an error for loadtxt, a filling value for genfromtxt.
+        assert!(loadtxt("1 x 3 ab".as_bytes(), &o).is_err());
+        let o = GenFromTxt {
+            dtype: Some(d),
+            delimiter: Some(",".into()),
+            ..Default::default()
+        };
+        let a = genfromtxt("1,x,3,".as_bytes(), &o).unwrap();
+        assert_eq!(
+            a.element(&[]).unwrap().text().unwrap(),
+            "(1, [nan, 3.0], '')"
+        );
+        // Names from the first line, comment or not, cleaned as NumPy cleans them.
+        let o = GenFromTxt {
+            dtype: None,
+            names_from_header: true,
+            ..Default::default()
+        };
+        let a = genfromtxt("# a b.c print\n1 2.5 x".as_bytes(), &o).unwrap();
+        assert_eq!(
+            a.dtype().to_string(),
+            "[('a', '<i8'), ('bc', '<f8'), ('print_', '<U1')]"
+        );
+        let o = GenFromTxt {
+            names: Some(vec!["p".into(), "q".into()]),
+            ..Default::default()
+        };
+        let a = genfromtxt("1 2\n3 4".as_bytes(), &o).unwrap();
+        assert_eq!(a.dtype().to_string(), "[('p', '<f8'), ('q', '<f8')]");
+        let mut out = Vec::new();
+        savetxt(
+            &mut out,
+            &a,
+            &SaveTxt {
+                fmt: Fmt::Str("%g".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "1 2\n3 4\n");
+    }
+
+    #[test]
     fn genfromtxt_infers_dtype() {
         let infer = |text: &str, delimiter: Option<&str>| {
             let o = GenFromTxt {
@@ -1299,13 +1594,10 @@ mod tests {
         let a = infer("TRUE False\ntRuE false", None).unwrap();
         let v: Vec<_> = (0..4).map(|i| a.item_flat(i).unwrap()).collect();
         assert_eq!(v, [true, false, true, false].map(Scalar::Bool));
-        let a = infer("1_000 +2\n-3 nan", None);
-        assert!(
-            matches!(a, Err(Error::NotImplemented(_))),
-            "int and float columns"
-        );
-        let a = infer("1_000 2.5\n-3 nan", None);
-        assert!(matches!(a, Err(Error::NotImplemented(_))));
+        // Columns of different types make records.
+        let records = |a: Result<Array>| a.unwrap().dtype().fields().is_some();
+        assert!(records(infer("1_000 +2\n-3 nan", None)));
+        assert!(records(infer("1_000 2.5\n-3 nan", None)));
         let a = infer("1.5 inf\n-Infinity 2", None).unwrap();
         assert_eq!(a.dtype(), DType::F64);
         let a = infer("1j 2j\n(1-2j) 3", None).unwrap();
@@ -1320,18 +1612,21 @@ mod tests {
             ",\n,",
             "true,\n,false",
             "a 1",
-            "0x10 1",
             "1__0 2",
             "99999999999999999999 1",
         ] {
             assert!(
-                matches!(
-                    infer(text, text.contains(',').then_some(",")),
-                    Err(Error::NotImplemented(_))
-                ),
+                records(infer(text, text.contains(',').then_some(","))),
                 "{text:?}"
             );
         }
+        let a = infer("a 1\nbcd 2", None).unwrap();
+        assert_eq!(a.dtype().to_string(), "[('f0', '<U3'), ('f1', '<i8')]");
+        // NumPy reads hexadecimal floats as longdouble.
+        assert!(matches!(
+            infer("0x10 1", None),
+            Err(Error::NotImplemented(_))
+        ));
         let a = infer("5", None).unwrap();
         assert_eq!((a.dtype(), a.shape()), (DType::I64, &[][..]));
         // skip_footer drops rows, but NumPy reads the type off them too.
@@ -1340,8 +1635,8 @@ mod tests {
             skip_footer: 1,
             ..Default::default()
         };
-        let a = genfromtxt("1 2\n3.5 4".as_bytes(), &o);
-        assert!(matches!(a, Err(Error::NotImplemented(_))));
+        let a = genfromtxt("1 2\n3.5 4".as_bytes(), &o).unwrap();
+        assert_eq!(a.dtype().to_string(), "[('f0', '<f8'), ('f1', '<i8')]");
         let a = genfromtxt(
             "1 2\n3 4.5".as_bytes(),
             &GenFromTxt {
@@ -1349,7 +1644,7 @@ mod tests {
                 ..o.clone()
             },
         );
-        assert!(a.is_err());
+        assert!(records(a));
         let a = genfromtxt("1 2\n3 4".as_bytes(), &o).unwrap();
         assert_eq!(a.to_vec::<i64>().unwrap(), vec![1, 2]);
         let fill = GenFromTxt {

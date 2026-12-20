@@ -163,7 +163,7 @@ fn errors() {
     ));
     let h = "{'descr': '<f16', 'fortran_order': False, 'shape': (1,), }\n";
     assert!(matches!(with_header(h), NpyError::UnsupportedDtype(d) if d == "<f16"));
-    let h = "{'descr': [('a', '<f8')], 'fortran_order': False, 'shape': (1,), }\n";
+    let h = "{'descr': [('a', '>f8')], 'fortran_order': False, 'shape': (1,), }\n";
     assert!(matches!(with_header(h), NpyError::UnsupportedDtype(_)));
     for h in [
         "{'descr': '<f8', 'fortran_order': False}",
@@ -187,6 +187,41 @@ fn errors() {
         [7, 9]
     );
 
+    // Raw bytes are written as `|V16`, whatever their alignment.
     let opaque = Array::zeros(DType::opaque(16, 8).unwrap(), &[2], Order::C).unwrap();
-    assert!(write_npy(&mut Vec::new(), &opaque).is_err());
+    let back = read_npy(&mut written(&opaque).as_slice()).unwrap();
+    assert_eq!((back.dtype().size(), back.shape()), (16, &[2][..]));
+}
+
+#[test]
+fn records_round_trip() {
+    // Padding is written as fields named '' and dropped on reading.
+    for code in ["i4,f8", "i1,(2,3)f4,U2,S3", "i2,V3,M8[s]"] {
+        let d = DType::parse(code).unwrap();
+        let a = Array::zeros(d, &[3], Order::C).unwrap();
+        let b = read_npy(&mut written(&a).as_slice()).unwrap();
+        assert_eq!((b.dtype(), b.shape()), (d, a.shape()), "{code}");
+    }
+    let header = |descr: &str| {
+        let h = format!("{{'descr': {descr}, 'fortran_order': False, 'shape': (1,), }}");
+        let mut out = b"\x93NUMPY\x01\x00".to_vec();
+        out.extend(u16::try_from(h.len()).unwrap().to_le_bytes());
+        out.extend(h.bytes());
+        out.extend([0u8; 32]);
+        out
+    };
+    let a = read_npy(
+        &mut header("[('a', '<i2'), ('', '|V2'), (('t', 'b'), [('c', '<f4', (2,))])]").as_slice(),
+    );
+    let d = a.unwrap().dtype();
+    assert_eq!(d.size(), 12);
+    let fields = d.fields().unwrap().fields();
+    assert_eq!(
+        (fields[1].offset, fields[1].title.as_deref()),
+        (4, Some("t"))
+    );
+    assert!(matches!(
+        read_npy(&mut header("[('a', '>i4')]").as_slice()),
+        Err(NpyError::UnsupportedDtype(_))
+    ));
 }

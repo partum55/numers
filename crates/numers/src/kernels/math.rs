@@ -2333,6 +2333,12 @@ mod tests {
         (worst, at)
     }
 
+    // Our kernels are plain Rust and give the same bits everywhere; the reference is the C library,
+    // and only glibc's is this exact (MSVC's expm1 and Apple's tan are 3 ULP off in places).
+    #[cfg_attr(
+        not(all(target_os = "linux", target_env = "gnu")),
+        ignore = "compares with glibc's libm"
+    )]
     #[test]
     fn exp2_log2_log10_are_within_one_ulp() {
         let (w, at) = worst(super::exp2, f64::exp2, samples(7, -1080.0, 1030.0));
@@ -2380,6 +2386,12 @@ mod tests {
         fn atanh(x: f64) -> f64;
     }
 
+    // Our kernels are plain Rust and give the same bits everywhere; the reference is the C library,
+    // and only glibc's is this exact (MSVC's expm1 and Apple's tan are 3 ULP off in places).
+    #[cfg_attr(
+        not(all(target_os = "linux", target_env = "gnu")),
+        ignore = "compares with glibc's libm"
+    )]
     #[test]
     fn hyperbolic_and_near_one_functions_are_within_one_ulp() {
         let c_asinh = |x| unsafe { asinh(x) };
@@ -2433,6 +2445,12 @@ mod tests {
         }
     }
 
+    // Our kernels are plain Rust and give the same bits everywhere; the reference is the C library,
+    // and only glibc's is this exact (MSVC's expm1 and Apple's tan are 3 ULP off in places).
+    #[cfg_attr(
+        not(all(target_os = "linux", target_env = "gnu")),
+        ignore = "compares with glibc's libm"
+    )]
     #[test]
     fn cbrt_and_inverse_trigonometric_functions_are_within_one_ulp() {
         type Case<'a> = (&'a str, fn(f64) -> f64, fn(f64) -> f64, f64, f64);
@@ -2480,6 +2498,12 @@ mod tests {
         assert!(super::arctan(f64::NAN).is_nan());
     }
 
+    // Our kernels are plain Rust and give the same bits everywhere; the reference is the C library,
+    // and only glibc's is this exact (MSVC's expm1 and Apple's tan are 3 ULP off in places).
+    #[cfg_attr(
+        not(all(target_os = "linux", target_env = "gnu")),
+        ignore = "compares with glibc's libm"
+    )]
     #[test]
     fn arctan2_is_within_one_ulp_and_has_the_c_special_values() {
         let mut seed = 77u64;
@@ -2552,6 +2576,12 @@ mod tests {
         }
     }
 
+    // Our kernels are plain Rust and give the same bits everywhere; the reference is the C library,
+    // and only glibc's is this exact (MSVC's expm1 and Apple's tan are 3 ULP off in places).
+    #[cfg_attr(
+        not(all(target_os = "linux", target_env = "gnu")),
+        ignore = "compares with glibc's libm"
+    )]
     #[test]
     fn sin_cos_and_tan_are_within_one_ulp() {
         type Case<'a> = (&'a str, fn(f64) -> f64, fn(f64) -> f64);

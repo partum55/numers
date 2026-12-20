@@ -6,6 +6,13 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- The 21 ufuncs that call the C library one element at a time (`sinh`, `cosh`, `cbrt`, `exp2`, `expm1`, `log2`,
+  `log10`, `log1p`, the trigonometric and inverse hyperbolic functions, `arctan2`, `logaddexp`, `logaddexp2`,
+  `float_power`) use threads from 32,768 elements instead of 131,072: 2x–3.4x faster from 50,000 to 131,072
+  elements, with the same results to the bit.
+
 ## [1.0.0] - 2026-12-19
 
 The first stable release of numers 1.x. Since 0.1.7, numers is no longer a layer over NumPy: it is a complete array

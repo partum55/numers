@@ -467,6 +467,17 @@ pub(crate) fn one_fp<A: Item, O: Item>(
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, O) -> u8 + Sync,
 ) -> (bool, u8) {
+    one_fp_grain(c, f, quiet, fp, crate::kernels::walk::GRAIN)
+}
+
+/// [`one_fp`] in pieces of at least `grain` elements for threads.
+pub(crate) fn one_fp_grain<A: Item, O: Item>(
+    c: &Call,
+    f: impl Fn(A) -> O + Sync,
+    quiet: impl Fn(O) -> bool + Sync,
+    fp: impl Fn(A, O) -> u8 + Sync,
+    grain: usize,
+) -> (bool, u8) {
     c.check::<A, O>();
     if !c.track_fp {
         return one::<A, O>(c, f);
@@ -505,6 +516,7 @@ pub(crate) fn one_fp<A: Item, O: Item>(
             f,
             quiet,
             fp,
+            grain,
         )
     };
     (true, flags)
@@ -515,6 +527,17 @@ pub(crate) fn two_fp<A: Item, O: Item>(
     f: impl Fn(A, A) -> O + Sync,
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, A, O) -> u8 + Sync,
+) -> (bool, u8) {
+    two_fp_grain(c, f, quiet, fp, crate::kernels::walk::GRAIN)
+}
+
+/// [`two_fp`] in pieces of at least `grain` elements for threads.
+pub(crate) fn two_fp_grain<A: Item, O: Item>(
+    c: &Call,
+    f: impl Fn(A, A) -> O + Sync,
+    quiet: impl Fn(O) -> bool + Sync,
+    fp: impl Fn(A, A, O) -> u8 + Sync,
+    grain: usize,
 ) -> (bool, u8) {
     c.check::<A, O>();
     if !c.track_fp {
@@ -557,6 +580,7 @@ pub(crate) fn two_fp<A: Item, O: Item>(
             f,
             quiet,
             fp,
+            grain,
         )
     };
     (true, flags)

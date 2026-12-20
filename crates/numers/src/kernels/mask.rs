@@ -122,20 +122,49 @@ pub(crate) fn select<T: Copy + Send + Sync>(src: &[T], m: &[RawBool], block: usi
     par::parts(out, &sizes, |p, part| {
         let (from, to, _) = pieces[p];
         let src = &src[from * block..to * block];
+        let m = &m[from..to];
+        if block != 1 {
+            walk::simd(
+                #[inline(always)]
+                || {
+                    compact(
+                        m,
+                        block,
+                        part,
+                        |i| src[i],
+                        |i, o| o.copy_from_slice(&src[i * block..(i + 1) * block]),
+                    );
+                },
+            );
+            return;
+        }
         walk::simd(
             #[inline(always)]
-            || {
-                compact(
-                    &m[from..to],
-                    block,
-                    part,
-                    |i| src[i],
-                    |i, o| o.copy_from_slice(&src[i * block..(i + 1) * block]),
-                );
-            },
+            || select_stretches(src, m, part),
         );
     });
 }
+
+/// [`compact`] for blocks of one: stretches that are all false or all true (a sorted mask, a
+/// mask of a range) skip or copy at once; the others take the true elements one by one.
+#[inline(always)]
+fn select_stretches<T: Copy>(src: &[T], m: &[RawBool], out: &mut [T]) {
+    let mut k = 0usize;
+    for (s, run) in m.chunks(STRETCH).enumerate() {
+        let c = count_all(run);
+        let at = s * STRETCH;
+        if c == run.len() {
+            out[k..k + c].copy_from_slice(&src[at..at + c]);
+        } else if c > 0 {
+            let src = &src[at..at + run.len()];
+            compact(run, 1, &mut out[k..k + c], |i| src[i], |i, o| o[0] = src[i]);
+        }
+        k += c;
+    }
+}
+
+/// Mask elements counted at a time to find stretches that are all false or all true.
+const STRETCH: usize = 1 << 14;
 
 // The loops below are functions of their own, called from the closures that `walk::simd`
 // compiles for the processor: written in the closures themselves, they are not vectorized.
@@ -254,11 +283,52 @@ pub(crate) fn place<T: Copy + Send + Sync>(dst: &mut [T], m: &[RawBool], block: 
         }
         let src = &src[starts[p]..starts[p] + c * block];
         let m = &m[from..to];
+        if block != 1 {
+            walk::simd(
+                #[inline(always)]
+                || place_part(part, m, block, src),
+            );
+            return;
+        }
         walk::simd(
             #[inline(always)]
-            || place_part(part, m, block, src),
+            || place_stretches(part, m, src),
         );
     });
+}
+
+/// [`place_part`] for blocks of one, as `select` takes them: stretches all false or all true at
+/// once, few true elements one by one, the others without a branch.
+#[inline(always)]
+fn place_stretches<T: Copy>(part: &mut [T], m: &[RawBool], src: &[T]) {
+    let mut k = 0usize;
+    for (run, d) in m.chunks(STRETCH).zip(part.chunks_mut(STRETCH)) {
+        let c = count_all(run);
+        let src = &src[k..k + c];
+        if c == run.len() {
+            d.copy_from_slice(src);
+        } else if c * 16 < run.len() {
+            place_few(d, run, src);
+        } else if c > 0 {
+            place_part(d, run, 1, src);
+        }
+        k += c;
+    }
+}
+
+/// [`place_part`] for blocks of one where few elements of `m` are true: their positions as the
+/// set bits of words.
+#[inline(always)]
+fn place_few<T: Copy>(dst: &mut [T], m: &[RawBool], src: &[T]) {
+    let mut k = 0usize;
+    for (c, run) in m.chunks(64).enumerate() {
+        let mut b = bits(run);
+        while b != 0 {
+            dst[c * 64 + b.trailing_zeros() as usize] = src[k];
+            k += 1;
+            b &= b - 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -267,16 +337,23 @@ mod tests {
 
     fn mask(n: usize, seed: u64) -> Vec<RawBool> {
         let mut x = seed;
+        let kind = seed % 4;
         (0..n)
             .map(|i| {
                 x = x
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
-                // Runs of all false and all true too, and a byte other than 1 for true.
-                let b = match (i / 40) % 4 {
-                    0 => 0,
-                    1 => 2,
-                    _ => ((x >> 33) & 1) as u8,
+                let r = (x >> 33) % 100;
+                // Runs of all false and all true too, and a byte other than 1 for true; masks
+                // with true elements scattered half the time, rarely, nearly always, and one
+                // sorted mask, so that words of every kind come up.
+                let b = match (kind, (i / 40) % 4) {
+                    (3, _) => u8::from(i * 3 > n),
+                    (_, 0) => 0,
+                    (_, 1) => 2,
+                    (0, _) => u8::from(r < 50),
+                    (1, _) => u8::from(r < 3),
+                    _ => u8::from(r < 97),
                 };
                 RawBool(b)
             })
@@ -285,8 +362,9 @@ mod tests {
 
     #[test]
     fn selects_fills_and_places_like_a_plain_loop() {
-        for n in [0, 1, 15, 16, 17, 100, 1000, 3 * GRAIN + 5] {
-            let m = mask(n, n as u64 + 1);
+        let sizes = [0, 1, 15, 16, 17, 63, 64, 65, 100, 1000, 3 * GRAIN + 5];
+        for (n, seed) in sizes.into_iter().flat_map(|n| (0..4).map(move |s| (n, s))) {
+            let m = mask(n, n as u64 * 4 + seed);
             let on: Vec<usize> = (0..n).filter(|&i| m[i].0 != 0).collect();
             assert_eq!(count(&m), on.len());
             assert_eq!(positions(&m), on);

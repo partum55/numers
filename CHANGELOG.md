@@ -12,6 +12,10 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   numers' own vector code instead of the C library's, one element at a time: 1.3x–4.9x faster (`log10` from 0.12x of
   NumPy to 0.44x on 100,000 elements, 1.45x on 1,000,000). Each is within 1 ULP of the exact value, as before, and
   raises the same floating point errors; the last bit can differ from before. float32 goes through float64.
+- `cbrt`, `arctan`, `arcsin` and `arccos` are computed with numers' own vector code too: 1.5x–8.6x faster on
+  float64 (`arcsin` from 0.07x of NumPy to 0.33x on 100,000 elements, 1.17x on 1,000,000; `cbrt` 1.6x of NumPy on
+  1,000,000), 1.3x–4.9x on float32. Each is within 1 ULP of the exact value; float32 results are the float64 ones
+  rounded, where NumPy's own float32 versions can be up to 3 ULP off.
 - Every float ufunc that reports floating point errors is inlined into its vector loop; called through a function
   pointer, a long one such as `sinh` could end up compiled without AVX and FMA.
 

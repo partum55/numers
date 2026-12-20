@@ -207,6 +207,10 @@ macro_rules! float_trait {
             fn log1p(self) -> Self;
             fn sinh(self) -> Self;
             fn cosh(self) -> Self;
+            fn cbrt(self) -> Self;
+            fn arctan(self) -> Self;
+            fn arcsin(self) -> Self;
+            fn arccos(self) -> Self;
             $(fn $name(self) -> Self;)*
             $(fn $odd(self) -> Self;)*
         }
@@ -364,6 +368,10 @@ macro_rules! float_trait {
             #[inline(always)] fn log1p(self) -> Self { crate::kernels::math::Vector::log1p_vector(self) }
             #[inline(always)] fn sinh(self) -> Self { crate::kernels::math::Vector::sinh_vector(self) }
             #[inline(always)] fn cosh(self) -> Self { crate::kernels::math::Vector::cosh_vector(self) }
+            #[inline(always)] fn cbrt(self) -> Self { crate::kernels::math::Vector::cbrt_vector(self) }
+            #[inline(always)] fn arctan(self) -> Self { crate::kernels::math::Vector::arctan_vector(self) }
+            #[inline(always)] fn arcsin(self) -> Self { crate::kernels::math::Vector::arcsin_vector(self) }
+            #[inline(always)] fn arccos(self) -> Self { crate::kernels::math::Vector::arccos_vector(self) }
             $(#[inline(always)] fn $name(self) -> Self { float_trait!(@call $t self $name $($rust)?) })*
             $(#[inline(always)] fn $odd(self) -> Self {
                 if float_trait!(@tiny $t self) { self } else { float_trait!(@call $t self $odd $($odd_rust)?) }
@@ -578,14 +586,14 @@ const I0_B: [f64; 25] = [
 ];
 
 float_trait! {
-    sqrt, cbrt,
-    sin, cos, arccos = acos,
+    sqrt,
+    sin, cos,
     floor, ceil, trunc, rint = round_ties_even,
     radians = to_radians, degrees = to_degrees,
     ;
     // f(x) = x for zero and subnormal x: these give x itself there. The C library raises the
     // underflow error for them, NumPy does not.
-    tan, arcsin = asin, arctan = atan,
+    tan,
 }
 
 macro_rules! floats {

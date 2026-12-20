@@ -19,6 +19,10 @@ pub trait Vector {
     fn arctanh_vector(self) -> Self;
     fn arcsinh_vector(self) -> Self;
     fn arccosh_vector(self) -> Self;
+    fn cbrt_vector(self) -> Self;
+    fn arctan_vector(self) -> Self;
+    fn arcsin_vector(self) -> Self;
+    fn arccos_vector(self) -> Self;
 }
 
 impl Vector for f64 {
@@ -74,6 +78,22 @@ impl Vector for f64 {
     fn arccosh_vector(self) -> f64 {
         arccosh(self)
     }
+    #[inline(always)]
+    fn cbrt_vector(self) -> f64 {
+        cbrt(self)
+    }
+    #[inline(always)]
+    fn arctan_vector(self) -> f64 {
+        arctan(self)
+    }
+    #[inline(always)]
+    fn arcsin_vector(self) -> f64 {
+        arcsin(self)
+    }
+    #[inline(always)]
+    fn arccos_vector(self) -> f64 {
+        arccos(self)
+    }
 }
 
 impl Vector for f32 {
@@ -128,6 +148,22 @@ impl Vector for f32 {
     #[inline(always)]
     fn arccosh_vector(self) -> f32 {
         arccosh_f32(self)
+    }
+    #[inline(always)]
+    fn cbrt_vector(self) -> f32 {
+        cbrt_f32(self)
+    }
+    #[inline(always)]
+    fn arctan_vector(self) -> f32 {
+        arctan_f32(self)
+    }
+    #[inline(always)]
+    fn arcsin_vector(self) -> f32 {
+        arcsin_f32(self)
+    }
+    #[inline(always)]
+    fn arccos_vector(self) -> f32 {
+        arccos_f32(self)
     }
 }
 
@@ -811,6 +847,275 @@ pub fn arccosh_f32(x: f32) -> f32 {
     arccosh(x as f64) as f32
 }
 
+/// `x^(1/3)`, within 0.67 ULP: musl's `cbrt`, a first guess from dividing the exponent by 3, a
+/// polynomial to 23 bits and one Newton step. Subnormal numbers are taken as their mantissa
+/// times 2^-1074, whose cube root is exact to scale. No errors, as in the C library.
+#[inline(always)]
+pub fn cbrt(x: f64) -> f64 {
+    const B1: u32 = 715_094_163; // (1023 - 1023/3 - 0.03306235651) * 2^20
+    const P0: f64 = 1.87595182427177;
+    const P1: f64 = -1.8849797954337717;
+    const P2: f64 = 1.6214297201053545;
+    const P3: f64 = -0.758397934778766;
+    const P4: f64 = 0.14599619288661245;
+    const SIGN: u64 = 1 << 63;
+    let bits = x.to_bits();
+    let abs = bits & !SIGN;
+    // 0, infinities and NaN are themselves.
+    let special = abs == 0 || abs >= f64::INFINITY.to_bits();
+    let subnormal = abs < f64::MIN_POSITIVE.to_bits();
+    // The mantissa of a subnormal number through an integer conversion, which raises no errors.
+    let whole = (abs & 0x000f_ffff_ffff_ffff) as f64;
+    let a = f64::from_bits(if special {
+        1f64.to_bits()
+    } else if subnormal {
+        whole.to_bits()
+    } else {
+        abs
+    });
+    let hx = (a.to_bits() >> 32) as u32;
+    let t = f64::from_bits(((hx / 3 + B1) as u64) << 32);
+    let r = (t * t) * (t / a);
+    let t = t * ((P0 + r * (P1 + r * P2)) + ((r * r) * r) * (P3 + r * P4));
+    // Rounded away from 0 to 23 bits, so that t^3 is exact and the step below rounds once.
+    let t = f64::from_bits((t.to_bits() + 0x8000_0000) & 0xffff_ffff_c000_0000);
+    let s = t * t;
+    let r = a / s;
+    let w = t + t;
+    let r = (r - t) / (w + r);
+    let t = t + t * r;
+    // 2^-1074 = (2^-358)^3.
+    let t = if subnormal {
+        t * f64::from_bits(0x2990_0000_0000_0000)
+    } else {
+        t
+    };
+    if special {
+        x
+    } else {
+        f64::from_bits(t.to_bits() | (bits & SIGN))
+    }
+}
+
+/// `atan x`, within 1 ULP: fdlibm's, `|x|` reduced to below 7/16 with one of four reference
+/// points (`atan` of 1/2, 1, 3/2 and infinity in two parts each) and a polynomial of degree 22.
+/// No errors: `x` itself below 2^-27.
+#[inline(always)]
+pub fn arctan(x: f64) -> f64 {
+    const ATANHI: [f64; 4] = [
+        0.4636476090008061,
+        std::f64::consts::FRAC_PI_4,
+        0.982793723247329,
+        std::f64::consts::FRAC_PI_2,
+    ];
+    const ATANLO: [f64; 4] = [
+        2.2698777452961687e-17,
+        3.061616997868383e-17,
+        1.3903311031230998e-17,
+        6.123233995736766e-17,
+    ];
+    const AT: [f64; 11] = [
+        0.3333333333333293,
+        -0.19999999999876483,
+        0.14285714272503466,
+        -0.11111110405462356,
+        0.09090887133436507,
+        -0.0769187620504483,
+        0.06661073137387531,
+        -0.058335701337905735,
+        0.049768779946159324,
+        -0.036531572744216916,
+        0.016285820115365782,
+    ];
+    let abs = x.to_bits() & !(1 << 63);
+    let tiny = abs < 0x3e40_0000_0000_0000; // 2^-27
+    // The thresholds on the bits, which order positive numbers and NaN as their values do, and
+    // compare without errors for NaN, which takes the last branch and stays NaN. Tiny lanes
+    // compute with 2^-27 and huge ones with 2^66 (pi/2 to the last bit, as infinity), whose
+    // powers don't underflow.
+    let a = f64::from_bits(if abs > f64::INFINITY.to_bits() {
+        abs
+    } else {
+        abs.clamp(0x3e40_0000_0000_0000, 0x4410_0000_0000_0000)
+    });
+    let (id0, id1, id2) = (
+        abs >= 0x3fdc_0000_0000_0000, // 7/16
+        abs >= 0x3fe6_0000_0000_0000, // 11/16
+        abs >= 0x3ff3_0000_0000_0000, // 19/16
+    );
+    let id3 = abs >= 0x4003_8000_0000_0000; // 39/16
+    // One division for every lane, of the reduction it takes.
+    let (num, den) = if id3 {
+        (-1.0, a)
+    } else if id2 {
+        (a - 1.5, 1.0 + 1.5 * a)
+    } else if id1 {
+        (a - 1.0, a + 1.0)
+    } else if id0 {
+        (2.0 * a - 1.0, 2.0 + a)
+    } else {
+        (a, 1.0)
+    };
+    let y = num / den;
+    let z = y * y;
+    let w = z * z;
+    let s1 = z * (AT[0] + w * (AT[2] + w * (AT[4] + w * (AT[6] + w * (AT[8] + w * AT[10])))));
+    let s2 = w * (AT[1] + w * (AT[3] + w * (AT[5] + w * (AT[7] + w * AT[9]))));
+    let (hi, lo) = if id3 {
+        (ATANHI[3], ATANLO[3])
+    } else if id2 {
+        (ATANHI[2], ATANLO[2])
+    } else if id1 {
+        (ATANHI[1], ATANLO[1])
+    } else {
+        (ATANHI[0], ATANLO[0])
+    };
+    let near = y - y * (s1 + s2);
+    let far = hi - ((y * (s1 + s2) - lo) - y);
+    let v = if id0 { far } else { near };
+    // Tiny lanes become x itself, with a product and a sum that are exact. (A select of x here
+    // lets the compiler compute them with x itself, whose square underflows.)
+    let (keep, add) = if tiny {
+        (0.0, f64::from_bits(abs))
+    } else {
+        (1.0, 0.0)
+    };
+    let v = v * keep + add;
+    f64::from_bits(v.to_bits() | (x.to_bits() & (1 << 63)))
+}
+
+const PIO2_HI: f64 = std::f64::consts::FRAC_PI_2;
+const PIO2_LO: f64 = 6.123233995736766e-17;
+
+/// fdlibm's rational `R(z)` for `asin` and `acos`: `asin(x) = x + x R(x^2)` below 1/2.
+#[inline(always)]
+fn asin_r(z: f64) -> f64 {
+    const PS: [f64; 6] = [
+        0.16666666666666666,
+        -0.3255658186224009,
+        0.20121253213486293,
+        -0.04005553450067941,
+        0.0007915349942898145,
+        3.479331075960212e-05,
+    ];
+    const QS: [f64; 4] = [
+        -2.403394911734414,
+        2.0209457602335057,
+        -0.6882839716054533,
+        0.07703815055590194,
+    ];
+    let p = z * (PS[0] + z * (PS[1] + z * (PS[2] + z * (PS[3] + z * (PS[4] + z * PS[5])))));
+    let q = 1.0 + z * (QS[0] + z * (QS[1] + z * (QS[2] + z * QS[3])));
+    p / q
+}
+
+/// `asin x`, within 1 ULP: fdlibm's `x + x R(x^2)` below 1/2 and `pi/2 - 2 asin(sqrt((1 - |x|) / 2))`
+/// above, in two parts. `x` itself below 2^-26; beyond ±1 NaN and the invalid error.
+#[inline(always)]
+pub fn arcsin(x: f64) -> f64 {
+    let abs = x.to_bits() & !(1 << 63);
+    let tiny = abs < 0x3e50_0000_0000_0000; // 2^-26
+    let small = abs < 0x3fe0_0000_0000_0000; // 1/2
+    let inside = abs < 1f64.to_bits();
+    let one = abs == 1f64.to_bits();
+    let a = f64::from_bits(if inside { abs } else { 0x3fe8_0000_0000_0000 }); // 3/4 outside
+    // Tiny lanes compute with 0, whose square doesn't underflow, and add x exactly below.
+    let s_ = if tiny {
+        0.0
+    } else if small {
+        a
+    } else {
+        0.25
+    };
+    let near = s_ + s_ * asin_r(s_ * s_);
+    let b = if small { 0.75 } else { a };
+    let z = (1.0 - b) * 0.5;
+    let s = z.sqrt();
+    let r = asin_r(z);
+    let steep = PIO2_HI - (2.0 * (s + s * r) - PIO2_LO);
+    let f = f64::from_bits(s.to_bits() & 0xffff_ffff_0000_0000);
+    let c = (z - f * f) / (s + f);
+    let mid = 0.5 * PIO2_HI - (2.0 * s * r - (PIO2_LO - 2.0 * c) - (0.5 * PIO2_HI - 2.0 * f));
+    let far = if b >= 0.975 { steep } else { mid };
+    let v = if small { near } else { far };
+    // ±1 give ±pi/2; beyond, NaN with the invalid error of sqrt, and NaN quietly.
+    let edge = if one {
+        PIO2_HI
+    } else {
+        (1.0 - f64::from_bits(abs)).sqrt()
+    };
+    let v = if inside { v } else { edge };
+    let v = v + if tiny { f64::from_bits(abs) } else { 0.0 };
+    f64::from_bits(v.to_bits() | (x.to_bits() & (1 << 63)))
+}
+
+/// `acos x`, within 1 ULP: fdlibm's `pi/2 - (x + x R(x^2))` below 1/2 in magnitude and
+/// `2 asin(sqrt((1 ∓ x) / 2))` forms above, in two parts. Beyond ±1 NaN and the invalid error.
+#[inline(always)]
+pub fn arccos(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let abs = bits & !(1 << 63);
+    let negative = bits >> 63 == 1;
+    let small = abs < 0x3fe0_0000_0000_0000;
+    let inside = abs < 1f64.to_bits();
+    let one = abs == 1f64.to_bits();
+    let a = f64::from_bits(if inside { abs } else { 0x3fe8_0000_0000_0000 });
+    // Below 2^-57, pi/2 itself; with 0, whose square doesn't underflow.
+    let s_ = if abs < 0x3c60_0000_0000_0000 {
+        0.0
+    } else if small {
+        x
+    } else {
+        0.25
+    };
+    let near = PIO2_HI - (s_ - (PIO2_LO - s_ * asin_r(s_ * s_)));
+    let b = if small { 0.75 } else { a };
+    let z = (1.0 - b) * 0.5;
+    let s = z.sqrt();
+    let r = asin_r(z);
+    // x below -1/2: pi - 2 asin(s).
+    let w = r * s - PIO2_LO;
+    let below = 2.0 * (PIO2_HI - (s + w));
+    // x above 1/2: 2 asin(s), with s in two parts.
+    let df = f64::from_bits(s.to_bits() & 0xffff_ffff_0000_0000);
+    let c = (z - df * df) / (s + df);
+    let w = r * s + c;
+    let above = 2.0 * (df + w);
+    let far = if negative { below } else { above };
+    let v = if small { near } else { far };
+    // 1 gives 0, -1 gives pi; beyond, NaN with the invalid error of sqrt, and NaN quietly.
+    let edge = if one {
+        if negative { 2.0 * PIO2_HI } else { 0.0 }
+    } else {
+        (1.0 - f64::from_bits(abs)).sqrt()
+    };
+    if inside { v } else { edge }
+}
+
+/// [`cbrt`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn cbrt_f32(x: f32) -> f32 {
+    cbrt(x as f64) as f32
+}
+
+/// [`arctan`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn arctan_f32(x: f32) -> f32 {
+    arctan(x as f64) as f32
+}
+
+/// [`arcsin`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn arcsin_f32(x: f32) -> f32 {
+    arcsin(x as f64) as f32
+}
+
+/// [`arccos`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn arccos_f32(x: f32) -> f32 {
+    arccos(x as f64) as f32
+}
+
 /// [`exp2`] for `f32`, through `f64`: within 1 ULP, and the errors of an `f32` result.
 #[inline(always)]
 pub fn exp2_f32(x: f32) -> f32 {
@@ -1121,6 +1426,60 @@ mod tests {
             assert_eq!(errors(arccosh, 0.5), INVALID);
             assert_eq!(errors(arccosh, -2.0), INVALID);
             assert_eq!(errors(arccosh, f64::NEG_INFINITY), INVALID);
+        }
+
+        /// No errors but invalid beyond ±1 for arcsin and arccos.
+        #[test]
+        fn cbrt_and_inverse_trigonometric_errors() {
+            const INVALID: i32 = 1;
+            use crate::kernels::math::{arccos, arcsin, arctan, cbrt};
+            for x in [
+                0.0,
+                -0.0,
+                5e-324,
+                -5e-324,
+                1e-310,
+                1e-20,
+                0.3,
+                -0.7,
+                3.0,
+                1e300,
+                -f64::MAX,
+            ] {
+                assert_eq!(errors(cbrt, x), 0, "cbrt {x:e}");
+                assert_eq!(errors(arctan, x), 0, "arctan {x:e}");
+            }
+            for x in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                assert_eq!(errors(cbrt, x), 0, "cbrt {x:e}");
+                assert_eq!(errors(arctan, x), 0, "arctan {x:e}");
+            }
+            for f in [arcsin, arccos] {
+                for x in [
+                    0.0,
+                    -0.0,
+                    5e-324,
+                    1e-310,
+                    1e-20,
+                    0.3,
+                    -0.7,
+                    0.98,
+                    -0.99,
+                    1.0,
+                    -1.0,
+                    f64::NAN,
+                ] {
+                    assert_eq!(errors_among(f, x, 0.5), 0, "{x:e}");
+                }
+                for x in [
+                    1.5,
+                    -1.0000000000000002,
+                    3.0,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                ] {
+                    assert_eq!(errors_among(f, x, 0.5), INVALID, "{x:e}");
+                }
+            }
         }
 
         /// No errors for tiny f64 inputs, where e^x is 1.
@@ -1454,6 +1813,53 @@ mod tests {
             }
             assert_eq!(super::cosh(x), 1.0);
         }
+    }
+
+    #[test]
+    fn cbrt_and_inverse_trigonometric_functions_are_within_one_ulp() {
+        type Case<'a> = (&'a str, fn(f64) -> f64, fn(f64) -> f64, f64, f64);
+        let cases: [Case; 4] = [
+            ("cbrt", super::cbrt, f64::cbrt, -1e6, 1e6),
+            ("arctan", super::arctan, f64::atan, -5.0, 5.0),
+            ("arcsin", super::arcsin, f64::asin, -1.0, 1.0),
+            ("arccos", super::arccos, f64::acos, -1.0, 1.0),
+        ];
+        for (i, (name, f, libm, low, high)) in cases.into_iter().enumerate() {
+            let small = samples(40 + i as u64, -1.0, 1.0).take(400_000);
+            // Both within 1 ULP of the exact values (checked with mpmath), sometimes on the other side.
+            let (w, at) = worst(f, libm, samples(50 + i as u64, low, high).chain(small));
+            assert!(w <= 2, "{name}: {w} ULP at {at:e}");
+        }
+        type Case32<'a> = (&'a str, fn(f32) -> f32, fn(f64) -> f64);
+        let cases32: [Case32; 4] = [
+            ("cbrt", super::cbrt_f32, f64::cbrt),
+            ("arctan", super::arctan_f32, f64::atan),
+            ("arcsin", super::arcsin_f32, f64::asin),
+            ("arccos", super::arccos_f32, f64::acos),
+        ];
+        for (name, f, libm) in cases32 {
+            let (w, at) = worst32(f, libm, 13);
+            assert!(w <= 1, "{name} f32: {w} ULP at {at:e}");
+        }
+        for k in -358..341 {
+            let c = 2f64.powi(k);
+            assert_eq!(super::cbrt(c * c * c), c, "2^{k}");
+        }
+        assert_eq!(super::cbrt(27.0), 3.0);
+        assert_eq!(super::cbrt(-8.0), -2.0);
+        assert_eq!(super::arcsin(1.0), std::f64::consts::FRAC_PI_2);
+        assert_eq!(super::arccos(-1.0), std::f64::consts::PI);
+        assert_eq!(super::arccos(1.0), 0.0);
+        for x in [0.0, -0.0, 5e-324, -1e-300] {
+            for f in [super::arctan, super::arcsin] {
+                assert_eq!(f(x).to_bits(), x.to_bits(), "{x:e}");
+            }
+        }
+        assert_eq!(super::cbrt(-0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(super::cbrt(-1e-300), -1e-100);
+        assert_eq!(super::arctan(f64::INFINITY), std::f64::consts::FRAC_PI_2);
+        assert_eq!(super::arctan(-1e300), -std::f64::consts::FRAC_PI_2);
+        assert!(super::arctan(f64::NAN).is_nan());
     }
 
     #[test]

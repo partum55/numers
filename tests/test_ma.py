@@ -468,3 +468,93 @@ def test_api_names():
     """Every public name of ``numpy.ma`` is here (``test`` runs NumPy's own suite there)."""
     missing = sorted(n for n in dir(nma) if not n.startswith("_") and not hasattr(ma, n))
     assert missing == []
+
+
+# Review regressions
+
+
+def test_masked_key_keeps_masked_positions():
+    def f(m, np):
+        a = m.array([1, 2, 3], mask=[0, 0, 1])
+        a[a > 1] = 0
+        return a
+    both(f)
+    assert ma.getdata(f(ma, numers)).tolist() == [1, 0, 0]
+
+
+def test_integer_negative_power_raises():
+    with pytest.raises(ValueError, match="negative integer powers"):
+        ma.power(ma.array([2, 3]), -1)
+
+
+def test_extremum_reduce_flattens():
+    a = ma.array([[1, 5], [7, 2]], mask=[[1, 0], [0, 0]])
+    assert ma.maximum.reduce(a) == 7 and ma.minimum.reduce(a) == 2
+    both(lambda m, np: m.maximum.reduce(m.array([[1, 5], [7, 2]], mask=[[1, 0], [0, 0]]), axis=0))
+
+
+def test_sort_masked_after_nan():
+    r = ma.sort(ma.array([3.0, numpy.nan, 1, 2], mask=[0, 0, 0, 1]))
+    assert ma.getmaskarray(r).tolist() == [False, False, False, True]
+    assert numpy.isnan(r.data.tolist()[2])
+
+
+def test_inplace_casting_and_masked_data():
+    a = ma.array([1, 2])
+    with pytest.raises(TypeError, match="same_kind"):
+        a /= 2
+    def f(m, np):
+        a = m.array([1.0, 2, 3], mask=[0, 1, 0])
+        a += 10
+        a *= m.array([1, 1, 2], mask=[0, 0, 1])
+        b = m.array([4.0, 0, -1])
+        b /= m.array([2.0, 0, 1])
+        b **= 0.5
+        return a, a.data, b
+    both(f)
+
+
+def test_fill_value_casts_as_numpy():
+    a = ma.array([1, 2])
+    a.fill_value = 7.9
+    assert a.fill_value == 7
+    with pytest.raises(TypeError, match="Cannot convert fill_value"):
+        ma.array(numers.asarray([1], dtype="int8"), fill_value=1000)
+    with pytest.raises(TypeError):
+        a.fill_value = "x"
+
+
+def test_bool_of_masked_size_one():
+    assert bool(ma.array([1], mask=[1])) is True
+    assert bool(ma.masked) is False
+
+
+def test_mask_error():
+    with pytest.raises(ma.MaskError, match="Mask and data not compatible"):
+        ma.array([1, 2, 3], mask=[0, 1])
+    assert not issubclass(ma.MaskError, ValueError)
+
+
+def test_masked_where_no_copy_shares_data():
+    d = numers.arange(3)
+    ma.masked_where(d > 0, d, copy=False)[0] = 99
+    assert d.tolist() == [99, 1, 2]
+
+
+def test_numers_ufuncs_take_masked_arrays():
+    both(lambda m, np: np.sqrt(m.array([4.0, -9, 16], mask=[0, 0, 1])))
+    both(lambda m, np: np.add(m.array([1.0, 2], mask=[0, 1]), 1))
+    out = ma.array([0.0, 0])
+    r = numers.add(ma.array([1.0, 2], mask=[0, 1]), 1, out=out)
+    assert r is out and ma.getmaskarray(out).tolist() == [False, True] and out.data.tolist()[0] == 2
+
+
+def test_repr_strings_and_summary():
+    assert repr(ma.array(["aé", "bб"], mask=[0, 1])) == repr(nma.array(["aé", "bб"], mask=[0, 1]))
+    n = 10**6
+    a = ma.array(numers.arange(n), mask=numers.arange(n) % 7 == 0)
+    b = nma.array(numpy.arange(n), mask=numpy.arange(n) % 7 == 0)
+    assert repr(a) == repr(b)
+    a2 = ma.array(numers.arange(2000).reshape(40, 50), mask=numers.arange(2000).reshape(40, 50) % 7 == 0)
+    b2 = nma.array(numpy.arange(2000).reshape(40, 50), mask=numpy.arange(2000).reshape(40, 50) % 7 == 0)
+    assert str(a2) == str(b2)

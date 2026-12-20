@@ -83,7 +83,13 @@ fn uf(op: Ufunc, args: &[Input<'_>]) -> Result<Array> {
         all.extend_from_slice(&args[1..]);
         return uf(op, &all);
     }
-    quiet(|| call_inputs(op, args, None, None, Casting::SameKind)).map(|d| d.array)
+    let done = quiet(|| call_inputs(op, args, None, None, Casting::SameKind))?;
+    if done.failed && op == Ufunc::Power {
+        return Err(Error::Value(
+            "Integers to negative integer powers are not allowed.".into(),
+        ));
+    }
+    Ok(done.array)
 }
 
 fn or(a: &Array, b: &Array) -> Result<Array> {
@@ -502,6 +508,71 @@ impl MaskedArray {
         MaskedArray::new(result, mask)
     }
 
+    /// `self op= b` (`MaskedArray.__iadd__`...): `self` takes the mask of `b`, and division also
+    /// masks where the divisor is about zero. The data changes only where nothing is masked,
+    /// cast `same_kind`; `power` then masks results that are not finite and puts the fill
+    /// value there.
+    pub fn apply_inplace(&mut self, op: Ufunc, b: Operand<'_>) -> Result<()> {
+        let mut m = mask_or(self.mask.as_ref(), b.mask)?;
+        if divides(op) {
+            let dom = safe_divide_domain(Input::Array(&self.data), b.data)?;
+            m = Some(match m {
+                Some(m) => or(&m, &dom)?,
+                None => dom,
+            });
+        }
+        let mut m = match m {
+            Some(m) => Some(m.broadcast_to(self.shape())?.copy(Order::C)),
+            None => None,
+        };
+        let free = m.as_ref().map(not).transpose()?;
+        let args = [Input::Array(&self.data), b.data];
+        if let Some((_, res)) = op.types_inputs(&args)
+            && !can_cast(res, self.data.dtype(), Casting::SameKind)
+        {
+            return Err(Error::Type(format!(
+                "Cannot cast ufunc '{}' output from dtype({}) to dtype({}) with casting rule \
+                 'same_kind'",
+                op.name().to_str().unwrap_or("?"),
+                res.repr_text(),
+                self.data.dtype().repr_text()
+            )));
+        }
+        let done = quiet(|| {
+            call_inputs(
+                op,
+                &args,
+                Some(&self.data),
+                free.as_ref(),
+                Casting::SameKind,
+            )
+        })?;
+        if done.failed && op == Ufunc::Power {
+            return Err(Error::Value(
+                "Integers to negative integer powers are not allowed.".into(),
+            ));
+        }
+        if op == Ufunc::Power {
+            let invalid = not(&uf(Ufunc::Isfinite, &[(&self.data).into()])?)?;
+            if any(&invalid)? {
+                let fill = self.fill_value()?.to_array(self.data.dtype())?;
+                copyto(&self.data, &fill, Casting::Unsafe, Some(&invalid))?;
+                m = Some(match m {
+                    Some(m) => or(&m, &invalid)?,
+                    None => invalid,
+                });
+            }
+        }
+        match (&self.mask, m) {
+            (Some(old), Some(m)) => copyto(old, &m, Casting::Unsafe, None),
+            (None, m) => {
+                self.mask = m;
+                Ok(())
+            }
+            (Some(_), None) => Ok(()),
+        }
+    }
+
     /// `a == b` or `a != b` of masked arrays: masked where either is, and there equal when both
     /// are masked, unequal when one is (`MaskedArray.__eq__`).
     pub fn compare(op: Ufunc, a: Operand<'_>, b: Operand<'_>) -> Result<MaskedArray> {
@@ -665,6 +736,15 @@ impl MaskedArray {
         mask.set(key, IndexValue::Array(&merged))
     }
 
+    /// `self[key] = value` where `key` was a masked array and `value` a plain one: with a soft
+    /// mask NumPy sets only the data, so masked elements stay masked.
+    pub fn set_by_masked_key(&mut self, key: &[IndexItem], value: &MaskedArray) -> Result<()> {
+        if self.mask.is_some() && !self.hard_mask {
+            return self.data.set(key, IndexValue::Array(&value.data));
+        }
+        self.set(key, Some(value))
+    }
+
     /// The mask, made a writable array of its own first if it is `None`.
     fn own_mask(&mut self) -> Result<Array> {
         if self.mask.is_none() {
@@ -694,6 +774,10 @@ impl MaskedArray {
     ) -> Result<Array> {
         let filled = match fill {
             Some(f) => self.filled(Some(f))?,
+            // NaN sorts after +inf, so masked elements go after unmasked NaN as in NumPy.
+            None if endwith && self.data.dtype().is_float() => {
+                self.filled_scalar(Scalar::F64(f64::NAN))?
+            }
             None if endwith => self.filled_scalar(minimum_fill_value(self.data.dtype())?)?,
             None => self.filled_scalar(maximum_fill_value(self.data.dtype())?)?,
         };
@@ -1041,7 +1125,7 @@ pub fn masked_where(cond: &Array, a: &MaskedArray) -> Result<MaskedArray> {
     }
     let cond = fit_mask(cond, a.shape())?;
     let mask = mask_or(Some(&cond), a.mask.as_ref())?;
-    let mut r = a.with_mask(a.data.copy(Order::C), mask);
+    let mut r = a.with_mask(a.data.clone(), mask);
     r.shrink_mask()?;
     Ok(r)
 }
@@ -1272,6 +1356,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mask(&j), [false, false, false, true, false]);
+    }
+
+    #[test]
+    fn review_regressions() {
+        // An integer to a negative integer power is an error, as in NumPy.
+        let ints = MaskedArray::from_data(Array::from_vec(vec![2i64, 3], &[2]).unwrap());
+        let p = MaskedArray::binary(Ufunc::Power, ints.operand(), Input::Int(-1).into());
+        assert!(matches!(p, Err(Error::Value(_))));
+        // Masked elements sort after an unmasked NaN.
+        let x = ma(
+            vec![3.0, f64::NAN, 1.0, 2.0],
+            vec![false, false, false, true],
+        );
+        let s = x.sort(Some(0), SortKind::Quicksort, true, None).unwrap();
+        let d = s.data.to_vec::<f64>().unwrap();
+        assert_eq!(d[..2], [1.0, 3.0]);
+        assert!(d[2].is_nan());
+        assert_eq!(mask(&s), [false, false, false, true]);
+        // A masked key with a plain value keeps masked elements masked.
+        let mut y = ma(vec![1.0, 2.0, 3.0], vec![false, false, true]);
+        let key = [IndexItem::BoolMask(bools(vec![false, true, true], &[3]))];
+        let v = MaskedArray::from_data(Array::from_scalar(Scalar::F64(0.0)).unwrap());
+        y.set_by_masked_key(&key, &v).unwrap();
+        assert_eq!(y.data.to_vec::<f64>().unwrap(), [1.0, 0.0, 0.0]);
+        assert_eq!(mask(&y), [false, false, true]);
+        // In place: masked data stays, the result casts same_kind.
+        let mut z = ma(vec![4.0, 6.0], vec![false, true]);
+        z.apply_inplace(Ufunc::TrueDivide, Input::Float(2.0).into())
+            .unwrap();
+        assert_eq!(z.data.to_vec::<f64>().unwrap(), [2.0, 6.0]);
+        let mut i = MaskedArray::from_data(Array::from_vec(vec![1i64, 2], &[2]).unwrap());
+        assert!(matches!(
+            i.apply_inplace(Ufunc::TrueDivide, Input::Int(2).into()),
+            Err(Error::Type(_))
+        ));
     }
 
     #[test]

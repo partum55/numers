@@ -310,6 +310,10 @@ class _Extremum(_MaskedUfunc):
             return _reduce("max" if self.__name__ == "maximum" else "min", asanyarray(a), None)
         return _MaskedUfunc.__call__(self, a, b)
 
+    def reduce(self, target, axis=None):
+        """The extremum along ``axis``; of all elements by default, as in NumPy."""
+        return _MaskedUfunc.reduce(self, target, axis)
+
 
 maximum = _Extremum("maximum", 2)
 minimum = _Extremum("minimum", 2)
@@ -375,6 +379,25 @@ class MaskedArray:
     __array_ufunc__ = None
     __array_priority__ = 15
 
+    @staticmethod
+    def __numers_ufunc__(name, args, kwargs):
+        """A ``numers`` ufunc called with a masked array: the masked ufunc of the same name, its
+        result written to ``out`` if one is given."""
+        out = kwargs.pop("out", None)
+        if isinstance(out, tuple) and len(out) == 1:
+            out = out[0]
+        if kwargs or len(args) not in (1, 2):
+            return NotImplemented
+        r = asanyarray(_ufunc(name, len(args))(*args))
+        if out is None:
+            return r
+        if isinstance(out, MaskedArray):
+            out._data[...] = r._data
+            out._mask = nomask if r._mask is nomask else r._mask.copy()
+        else:
+            out[...] = r._data
+        return out
+
     def __init__(self, data=None, mask=nomask, dtype=None, copy=False, subok=True, ndmin=0, fill_value=None,
                  keep_mask=True, hard_mask=None, shrink=True, order=None):
         old_mask, old_fill, old_hard = nomask, None, False
@@ -397,7 +420,12 @@ class MaskedArray:
             new_mask = old_mask.copy() if copy and old_mask is not nomask else old_mask
         if new_mask is not nomask and old_mask is not nomask and old_mask.ndim and old_mask.shape != d.shape:
             new_mask = new_mask.reshape(d.shape)
-        d, m = _n._ma_new(d, _rm(new_mask))
+        try:
+            d, m = _n._ma_new(d, _rm(new_mask))
+        except ValueError as e:
+            if str(e).startswith("Mask and data not compatible"):
+                raise MaskError(str(e)) from None
+            raise
         self._data, self._mask = d, _wm(m)
         if self._mask is not nomask and self._mask is new_mask is old_mask:
             self._sharedmask = True
@@ -487,13 +515,13 @@ class MaskedArray:
     def fill_value(self, value):
         if value is None:
             self._fill_value = None
-        elif self.dtype.kind in "US":
-            self._fill_value = np.array(value, dtype=self.dtype)[()]
+        elif isinstance(value, str) and self.dtype.kind not in "US":
+            raise TypeError(f"Cannot set fill value of string with array of dtype {self.dtype}")
         else:
             try:
-                self._fill_value = np.array(value).astype(self.dtype, casting="same_kind")[()]
-            except (TypeError, ValueError):
-                raise TypeError(f"Cannot convert fill_value {value!r} to dtype {self.dtype!r}") from None
+                self._fill_value = np.asarray(value, dtype=self.dtype)[()]
+            except (OverflowError, ValueError):
+                raise TypeError(f"Cannot convert fill_value {value!r} to dtype {self.dtype}") from None
 
     def get_fill_value(self):
         return self.fill_value
@@ -568,8 +596,6 @@ class MaskedArray:
         return self._data if dtype is None else self._data.astype(dtype)
 
     def __bool__(self):
-        if self.size == 1 and self._mask is not nomask and self._mask.any():
-            return False
         return _b.bool(self._data)
 
     def __int__(self):
@@ -607,6 +633,7 @@ class MaskedArray:
         return _new(d, m, self)
 
     def __setitem__(self, key, value):
+        masked_key = isinstance(key, MaskedArray) and not isinstance(value, MaskedArray)
         key = _key(key)
         if value is masked:
             vd, vm = None, None
@@ -614,7 +641,7 @@ class MaskedArray:
             vd, vm = value._data, _rm(value._mask)
         else:
             vd, vm = value, None
-        m = _n._ma_setitem(self._data, _rm(self._mask), key, vd, vm, self._hardmask)
+        m = _n._ma_setitem(self._data, _rm(self._mask), key, vd, vm, self._hardmask, masked_key)
         self._mask = _wm(m)
 
     def put(self, indices, values, mode="raise"):
@@ -735,14 +762,7 @@ class MaskedArray:
     def __ge__(self, o): return _compare("greater_equal", self, o)
 
     def _inplace(self, f, o):
-        r = f(self, o)
-        r = r if isinstance(r, MaskedArray) else asanyarray(r)
-        self._data[...] = r._data
-        if r._mask is not nomask:
-            if self._mask is nomask:
-                self._mask = np.array(np.broadcast_to(r._mask, self.shape))
-            else:
-                self._mask[...] = r._mask
+        self._mask = _wm(_n._ma_inplace(f.__name__, self._data, _rm(self._mask), _pair(o)))
         return self
 
     def __iadd__(self, o): return self._inplace(add, o)
@@ -892,20 +912,22 @@ class MaskedArray:
         fv = self.fill_value
         fv = repr(str(fv)) if self.dtype.kind in "US" else str(fv)
         default = self.dtype in (np.dtype(np.int64), np.dtype(np.float64), np.dtype(bool))
+        ds = str(self.dtype)
+        ds = ds if ds.isalnum() else repr(ds)
         if self.ndim <= 1 and self.size:
             ind = " " * (len(name) + 1)
             lines = [f"{name}(data={data},", f"{ind}mask={_indent(mask, len(ind) + 5)},",
                      f"{' ' * (len(ind) - 6)}fill_value={fv}"]
             if not default or self.size == 0:
                 lines[-1] += ","
-                lines.append(f"{' ' * (len(ind) - 1)}dtype={self.dtype})")
+                lines.append(f"{' ' * (len(ind) - 1)}dtype={ds})")
             else:
                 lines[-1] += ")"
             return "\n".join(lines)
         lines = [f"{name}(", f"  data={data},", f"  mask={_indent(mask, 7)},", f"  fill_value={fv}"]
         if not default or self.size == 0:
             lines[-1] += ","
-            lines.append(f"  dtype={self.dtype})")
+            lines.append(f"  dtype={ds})")
         else:
             lines[-1] += ")"
         return "\n".join(lines)
@@ -932,18 +954,28 @@ def _indent(text, n):
 
 def _format(x, sep, indent=0):
     """The elements of ``x`` with ``--`` for masked ones, as NumPy prints masked arrays."""
-    if x._mask is nomask or not x._mask.any():
+    if x._mask is nomask or (x.ndim == 0 and not x._mask.any()):
         s = np.array2string(x._data, separator=sep)
         return _indent(s, indent)
     if x.ndim == 0:
         return str(masked_print_option)
-    # ponytail: no summarisation with "..." for very large arrays, NumPy cuts at 1000 elements.
-    data, mask = x._data.tolist(), x._mask.tolist()
+    opts = np.get_printoptions()
+    edge = opts["edgeitems"] if x.size > opts["threshold"] else None
+    cut = [edge if edge is not None and n > 2 * edge else None for n in x.shape]
+    d, m = x._data, x._mask
+    for ax, c in enumerate(cut):
+        if c is not None:
+            keep = list(range(c)) + list(range(x.shape[ax] - c, x.shape[ax]))
+            d, m = d.take(keep, axis=ax), m.take(keep, axis=ax)
+    data, mask = d.tolist(), m.tolist()
+    show = repr if x.dtype.kind in "US" else str
 
     def rows(d, m, depth):
         if not isinstance(d, list):
-            return str(masked_print_option) if m else str(d)
+            return str(masked_print_option) if m else show(d)
         inner = [rows(e, k, depth + 1) for e, k in zip(d, m)]
+        if cut[depth] is not None:
+            inner.insert(cut[depth], "...")
         if depth == x.ndim - 1:
             return "[" + sep.join(inner) + "]"
         glue = sep.rstrip() + "\n" * (x.ndim - 1 - depth) + " " * (depth + 1)

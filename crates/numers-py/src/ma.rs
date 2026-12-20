@@ -113,6 +113,37 @@ pub fn _ma_ufunc(
     pair(py, r)
 }
 
+/// `data op= other` in place for a masked array; the mask afterwards (the same one if it had one).
+#[pyfunction]
+pub fn _ma_inplace(
+    py: Python<'_>,
+    name: &str,
+    data: &Obj<'_>,
+    mask: Option<&Obj<'_>>,
+    other: (Obj<'_>, Obj<'_>),
+) -> PyResult<Py<PyAny>> {
+    let op = ufunc_of(name)?;
+    let mut x = masked(data, mask)?;
+    let d = Operand::of(&other.0)?
+        .ok_or_else(|| PyTypeError::new_err(format!("{name}: unsupported operand")))?;
+    let om = self::mask(Some(&other.1))?;
+    let had = x.mask.is_some();
+    guard(py, name, || {
+        x.apply_inplace(
+            op,
+            MaskedOperand {
+                data: d.input(None),
+                mask: om.as_ref(),
+            },
+        )
+    })?;
+    match (x.mask, mask) {
+        (Some(_), Some(old)) if had => Ok(old.clone().unbind()),
+        (Some(m), _) => new(py, m),
+        (None, _) => Ok(py.None()),
+    }
+}
+
 /// A masked reduction: `sum`, `prod`, `min`, `max`, `mean`, `var`, `std`, `any`, `all`,
 /// `argmin`, `argmax`.
 #[pyfunction]
@@ -232,7 +263,8 @@ pub fn _ma_getitem(
 
 /// `a[key] = value`, masking `a[key]` if `value` is `None`; the mask afterwards.
 #[pyfunction]
-#[pyo3(signature = (data, mask, key, value=None, value_mask=None, hard=false))]
+#[pyo3(signature = (data, mask, key, value=None, value_mask=None, hard=false, masked_key=false))]
+#[allow(clippy::too_many_arguments)]
 pub fn _ma_setitem(
     py: Python<'_>,
     data: &Obj<'_>,
@@ -241,6 +273,7 @@ pub fn _ma_setitem(
     value: Option<&Obj<'_>>,
     value_mask: Option<&Obj<'_>>,
     hard: bool,
+    masked_key: bool,
 ) -> PyResult<Py<PyAny>> {
     let mut x = masked(data, mask)?;
     x.hard_mask = hard;
@@ -249,7 +282,10 @@ pub fn _ma_setitem(
         Some(v) => Some(masked(v, value_mask)?),
         None => None,
     };
-    guard(py, "setitem", || x.set(&key, v.as_ref()))?;
+    guard(py, "setitem", || match &v {
+        Some(v) if masked_key => x.set_by_masked_key(&key, v),
+        _ => x.set(&key, v.as_ref()),
+    })?;
     match (x.mask, mask) {
         (Some(m), Some(old)) if !old.is_none() && array(old)?.shares_storage(&m) => {
             Ok(old.clone().unbind())
@@ -544,6 +580,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_ma_cumulate, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_getitem, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_setitem, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_inplace, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_argsort, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_sort, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_join, m)?)?;

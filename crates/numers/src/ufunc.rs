@@ -1751,33 +1751,86 @@ impl Ufunc {
         if self.inputs() != 2 || !self.find(dtype).is_some_and(same) {
             return Err(self.unsupported(dtype));
         }
+        // The usual operations get a loop each, so that the choice of operation is not made again
+        // for every element; the rest share one.
         macro_rules! integer {
-            ($t:ty) => {
-                job.run::<$t>(move |a, b| {
-                    let y = match self {
-                        Ufunc::Add => a.add(b),
-                        Ufunc::Subtract => a.subtract(b),
-                        Ufunc::Multiply => a.multiply(b),
-                        Ufunc::Maximum => a.maximum(b),
-                        Ufunc::Minimum => a.minimum(b),
-                        Ufunc::Fmax => a.fmax(b),
-                        Ufunc::Fmin => a.fmin(b),
-                        Ufunc::BitwiseAnd => a.bitwise_and(b),
-                        Ufunc::BitwiseOr => a.bitwise_or(b),
-                        Ufunc::BitwiseXor => a.bitwise_xor(b),
-                        Ufunc::LeftShift => a.left_shift(b),
-                        Ufunc::RightShift => a.right_shift(b),
-                        Ufunc::Gcd => a.gcd(b),
-                        Ufunc::Lcm => a.lcm(b),
-                        Ufunc::FloorDivide => return (a.floor_divide(b), int_div_flag(a, b, a)),
-                        Ufunc::Remainder => return (a.remainder(b), int_fmod_flag(a, b, a)),
-                        Ufunc::Fmod => return (a.fmod(b), int_fmod_flag(a, b, a)),
-                        Ufunc::Power => return (a.power(b), int_power_flag(a, b, a)),
-                        _ => unreachable!("no integer loop"),
+            ($t:ty) => {{
+                macro_rules! plain {
+                    ($f:expr) => {
+                        job.run::<$t>(move |a, b| ($f(a, b), 0))
                     };
-                    (y, 0)
-                })
-            };
+                }
+                match self {
+                    Ufunc::Add => plain!(|a: $t, b| a.add(b)),
+                    Ufunc::Subtract => plain!(|a: $t, b| a.subtract(b)),
+                    Ufunc::Multiply => plain!(|a: $t, b| a.multiply(b)),
+                    Ufunc::Maximum => {
+                        plain!(|a: $t, b| crate::kernels::element::Element::maximum(a, b))
+                    }
+                    Ufunc::Minimum => {
+                        plain!(|a: $t, b| crate::kernels::element::Element::minimum(a, b))
+                    }
+                    Ufunc::BitwiseAnd => plain!(|a: $t, b| a.bitwise_and(b)),
+                    Ufunc::BitwiseOr => plain!(|a: $t, b| a.bitwise_or(b)),
+                    Ufunc::BitwiseXor => plain!(|a: $t, b| a.bitwise_xor(b)),
+                    _ => job.run::<$t>(move |a, b| {
+                        let y = match self {
+                            Ufunc::Fmax => a.fmax(b),
+                            Ufunc::Fmin => a.fmin(b),
+                            Ufunc::LeftShift => a.left_shift(b),
+                            Ufunc::RightShift => a.right_shift(b),
+                            Ufunc::Gcd => a.gcd(b),
+                            Ufunc::Lcm => a.lcm(b),
+                            Ufunc::FloorDivide => {
+                                return (a.floor_divide(b), int_div_flag(a, b, a));
+                            }
+                            Ufunc::Remainder => return (a.remainder(b), int_fmod_flag(a, b, a)),
+                            Ufunc::Fmod => return (a.fmod(b), int_fmod_flag(a, b, a)),
+                            Ufunc::Power => return (a.power(b), int_power_flag(a, b, a)),
+                            _ => unreachable!("no integer loop"),
+                        };
+                        (y, 0)
+                    }),
+                }
+            }};
+        }
+        // A float result that is a normal number other than 0 raises no error, which one test of
+        // its exponent finds; only the others go through the whole check.
+        macro_rules! float {
+            ($t:ty, $exponent:expr) => {{
+                macro_rules! checked {
+                    ($f:expr) => {
+                        job.run::<$t>(move |a, b| {
+                            let y: $t = $f(a, b);
+                            let e = y.to_bits() & $exponent;
+                            let plain = e != 0 && e != $exponent;
+                            (
+                                y,
+                                if plain {
+                                    0
+                                } else {
+                                    check_binary_fp_real(self, a, b, y)
+                                },
+                            )
+                        })
+                    };
+                }
+                match self {
+                    Ufunc::Add => checked!(|a: $t, b| a.add(b)),
+                    Ufunc::Subtract => checked!(|a: $t, b| a.subtract(b)),
+                    Ufunc::Multiply => checked!(|a: $t, b| a.multiply(b)),
+                    Ufunc::Divide | Ufunc::TrueDivide => checked!(|a: $t, b| a.divide(b)),
+                    Ufunc::Maximum => {
+                        checked!(|a: $t, b| crate::kernels::element::Element::maximum(a, b))
+                    }
+                    Ufunc::Minimum => {
+                        checked!(|a: $t, b| crate::kernels::element::Element::minimum(a, b))
+                    }
+                    Ufunc::Fmax => checked!(|a: $t, b| a.fmax(b)),
+                    Ufunc::Fmin => checked!(|a: $t, b| a.fmin(b)),
+                    _ => checked!(|a: $t, b| scalar_float(self, a, b)),
+                }
+            }};
         }
         match dtype {
             DType::Bool => job.run::<RawBool>(move |a, b| {
@@ -1812,14 +1865,8 @@ impl Ufunc {
                 let (h, fl) = narrow_f16(y);
                 (h, check_binary_fp_real(self, a, b, y) | fl)
             }),
-            DType::F32 => job.run::<f32>(move |a, b| {
-                let y = scalar_float(self, a, b);
-                (y, check_binary_fp_real(self, a, b, y))
-            }),
-            DType::F64 => job.run::<f64>(move |a, b| {
-                let y = scalar_float(self, a, b);
-                (y, check_binary_fp_real(self, a, b, y))
-            }),
+            DType::F32 => float!(f32, 0x7f80_0000),
+            DType::F64 => float!(f64, 0x7ff0_0000_0000_0000),
             DType::C64 => job.run::<Complex<f32>>(move |a, b| {
                 let y = scalar_complex(self, a, b);
                 (y, check_binary_fp_complex(self, a, b, y))
@@ -1948,11 +1995,17 @@ impl Ufunc {
         // The elements are changed in a buffer: of the whole array if much of it is selected,
         // else of the selected elements only.
         let whole = slots.len().saturating_mul(8) >= a.len();
-        let mut used = slots.clone();
-        let (work, slots) = if whole {
+        // Straight in `a` when nothing else reads its memory: then no copy goes back either.
+        let in_place =
+            whole && a.is_c_contiguous() && !b.as_ref().is_some_and(|b| b.shares_storage(a));
+        let mut used = Vec::new();
+        let (work, slots) = if in_place {
+            (a.reshape(&[a.len()]).ok_or(Error::InvalidValue)?, slots)
+        } else if whole {
             let flat = a.copy(Order::C).reshape(&[a.len()]);
             (flat.ok_or(Error::InvalidValue)?, slots)
         } else {
+            used = slots.clone();
             used.sort_unstable();
             used.dedup();
             let work = Array::zeros(dtype, &[used.len()], Order::C)?;
@@ -1988,6 +2041,9 @@ impl Ufunc {
                     work.set_scalar(&[slot], done.array.get_scalar(&[])?.cast_unsafe(dtype)?)?;
                 }
             }
+        }
+        if in_place {
+            return Ok(());
         }
         if whole {
             return assign(a, &work.reshape(a.shape()).ok_or(Error::InvalidValue)?);
@@ -2080,10 +2136,15 @@ fn selected(a: &Array, key: &[IndexItem]) -> Result<(Vec<usize>, Vec<usize>)> {
     {
         let rest = &a.shape()[1..];
         let len: usize = rest.iter().product();
-        let slots = extract_axis0_indices(rows, a.shape()[0])?
-            .into_iter()
-            .flat_map(|row| row * len..(row + 1) * len)
-            .collect();
+        let rows_at = extract_axis0_indices(rows, a.shape()[0])?;
+        let slots = if len == 1 {
+            rows_at
+        } else {
+            rows_at
+                .into_iter()
+                .flat_map(|row| row * len..(row + 1) * len)
+                .collect()
+        };
         return Ok(([rows.shape(), rest].concat(), slots));
     }
     let all = Array::from_vec((0..a.len() as i64).collect(), a.shape())?;
@@ -2193,10 +2254,30 @@ struct AtJob<'a> {
 
 impl ScalarJob for AtJob<'_> {
     fn run<T: Item>(self, f: impl Fn(T, T) -> (T, u8) + Sync) -> Result<u8> {
-        let b = self.b.to_vec::<T>().ok_or(Error::InvalidValue)?;
         let mut flags = 0;
+        // One value for all, as `1` broadcast, needs no copy of its own.
+        if !self.b.is_empty() && self.b.strides().iter().all(|&s| s == 0) {
+            let one = self.b.view(0, &[1], &[0])?;
+            let b = one.to_vec::<T>().ok_or(Error::InvalidValue)?[0];
+            self.work.for_each_row_mut::<T>(0, |_, work| {
+                for &at in self.slots {
+                    let (y, fl) = f(work[at], b);
+                    work[at] = y;
+                    flags |= fl;
+                }
+            })?;
+            return Ok(flags);
+        }
+        let owned;
+        let b = match self.b.as_slice::<T>() {
+            Some(b) => b,
+            None => {
+                owned = self.b.to_vec::<T>().ok_or(Error::InvalidValue)?;
+                &owned
+            }
+        };
         self.work.for_each_row_mut::<T>(0, |_, work| {
-            for (&at, &b) in self.slots.iter().zip(&b) {
+            for (&at, &b) in self.slots.iter().zip(b) {
                 let (y, fl) = f(work[at], b);
                 work[at] = y;
                 flags |= fl;
@@ -2207,6 +2288,38 @@ impl ScalarJob for AtJob<'_> {
 }
 
 fn extract_axis0_indices(indices: &Array, len: usize) -> Result<Vec<usize>> {
+    // The usual index dtypes, read straight from memory.
+    macro_rules! typed {
+        ($t:ty) => {{
+            let mut out = Vec::with_capacity(indices.len());
+            let mut err = None;
+            indices.for_each_strided::<$t>(|v| {
+                if err.is_some() {
+                    return;
+                }
+                let raw = v as i128;
+                let norm = if raw < 0 { raw + len as i128 } else { raw };
+                if (0..len as i128).contains(&norm) {
+                    out.push(norm as usize);
+                } else {
+                    err = Some(Error::IndexOutOfRange {
+                        index: isize::try_from(raw).unwrap_or(isize::MAX),
+                        axis: 0,
+                        len,
+                    });
+                }
+            })?;
+            return match err {
+                Some(e) => Err(e),
+                None => Ok(out),
+            };
+        }};
+    }
+    match indices.dtype() {
+        DType::I64 => typed!(i64),
+        DType::I32 => typed!(i32),
+        _ => {}
+    }
     let mut out = Vec::with_capacity(indices.len());
     let mut err = None;
     indices.for_each_scalar(|_, s| {

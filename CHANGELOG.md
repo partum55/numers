@@ -6,6 +6,16 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- Faster `array`, `asarray` and `fromiter` of Python lists and tuples that hold only `float`, `int` and `bool`
+  objects: they are read straight into the array (from about 0.1x of NumPy to 1.8x–3.2x, and 0.75x–1.5x for
+  `fromiter`).
+- Faster `ufunc.at` and the other single-element loops (`reduceat`, `accumulate` and the like): the operation is
+  chosen once per call rather than once per element, float error checks run only for results that are not plain
+  numbers, and `at` changes a contiguous array in place without copying it (`add.at` from 0.12x–0.16x to
+  0.36x–0.66x).
+
 ## [1.0.0] - 2026-12-19
 
 The first stable release of numers 1.x. Since 0.1.7, numers is no longer a layer over NumPy: it is a complete array

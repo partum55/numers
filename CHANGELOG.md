@@ -62,6 +62,15 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   one width compare their bytes: 6x faster. Sorting, `argsort`, `unique`, `searchsorted` and `isin` of `str` and
   `bytes` arrays order the elements by a number made of their first 16 bytes after the prefix they all share,
   and compare in full only where those are equal: 3x–5.5x faster.
+- Faster `shares_memory`: it solves for the strides of both arrays, as NumPy does, instead of listing every element
+  (from 0.01x of NumPy to about 0.5x on 100,000 elements and more, whatever the size).
+- Faster `isin` for integers, booleans and floats: a bit table over the range of the test values when it is small,
+  as NumPy's `kind='table'`, otherwise binary search, without converting each element (from 0.02x–0.04x to 1.2x–2.2x
+  for integers).
+- Faster `packbits` and `unpackbits` along the last axis of contiguous input, eight bits at a time (from about 0.01x
+  and 0.04x to 1.1x–2x).
+- Faster Frobenius `linalg.matrix_norm` of float32 and float64 matrices: `sqrt(add.reduce(x * x))` as NumPy computes
+  it (from 0.07x–0.19x to 3.6x–19x). Like NumPy, it now overflows to `inf` where the sum of squares does.
 
 ## [1.0.0] - 2026-12-19
 

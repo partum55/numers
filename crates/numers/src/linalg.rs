@@ -1799,6 +1799,28 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
 
     let xc = c_copy_if_needed(&cast_array(x, work_dt)?);
     let mat_len = m * n;
+    if ord == MatrixNormOrd::Fro {
+        // NumPy: sqrt(add.reduce(x * x)) over both axes, which sums pairwise.
+        macro_rules! fro {
+            ($t:ty) => {{
+                let s = c_slice::<$t>(&xc)?;
+                let vals = s
+                    .chunks_exact(mat_len)
+                    .map(|mat| {
+                        let sq =
+                            crate::reduce::pairwise_slice(mat, true, 0.0, |v| v * v, |a, b| a + b);
+                        f64::from(sq.sqrt())
+                    })
+                    .collect();
+                return real_scalar_to_array(0.0, real_dt, &out_shape, vals);
+            }};
+        }
+        match xc.dtype() {
+            DType::F64 => fro!(f64),
+            DType::F32 => fro!(f32),
+            _ => {}
+        }
+    }
     let mut vals = Vec::with_capacity(batch_count);
     let mag_at = |slice_f32: Option<&[f32]>,
                   slice_f64: Option<&[f64]>,

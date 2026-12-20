@@ -126,7 +126,10 @@ def fromiter(iter, dtype, count=-1):
     """A 1-d array of the first ``count`` items of ``iter`` (all if ``count`` is -1)."""
     import itertools
     from . import array
-    items = list(iter if count < 0 else itertools.islice(iter, count))
+    if type(iter) is list and (count < 0 or count == len(iter)):
+        items = iter  # read as it is, as `array` reads it
+    else:
+        items = list(iter if count < 0 else itertools.islice(iter, count))
     if 0 <= count != len(items):
         raise ValueError(f"iterator too short: Expected {count} but iterator had only {len(items)} items.")
     return array(items, dtype=dtype)

@@ -15,6 +15,10 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   chosen once per call rather than once per element, float error checks run only for results that are not plain
   numbers, and `at` changes a contiguous array in place without copying it (`add.at` from 0.12x–0.16x to
   0.36x–0.66x).
+- The 21 ufuncs that call the C library one element at a time (`sinh`, `cosh`, `cbrt`, `exp2`, `expm1`, `log2`,
+  `log10`, `log1p`, the trigonometric and inverse hyperbolic functions, `arctan2`, `logaddexp`, `logaddexp2`,
+  `float_power`) use threads from 32,768 elements instead of 131,072: 2x–3.4x faster from 50,000 to 131,072
+  elements, with the same results to the bit.
 
 ## [1.0.0] - 2026-12-19
 

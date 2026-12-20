@@ -257,7 +257,12 @@ pub(crate) fn ufunc(
     casting: Casting,
 ) -> Result<Done> {
     let dtypes = args.iter().filter_map(input_dtype).chain(dtype);
-    let r = family!(dtypes, ufunc(op, args, dtype))?;
+    let r = match (op, out, args) {
+        (Ufunc::Multiply, Some(_), [Input::Array(a), n]) if a.dtype().is_text() => {
+            strings::multiply_into_out(a, n)?
+        }
+        _ => family!(dtypes, ufunc(op, args, dtype))?,
+    };
     let array = match (out, mask) {
         (None, None) => r,
         (out, mask) => {

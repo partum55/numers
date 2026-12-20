@@ -64,13 +64,33 @@ impl Kind {
         Ok(k)
     }
 
+    /// `n` if strings of this kind can be that long: NumPy's element size must fit an `int`.
+    fn room(self, n: i128) -> Result<usize> {
+        let unit = if self == Kind::Str { 4 } else { 1 };
+        match usize::try_from(n) {
+            Ok(m) if n * unit <= i128::from(i32::MAX) => Ok(m),
+            _ => Err(Error::Overflow),
+        }
+    }
+
     /// The dtype of this kind `n` characters wide (at least 1, like NumPy).
     fn dtype(self, n: usize) -> Result<DType> {
-        let n = u32::try_from(n.max(1)).map_err(|_| Error::Overflow)?;
+        let n = u32::try_from(self.room(n as i128)?.max(1)).map_err(|_| Error::Overflow)?;
         Ok(match self {
             Kind::Str => DType::Str(n),
             Kind::Bytes => DType::Bytes(n),
         })
+    }
+}
+
+/// `x` cast to the kind of `a`, as NumPy does with the fill of `center`, the strings of `replace`
+/// and the separator of `partition`.
+fn like(a: &Array, x: &Array) -> Result<Array> {
+    match (a.dtype(), x.dtype()) {
+        (DType::Str(_), DType::Str(_)) | (DType::Bytes(_), DType::Bytes(_)) => Ok(x.clone()),
+        (DType::Str(_), _) => x.astype(DType::Str(0)),
+        (DType::Bytes(_), _) => x.astype(DType::Bytes(0)),
+        _ => Ok(x.clone()),
     }
 }
 
@@ -488,6 +508,7 @@ pub fn strip(a: &Array, chars: Option<&Array>, side: Side) -> Result<Array> {
 /// `numpy.strings.replace`: `old` replaced by `new` at most `count` times, every time if `count`
 /// is negative.
 pub fn replace(a: &Array, old: &Array, new: &Array, count: &Array) -> Result<Array> {
+    let (old, new) = (&like(a, old)?, &like(a, new)?);
     let kind = Kind::all("replace", &[a, old, new])?;
     let shape = shape_of(&[a, old, new, count])?;
     let (t, old, new) = (texts(a, &shape)?, texts(old, &shape)?, texts(new, &shape)?);
@@ -541,6 +562,7 @@ pub enum Justify {
 /// `numpy.strings.center`, `ljust` and `rjust`: each string filled with `fill`, one character,
 /// to `width` characters.
 pub fn justify(a: &Array, width: &Array, fill: &Array, how: Justify) -> Result<Array> {
+    let fill = &like(a, fill)?;
     let kind = Kind::all("center", &[a, fill])?;
     let shape = shape_of(&[a, width, fill])?;
     let (t, fill) = (texts(a, &shape)?, texts(fill, &shape)?);
@@ -553,7 +575,7 @@ pub fn justify(a: &Array, width: &Array, fill: &Array, how: Justify) -> Result<A
             ));
         };
         let len = t[i].len() as i64;
-        let marg = (width[i] - len).max(0);
+        let marg = (kind.room(i128::from(width[i].max(0)))? as i64 - len).max(0);
         let left = match how {
             Justify::Left => 0,
             Justify::Right => marg,
@@ -576,7 +598,7 @@ pub fn zfill(a: &Array, width: &Array) -> Result<Array> {
     let zero = u32::from(b'0');
     let mut out = Vec::with_capacity(t.len());
     for (t, &w) in t.iter().zip(&width) {
-        let fill = (w - t.len() as i64).max(0) as usize;
+        let fill = (kind.room(i128::from(w.max(0)))? as i64 - t.len() as i64).max(0) as usize;
         let mut r = vec![zero; fill];
         r.extend_from_slice(t);
         if fill > 0
@@ -595,6 +617,7 @@ pub fn zfill(a: &Array, width: &Array) -> Result<Array> {
 /// `numpy.strings.partition`, or `rpartition` if `last`: the part before the first (last) `sep`,
 /// `sep`, and the part after it.
 pub fn partition(a: &Array, sep: &Array, last: bool) -> Result<[Array; 3]> {
+    let sep = &like(a, sep)?;
     let kind = Kind::all("partition", &[a, sep])?;
     let shape = shape_of(&[a, sep])?;
     let (t, sep) = (texts(a, &shape)?, texts(sep, &shape)?);
@@ -629,7 +652,7 @@ pub fn multiply(a: &Array, n: &Array) -> Result<Array> {
     let mut out = Vec::with_capacity(t.len());
     for (t, &n) in t.iter().zip(&n) {
         let n = n.max(0) as usize;
-        t.len().checked_mul(n).ok_or(Error::Overflow)?;
+        kind.room(t.len() as i128 * n as i128)?;
         out.push(t.repeat(n));
     }
     strings(kind, &out, &shape, None)
@@ -643,6 +666,7 @@ pub fn expandtabs(a: &Array, tabsize: &Array) -> Result<Array> {
     let size = ints(tabsize, &shape, "tabsize")?;
     let mut out = Vec::with_capacity(t.len());
     for (t, &size) in t.iter().zip(&size) {
+        kind.room(t.len() as i128 * i128::from(size.max(1)))?;
         let mut r = Vec::with_capacity(t.len());
         let mut column = 0;
         for &c in t {
@@ -1160,7 +1184,7 @@ fn format_one(kind: Kind, format: &[u32], value: &Value) -> Result<Text> {
             }
             n
         };
-        spec.width = number(&mut i);
+        spec.width = kind.room(number(&mut i) as i128)?;
         if at(i) == Some('.') {
             i += 1;
             spec.precision = Some(number(&mut i));

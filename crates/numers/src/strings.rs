@@ -293,6 +293,12 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         (DType::Bytes(0), Some(n)) => DType::Bytes(n.max(1)),
         _ => to,
     };
+    if to.size() > i32::MAX as usize {
+        return Err(Error::Type(format!(
+            "string of {} characters is too large to store inside an array",
+            width(to).unwrap_or(0)
+        )));
+    }
     let mut bytes = Vec::with_capacity(src.len() * to.size());
     if from.is_numeric() {
         let mut done = Ok(());
@@ -355,10 +361,28 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
         _ => None,
     });
     let refuse = || -> Result<Array> {
-        Err(Error::UnsupportedDType {
-            op: op.name().to_str().unwrap_or("this ufunc"),
-            dtype: text.unwrap_or(DType::Str(1)),
-        })
+        let types: Vec<String> = args
+            .iter()
+            .map(|a| match a {
+                Input::Array(a) => a.dtype().to_string(),
+                Input::Scalar(s) => s.dtype().to_string(),
+                Input::Int(_) => "int".into(),
+                Input::Float(_) => "float".into(),
+                Input::Complex(_) => "complex".into(),
+            })
+            .collect();
+        let name = op.name().to_str().unwrap_or("this ufunc");
+        let why = match (op, text) {
+            (Ufunc::Multiply, Some(_)) => "The 'out' kwarg is necessary when using the string \
+                multiply ufunc directly. Use numers.strings.multiply to multiply strings without \
+                specifying 'out'."
+                .to_string(),
+            _ => format!(
+                "ufunc '{name}' did not contain a loop with signature matching types ({}) -> None",
+                types.join(", ")
+            ),
+        };
+        Err(Error::Type(why))
     };
     let (None, [Input::Array(a), Input::Array(b)]) = (dtype, args) else {
         return refuse();
@@ -399,6 +423,21 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
     };
     let found = pairs.map(|(p, q)| RawBool::from(keep(compare(kind, p, q))));
     Array::from_vec(found.collect(), &shape)
+}
+
+/// NumPy's `multiply(a, n, out=...)` of strings `a`, before it is cut to the width of `out`.
+pub(crate) fn multiply_into_out(a: &Array, n: &Input) -> Result<Array> {
+    let n = match *n {
+        Input::Array(n) => n.clone(),
+        Input::Int(v) => Array::from_vec(vec![v], &[])?,
+        Input::Scalar(s) => Array::from_scalar(s)?,
+        _ => {
+            return Err(Error::Type(
+                "unsupported type float64 for operand 'i'".into(),
+            ));
+        }
+    };
+    crate::string_ops::multiply(a, &n)
 }
 
 /// The bytes of an element of the string dtype `kind` without its padding.

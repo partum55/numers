@@ -147,3 +147,19 @@ def test_namespaces_match_numpy():
 def test_char_split_needs_object_arrays():
     with pytest.raises(NotImplementedError, match="object arrays"):
         nr.char.split(nr.array(["a b"]))
+
+
+@pytest.mark.parametrize("code", [
+    "s.center(b, 9, '*')", "s.center(t, 9, b'*')", "s.replace(b, 'a', 'XY')", "s.replace(b, 'l', b'L')",
+    "s.partition(b, ' ')", "s.rpartition(t, b'a')", "s.find(b, 'a')", "s.startswith(t, b'a')",
+    "xp.multiply(t, 3, out=xp.zeros(10, 'U4'))", "xp.multiply(b, 2, out=xp.zeros(8, 'S3'))", "xp.multiply(t, 2)",
+    "xp.equal(t, b)", "xp.less(b, t)",
+])
+def test_mixed_kinds_as_numpy(code):
+    test_strings_as_numpy(code)
+
+
+def test_inplace_multiply_cuts_to_width():
+    a = nr.array(["a", "bc"])
+    a *= 3
+    assert a.tolist() == ["aa", "bc"]

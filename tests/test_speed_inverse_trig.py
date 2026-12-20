@@ -1,6 +1,9 @@
 """cbrt, arctan, arcsin and arccos, computed with vector code since 1.0.0 instead of the C library, are
-within 1 ULP of NumPy's (both are within 1 ULP of the exact values), give NumPy's special values, and
-raise NumPy's warnings."""
+within 1 ULP of the exact values, give NumPy's special values, and raise NumPy's warnings.
+
+The float64 results are checked against NumPy's functions in long double where that is wider than
+double: NumPy's own float64 loops can be several ULP off on some CPUs (its AVX-512 cbrt), so they
+make a poor reference."""
 
 import warnings
 
@@ -21,6 +24,17 @@ def values(top, n, dtype):
                         np.exp(R.uniform(-745, np.log(top), n)) * R.choice([-1, 1], n), SPECIAL])
     with np.errstate(over="ignore"):
         return x.astype(dtype)
+
+
+WIDE = np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant
+
+
+def reference(name, x):
+    """The function in long double rounded to `x`'s type, or NumPy's own result without long double."""
+    if WIDE and x.dtype == np.float64:
+        with np.errstate(all="ignore"):
+            return getattr(np, name)(x.astype(np.longdouble)).astype(np.float64)
+    return getattr(np, name)(x)
 
 
 def ulps(ours, theirs, dtype):
@@ -48,8 +62,9 @@ def test_close_to_numpy(name, dtype):
         worst = ulps(ours[finite], theirs[finite], dtype).max(initial=0)
         assert worst <= 1, worst
     else:
+        theirs = reference(name, x)
         worst = ulps(ours[finite], theirs[finite], dtype).max(initial=0)
-        assert worst <= 2, worst
+        assert worst <= (1 if WIDE else 2), worst
     if name != "arccos":
         for z in (0.0, -0.0):
             got = np.asarray(getattr(nr, name)(nr.asarray(np.array([z], dtype))))[0]
@@ -87,7 +102,7 @@ def test_exact_values():
 def test_strided_out_and_in_place(name):
     x = R.uniform(-1, 1, 300_001)
     a = nr.asarray(x)
-    want = getattr(np, name)(x[::3])
+    want = reference(name, x[::3])
     np.testing.assert_allclose(np.asarray(getattr(nr, name)(a[::3])), want, rtol=5e-16, atol=0)
     b = a[::3].copy()
     getattr(nr, name)(b, out=b)

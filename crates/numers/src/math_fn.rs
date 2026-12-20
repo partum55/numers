@@ -392,6 +392,9 @@ pub fn allclose(a: &Array, b: &Array, rtol: f64, atol: f64, equal_nan: bool) -> 
 }
 
 fn equal_broadcast_check(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> {
+    if a.dtype().is_time() || b.dtype().is_time() {
+        return crate::datetime::all_equal(a, b, equal_nan);
+    }
     a.dtype().numeric("array_equal")?;
     b.dtype().numeric("array_equal")?;
     if (a.dtype() == DType::I64 && b.dtype() == DType::U64)
@@ -2330,7 +2333,11 @@ pub fn isin(
 ) -> Result<Array> {
     if !(element.dtype().is_numeric() && test_elements.dtype().is_numeric()) {
         let r = crate::element::ranks(&[element, test_elements])?;
-        return isin(&r[0], &r[1], assume_unique, invert, false);
+        let found = isin(&r[0], &r[1], assume_unique, invert, false)?;
+        if element.dtype().is_time() {
+            return crate::datetime::nat_not_in(found, element, invert);
+        }
+        return Ok(found);
     }
     let dt = promote_types(element.dtype(), test_elements.dtype())?;
     if table && (dt.is_float() || dt.is_complex()) {

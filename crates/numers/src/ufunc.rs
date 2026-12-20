@@ -3494,6 +3494,15 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
     if args.len() != 2 {
         return Err(Error::InvalidValue);
     }
+    if args
+        .iter()
+        .any(|a| matches!(a, Arg::Array(x) if x.dtype().is_time()))
+        && out.is_none()
+    {
+        let inputs: Vec<Input<'_>> = args.iter().map(|&a| Input::from(a)).collect();
+        let (q, r) = crate::datetime::divmod(&inputs)?;
+        return Ok((q, r, false));
+    }
     for a in args {
         if let Arg::Array(x) = a {
             x.dtype().numeric("divmod")?;

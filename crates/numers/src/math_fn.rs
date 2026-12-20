@@ -1134,9 +1134,8 @@ fn conv_corr_impl(a: &Array, v: &Array, mode: ConvolveMode, is_convolve: bool) -
                 }
                 ConvolveMode::Valid => nn.min(mm) - 1,
             };
-            let mut out = Vec::with_capacity(out_len);
-            for idx in 0..out_len {
-                let k = start + idx;
+            let mut out = vec![$zero; out_len];
+            let edge = |k: usize| {
                 let i_lo = (k + 1).saturating_sub(mm);
                 let i_hi = nn.min(k + 1);
                 let mut acc = $zero;
@@ -1144,7 +1143,47 @@ fn conv_corr_impl(a: &Array, v: &Array, mode: ConvolveMode, is_convolve: bool) -
                     let prod = $mul(av[i], vv[mm - 1 + i - k]);
                     acc = if i == i_lo { prod } else { $add(acc, prod) };
                 }
-                out.push(acc);
+                acc
+            };
+            // Outputs whose window lies wholly inside `a` (k from mm - 1 to nn - 1): one tap at a
+            // time across a block of outputs, a loop the compiler vectorizes. Each output adds the
+            // same products in the same order as above, so the results are the same bits.
+            let (lo, hi) = ((mm - 1).max(start), (nn.min(start + out_len)).max(mm - 1));
+            for (idx, o) in out.iter_mut().enumerate() {
+                let k = start + idx;
+                if k < lo || k >= hi {
+                    *o = edge(k);
+                }
+            }
+            if hi > lo {
+                let (av, vv) = (&av[..], &vv[..]);
+                crate::kernels::par::chunks(
+                    &mut out[lo - start..hi - start],
+                    1,
+                    1 << 14,
+                    true,
+                    |from, part| {
+                        for (b, block) in part.chunks_mut(2048).enumerate() {
+                            // The first input of the window of the block's first output.
+                            let first = lo + from + b * 2048 + 1 - mm;
+                            crate::kernels::walk::simd(
+                                #[inline(always)]
+                                || {
+                                    let len = block.len();
+                                    for (o, &x) in block.iter_mut().zip(&av[first..first + len]) {
+                                        *o = $mul(x, vv[0]);
+                                    }
+                                    for (s, &w) in vv.iter().enumerate().skip(1) {
+                                        let a = &av[first + s..first + s + len];
+                                        for (o, &x) in block.iter_mut().zip(a) {
+                                            *o = $add(*o, $mul(x, w));
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                    },
+                );
             }
             Array::from_vec(out, &[out_len])
         }};
@@ -1327,6 +1366,9 @@ fn cov_matrix_impl(
         });
     }
 
+    if !is_complex && fweights.is_none() && aweights.is_none() {
+        return real_cov(m, y, rowvar, ddof, dtype);
+    }
     let push_rows = |arr: &Array, buf: &mut Vec<Complex<f64>>| -> Result<(usize, usize)> {
         let vals = to_c128_vec(arr)?;
         let (r, c) = match *arr.shape() {
@@ -1443,6 +1485,81 @@ fn cov_matrix_impl(
         }
     }
 
+    finish_cov(cov_c, dtype, n_vars)
+}
+
+/// [`cov_matrix_impl`] of real data without weights: the rows read as float64 once, means summed
+/// pairwise (as NumPy's `average`), and the products of every pair of rows with the dot kernel
+/// (vector lanes, as NumPy's BLAS), the pairs on threads.
+fn real_cov(
+    m: &Array,
+    y: Option<&Array>,
+    rowvar: bool,
+    ddof: isize,
+    dtype: DType,
+) -> Result<(Array, bool)> {
+    let rows = |arr: &Array| -> Result<(Vec<f64>, usize, usize)> {
+        let f = cast_checked_array(arr, DType::F64)?;
+        let (r, c) = match *arr.shape() {
+            [] => (1, 1),
+            [n] => (1, n),
+            [r, c] => (r, c),
+            _ => unreachable!(),
+        };
+        if !rowvar && arr.ndim() == 2 {
+            let t = f.t().copy(Order::C);
+            Ok((t.to_vec::<f64>().ok_or(Error::InvalidValue)?, c, r))
+        } else {
+            Ok((f.to_vec::<f64>().ok_or(Error::InvalidValue)?, r, c))
+        }
+    };
+    let (mut data, mut n_vars, n_obs) = rows(m)?;
+    if n_vars == 0 {
+        return Ok((Array::zeros(dtype, &[0, 0], Order::C)?, false));
+    }
+    if let Some(yv) = y {
+        let (more, y_vars, y_obs) = rows(yv)?;
+        if y_obs != n_obs {
+            return Err(Error::ShapeMismatch);
+        }
+        n_vars += y_vars;
+        data.extend(more);
+    }
+    // No degrees of freedom: infinity or NaN, as NumPy's division by 0.
+    let fact = (n_obs as f64 - ddof as f64).max(0.0);
+    if fact == 0.0 {
+        report(FpFlags::DIVIDE, "divide")?;
+    }
+    for row in data.chunks_exact_mut(n_obs.max(1)) {
+        let avg = crate::reduce::pairwise_fold(row, |a, b| a + b) / n_obs as f64;
+        for x in row.iter_mut() {
+            *x -= avg;
+        }
+    }
+    let pairs: Vec<(usize, usize)> = (0..n_vars)
+        .flat_map(|i| (0..=i).map(move |j| (i, j)))
+        .collect();
+    let row = |i: usize| &data[i * n_obs..(i + 1) * n_obs];
+    // Threads only for pairs of 2^16 elements or more in all: waking them costs more below.
+    let grain = ((1 << 16) / n_obs.max(1)).max(1);
+    let dots = crate::kernels::par::map_pieces(pairs.len(), grain, |from, to| {
+        pairs[from..to]
+            .iter()
+            .map(|&(i, j)| crate::kernels::reduce::dot(row(i), row(j)))
+            .collect::<Vec<f64>>()
+    });
+    let inv_fact = 1.0 / fact;
+    let mut cov = vec![Complex::zero(); n_vars * n_vars];
+    for (&(i, j), d) in pairs.iter().zip(dots.into_iter().flatten()) {
+        let v = Complex::new(d * inv_fact, 0.0);
+        cov[i * n_vars + j] = v;
+        cov[j * n_vars + i] = v;
+    }
+    finish_cov(cov, dtype, n_vars)
+}
+
+/// The covariance matrix `cov_c` in `dtype`, and whether it is for one variable.
+fn finish_cov(cov_c: Vec<Complex<f64>>, dtype: DType, n_vars: usize) -> Result<(Array, bool)> {
     let arr = match dtype {
         DType::C128 => Array::from_vec(cov_c, &[n_vars, n_vars])?,
         DType::C64 => Array::from_vec(

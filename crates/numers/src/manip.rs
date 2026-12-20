@@ -132,11 +132,10 @@ fn read_indices_i64(a: &Array) -> Result<Vec<i64>> {
     if !is_index_dtype(a.dtype()) {
         return Err(Error::dtype("only int indices permitted"));
     }
-    let mut out = Vec::with_capacity(a.len());
-    a.for_each_scalar(|_, s| {
-        out.push(s.to_i64().expect("integer index fits i64"));
-    })?;
-    Ok(out)
+    // Every index dtype casts to int64 exactly: one cast and copy, not a scalar per element.
+    a.astype(DType::I64)?
+        .to_vec::<i64>()
+        .ok_or(Error::InvalidValue)
 }
 
 /// `m` as truth values in C order.

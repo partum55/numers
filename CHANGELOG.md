@@ -37,6 +37,13 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   together, instead of (position, value) pairs compared NaN-aware: 1.2x–3.8x faster for float32, bool, int32
   and smaller, 1.2x–2.9x for float64 (unchanged for 64-bit integers). The order is the same as before: the same
   comparisons with the same tie-break.
+- `correlate` and `convolve` compute the outputs whose window lies inside the longer input one tap at a time
+  across blocks of outputs (vector loops, threads for large inputs): 2.4x–5.8x faster. Each output adds the same
+  products in the same order as before, so the results are the same bits.
+- `cov` and `corrcoef` of real data without weights read the data as float64 once, instead of as complex numbers,
+  and multiply the rows with the dot kernel, on threads for large inputs: 1.5x–8.7x faster.
+- Integer index arrays (`take`, `put`, `choose`, `ravel_multi_index` and others) are read with one cast instead of
+  one scalar per element.
 
 ## [1.0.0] - 2026-12-19
 

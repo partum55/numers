@@ -2341,6 +2341,9 @@ pub fn isin(
     }
     let el = cast_checked_array(element, dt)?;
     let test = cast_checked_array(test_elements, dt)?;
+    if let Some(out) = isin_typed(&el, &test, invert)? {
+        return Ok(out);
+    }
     let (mut test_keys, _, _) = array_keys_and_scalars(&test)?;
     // Drop NaNs from `test_keys` since NaN != NaN.
     test_keys.retain(|&k| {
@@ -2362,6 +2365,103 @@ pub fn isin(
         flags.push(RawBool::from(hit ^ invert));
     })?;
     Array::from_vec(flags, element.shape())
+}
+
+/// [`isin`] for integers, booleans and floats already cast to one dtype, without going through
+/// scalars: a bit table over the range of `test` when that range is small, as NumPy's
+/// `kind='table'`, otherwise binary search in the sorted test values.
+fn isin_typed(el: &Array, test: &Array, invert: bool) -> Result<Option<Array>> {
+    macro_rules! int {
+        ($t:ty) => {
+            isin_int::<$t>(el, test, invert, |x| x as i128)
+        };
+    }
+    let out = match el.dtype() {
+        DType::Bool => isin_int::<RawBool>(el, test, invert, |x| i128::from(x.0 != 0))?,
+        DType::I8 => int!(i8)?,
+        DType::U8 => int!(u8)?,
+        DType::I16 => int!(i16)?,
+        DType::U16 => int!(u16)?,
+        DType::I32 => int!(i32)?,
+        DType::U32 => int!(u32)?,
+        DType::I64 => int!(i64)?,
+        DType::U64 => int!(u64)?,
+        DType::F32 => isin_float::<f32>(el, test, invert)?,
+        DType::F64 => isin_float::<f64>(el, test, invert)?,
+        _ => return Ok(None),
+    };
+    Ok(Some(out))
+}
+
+/// `el` in C order, so that the result is laid out as NumPy's.
+fn c_order(a: &Array) -> std::borrow::Cow<'_, Array> {
+    if a.is_c_contiguous() {
+        std::borrow::Cow::Borrowed(a)
+    } else {
+        std::borrow::Cow::Owned(a.copy(Order::C))
+    }
+}
+
+fn isin_int<T: crate::dtype::Item + Copy + Send + Sync>(
+    el: &Array,
+    test: &Array,
+    invert: bool,
+    wide: impl Fn(T) -> i128 + Sync,
+) -> Result<Array> {
+    let values: Vec<i128> = match test.as_slice::<T>() {
+        Some(s) => s.iter().map(|&x| wide(x)).collect(),
+        None => test
+            .to_vec::<T>()
+            .unwrap_or_default()
+            .into_iter()
+            .map(&wide)
+            .collect(),
+    };
+    let el = c_order(el);
+    let (Some(&low), Some(&high)) = (values.iter().min(), values.iter().max()) else {
+        return el.map_unary::<T, RawBool>(|_| RawBool::from(invert));
+    };
+    let span = high - low + 1;
+    // NumPy picks its table when the range is at most six times both sizes together.
+    let budget = (6 * (el.len() + values.len())).max(1 << 16) as i128;
+    if span <= budget {
+        let mut bits = vec![0u64; (span as usize).div_ceil(64)];
+        for &v in &values {
+            let i = (v - low) as usize;
+            bits[i / 64] |= 1 << (i % 64);
+        }
+        return el.map_unary::<T, RawBool>(|x| {
+            let v = wide(x);
+            let hit = v >= low && v <= high && {
+                let i = (v - low) as usize;
+                bits[i / 64] >> (i % 64) & 1 != 0
+            };
+            RawBool::from(hit ^ invert)
+        });
+    }
+    let mut sorted = values;
+    sorted.sort_unstable();
+    sorted.dedup();
+    el.map_unary::<T, RawBool>(|x| RawBool::from(sorted.binary_search(&wide(x)).is_ok() ^ invert))
+}
+
+fn isin_float<T: crate::dtype::Item + Float + Send + Sync>(
+    el: &Array,
+    test: &Array,
+    invert: bool,
+) -> Result<Array> {
+    let mut sorted: Vec<T> = test.to_vec::<T>().unwrap_or_default();
+    sorted.retain(|x| !x.isnan());
+    // No NaN is left, so the order is total and -0.0 finds 0.0.
+    sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let el = c_order(el);
+    el.map_unary::<T, RawBool>(|x| {
+        let hit = !x.isnan()
+            && sorted
+                .binary_search_by(|p| p.partial_cmp(&x).unwrap_or(Ordering::Equal))
+                .is_ok();
+        RawBool::from(hit ^ invert)
+    })
 }
 
 fn sorted_unique_with_indices(a: &Array) -> Result<Vec<(RankKey, Scalar, usize)>> {

@@ -15,6 +15,7 @@ use crate::create::{
 use crate::dtype::{Casting, DType, INTP, Operand, can_cast, promote_types, result_type};
 use crate::element::put_at;
 use crate::error::{Error, Result};
+use crate::kernels::bits;
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
 use crate::kernels::gather::{Coords, gather, scatter};
@@ -1822,6 +1823,15 @@ pub fn packbits(a: &Array, axis: Option<isize>, order: BitOrder) -> Result<Array
     let bool_src = cast_checked_array(&src, DType::Bool)?;
     let mut out_shape = bool_src.shape().to_vec();
     out_shape[ax] = out_shape[ax].div_ceil(8);
+    if ax + 1 == bool_src.ndim()
+        && let Some(flags) = bool_src.as_slice::<RawBool>()
+    {
+        let flags = bits::bool_bytes(flags);
+        let big = matches!(order, BitOrder::Big);
+        return bits::rows(&out_shape, bool_src.shape()[ax], true, |src, dst| {
+            bits::pack(&flags[src], dst, big)
+        });
+    }
     let out = Array::zeros(DType::U8, &out_shape, Order::C)?;
     if out.is_empty() {
         return Ok(out);
@@ -1877,6 +1887,14 @@ pub fn unpackbits(
     };
     let mut out_shape = src.shape().to_vec();
     out_shape[ax] = out_len;
+    if ax + 1 == src.ndim()
+        && let Some(bytes) = src.as_slice::<u8>()
+    {
+        let big = matches!(order, BitOrder::Big);
+        return bits::rows(&out_shape, src.shape()[ax], false, |src, dst| {
+            bits::unpack(&bytes[src], dst, big)
+        });
+    }
     let out = Array::zeros(DType::U8, &out_shape, Order::C)?;
     if out.is_empty() {
         return Ok(out);

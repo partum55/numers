@@ -78,11 +78,11 @@ pub(crate) fn unpack(src: &[u8], dst: &mut [u8], big: bool) {
         || {
             let full = (dst.len() / 8).min(src.len());
             let (head, tail) = dst.split_at_mut(full * 8);
-            for (out, &b) in head.chunks_exact_mut(8).zip(src) {
+            for (out, &b) in head.as_chunks_mut::<8>().0.iter_mut().zip(src) {
                 let bits = (u64::from(b) * ONES) & keep;
                 // Each byte is 0 or one bit, at most 0x80: adding 0x7f carries into its top bit.
                 let word = ((bits + LOW) >> 7) & ONES;
-                out.copy_from_slice(&word.to_le_bytes());
+                *out = word.to_le_bytes();
             }
             for (i, out) in tail.iter_mut().enumerate() {
                 let at = full * 8 + i;
@@ -107,8 +107,8 @@ pub(crate) fn pack(src: &[u8], dst: &mut [u8], big: bool) {
         || {
             let full = (src.len() / 8).min(dst.len());
             let (head, tail) = dst.split_at_mut(full);
-            for (out, chunk) in head.iter_mut().zip(src.chunks_exact(8)) {
-                *out = byte(u64::from_le_bytes(chunk.try_into().expect("8 bytes")));
+            for (out, chunk) in head.iter_mut().zip(src.as_chunks::<8>().0) {
+                *out = byte(u64::from_le_bytes(*chunk));
             }
             for (i, out) in tail.iter_mut().enumerate() {
                 let from = ((full + i) * 8).min(src.len());

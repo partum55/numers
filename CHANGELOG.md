@@ -33,6 +33,10 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   1.1x). `put` into a C-contiguous array and `choose` with up to 8 choices write bytes directly instead of
   going through scalars.
 - `real` and `imag` of an array skip the conversion and the import they made on every call: 2.5x faster.
+- `argpartition` of numbers selects on one integer per element, the dtype's sort key and the position packed
+  together, instead of (position, value) pairs compared NaN-aware: 1.2x–3.8x faster for float32, bool, int32
+  and smaller, 1.2x–2.9x for float64 (unchanged for 64-bit integers). The order is the same as before: the same
+  comparisons with the same tie-break.
 
 ## [1.0.0] - 2026-12-19
 

@@ -58,6 +58,10 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `a[m]` and `a[m] = v` with a bool mask skip stretches of the mask that are all false and copy those that are
   all true at once, and `a[m] = v` places few true elements one by one: masks of a range, sorted data or rare
   values select 2x–3x and assign 4x–5x faster at 100,000 elements. Random masks keep their speed.
+- Comparisons of `str` arrays compare code points without making a list of them, and `==`/`!=` of strings of
+  one width compare their bytes: 6x faster. Sorting, `argsort`, `unique`, `searchsorted` and `isin` of `str` and
+  `bytes` arrays order the elements by a number made of their first 16 bytes after the prefix they all share,
+  and compare in full only where those are equal: 3x–5.5x faster.
 
 ## [1.0.0] - 2026-12-19
 

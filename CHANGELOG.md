@@ -6,6 +6,15 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- `roll`, `fft.fftshift`/`ifftshift`, `tile`, `repeat`, `byteswap`, `put` and `choose` copy whole runs of
+  elements, or use typed loads and stores, instead of one `memcpy` call per element: 2x–10x faster (`roll` of
+  100,000 floats from 0.11x of NumPy's speed to 0.83x, `byteswap` from 0.07x to 0.63x, `choose` from 0.28x to
+  1.1x). `put` into a C-contiguous array and `choose` with up to 8 choices write bytes directly instead of
+  going through scalars.
+- `real` and `imag` of an array skip the conversion and the import they made on every call: 2.5x faster.
+
 ## [1.0.0] - 2026-12-19
 
 The first stable release of numers 1.x. Since 0.1.7, numers is no longer a layer over NumPy: it is a complete array

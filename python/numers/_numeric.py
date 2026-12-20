@@ -61,11 +61,15 @@ def angle(z, deg=False):
 
 
 def real(val):
+    if isinstance(val, _n.Array):  # no conversion to make: skip the import
+        return val.real
     from . import asarray
     return asarray(val).real
 
 
 def imag(val):
+    if isinstance(val, _n.Array):
+        return val.imag
     from . import asarray
     return asarray(val).imag
 

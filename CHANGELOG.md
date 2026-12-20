@@ -8,6 +8,14 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Changed
 
+- `sum` over the first axis (or leading axes) of a contiguous array, with more than one result, adds whole rows
+  into the results in turn, as NumPy does, instead of summing each strided column pairwise: 1.7x–7.5x faster
+  (`sum(A, axis=0)` of a 316x316 float64 matrix from 0.29x of NumPy's speed to 1.16x, float32 from 0.17x to
+  1.12x). float64 and float32 results are now the same bits as NumPy's there.
+- `vecdot` of floats uses the dot kernel's vector lanes for vectors of 32 elements or more: 1.2x–2.7x faster.
+
+### Changed
+
 - `roll`, `fft.fftshift`/`ifftshift`, `tile`, `repeat`, `byteswap`, `put` and `choose` copy whole runs of
   elements, or use typed loads and stores, instead of one `memcpy` call per element: 2x–10x faster (`roll` of
   100,000 floats from 0.11x of NumPy's speed to 0.83x, `byteswap` from 0.07x to 0.63x, `choose` from 0.28x to

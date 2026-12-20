@@ -15,6 +15,7 @@ mod flat;
 mod indexing;
 mod io;
 mod linalg;
+mod ma;
 mod math;
 mod methods;
 mod misc;
@@ -226,5 +227,6 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(datetime::busday_offset, m)?)?;
     m.add_function(wrap_pyfunction!(datetime::busday_count, m)?)?;
     m.add_function(wrap_pyfunction!(datetime::is_busday, m)?)?;
+    ma::register(m)?;
     Ok(())
 }

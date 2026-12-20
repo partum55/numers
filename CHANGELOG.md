@@ -6,6 +6,13 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- Comparisons of `str` arrays compare code points without making a list of them, and `==`/`!=` of strings of
+  one width compare their bytes: 6x faster. Sorting, `argsort`, `unique`, `searchsorted` and `isin` of `str` and
+  `bytes` arrays order the elements by a number made of their first 16 bytes after the prefix they all share,
+  and compare in full only where those are equal: 3x–5.5x faster.
+
 ## [1.0.0] - 2026-12-19
 
 The first stable release of numers 1.x. Since 0.1.7, numers is no longer a layer over NumPy: it is a complete array

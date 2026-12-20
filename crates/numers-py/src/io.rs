@@ -262,7 +262,7 @@ pub fn _genfromtxt(
     delimiter: Option<String>,
     skip_header: usize,
     skip_footer: usize,
-    usecols: Option<Vec<isize>>,
+    usecols: Option<Vec<Obj<'_>>>,
     missing_values: Vec<String>,
     filling_values: Option<&Obj<'_>>,
     ndmin: usize,
@@ -286,6 +286,23 @@ pub fn _genfromtxt(
         ),
         None => None,
     };
+    // Columns by number, or by the name of their field.
+    let mut usecol_names = Vec::new();
+    let usecols = match usecols {
+        None => None,
+        Some(cols) => Some(
+            cols.iter()
+                .enumerate()
+                .map(|(i, c)| match c.cast::<PyString>() {
+                    Ok(s) => {
+                        usecol_names.push((i, s.to_str()?.trim().to_string()));
+                        Ok(0)
+                    }
+                    Err(_) => c.extract::<isize>(),
+                })
+                .collect::<PyResult<Vec<isize>>>()?,
+        ),
+    };
     let o = GenFromTxt {
         dtype: dtype.filter(|d| !d.is_none()).map(to_dtype).transpose()?,
         comments,
@@ -299,6 +316,7 @@ pub fn _genfromtxt(
         encoding: encoding(encoding_name)?,
         names,
         names_from_header: from_header,
+        usecol_names,
     };
     let raised = Raised::default();
     let bytes = encoding_name == Some("bytes");

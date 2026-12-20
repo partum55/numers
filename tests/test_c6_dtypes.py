@@ -747,7 +747,8 @@ def test_files(name):
     if a.dtype.names is None:  # records read text files
         calls += (lambda: numers.loadtxt(text, a.dtype), lambda: numers.genfromtxt(text, a.dtype))
     for call in calls:
-        with pytest.raises(NotImplementedError):
+        # Records with a str field are written, but not with a number format, as in NumPy.
+        with pytest.raises((NotImplementedError, TypeError) if a.dtype.names else NotImplementedError):
             call()
     assert b.getvalue() == b""
 

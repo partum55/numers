@@ -107,14 +107,16 @@ def fromregex(file, regexp, dtype, encoding=None):
     from ._numers import dtype as _dtype
     text = _read(file, encoding or "utf-8")
     if not hasattr(regexp, "match"):
-        regexp = re.compile(regexp.encode() if isinstance(regexp, str) else regexp)
-    elif isinstance(regexp.pattern, str):
-        regexp = re.compile(regexp.pattern.encode(), regexp.flags & ~re.UNICODE)
+        regexp = re.compile(regexp)
     dtype = _dtype(dtype)
     if dtype.names is None:
         raise TypeError("dtype must be a structured datatype.")
+    # A str pattern matches the text, a bytes one its bytes.
+    if isinstance(regexp.pattern, str):
+        text = text.decode(encoding or "utf-8")
     found = regexp.findall(text)
-    rows = [[g.decode(encoding or "utf-8") for g in (m if isinstance(m, tuple) else (m,))] for m in found]
+    rows = [[g.decode(encoding or "utf-8") if isinstance(g, bytes) else g
+             for g in (m if isinstance(m, tuple) else (m,))] for m in found]
     return _n._asarray([tuple(r) for r in rows], dtype, True)
 
 

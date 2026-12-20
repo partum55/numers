@@ -163,7 +163,7 @@ fn errors() {
     ));
     let h = "{'descr': '<f16', 'fortran_order': False, 'shape': (1,), }\n";
     assert!(matches!(with_header(h), NpyError::UnsupportedDtype(d) if d == "<f16"));
-    let h = "{'descr': [('a', '>f8')], 'fortran_order': False, 'shape': (1,), }\n";
+    let h = "{'descr': [('a', '<f16')], 'fortran_order': False, 'shape': (1,), }\n";
     assert!(matches!(with_header(h), NpyError::UnsupportedDtype(_)));
     for h in [
         "{'descr': '<f8', 'fortran_order': False}",
@@ -220,8 +220,10 @@ fn records_round_trip() {
         (fields[1].offset, fields[1].title.as_deref()),
         (4, Some("t"))
     );
-    assert!(matches!(
-        read_npy(&mut header("[('a', '>i4')]").as_slice()),
-        Err(NpyError::UnsupportedDtype(_))
-    ));
+    // Fields in the other byte order are swapped to native, each element of a subarray too.
+    let mut be = header("[('a', '>i4'), ('b', '<i2'), ('c', '>u2', (2,))]");
+    let at = be.len() - 32;
+    be[at..at + 10].copy_from_slice(&[0, 0, 1, 2, 3, 0, 0, 4, 0, 5]);
+    let b = read_npy(&mut be.as_slice()).unwrap();
+    assert_eq!(b.element(&[0]).unwrap().text().unwrap(), "(258, 3, [4, 5])");
 }

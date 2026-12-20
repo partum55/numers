@@ -2,6 +2,7 @@
 //! printf-style formatting that `savetxt` and `tofile` share.
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use crate::array::Array;
@@ -519,9 +520,24 @@ fn records<S: AsRef<str>>(rows: &[(usize, Vec<S>)], dtype: DType, fill: Fill<'_>
 
 /// Field names as NumPy's `genfromtxt` cleans them: trimmed, spaces made `_`, the characters
 /// ``~!@#$%^&*()-=+\|]}[{';: /?.>,<`` dropped, `_` after `return`, `file` and `print`, `f{i}`
-/// for none left.
+/// for none left; `a_1`, `a_2` for the second and third `a`.
 fn clean_names(names: Vec<String>) -> Vec<String> {
     let drop = "~!@#$%^&*()-=+\\|]}[{';: /?.>,<";
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut unique = |n: String| {
+        let mut cnt = seen.get(&n).copied().unwrap_or(0);
+        let mut name = n.clone();
+        if cnt > 0 {
+            name = format!("{n}_{cnt}");
+            while seen.contains_key(&name) {
+                cnt += 1;
+                name = format!("{n}_{cnt}");
+            }
+        }
+        seen.insert(n, cnt + 1);
+        seen.entry(name.clone()).or_insert(1);
+        name
+    };
     names
         .into_iter()
         .enumerate()
@@ -538,6 +554,7 @@ fn clean_names(names: Vec<String>) -> Vec<String> {
                 _ => n,
             }
         })
+        .map(&mut unique)
         .collect()
 }
 
@@ -606,6 +623,9 @@ pub struct GenFromTxt {
     /// Read the names from the first line with fields after `skip_header`, comment or not
     /// (NumPy's `names=True`).
     pub names_from_header: bool,
+    /// Entries of `usecols` given by field name, by their place in it: the number there is
+    /// replaced by the column of the field of that name.
+    pub usecol_names: Vec<(usize, String)>,
 }
 
 impl Default for GenFromTxt {
@@ -623,6 +643,7 @@ impl Default for GenFromTxt {
             encoding: Encoding::Utf8,
             names: None,
             names_from_header: false,
+            usecol_names: Vec::new(),
         }
     }
 }
@@ -647,7 +668,6 @@ pub fn genfromtxt_with(
     converters: &mut [(Option<isize>, Converter<'_>)],
 ) -> Result<Array> {
     let text = read_text(r, o.encoding)?;
-    let usecols = o.usecols.as_deref();
     let comments = [o.comments.clone()];
     let (skip, mut names) = match o.names_from_header {
         true => {
@@ -657,6 +677,18 @@ pub fn genfromtxt_with(
         }
         false => (o.skip_header, o.names.clone()),
     };
+    let mut cols = o.usecols.clone();
+    if let (Some(cols), false) = (&mut cols, o.usecol_names.is_empty()) {
+        let all = clean_names(names.clone().unwrap_or_default());
+        for (at, name) in &o.usecol_names {
+            let i = all
+                .iter()
+                .position(|n| n == name)
+                .ok_or_else(|| Error::Value(format!("'{name}' is not in list")))?;
+            cols[*at] = i as isize;
+        }
+    }
+    let usecols = cols.as_deref();
     if let (Some(n), Some(cols)) = (&names, usecols)
         && n.len() > cols.len()
     {
@@ -666,7 +698,7 @@ pub fn genfromtxt_with(
     let mut rows = rows(&text, skip, &comments, o.delimiter.as_deref(), usecols)?;
     let width = check_width(&rows)?;
     let Some(dtype) = o.dtype else {
-        return infer_table(rows, width, o, names, converters);
+        return infer_table(rows, width, o, usecols, names, converters);
     };
     let dtype = match &names {
         Some(n) => named_dtype(dtype, n)?,
@@ -845,6 +877,7 @@ fn infer_table(
     mut rows: Vec<(usize, Vec<&str>)>,
     width: usize,
     o: &GenFromTxt,
+    usecols: Option<&[isize]>,
     names: Option<Vec<String>>,
     converters: &mut [(Option<isize>, Converter<'_>)],
 ) -> Result<Array> {
@@ -855,7 +888,6 @@ fn infer_table(
     if rows.is_empty() {
         return Array::zeros(StructLayout::packed(Vec::new(), false)?, &[0], Order::C);
     }
-    let usecols = o.usecols.as_deref();
     let missing = |t: &str| t.is_empty() || o.missing_values.iter().any(|m| m.trim() == t);
     let of = converter_of(converters, width, usecols)?;
     let mut columns = Vec::with_capacity(width);
@@ -1194,10 +1226,17 @@ fn float_body(v: f64, conv: char, precision: Option<usize>, alt: bool) -> String
     }
 }
 
-fn render(s: &Spec, x: Scalar) -> Result<String> {
+/// `x` as `s` writes it; `text`, for a string or bytes value, takes its place, only for `%s`.
+fn render(s: &Spec, x: Scalar, text: Option<&str>) -> Result<String> {
+    if text.is_some() && s.conv != 's' {
+        return Err(Error::Type(format!(
+            "%{} format: a real number is required, not str",
+            s.conv
+        )));
+    }
     let (negative, prefix, body, numeric) = match s.conv {
         's' => {
-            let mut t = scalar_str(x);
+            let mut t = text.map_or_else(|| scalar_str(x), str::to_string);
             if let Some(p) = s.precision {
                 t = t.chars().take(p).collect();
             }
@@ -1276,12 +1315,21 @@ fn render(s: &Spec, x: Scalar) -> Result<String> {
 }
 
 fn apply(pieces: &[Piece], values: &[Scalar]) -> Result<String> {
+    apply_texts(pieces, values, &[])
+}
+
+/// [`apply`] where `texts[i]`, if there is one, is the text of value `i`, a string.
+fn apply_texts(pieces: &[Piece], values: &[Scalar], texts: &[Option<String>]) -> Result<String> {
     let mut out = String::new();
-    let mut values = values.iter();
+    let mut values = values.iter().enumerate();
     for p in pieces {
         match p {
             Piece::Text(t) => out.push_str(t),
-            Piece::Spec(s) => out += &render(s, *values.next().ok_or(Error::InvalidValue)?)?,
+            Piece::Spec(s) => {
+                let (i, &x) = values.next().ok_or(Error::InvalidValue)?;
+                let text = texts.get(i).and_then(Option::as_deref);
+                out += &render(s, x, text)?;
+            }
         }
     }
     match values.next() {
@@ -1340,7 +1388,8 @@ pub fn savetxt(mut w: impl Write, a: &Array, o: &SaveTxt) -> Result<()> {
             let a = a.reshape(&[a.len()]).unwrap_or_else(|| a.flatten(Order::C));
             let mut fields = Vec::with_capacity(layout.fields().len());
             for f in layout.fields() {
-                if !f.shape.is_empty() || !f.dtype.is_numeric() {
+                let text = matches!(f.dtype, DType::Str(_) | DType::Bytes(_));
+                if !f.shape.is_empty() || !(f.dtype.is_numeric() || text) {
                     return Err(Error::NotYet {
                         op: "savetxt of records with fields other than single numbers",
                         dtype: f.dtype,
@@ -1391,11 +1440,34 @@ pub fn savetxt(mut w: impl Write, a: &Array, o: &SaveTxt) -> Result<()> {
     if !o.header.is_empty() {
         out += &commented(&o.header);
     }
+    // Strings are written as Python's `str()` of NumPy's scalars writes them.
+    let strings = fields
+        .iter()
+        .flatten()
+        .map(|f| match f.dtype() {
+            DType::Str(_) => f.to_strings().map(Some),
+            DType::Bytes(_) => Ok(Some(
+                f.element_bytes()
+                    .iter()
+                    .map(|b| crate::strings::quote_bytes(crate::strings::trimmed(b)))
+                    .collect::<Vec<_>>(),
+            )),
+            _ => Ok(None),
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut row = Vec::with_capacity(cols * 2);
+    let mut texts = Vec::with_capacity(cols);
     for i in 0..rows {
         row.clear();
+        texts.clear();
         for j in 0..cols {
             let x = if let Some(f) = &fields {
+                if let Some(t) = &strings[j] {
+                    texts.resize(row.len(), None);
+                    texts.push(Some(t[i].clone()));
+                    row.push(Scalar::Bool(false));
+                    continue;
+                }
                 f[j].get_scalar(&[i])?
             } else if a.ndim() == 1 {
                 a.get_scalar(&[i])?
@@ -1408,7 +1480,7 @@ pub fn savetxt(mut w: impl Write, a: &Array, o: &SaveTxt) -> Result<()> {
                 _ => row.push(x),
             }
         }
-        let line = apply(&pieces, &row)?;
+        let line = apply_texts(&pieces, &row, &texts)?;
         out += &if complex {
             line.replace("+-", "-")
         } else {
@@ -1428,6 +1500,29 @@ mod tests {
 
     fn f(fmt: &str, x: f64) -> String {
         format_printf(fmt, &[Scalar::F64(x)]).unwrap()
+    }
+
+    #[test]
+    fn duplicate_names_get_numbers() {
+        let names = ["a", "a", "a_1", "b", "a"].map(String::from).to_vec();
+        assert_eq!(clean_names(names), ["a", "a_1", "a_1_1", "b", "a_2"]);
+    }
+
+    #[test]
+    fn savetxt_writes_string_fields() {
+        let a = Array::zeros(DType::parse("i4,U3,S2").unwrap(), &[1], Order::C).unwrap();
+        let o = SaveTxt {
+            fmt: Fmt::Str("%s".into()),
+            ..SaveTxt::default()
+        };
+        let mut out = Vec::new();
+        savetxt(&mut out, &a, &o).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "0  b''\n");
+        let o = SaveTxt {
+            fmt: Fmt::Str("%d".into()),
+            ..SaveTxt::default()
+        };
+        assert!(savetxt(Vec::new(), &a, &o).is_err());
     }
 
     #[test]

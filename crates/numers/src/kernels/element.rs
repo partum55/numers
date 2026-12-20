@@ -211,6 +211,13 @@ macro_rules! float_trait {
             fn arctan(self) -> Self;
             fn arcsin(self) -> Self;
             fn arccos(self) -> Self;
+            fn sin(self) -> Self;
+            fn cos(self) -> Self;
+            fn tan(self) -> Self;
+            fn sin_medium(self) -> Self;
+            fn cos_medium(self) -> Self;
+            fn tan_medium(self) -> Self;
+            fn trig_needs_full(self) -> bool;
             $(fn $name(self) -> Self;)*
             $(fn $odd(self) -> Self;)*
         }
@@ -372,6 +379,13 @@ macro_rules! float_trait {
             #[inline(always)] fn arctan(self) -> Self { crate::kernels::math::Vector::arctan_vector(self) }
             #[inline(always)] fn arcsin(self) -> Self { crate::kernels::math::Vector::arcsin_vector(self) }
             #[inline(always)] fn arccos(self) -> Self { crate::kernels::math::Vector::arccos_vector(self) }
+            #[inline(always)] fn sin(self) -> Self { crate::kernels::math::Vector::sin_vector(self) }
+            #[inline(always)] fn cos(self) -> Self { crate::kernels::math::Vector::cos_vector(self) }
+            #[inline(always)] fn tan(self) -> Self { crate::kernels::math::Vector::tan_vector(self) }
+            #[inline(always)] fn sin_medium(self) -> Self { crate::kernels::math::Vector::sin_medium(self) }
+            #[inline(always)] fn cos_medium(self) -> Self { crate::kernels::math::Vector::cos_medium(self) }
+            #[inline(always)] fn tan_medium(self) -> Self { crate::kernels::math::Vector::tan_medium(self) }
+            #[inline(always)] fn trig_needs_full(self) -> bool { crate::kernels::math::Vector::trig_needs_full(self) }
             $(#[inline(always)] fn $name(self) -> Self { float_trait!(@call $t self $name $($rust)?) })*
             $(#[inline(always)] fn $odd(self) -> Self {
                 if float_trait!(@tiny $t self) { self } else { float_trait!(@call $t self $odd $($odd_rust)?) }
@@ -587,13 +601,9 @@ const I0_B: [f64; 25] = [
 
 float_trait! {
     sqrt,
-    sin, cos,
     floor, ceil, trunc, rint = round_ties_even,
     radians = to_radians, degrees = to_degrees,
     ;
-    // f(x) = x for zero and subnormal x: these give x itself there. The C library raises the
-    // underflow error for them, NumPy does not.
-    tan,
 }
 
 macro_rules! floats {

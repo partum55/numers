@@ -510,6 +510,38 @@ pub(crate) fn one_fp<A: Item, O: Item>(
     (true, flags)
 }
 
+/// [`one_fp`] for a function with a fast version, used for blocks where `needs_full` is false for
+/// every element; masked calls use `full` throughout.
+pub(crate) fn one_fp_split<A: Item, O: Item>(
+    c: &Call,
+    fast: impl Fn(A) -> O + Sync,
+    full: impl Fn(A) -> O + Sync + Copy,
+    needs_full: impl Fn(A) -> bool + Sync,
+    quiet: impl Fn(O) -> bool + Sync + Copy,
+    fp: impl Fn(A, O) -> u8 + Sync + Copy,
+) -> (bool, u8) {
+    c.check::<A, O>();
+    if c.mask.is_some() {
+        return one_fp::<A, O>(c, full, quiet, fp);
+    }
+    let track = c.track_fp;
+    // SAFETY: `run_loop` validated shapes, strides and output; `check` the dtypes.
+    let flags = unsafe {
+        crate::kernels::walk::unary_fp_split::<A, O>(
+            c.shape,
+            (c.a.0.cast(), c.a.1),
+            (c.out.0.cast::<O>(), c.out.1),
+            fast,
+            full,
+            needs_full,
+            #[inline(always)]
+            |o| !track || quiet(o),
+            fp,
+        )
+    };
+    (true, if track { flags } else { 0 })
+}
+
 pub(crate) fn two_fp<A: Item, O: Item>(
     c: &Call,
     f: impl Fn(A, A) -> O + Sync,

@@ -24,6 +24,14 @@ pub trait Vector {
     fn arcsin_vector(self) -> Self;
     fn arccos_vector(self) -> Self;
     fn arctan2_vector(self, x: Self) -> Self;
+    fn sin_vector(self) -> Self;
+    fn cos_vector(self) -> Self;
+    fn tan_vector(self) -> Self;
+    /// sin, cos and tan for blocks where [`Vector::trig_needs_full`] is false for every element.
+    fn sin_medium(self) -> Self;
+    fn cos_medium(self) -> Self;
+    fn tan_medium(self) -> Self;
+    fn trig_needs_full(self) -> bool;
 }
 
 impl Vector for f64 {
@@ -99,6 +107,34 @@ impl Vector for f64 {
     fn arctan2_vector(self, x: f64) -> f64 {
         arctan2(self, x)
     }
+    #[inline(always)]
+    fn sin_vector(self) -> f64 {
+        sin(self)
+    }
+    #[inline(always)]
+    fn cos_vector(self) -> f64 {
+        cos(self)
+    }
+    #[inline(always)]
+    fn tan_vector(self) -> f64 {
+        tan(self)
+    }
+    #[inline(always)]
+    fn sin_medium(self) -> f64 {
+        sin_reduced::<false>(self)
+    }
+    #[inline(always)]
+    fn cos_medium(self) -> f64 {
+        cos_reduced::<false>(self)
+    }
+    #[inline(always)]
+    fn tan_medium(self) -> f64 {
+        tan_reduced::<false>(self)
+    }
+    #[inline(always)]
+    fn trig_needs_full(self) -> bool {
+        trig_needs_full(self)
+    }
 }
 
 impl Vector for f32 {
@@ -173,6 +209,34 @@ impl Vector for f32 {
     #[inline(always)]
     fn arctan2_vector(self, x: f32) -> f32 {
         arctan2_f32(self, x)
+    }
+    #[inline(always)]
+    fn sin_vector(self) -> f32 {
+        sin_f32(self)
+    }
+    #[inline(always)]
+    fn cos_vector(self) -> f32 {
+        cos_f32(self)
+    }
+    #[inline(always)]
+    fn tan_vector(self) -> f32 {
+        tan_f32(self)
+    }
+    #[inline(always)]
+    fn sin_medium(self) -> f32 {
+        sin_reduced_f32::<false>(self)
+    }
+    #[inline(always)]
+    fn cos_medium(self) -> f32 {
+        cos_reduced_f32::<false>(self)
+    }
+    #[inline(always)]
+    fn tan_medium(self) -> f32 {
+        tan_reduced_f32::<false>(self)
+    }
+    #[inline(always)]
+    fn trig_needs_full(self) -> bool {
+        trig_needs_full(self as f64)
     }
 }
 
@@ -1072,6 +1136,371 @@ pub fn arctan2(y: f64, x: f64) -> f64 {
     }
 }
 
+/// The bits of 2/pi, 32 to a word from the most significant, after two words of zeros for the bits
+/// before the point, and padded with zeros to 64 words so that an index masked to 6 bits is in
+/// range.
+const TWO_OVER_PI: [u32; 64] = [
+    0, 0, 0xA2F9836E, 0x4E441529, 0xFC2757D1, 0xF534DDC0, 0xDB629599, 0x3C439041, 0xFE5163AB,
+    0xDEBBC561, 0xB7246E3A, 0x424DD2E0, 0x06492EEA, 0x09D1921C, 0xFE1DEB1C, 0xB129A73E, 0xE88235F5,
+    0x2EBB4484, 0xE99C7026, 0xB45F7E41, 0x3991D639, 0x835339F4, 0x9C845F8B, 0xBDF9283B, 0x1FF897FF,
+    0xDE05980F, 0xEF2F118B, 0x5A0A6D1F, 0x6D367ECF, 0x27CB09B7, 0x4F463F66, 0x9E5FEA2D, 0x7527BAC7,
+    0xEBE5F17B, 0x3D0739F7, 0x8A5292EA, 0x6BFB5FB1, 0x1F8D5D08, 0x56033046, 0xFC7B6BAB, 0xF0CFBC20,
+    0x9AF4361D, 0xA9E39161, 0x5EE61B08, 0x6599855F, 0x14A06840, 0x8DFFD880, 0x4D732731, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// The bits of 2^20 pi/2 (rounded up to a whole high word): below, the fast reduction of
+/// [`rem_pio2`] is exact enough.
+pub const TRIG_MEDIUM: u64 = 0x4139_21fc_0000_0000;
+
+/// Whether `x` needs the full reduction of [`rem_pio2`]: finite and at least [`TRIG_MEDIUM`].
+#[inline(always)]
+pub fn trig_needs_full(x: f64) -> bool {
+    let abs = x.to_bits() & !(1 << 63);
+    (TRIG_MEDIUM..f64::INFINITY.to_bits()).contains(&abs)
+}
+
+/// `x` reduced modulo pi/2: `x = n pi/2 + y` with `y` in two parts, `|y| <= pi/4` about, and
+/// `n` mod 4. Below 2^20 pi/2, fdlibm's three-step Cody-Waite reduction; above, Payne and Hanek's:
+/// the 53-bit integer mantissa times a 192-bit window of 2/pi, in 32-bit pieces so that it stays
+/// vector code, which leaves at least 64 bits of `y` even for the doubles closest to a multiple of
+/// pi/2. Both are computed for every lane, on stand-ins where they don't apply, so neither raises
+/// errors there. Infinities and NaN give garbage, for the caller to replace.
+#[inline(always)]
+fn rem_pio2<const FULL: bool>(x: f64) -> (f64, f64, u64) {
+    const INVPIO2: f64 = std::f64::consts::FRAC_2_PI;
+    const PIO2_1: f64 = 1.5707963267341256;
+    const PIO2_2: f64 = 6.077100506303966e-11;
+    const PIO2_3: f64 = 2.0222662487111665e-21;
+    const PIO2_3T: f64 = 8.4784276603689e-32;
+    const TOINT: f64 = 6755399441055744.0; // 1.5 * 2^52
+    let bits = x.to_bits();
+    let abs = bits & !(1 << 63);
+    let medium = abs < TRIG_MEDIUM; // below 2^20 pi/2, where n has 20 bits
+    // Medium: n from the rounding of x 2/pi, read from the bits so that no conversion can fail.
+    let k = x * INVPIO2 + TOINT;
+    let n_medium = k.to_bits();
+    let f = k - TOINT;
+    // x - n pi/2 with pi/2 in four parts (the first three of 33 bits, so their products with n
+    // are exact), keeping the rounding errors of the subtractions. The first is exact: Sterbenz.
+    let r = x - f * PIO2_1;
+    let (t, w) = (r, f * PIO2_2);
+    let r = t - w;
+    let e2 = (t - r) - w;
+    let (t, w) = (r, f * PIO2_3);
+    let r = t - w;
+    let e3 = (t - r) - w;
+    let w = f * PIO2_3T - e3 - e2;
+    let y0 = r - w;
+    let y1 = (r - y0) - w;
+    if !FULL {
+        return (y0, y1, n_medium & 3);
+    }
+    // Large: x = m 2^e with a 53-bit integer m and e >= -32; stand-ins for the other lanes.
+    let eb = ((abs >> 52) as i64).clamp(0x413, 0x7fe);
+    let m = (abs & 0x000f_ffff_ffff_ffff) | 1 << 52;
+    // The window starts at bit e - 1 of 2/pi (counted from 1 after the point), whose bits before
+    // contribute multiples of 4 to x 2/pi; the table's two words of zeros make that index
+    // positive.
+    let start = (eb - 1075 - 1 - 1 + 64) as u64;
+    let (word, shift) = (start >> 5, start & 31);
+    let piece = |j: u64| -> u64 {
+        let a = TWO_OVER_PI[((word + j) & 63) as usize] as u64;
+        let b = TWO_OVER_PI[((word + j + 1) & 63) as usize] as u64;
+        ((a << 32 | b) >> (32 - shift)) & 0xffff_ffff
+    };
+    // Little-endian 32-bit pieces of the window and of m.
+    let v = [piece(5), piece(4), piece(3), piece(2), piece(1), piece(0)];
+    let (m0, m1) = (m & 0xffff_ffff, m >> 32);
+    let lo = |p: u64| p & 0xffff_ffff;
+    let hi = |p: u64| p >> 32;
+    let p0: [u64; 6] = [
+        m0 * v[0],
+        m0 * v[1],
+        m0 * v[2],
+        m0 * v[3],
+        m0 * v[4],
+        m0 * v[5],
+    ];
+    let p1: [u64; 5] = [m1 * v[0], m1 * v[1], m1 * v[2], m1 * v[3], m1 * v[4]];
+    // The product modulo 2^192, column by column with carries.
+    let c0 = lo(p0[0]);
+    let c1 = hi(p0[0]) + lo(p0[1]) + lo(p1[0]);
+    let c2 = hi(p0[1]) + hi(p1[0]) + lo(p0[2]) + lo(p1[1]) + (c1 >> 32);
+    let c3 = hi(p0[2]) + hi(p1[1]) + lo(p0[3]) + lo(p1[2]) + (c2 >> 32);
+    let c4 = hi(p0[3]) + hi(p1[2]) + lo(p0[4]) + lo(p1[3]) + (c3 >> 32);
+    let c5 = hi(p0[4]) + hi(p1[3]) + lo(p0[5]) + lo(p1[4]) + (c4 >> 32);
+    let _ = c0;
+    let (r1, r2, r3, r4, r5) = (lo(c1), lo(c2), lo(c3), lo(c4), lo(c5));
+    // The top two bits are n, rounded by the next one; the 190 bits below are the fraction of a
+    // quarter turn, taken signed in [-1/2, 1/2): 64 + 64 bits of it.
+    let n_large = (r5 >> 30) + ((r5 >> 29) & 1);
+    let s_hi = (r5 << 34 | r4 << 2 | r3 >> 30) as i64;
+    let s_mid = r3 << 34 | r2 << 2 | r1 >> 30;
+    let a = ((s_hi >> 32) as i32 as f64) * 4294967296.0;
+    let b = (s_hi as u64 & 0xffff_ffff) as f64;
+    let c = s_mid as f64 * 5.421010862427522e-20; // 2^-64
+    let sum = a + b;
+    let bb = sum - a;
+    let err = (a - (sum - bb)) + (b - bb);
+    let (fh, fl) = (
+        sum * 5.421010862427522e-20,
+        (err + c) * 5.421010862427522e-20,
+    );
+    // Times pi/2, in two parts.
+    let yh = fh * PIO2_HI;
+    let yl = fh.mul_add(PIO2_HI, -yh) + (fh * PIO2_LO + fl * PIO2_HI);
+    let z0 = yh + yl;
+    let z1 = yl - (z0 - yh);
+    let negative = bits >> 63 == 1;
+    let (z0, z1) = if negative { (-z0, -z1) } else { (z0, z1) };
+    let n_large = if negative {
+        n_large.wrapping_neg()
+    } else {
+        n_large
+    };
+    if medium {
+        (y0, y1, n_medium & 3)
+    } else {
+        (z0, z1, n_large & 3)
+    }
+}
+
+/// fdlibm's `__kernel_sin` of `x + y`, `|x| <= pi/4` about.
+#[inline(always)]
+fn sin_kernel(x: f64, y: f64) -> f64 {
+    const S1: f64 = -0.16666666666666632;
+    const S2: f64 = 0.00833333333332249;
+    const S3: f64 = -0.0001984126982985795;
+    const S4: f64 = 2.7557313707070068e-6;
+    const S5: f64 = -2.5050760253406863e-8;
+    const S6: f64 = 1.58969099521155e-10;
+    let z = x * x;
+    let w = z * z;
+    let r = S2 + z * (S3 + z * S4) + z * w * (S5 + z * S6);
+    let v = z * x;
+    x - ((z * (0.5 * y - v * r) - y) - v * S1)
+}
+
+/// fdlibm's `__kernel_cos` of `x + y`, `|x| <= pi/4` about.
+#[inline(always)]
+fn cos_kernel(x: f64, y: f64) -> f64 {
+    const C1: f64 = 0.0416666666666666;
+    const C2: f64 = -0.001388888888887411;
+    const C3: f64 = 2.480158728947673e-5;
+    const C4: f64 = -2.7557314351390663e-7;
+    const C5: f64 = 2.087572321298175e-9;
+    const C6: f64 = -1.1359647557788195e-11;
+    let z = x * x;
+    let w = z * z;
+    let r = z * (C1 + z * (C2 + z * C3)) + w * w * (C4 + z * (C5 + z * C6));
+    let hz = 0.5 * z;
+    let w = 1.0 - hz;
+    w + (((1.0 - w) - hz) + (z * r - x * y))
+}
+
+/// fdlibm's `__kernel_tan` of `x + y`, `|x| <= pi/4` about: `tan`, or `-1 / tan` when `odd`.
+/// Above 0.6744, `tan(pi/4 - x)` and the identity for `tan(pi/4 - t)`.
+/// The result is times `keep`, plus `add`: for [`tan`] to put `x` itself in tiny lanes in the
+/// same sum that picks the near or far result (a second product and sum there make the loop half
+/// as fast).
+#[inline(always)]
+fn tan_kernel(x: f64, y: f64, odd: bool, keep: f64, add: f64) -> f64 {
+    const T: [f64; 13] = [
+        0.3333333333333341,
+        0.13333333333320124,
+        0.05396825397622605,
+        0.021869488294859542,
+        0.0088632398235993,
+        0.0035920791075913124,
+        0.0014562094543252903,
+        0.0005880412408202641,
+        0.0002464631348184699,
+        7.817944429395571e-5,
+        7.140724913826082e-5,
+        -1.8558637485527546e-5,
+        2.590730518636337e-5,
+    ];
+    const PIO4: f64 = std::f64::consts::FRAC_PI_4;
+    const PIO4LO: f64 = 3.061616997868383e-17;
+    let negative = x.to_bits() >> 63 == 1;
+    let big = x.to_bits() & !(1 << 63) >= 0x3fe5_9428_0000_0000;
+    let (xa, ya) = if negative { (-x, -y) } else { (x, y) };
+    let (x, y) = if big {
+        ((PIO4 - xa) + (PIO4LO - ya), 0.0)
+    } else {
+        (x, y)
+    };
+    let z = x * x;
+    let w = z * z;
+    let r = T[1] + w * (T[3] + w * (T[5] + w * (T[7] + w * (T[9] + w * T[11]))));
+    let v = z * (T[2] + w * (T[4] + w * (T[6] + w * (T[8] + w * (T[10] + w * T[12])))));
+    let s = z * x;
+    let r = y + z * (s * (r + v) + y);
+    let r = r + T[0] * s;
+    let w = x + r;
+    let iy = if odd { -1.0 } else { 1.0 };
+    let sign = if negative { -1.0 } else { 1.0 };
+    // One division per lane: w^2 / (w + iy) for far lanes, -1 / w for the others.
+    let (num, den) = if big { (w * w, w + iy) } else { (-1.0, w) };
+    let q = num / den;
+    let far = sign * (iy - 2.0 * (x - (q - r)));
+    // -1 / (x + r), with the error of the division corrected.
+    let zh = f64::from_bits(if big { 1f64.to_bits() } else { w.to_bits() } & 0xffff_ffff_0000_0000);
+    let v = r - (zh - x);
+    let a = q;
+    let t = f64::from_bits(a.to_bits() & 0xffff_ffff_0000_0000);
+    let s = 1.0 + t * zh;
+    let inverse = t + a * (s + t * v);
+    let near = if odd { inverse } else { w };
+    // Both are finite in every lane; a product and a sum pick one, where a select would let the
+    // compiler compute the division above with the w of the other kind of lane, which can be 0.
+    let (kn, kf) = if big { (0.0, keep) } else { (keep, 0.0) };
+    near * kn + far * kf + add
+}
+
+/// `x` for the reduction, with tiny lanes (below `tiny`, in bits) on 2^-27 of their sign, whose
+/// powers don't underflow; and the sum that makes such lanes `x` itself after `v * keep + add`.
+#[inline(always)]
+fn trig_input(x: f64, tiny: u64) -> (f64, bool) {
+    let abs = x.to_bits() & !(1 << 63);
+    let small = abs < tiny;
+    let stand_in = 0x3e40_0000_0000_0000 | (x.to_bits() & (1 << 63));
+    (
+        f64::from_bits(if small { stand_in } else { x.to_bits() }),
+        small,
+    )
+}
+
+/// `v`, or `x` itself in tiny lanes, through a product and a sum that are exact; a select lets
+/// the compiler compute those lanes with `x`, whose square underflows.
+#[inline(always)]
+fn or_itself(v: f64, x: f64, tiny: bool) -> f64 {
+    let abs = x.to_bits() & !(1 << 63);
+    let (keep, add) = if tiny {
+        (0.0, f64::from_bits(abs))
+    } else {
+        (1.0, 0.0)
+    };
+    let v = v * keep + add;
+    let sign = if tiny { x.to_bits() & (1 << 63) } else { 0 };
+    f64::from_bits(v.to_bits() | sign)
+}
+
+/// `sin x`, within 1 ULP: [`rem_pio2`], then the sine or cosine kernel by the quadrant. `x`
+/// itself below 2^-26; NaN with the invalid error for infinities.
+#[inline(always)]
+pub fn sin(x: f64) -> f64 {
+    sin_reduced::<true>(x)
+}
+
+/// [`sin`], with the reduction for huge inputs when `FULL`; without, for inputs below
+/// [`TRIG_MEDIUM`] (and infinities and NaN) only.
+#[inline(always)]
+pub fn sin_reduced<const FULL: bool>(x: f64) -> f64 {
+    let (xs, tiny) = trig_input(x, 0x3e50_0000_0000_0000);
+    let (y0, y1, n) = rem_pio2::<FULL>(xs);
+    let (s, c) = (sin_kernel(y0, y1), cos_kernel(y0, y1));
+    let v = if n & 1 == 1 { c } else { s };
+    let v = if n & 2 == 2 { -v } else { v };
+    let v = or_itself(v, x, tiny);
+    // Infinities: NaN with the invalid error, as inf * 0; NaN stays NaN.
+    if x.to_bits() & !(1 << 63) >= f64::INFINITY.to_bits() {
+        x * 0.0
+    } else {
+        v
+    }
+}
+
+/// `cos x`, within 1 ULP, as [`sin`]. 1 below 2^-27 (computed with 2^-27); NaN with the invalid
+/// error for infinities.
+#[inline(always)]
+pub fn cos(x: f64) -> f64 {
+    cos_reduced::<true>(x)
+}
+
+/// [`cos`], with the reduction for huge inputs when `FULL`; without, for inputs below
+/// [`TRIG_MEDIUM`] (and infinities and NaN) only.
+#[inline(always)]
+pub fn cos_reduced<const FULL: bool>(x: f64) -> f64 {
+    let (xs, _) = trig_input(x, 0x3e40_0000_0000_0000);
+    let (y0, y1, n) = rem_pio2::<FULL>(xs);
+    let (s, c) = (sin_kernel(y0, y1), cos_kernel(y0, y1));
+    let v = if n & 1 == 1 { s } else { c };
+    let v = if (n + 1) & 2 == 2 { -v } else { v };
+    // Infinities: NaN with the invalid error, as inf * 0; NaN stays NaN.
+    if x.to_bits() & !(1 << 63) >= f64::INFINITY.to_bits() {
+        x * 0.0
+    } else {
+        v
+    }
+}
+
+/// `tan x`, within 1 ULP: [`rem_pio2`], then the kernel, inverted for odd quadrants. `x` itself
+/// below 2^-27; NaN with the invalid error for infinities.
+#[inline(always)]
+pub fn tan(x: f64) -> f64 {
+    tan_reduced::<true>(x)
+}
+
+/// [`tan`], with the reduction for huge inputs when `FULL`; without, for inputs below
+/// [`TRIG_MEDIUM`] (and infinities and NaN) only.
+#[inline(always)]
+pub fn tan_reduced<const FULL: bool>(x: f64) -> f64 {
+    let (xs, tiny) = trig_input(x, 0x3e40_0000_0000_0000);
+    let (y0, y1, n) = rem_pio2::<FULL>(xs);
+    let abs = x.to_bits() & !(1 << 63);
+    let (keep, add) = if tiny {
+        (0.0, f64::from_bits(abs))
+    } else {
+        (1.0, 0.0)
+    };
+    let v = tan_kernel(y0, y1, n & 1 == 1, keep, add);
+    let v = f64::from_bits(v.to_bits() | if tiny { x.to_bits() & (1 << 63) } else { 0 });
+    // Infinities: NaN with the invalid error, as inf * 0; NaN stays NaN.
+    if x.to_bits() & !(1 << 63) >= f64::INFINITY.to_bits() {
+        x * 0.0
+    } else {
+        v
+    }
+}
+
+/// [`sin`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn sin_f32(x: f32) -> f32 {
+    sin(x as f64) as f32
+}
+
+/// [`sin_reduced`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn sin_reduced_f32<const FULL: bool>(x: f32) -> f32 {
+    sin_reduced::<FULL>(x as f64) as f32
+}
+
+/// [`cos`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn cos_f32(x: f32) -> f32 {
+    cos(x as f64) as f32
+}
+
+/// [`cos_reduced`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn cos_reduced_f32<const FULL: bool>(x: f32) -> f32 {
+    cos_reduced::<FULL>(x as f64) as f32
+}
+
+/// [`tan`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn tan_f32(x: f32) -> f32 {
+    tan(x as f64) as f32
+}
+
+/// [`tan_reduced`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn tan_reduced_f32<const FULL: bool>(x: f32) -> f32 {
+    tan_reduced::<FULL>(x as f64) as f32
+}
+
 /// [`arctan2`] for `f32`, through `f64`.
 #[inline(always)]
 pub fn arctan2_f32(y: f32, x: f32) -> f32 {
@@ -1574,6 +2003,45 @@ mod tests {
                         flags == expected || small && (flags ^ expected) == 16,
                         "({y:e}, {x:e}): {flags}"
                     );
+                }
+            }
+        }
+
+        /// sin, cos and tan raise no errors but invalid for infinities.
+        #[test]
+        fn trigonometric_errors() {
+            const INVALID: i32 = 1;
+            use crate::kernels::math::{cos, sin, tan};
+            let finite = [
+                0.0,
+                -0.0,
+                5e-324,
+                -5e-324,
+                1e-310,
+                1e-200,
+                1e-20,
+                3e-8,
+                0.5,
+                0.6744,
+                0.8,
+                std::f64::consts::FRAC_PI_2,
+                3.0,
+                -7.0,
+                1e6,
+                1647099.5,
+                1e7,
+                1e22,
+                1e300,
+                f64::MAX,
+                f64::MIN,
+                6381956970095103.0 * 2f64.powi(797),
+            ];
+            for f in [sin, cos, tan] {
+                for x in finite.into_iter().chain([f64::NAN]) {
+                    assert_eq!(errors_among(f, x, 0.5), 0, "{x:e}");
+                }
+                for x in [f64::INFINITY, f64::NEG_INFINITY] {
+                    assert_eq!(errors_among(f, x, 0.5), INVALID, "{x:e}");
                 }
             }
         }
@@ -2081,6 +2549,82 @@ mod tests {
                 (y as f64).atan2(x as f64) as f32,
                 "({y:e}, {x:e})"
             );
+        }
+    }
+
+    #[test]
+    fn sin_cos_and_tan_are_within_one_ulp() {
+        type Case<'a> = (&'a str, fn(f64) -> f64, fn(f64) -> f64);
+        let cases: [Case; 3] = [
+            ("sin", super::sin, f64::sin),
+            ("cos", super::cos, f64::cos),
+            ("tan", super::tan, f64::tan),
+        ];
+        let mut seed = 99u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Every magnitude, from 2^-30 to the largest finite number; then the usual range densely;
+        // then doubles known to be closest to multiples of pi/2, and the special values.
+        let mut xs: Vec<f64> = (0..600_000)
+            .map(|_| {
+                let r = next();
+                let e = (r % 1054) as i32 - 30;
+                let m = 1.0 + (r >> 11) as f64 / (1u64 << 53) as f64;
+                let x = m * 2f64.powi(e.min(1023));
+                if r & (1 << 10) == 0 { x } else { -x }
+            })
+            .collect();
+        xs.extend((0..600_000).map(|_| (next() >> 11) as f64 / (1u64 << 53) as f64 * 20.0 - 10.0));
+        xs.extend([
+            5261692873635770.0 * 2f64.powi(499),
+            8.0 * 2f64.powi(52),
+            std::f64::consts::FRAC_PI_2,
+            -std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+            1e22,
+            1647099.3291652855,
+            1647099.0,
+            1048576.0,
+            0.6744,
+            std::f64::consts::FRAC_PI_4,
+            1e-9,
+            -1e-300,
+            5e-324,
+            0.0,
+            -0.0,
+            f64::MAX,
+            f64::MIN,
+        ]);
+        // The double closest to a multiple of pi/2 (Kahan and McDonald): the C library's cos is
+        // 8 ULP off there; ours are the correctly rounded values, from mpmath at 4000 bits.
+        let hardest = 6381956970095103.0 * 2f64.powi(797);
+        assert_eq!(super::sin(hardest), 1.0);
+        assert_eq!(super::cos(hardest), -f64::from_bits(0x3c21_4ae7_2e6b_a22f));
+        assert_eq!(super::tan(hardest), -f64::from_bits(0x43bd_9ba9_a797_5636));
+        for (name, f, libm) in cases {
+            let (w, at) = worst(f, libm, xs.iter().copied().filter(|&x| x != hardest));
+            assert!(w <= 1, "{name}: {w} ULP at {at:e}");
+            for x in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                assert!(f(x).is_nan(), "{name}({x})");
+            }
+        }
+        assert_eq!(super::sin(-0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(super::tan(-0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(super::tan(-1e-300), -1e-300);
+        assert_eq!(super::cos(1e-300), 1.0);
+        type Case32<'a> = (&'a str, fn(f32) -> f32, fn(f64) -> f64);
+        let cases32: [Case32; 3] = [
+            ("sin", super::sin_f32, f64::sin),
+            ("cos", super::cos_f32, f64::cos),
+            ("tan", super::tan_f32, f64::tan),
+        ];
+        for (name, f, libm) in cases32 {
+            let (w, at) = worst32(f, libm, 11);
+            assert!(w <= 1, "{name} f32: {w} ULP at {at:e}");
         }
     }
 

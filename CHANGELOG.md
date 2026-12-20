@@ -20,6 +20,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   to 0.51x on 100,000, 1.72x on 1,000,000). The rounding error of `y / x` is added back, so each result is within
   1 ULP of the exact value; zeros, infinities and NaN give the C library's results, and no ratio that would
   overflow or divide by 0 is computed, so no spurious warnings.
+- `sin`, `cos` and `tan` are computed with numers' own vector code too, with a full argument reduction (Payne and
+  Hanek's, in 32-bit pieces so it stays vector code) for inputs from 2^20 pi/2 up, used only in blocks of 256 that
+  hold such an input. `sin` and `cos` are 2.5x–7.5x faster (1.7x–6x of NumPy's speed from 1,000 elements on),
+  `tan` 1.8x–5.5x; float32 1.4x–4.2x. Each is within 1 ULP of the exact value at every magnitude, including the
+  double closest to a multiple of pi/2, where the C library's `cos` is 8 ULP off.
 - Every float ufunc that reports floating point errors, unary or binary, is inlined into its vector loop; called through a function
   pointer, a long one such as `sinh` could end up compiled without AVX and FMA.
 

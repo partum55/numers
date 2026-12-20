@@ -273,6 +273,16 @@ MOVES = {
 SETS = {"set element", "set row", "set all", "set overlap", "set mask", "set fancy", "fill", "flat set", "put", "place",
         "putmask", "copyto", "copyto where", "put_along_axis", "fill_diagonal"}
 MUST_WORK = {name: MOVES | SETS for name in SAMPLES}
+# T1 strings: what str_ and bytes_ arrays do besides moving about.
+STRINGS = {
+    "diag", "ones_like", "element str", "element repr", "byteswap", "select", "nonzero", "count_nonzero", "argwhere",
+    "astype bool", "sort", "argsort", "partition", "searchsorted", "lexsort", "unique", "unique all", "isin", "union1d",
+    "intersect1d", "setdiff1d", "setxor1d", "array_equal", "array_equiv", "equal", "not_equal", "less", "less_equal",
+    "add", "equal int", "any", "all", "argmax", "argmin", "min_scalar_type", "result_type", "iscomplexobj",
+    "apply_along_axis", "vectorize", "equal.outer", "set zero", "set string", "iadd",
+}
+MUST_WORK["U"] |= STRINGS | {"astype str"}
+MUST_WORK["S"] |= STRINGS | {"astype bytes"}
 
 
 def outcome(call, np, a, inplace):
@@ -747,7 +757,7 @@ def test_files(name):
 
 def test_errors_say_whose_they_are():
     s = numers.array(["a"])
-    with pytest.raises(NotImplementedError, match="<U1"):
+    with pytest.raises(TypeError, match="<U1"):
         s.max()
     with pytest.raises(TypeError):
         numers.linalg.svd(numers.array([["a"]]))

@@ -85,3 +85,24 @@ fn ufuncs() {
     assert!(call(Ufunc::Subtract, &[Arg::Array(&a), Arg::Array(&a)], None).is_err());
     assert!(add(&a, &a.astype(DType::Bytes(0)).unwrap()).is_err());
 }
+
+#[test]
+fn set_routines_and_partition() {
+    use numers::math_fn::{intersect1d, lexsort, setdiff1d, setxor1d, union1d};
+    let (a, b) = (s(&["b", "a", "b"]), s(&["bb", "b", "a"]));
+    assert_eq!(texts(&union1d(&a, &b).unwrap()), ["a", "b", "bb"]);
+    assert_eq!(texts(&setxor1d(&a, &b, false).unwrap()), ["bb"]);
+    assert_eq!(texts(&setdiff1d(&b, &a, false).unwrap()), ["bb"]);
+    let (v, at) = intersect1d(&a, &b, false, true).unwrap();
+    let (i, j) = at.unwrap();
+    assert_eq!(
+        (texts(&v), i64s(&i), i64s(&j)),
+        (vec!["a".into(), "b".into()], vec![1, 0], vec![2, 1])
+    );
+    assert_eq!(
+        i64s(&lexsort(&[s(&["b", "a", "c"])], -1).unwrap()),
+        [1, 0, 2]
+    );
+    let p = numers::sort::partition(&s(&["c", "a", "b"]), &[1], Some(0)).unwrap();
+    assert_eq!(texts(&p), ["a", "b", "c"]);
+}

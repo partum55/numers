@@ -105,3 +105,6 @@ def _reconstruct(shape, typestr, data):
 
 def __getattr__(name):
     raise AttributeError(f"numers.{name} is not implemented yet")
+
+
+from . import char, strings  # noqa: E402  (they use the names above)

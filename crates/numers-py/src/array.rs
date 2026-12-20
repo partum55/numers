@@ -372,21 +372,38 @@ fn binary(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<
     Ok(ufunc(py, op, &[a, b], None)?.unwrap_or_else(|| py.NotImplemented()))
 }
 
-/// `==` or `!=`: the ufunc, or where it has no loop for a time, [`numers::datetime::unlike`].
-fn compare(slf: &Bound<'_, PyArray>, other: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
-    let py = slf.py();
-    let e = match binary(slf.as_any(), other, op) {
+/// `a == b` and `a != b`: where the ufunc has no loop for the two (a string and a number, say),
+/// or `b` is an object numers cannot take (`None`), NumPy's operators say all unequal.
+fn equality(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
+    let py = a.py();
+    let shape = |x| crate::convert::to_array(x, None).map(|(x, _)| x.shape().to_vec());
+    let e = match binary(a, b, op) {
         Err(e) if e.is_instance_of::<PyTypeError>(py) => e,
+        // An object without its own `==` is an object scalar to NumPy, equal to no element.
+        Ok(r) if r.is(py.NotImplemented()) && plain_object(b)? => {
+            let r = numers::ufunc::unequal_operands(op, &shape(a)?, &[])
+                .map_err(|e| crate::error::to_py(py, e, ufunc_name(op)))?;
+            return result(py, r, None);
+        }
         r => return r,
     };
-    let a = slf.borrow().inner.clone();
-    let Ok((b, _)) = crate::convert::to_array(other, None) else {
+    let (Ok(x), Ok(y)) = (shape(a), shape(b)) else {
         return Err(e);
     };
-    match guard(py, ufunc_name(op), || numers::datetime::unlike(op, &a, &b))? {
-        Some(r) => result(py, r, None),
-        None => Err(e),
-    }
+    let r = numers::ufunc::unequal_operands(op, &x, &y)
+        .map_err(|e| crate::error::to_py(py, e, ufunc_name(op)))?;
+    result(py, r, None)
+}
+
+/// Whether `x` is `None` or an object whose `==` is `object`'s, which only knows itself.
+fn plain_object(x: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let eq = x.get_type().getattr("__eq__")?;
+    let base = x
+        .py()
+        .import("builtins")?
+        .getattr("object")?
+        .getattr("__eq__")?;
+    Ok(x.is_none() || eq.is(&base))
 }
 
 fn unary(a: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
@@ -700,11 +717,11 @@ impl PyArray {
     }
 
     fn __eq__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
-        compare(slf, other, Ufunc::Equal)
+        equality(slf.as_any(), other, Ufunc::Equal)
     }
 
     fn __ne__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
-        compare(slf, other, Ufunc::NotEqual)
+        equality(slf.as_any(), other, Ufunc::NotEqual)
     }
 
     fn __lt__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {

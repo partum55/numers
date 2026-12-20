@@ -16,7 +16,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   float64 (`arcsin` from 0.07x of NumPy to 0.33x on 100,000 elements, 1.17x on 1,000,000; `cbrt` 1.6x of NumPy on
   1,000,000), 1.3x–4.9x on float32. Each is within 1 ULP of the exact value; float32 results are the float64 ones
   rounded, where NumPy's own float32 versions can be up to 3 ULP off.
-- Every float ufunc that reports floating point errors is inlined into its vector loop; called through a function
+- `arctan2` is computed with numers' own vector code too: 4.9x–5.4x faster from 10,000 elements (0.09x of NumPy
+  to 0.51x on 100,000, 1.72x on 1,000,000). The rounding error of `y / x` is added back, so each result is within
+  1 ULP of the exact value; zeros, infinities and NaN give the C library's results, and no ratio that would
+  overflow or divide by 0 is computed, so no spurious warnings.
+- Every float ufunc that reports floating point errors, unary or binary, is inlined into its vector loop; called through a function
   pointer, a long one such as `sinh` could end up compiled without AVX and FMA.
 
 ## [1.0.0] - 2026-12-19

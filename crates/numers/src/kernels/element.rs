@@ -223,7 +223,7 @@ macro_rules! float_trait {
             const MIN_FINITE: Self = <$t>::MIN;
             #[inline(always)] fn from_f64(x: f64) -> Self { x as $t }
             #[inline(always)] fn divide(self, other: Self) -> Self { self / other }
-            #[inline(always)] fn arctan2(self, x: Self) -> Self { self.atan2(x) }
+            #[inline(always)] fn arctan2(self, x: Self) -> Self { crate::kernels::math::Vector::arctan2_vector(self, x) }
             #[inline(always)] fn hypot(self, other: Self) -> Self { <$t>::hypot(self, other) }
             #[inline(always)] fn copysign(self, sign: Self) -> Self { <$t>::copysign(self, sign) }
             #[inline(always)] fn reciprocal(self) -> Self { 1.0 / self }

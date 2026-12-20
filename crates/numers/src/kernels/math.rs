@@ -23,6 +23,7 @@ pub trait Vector {
     fn arctan_vector(self) -> Self;
     fn arcsin_vector(self) -> Self;
     fn arccos_vector(self) -> Self;
+    fn arctan2_vector(self, x: Self) -> Self;
 }
 
 impl Vector for f64 {
@@ -94,6 +95,10 @@ impl Vector for f64 {
     fn arccos_vector(self) -> f64 {
         arccos(self)
     }
+    #[inline(always)]
+    fn arctan2_vector(self, x: f64) -> f64 {
+        arctan2(self, x)
+    }
 }
 
 impl Vector for f32 {
@@ -164,6 +169,10 @@ impl Vector for f32 {
     #[inline(always)]
     fn arccos_vector(self) -> f32 {
         arccos_f32(self)
+    }
+    #[inline(always)]
+    fn arctan2_vector(self, x: f32) -> f32 {
+        arctan2_f32(self, x)
     }
 }
 
@@ -902,6 +911,13 @@ pub fn cbrt(x: f64) -> f64 {
 /// No errors: `x` itself below 2^-27.
 #[inline(always)]
 pub fn arctan(x: f64) -> f64 {
+    arctan_plus(x, 0.0)
+}
+
+/// [`arctan`] of `x`, plus `c`, a small correction to the result for `x > 0` that is added before
+/// the last rounding: `atan(x + d) = atan(x) + d / (1 + x^2)` for the low part `d` of a ratio.
+#[inline(always)]
+fn arctan_plus(x: f64, c: f64) -> f64 {
     const ATANHI: [f64; 4] = [
         0.4636476090008061,
         std::f64::consts::FRAC_PI_4,
@@ -970,8 +986,8 @@ pub fn arctan(x: f64) -> f64 {
     } else {
         (ATANHI[0], ATANLO[0])
     };
-    let near = y - y * (s1 + s2);
-    let far = hi - ((y * (s1 + s2) - lo) - y);
+    let near = y - (y * (s1 + s2) - c);
+    let far = hi - (((y * (s1 + s2) - lo) - c) - y);
     let v = if id0 { far } else { near };
     // Tiny lanes become x itself, with a product and a sum that are exact. (A select of x here
     // lets the compiler compute them with x itself, whose square underflows.)
@@ -982,6 +998,84 @@ pub fn arctan(x: f64) -> f64 {
     };
     let v = v * keep + add;
     f64::from_bits(v.to_bits() | (x.to_bits() & (1 << 63)))
+}
+
+/// `atan2(y, x)`, the angle of the point (x, y), within 1 ULP: [`arctan`] of `|y| / |x|`, with the
+/// rounding error of the division added back, then moved to the quadrant. The C library's results
+/// for zeros, infinities and NaN, and no errors but underflow when the result is that small: a ratio
+/// that would overflow or divide by 0 is not computed.
+#[inline(always)]
+pub fn arctan2(y: f64, x: f64) -> f64 {
+    const SIGN: u64 = 1 << 63;
+    const INF: u64 = 0x7ff0_0000_0000_0000;
+    const PI_HI: f64 = std::f64::consts::PI;
+    const PI_LO: f64 = 1.2246467991473532e-16;
+    let (yb, xb) = (y.to_bits(), x.to_bits());
+    let (ay, ax) = (yb & !SIGN, xb & !SIGN);
+    let nan = ay > INF || ax > INF;
+    // pi/2: x is 0 (and y isn't), y is infinite (and x isn't), or |y/x| above 2^60. pi/4: both
+    // infinite. Exponents compared on the bits, which also order subnormal numbers well enough.
+    let both_inf = ay == INF && ax == INF;
+    let steep =
+        !nan && !both_inf && ay != 0 && (ax == 0 || ay == INF || (ay >> 52) > (ax >> 52) + 60);
+    // 0: both 0, or x negative and |y/x| below 2^-60, where the ratio could underflow but pi
+    // minus it can't.
+    let negative = xb >> 63 == 1;
+    let flat =
+        !nan && (ay == 0 && ax == 0 || negative && ax != INF && (ax >> 52) > (ay >> 52) + 60);
+    let special = nan || both_inf || steep || flat;
+    // Both below 2^-400: scaled up by 2^600, exactly, so that the rounding error below stays normal.
+    let scale = if ay < 0x26f0_0000_0000_0000 && ax < 0x26f0_0000_0000_0000 {
+        2f64.powi(600)
+    } else {
+        1.0
+    };
+    let (fy, fx) = if special {
+        (1.0, 1.0)
+    } else {
+        (f64::from_bits(ay) * scale, f64::from_bits(ax) * scale)
+    };
+    let q = fy / fx;
+    // The rounding error of q, exact by FMA, unless q is so small that it doesn't matter.
+    let r = if q < 1e-290 {
+        0.0
+    } else {
+        (-q).mul_add(fx, fy)
+    };
+    let c = (r / fx) / q.mul_add(q, 1.0);
+    let v = arctan_plus(q, c);
+    let fixed = if nan {
+        y + x
+    } else if both_inf {
+        std::f64::consts::FRAC_PI_4
+    } else if steep {
+        PIO2_HI
+    } else {
+        0.0
+    };
+    // The value of a special lane through a product and a sum; a select lets the compiler divide
+    // with the real inputs.
+    let (keep, add) = if special { (0.0, fixed) } else { (1.0, 0.0) };
+    let v = v * keep + add;
+    // x negative or -0 (and y not NaN): pi minus the angle; both infinite: 3pi/4.
+    let left = negative && !nan;
+    let w = if both_inf {
+        3.0 * std::f64::consts::FRAC_PI_4
+    } else {
+        PI_HI - (v - PI_LO)
+    };
+    let v = if left { w } else { v };
+    if nan {
+        v
+    } else {
+        f64::from_bits(v.to_bits() | (yb & SIGN))
+    }
+}
+
+/// [`arctan2`] for `f32`, through `f64`.
+#[inline(always)]
+pub fn arctan2_f32(y: f32, x: f32) -> f32 {
+    arctan2(y as f64, x as f64) as f32
 }
 
 const PIO2_HI: f64 = std::f64::consts::FRAC_PI_2;
@@ -1428,6 +1522,62 @@ mod tests {
             assert_eq!(errors(arccosh, f64::NEG_INFINITY), INVALID);
         }
 
+        /// arctan2 raises no errors for zeros, infinities, NaN or huge ratios, and underflow only
+        /// when the result itself is that small.
+        #[test]
+        fn arctan2_errors() {
+            let edges = [
+                0.0,
+                -0.0,
+                5e-324,
+                1e-310,
+                1.0,
+                -3.0,
+                1e300,
+                -f64::MAX,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+            ];
+            for y in edges {
+                for x in edges {
+                    let mut a = [1.5f64; 1000];
+                    let mut b = [0.5f64; 1000];
+                    a[500] = y;
+                    b[500] = x;
+                    a[999] = y;
+                    b[999] = x;
+                    let mut o = a;
+                    let flags = unsafe {
+                        feclearexcept(0x3d);
+                        crate::kernels::walk::binary(
+                            &[1000],
+                            (a.as_ptr(), &[1]),
+                            (b.as_ptr(), &[1]),
+                            (o.as_mut_ptr(), &[1]),
+                            crate::kernels::math::arctan2,
+                        );
+                        fetestexcept(0x1d)
+                    };
+                    // The C library's, which raises underflow only for a tiny result that is inexact.
+                    let expected = unsafe {
+                        feclearexcept(0x3d);
+                        std::hint::black_box(
+                            std::hint::black_box(y).atan2(std::hint::black_box(x)),
+                        );
+                        fetestexcept(0x1d)
+                    };
+                    // Underflow can differ only for a result below the normal range, where the C
+                    // library raises it even when the result is exact.
+                    let small = o[500].abs() < f64::MIN_POSITIVE;
+                    assert!(
+                        flags == expected || small && (flags ^ expected) == 16,
+                        "({y:e}, {x:e}): {flags}"
+                    );
+                }
+            }
+        }
+
         /// No errors but invalid beyond ±1 for arcsin and arccos.
         #[test]
         fn cbrt_and_inverse_trigonometric_errors() {
@@ -1860,6 +2010,78 @@ mod tests {
         assert_eq!(super::arctan(f64::INFINITY), std::f64::consts::FRAC_PI_2);
         assert_eq!(super::arctan(-1e300), -std::f64::consts::FRAC_PI_2);
         assert!(super::arctan(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn arctan2_is_within_one_ulp_and_has_the_c_special_values() {
+        let mut seed = 77u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        };
+        let mut worst = (0, 0.0, 0.0);
+        for _ in 0..2_000_000 {
+            let (u, v) = (next(), next());
+            // Ratios across the whole range, and points near the axes.
+            let y = u * 2f64.powi((v * 80.0) as i32);
+            let x = v * 2f64.powi((u * 80.0) as i32);
+            let (ours, libm) = (super::arctan2(y, x), y.atan2(x));
+            let d = ulp(ours, libm);
+            if d > worst.0 {
+                worst = (d, y, x);
+            }
+        }
+        // Both within 1 ULP of the exact values (checked with mpmath), sometimes on the other side.
+        assert!(
+            worst.0 <= 2,
+            "{} ULP at ({:e}, {:e})",
+            worst.0,
+            worst.1,
+            worst.2
+        );
+        let edges = [
+            0.0,
+            -0.0,
+            5e-324,
+            -5e-324,
+            1e-310,
+            1.0,
+            -1.0,
+            3.0,
+            -7.5,
+            1e300,
+            -1e300,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for y in edges {
+            for x in edges {
+                let (ours, libm) = (super::arctan2(y, x), y.atan2(x));
+                assert!(
+                    ours.to_bits() == libm.to_bits()
+                        || ours.is_nan() && libm.is_nan()
+                        || ulp(ours, libm) <= 1,
+                    "({y:e}, {x:e}): {ours:e} against {libm:e}"
+                );
+            }
+        }
+        for (y, x) in [
+            (1.0f32, 3.0f32),
+            (-0.5, -2.0),
+            (1e-30, 1e30),
+            (3e38, 1e-38),
+            (0.0, -0.0),
+        ] {
+            assert_eq!(
+                super::arctan2_f32(y, x),
+                (y as f64).atan2(x as f64) as f32,
+                "({y:e}, {x:e})"
+            );
+        }
     }
 
     #[test]

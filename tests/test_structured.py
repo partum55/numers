@@ -356,3 +356,104 @@ def test_recarray_more():
         assert r.field(0).tolist() == [1, -2]
         with pytest.raises(AttributeError):
             r.nope
+
+
+# Regressions found in review.
+
+
+def test_partition_records():
+    for kw, want in (({}, None), ({"order": "y"}, None)):
+        a, b = pair(np), pair(nr)
+        same(nr.partition(b, 1, **kw), np.partition(a, 1, **kw))
+        same(nr.sort(nr.argpartition(b, 1, **kw)), np.sort(np.argpartition(a, 1, **kw)))
+    r = nr.array([(1, 3.0), (1, 2.0), (0, 5.0)], dtype=PAIR)
+    same(nr.argpartition(r, 1, order="y"), np.array([1, 0, 2]))
+
+
+def test_view_as_recarray():
+    a = nr.array([(1, 2.0)], dtype=PAIR)
+    r = a.view(nr.recarray)
+    assert isinstance(r, nr.recarray)
+    assert r.y.tolist() == [2.0]
+    r.x = 5
+    assert a["x"].tolist() == [5]
+    assert type(r.view(nr.Array)) is nr.Array
+
+
+def test_compare_empty_records():
+    for xp in (np, nr):
+        e = xp.zeros(0, dtype=PAIR)
+        got = e == e
+        assert got.shape == (0,) and got.dtype == bool
+        assert (e != e).shape == (0,)
+        assert e["y"].shape == (0,)
+
+
+def test_sort_records_nat_last():
+    d = [("d", "M8[D]"), ("i", "i4")]
+    data = [(np.datetime64("NaT", "D"), 1), (np.datetime64("2020-01-01"), 2)]
+    assert nr.sort(nr.array(data, dtype=d)).tolist() == np.sort(np.array(data, dtype=d)).tolist()
+
+
+def test_fromregex_str_pattern_unicode():
+    args = (r"(\d+) (\w+)", [("n", "i8"), ("s", "U2")])
+    want = np.fromregex(io.StringIO("22 bé\n"), *args)
+    same(nr.fromregex(io.StringIO("22 bé\n"), *args), want)
+
+
+def test_genfromtxt_duplicate_names_and_usecols_names():
+    text = "a a a_1 b a\n1 2 3 4 5"
+    want = np.genfromtxt(io.StringIO(text), names=True)
+    got = nr.genfromtxt(io.StringIO(text), names=True)
+    assert got.dtype.names == want.dtype.names
+    for cols in (("a", "c"), ("c", 0)):
+        want = np.genfromtxt(io.StringIO("a b c\n1 2 3"), names=True, usecols=cols)
+        got = nr.genfromtxt(io.StringIO("a b c\n1 2 3"), names=True, usecols=cols)
+        same(got, want)
+
+
+def test_load_big_endian_records(tmp_path):
+    d = [("x", ">i4"), ("y", ">c8"), ("z", [("w", ">u2", (2,))]), ("s", "S2")]
+    a = np.array([(1, 2 + 3j, ([4, 5],), b"hi")], dtype=d)
+    np.save(tmp_path / "be.npy", a)
+    got = nr.load(tmp_path / "be.npy")
+    for name in ("x", "y", "s"):
+        assert got[name].tolist() == a[name].tolist()
+    assert got["z"]["w"].tolist() == a["z"]["w"].tolist()
+
+
+def test_record_scalar_iterates():
+    for xp in (np, nr):
+        s = xp.array([(1, 2.0)], dtype=PAIR)[0]
+        assert list(s) == [1, 2.0]
+        assert tuple(s) == (1, 2.0)
+
+
+def test_array_equal_records():
+    for xp in (np, nr):
+        a = xp.zeros(2, dtype=PAIR)
+        b = xp.zeros(2, dtype=PAIR)
+        assert xp.array_equal(a, b)
+        b["y"][1] = 1
+        assert not xp.array_equal(a, b)
+        assert not xp.array_equal(a, b[:1])
+
+
+def test_structured_to_unstructured_view():
+    for xp, f in ((np, rf), (nr, nrf)):
+        r = xp.zeros(3, dtype=[("a", "f8"), ("b", "f8", (2,))])
+        u = f.structured_to_unstructured(r)
+        assert u.shape == (3, 3)
+        assert xp.shares_memory(r, u)
+        u[1, 2] = 4
+        assert r["b"][1].tolist() == [0.0, 4.0]
+        assert not xp.shares_memory(r, f.structured_to_unstructured(r, copy=True))
+
+
+def test_savetxt_string_fields():
+    a = [(1, 2.5, "ab", b"x")]
+    d = [("i", "i4"), ("f", "f8"), ("s", "U3"), ("b", "S2")]
+    want, got = io.StringIO(), io.StringIO()
+    np.savetxt(want, np.array(a, dtype=d), fmt="%s")
+    nr.savetxt(got, nr.array(a, dtype=d), fmt="%s")
+    assert got.getvalue() == want.getvalue()

@@ -273,6 +273,12 @@ MOVES = {
 SETS = {"set element", "set row", "set all", "set overlap", "set mask", "set fancy", "fill", "flat set", "put", "place",
         "putmask", "copyto", "copyto where", "put_along_axis", "fill_diagonal"}
 MUST_WORK = {name: MOVES | SETS for name in SAMPLES}
+# Records and raw bytes compare and sort field by field; records take numbers in every field.
+for _name in ("V", "record", "aligned"):
+    MUST_WORK[_name] |= {"equal", "not_equal", "sort", "argsort", "searchsorted", "unique", "unique all", "isin",
+                         "select", "diag", "apply_along_axis", "vectorize", "element repr", "element str"}
+for _name in ("record", "aligned"):
+    MUST_WORK[_name] |= {"set zero", "set string", "ones_like"}
 
 
 def outcome(call, np, a, inplace):
@@ -737,9 +743,10 @@ def test_times_are_not_taken_for_numbers():
 def test_files(name):
     a, b = numers.array(SAMPLES[name]), io.BytesIO()
     text = io.StringIO("1 2")
-    for call in (lambda: numers.save(b, a), lambda: numers.savez(b, a), lambda: numers.savetxt(b, a),
-                 lambda: numers.loadtxt(text, a.dtype), lambda: numers.genfromtxt(text, a.dtype),
-                 lambda: numers.fromstring("1 2", a.dtype, sep=" ")):
+    calls = (lambda: numers.savetxt(b, a), lambda: numers.fromstring("1 2", a.dtype, sep=" "))
+    if a.dtype.names is None:  # records read text files
+        calls += (lambda: numers.loadtxt(text, a.dtype), lambda: numers.genfromtxt(text, a.dtype))
+    for call in calls:
         with pytest.raises(NotImplementedError):
             call()
     assert b.getvalue() == b""
@@ -751,7 +758,5 @@ def test_errors_say_whose_they_are():
         s.max()
     with pytest.raises(TypeError):
         numers.linalg.svd(numers.array([["a"]]))
-    with pytest.raises(NotImplementedError, match="fields"):
-        numers.array([(1, 2)], "i4,i4")["f0"]
     with pytest.raises(BufferError):
         s.__dlpack__()

@@ -7,6 +7,7 @@ from . import exceptions as exceptions
 from . import fft as fft
 from . import lib as lib
 from . import linalg as linalg
+from . import ma as ma
 from . import polynomial as polynomial
 from . import random as random
 from . import rec as rec

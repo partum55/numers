@@ -1,5 +1,6 @@
 """``numers.ma`` against ``numpy.ma``: masks, data where not masked, dtypes, scalars and ``masked``."""
 
+import inspect
 import numers
 import numpy
 import numpy.ma as nma
@@ -466,7 +467,9 @@ def test_constructors():
 
 def test_api_names():
     """Every public name of ``numpy.ma`` is here (``test`` runs NumPy's own suite there)."""
-    missing = sorted(n for n in dir(nma) if not n.startswith("_") and not hasattr(ma, n))
+    # Submodules (mrecords) are in dir() only once some code has imported them.
+    missing = sorted(n for n in dir(nma) if not n.startswith("_") and not hasattr(ma, n)
+                     and not inspect.ismodule(getattr(nma, n)))
     assert missing == []
 
 

@@ -9,6 +9,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Changed
 
+- `sort` of fewer than 32,768 elements whose keys need five radix passes or more (float64, 64-bit integers that
+  vary in most of their bits) compares the same keys instead: 1.4x–2.3x faster from 1,500 elements, with the same
+  order. `argsort` and arrays of 32-bit keys keep the radix sort, which is faster for them.
 - Faster `array`, `asarray` and `fromiter` of Python lists and tuples that hold only `float`, `int` and `bool`
   objects: they are read straight into the array (from about 0.1x of NumPy to 1.8x–3.2x, and 0.75x–1.5x for
   `fromiter`).

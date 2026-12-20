@@ -23,6 +23,7 @@ pub mod io_npz;
 pub mod io_text;
 pub mod layout;
 pub mod limits;
+pub mod ma;
 pub mod manip;
 pub mod math_fn;
 pub mod misc;

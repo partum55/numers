@@ -14,6 +14,7 @@ mod flat;
 mod indexing;
 mod io;
 mod linalg;
+mod ma;
 mod math;
 mod methods;
 mod misc;
@@ -216,5 +217,6 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(io::_fromfile, m)?)?;
     m.add_function(wrap_pyfunction!(io::frombuffer, m)?)?;
     random::register(m)?;
+    ma::register(m)?;
     Ok(())
 }

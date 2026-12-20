@@ -9,6 +9,10 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Changed
 
+- `reduceat` of `add`, `maximum`, `minimum`, `fmax` and `fmin` on real numbers runs one loop for that function, in
+  the same order (`maximum` and `minimum` in vector lanes), without a check of floating point errors per element:
+  4x faster, as fast as NumPy. Results that are not finite, and zeros from `maximum` and `minimum`, are computed
+  again by the checked loop, so the results and warnings are as before.
 - Faster `array`, `asarray` and `fromiter` of Python lists and tuples that hold only `float`, `int` and `bool`
   objects: they are read straight into the array (from about 0.1x of NumPy to 1.8x–3.2x, and 0.75x–1.5x for
   `fromiter`).

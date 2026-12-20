@@ -44,6 +44,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   and multiply the rows with the dot kernel, on threads for large inputs: 1.5x–8.7x faster.
 - Integer index arrays (`take`, `put`, `choose`, `ravel_multi_index` and others) are read with one cast instead of
   one scalar per element.
+- `a[i]` and `a[i, j]` with Python ints read the element directly, and numers scalars are made without their
+  Python `__new__`: indexing one element is 4x faster (454 ns to about 100 ns), `a.item(i)` 2x.
+- `broadcast` makes its iterators only when they are first used: `broadcast(x, y).shape` is 4.5x faster.
+  `broadcast_shapes`, `zeros`, `empty` and `reshape` read a tuple shape without a failed integer conversion first:
+  2x–3x faster for small arrays.
+- Reading one element through `a.flat` and `a.view()` no longer release the GIL.
 
 ## [1.0.0] - 2026-12-19
 

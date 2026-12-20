@@ -131,20 +131,31 @@ class broadcast:
     def __init__(self, *arrays):
         parts = []
         for a in arrays:
-            parts += a._arrays if isinstance(a, broadcast) else [_asarray(a)]
+            if type(a) is _n.Array:
+                parts.append(a)
+            else:
+                parts += a._arrays if isinstance(a, broadcast) else [_asarray(a)]
         if len(parts) > 64:
             raise ValueError("Need at least 0 and at most 64 array objects.")
         self._arrays = parts
-        self.shape = _n.broadcast_shapes(*(a.shape for a in parts))
-        self.ndim = self.nd = len(self.shape)
-        self.size = _math.prod(self.shape)
+        self.shape = shape = _n.broadcast_shapes(*[a.shape for a in parts])
+        self.ndim = self.nd = len(shape)
+        self.size = _math.prod(shape)
         self.numiter = len(parts)
-        self.reset()
+        self._iters = None
+        self.index = 0
 
     def reset(self):
         """Starts the iteration again."""
-        self.iters = tuple(_n.broadcast_to(a, self.shape).flat for a in self._arrays)
+        self._iters = None
         self.index = 0
+
+    @property
+    def iters(self):
+        """The flat iterators over each array broadcast to the shape, made when first needed."""
+        if self._iters is None:
+            self._iters = tuple(_n.broadcast_to(a, self.shape).flat for a in self._arrays)
+        return self._iters
 
     def __iter__(self):
         return self
@@ -152,8 +163,9 @@ class broadcast:
     def __next__(self):
         if self.index >= self.size:
             raise StopIteration
+        iters = self.iters
         self.index += 1
-        return tuple(next(i) for i in self.iters)
+        return tuple([next(i) for i in iters])
 
 
 broadcast.__module__ = "numers"

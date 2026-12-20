@@ -99,41 +99,183 @@ fn shape_of(arrays: &[&Array]) -> Result<Vec<usize>> {
     Ok(broadcast_many(&shapes)?.to_vec())
 }
 
-/// The strings of `a`, broadcast to `shape`, without their padding.
-fn texts(a: &Array, shape: &[usize]) -> Result<Vec<Text>> {
-    let a = a.broadcast_to(shape)?;
-    let str = matches!(a.dtype(), DType::Str(_));
-    Ok(a.element_bytes()
-        .into_iter()
-        .map(|b| units(str, b))
-        .collect())
+/// The strings of an array without their padding, all in one buffer: `t[i]` is the `i`th.
+struct Texts {
+    chars: Vec<u32>,
+    /// Where each string of the array ends in `chars`.
+    ends: Vec<usize>,
+    /// Which string of the array is each of the broadcast shape, if that differs; empty if
+    /// one string stands for all.
+    index: Option<Vec<usize>>,
+    /// The number of strings of the broadcast shape.
+    len: usize,
 }
 
-fn units(str: bool, b: &[u8]) -> Text {
-    if !str {
-        return crate::strings::trimmed(b)
+impl Texts {
+    /// None yet, room for `n`.
+    fn with_capacity(n: usize) -> Texts {
+        Texts {
+            chars: Vec::new(),
+            ends: Vec::with_capacity(n),
+            index: None,
+            len: 0,
+        }
+    }
+
+    /// Adds `t` as the next string.
+    fn push(&mut self, t: &[u32]) {
+        self.chars.extend_from_slice(t);
+        self.ends.push(self.chars.len());
+    }
+
+    fn len(&self) -> usize {
+        match self.index {
+            Some(_) => self.len,
+            None => self.ends.len(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u32]> {
+        (0..self.len()).map(|i| &self[i])
+    }
+}
+
+impl std::ops::Index<usize> for Texts {
+    type Output = [u32];
+
+    fn index(&self, i: usize) -> &[u32] {
+        let i = match &self.index {
+            Some(x) if x.is_empty() => 0,
+            Some(x) => x[i],
+            None => i,
+        };
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.chars[start..self.ends[i]]
+    }
+}
+
+impl<T: AsRef<[u32]>> FromIterator<T> for Texts {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Texts {
+        let mut out = Texts::with_capacity(0);
+        items.into_iter().for_each(|t| out.push(t.as_ref()));
+        out
+    }
+}
+
+impl<'a> IntoIterator for &'a Texts {
+    type Item = &'a [u32];
+    type IntoIter = Box<dyn Iterator<Item = &'a [u32]> + 'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+
+/// The strings of `a`, broadcast to `shape`, without their padding. Each string of `a` is read
+/// once, however often broadcasting repeats it.
+fn texts(a: &Array, shape: &[usize]) -> Result<Texts> {
+    let index = match a.shape() == shape {
+        true => None,
+        // One string for all needs no index, see `Texts::index`.
+        false if a.len() == 1 => Some(Vec::new()),
+        false => {
+            let n = a.len() as i64;
+            let at = Array::from_vec((0..n).collect::<Vec<i64>>(), a.shape())?;
+            let at = at.broadcast_to(shape)?.to_vec::<i64>();
+            Some(
+                at.ok_or(Error::InvalidValue)?
+                    .into_iter()
+                    .map(|i| i as usize)
+                    .collect(),
+            )
+        }
+    };
+    let str = matches!(a.dtype(), DType::Str(_));
+    let items = a.element_bytes();
+    let mut t = Texts::with_capacity(items.len());
+    for b in items {
+        decode_into(str, b, &mut t.chars);
+        t.ends.push(t.chars.len());
+    }
+    t.index = index;
+    t.len = shape.iter().product();
+    Ok(t)
+}
+
+/// Appends the characters of the element `b` of a `str_` array (`str`) or a `bytes_` one.
+fn decode_into(str: bool, b: &[u8], out: &mut Vec<u32>) {
+    if str {
+        let (units, _) = b.as_chunks::<4>();
+        let n = units
             .iter()
-            .map(|&b| u32::from(b))
-            .collect();
+            .rposition(|u| *u != [0; 4])
+            .map_or(0, |i| i + 1);
+        out.extend(units[..n].iter().map(|&u| u32::from_ne_bytes(u)));
+    } else {
+        out.extend(crate::strings::trimmed(b).iter().map(|&b| u32::from(b)));
     }
-    let (chunks, _) = b.as_chunks::<4>();
-    let mut v: Text = chunks.iter().map(|&u| u32::from_ne_bytes(u)).collect();
-    while v.last() == Some(&0) {
-        v.pop();
+}
+
+/// Calls `f` with the index and the text of each string of `a` broadcast to `shape`. Strings of
+/// `a` are read one at a time, not all into memory first.
+fn each_text(
+    a: &Array,
+    shape: &[usize],
+    mut f: impl FnMut(usize, &[u32]) -> Result<()>,
+) -> Result<()> {
+    if a.shape() != shape {
+        let t = texts(a, shape)?;
+        return t.iter().enumerate().try_for_each(|(i, t)| f(i, t));
     }
-    v
+    let str = matches!(a.dtype(), DType::Str(_));
+    let mut buf = Vec::new();
+    for (i, b) in a.element_bytes().into_iter().enumerate() {
+        buf.clear();
+        decode_into(str, b, &mut buf);
+        f(i, &buf)?;
+    }
+    Ok(())
 }
 
 /// The integers of `a` broadcast to `shape`; `what` names the operand in the error for others.
-fn ints(a: &Array, shape: &[usize], what: &str) -> Result<Vec<i64>> {
+fn ints(a: &Array, shape: &[usize], what: &str) -> Result<Ints> {
     let d = a.dtype();
     if !(d.is_integer() || d == DType::Bool) {
         return Err(Error::Type(format!(
             "unsupported type {d} for operand '{what}'"
         )));
     }
-    let a = a.broadcast_to(shape)?.astype(DType::I64)?;
-    a.to_vec().ok_or(Error::InvalidValue)
+    let len = shape.iter().product();
+    // One integer for all is not copied out for each string.
+    let a = match a.len() {
+        1 => a.clone(),
+        _ => a.broadcast_to(shape)?,
+    };
+    let v = a.astype(DType::I64)?.to_vec().ok_or(Error::InvalidValue)?;
+    Ok(Ints { v, len })
+}
+
+/// Integers broadcast to a shape: all of them, or the one that stands for all.
+struct Ints {
+    v: Vec<i64>,
+    len: usize,
+}
+
+impl Ints {
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl std::ops::Index<usize> for Ints {
+    type Output = i64;
+
+    fn index(&self, i: usize) -> &i64 {
+        match self.v.len() {
+            1 => &self.v[0],
+            _ => &self.v[i],
+        }
+    }
 }
 
 /// The width of the string dtype `d`.
@@ -142,21 +284,29 @@ fn width_of(d: DType) -> usize {
 }
 
 /// An array of `kind` holding `items`, `width` characters wide or as wide as the longest.
-fn strings(kind: Kind, items: &[Text], shape: &[usize], width: Option<usize>) -> Result<Array> {
-    let n = width.unwrap_or_else(|| items.iter().map(Vec::len).max().unwrap_or(0));
+fn strings(kind: Kind, items: &Texts, shape: &[usize], width: Option<usize>) -> Result<Array> {
+    let n = width.unwrap_or_else(|| items.iter().map(<[u32]>::len).max().unwrap_or(0));
     let to = kind.dtype(n)?;
     let n = width_of(to);
-    let mut bytes = Vec::with_capacity(items.len() * to.size());
-    for t in items {
-        let end = bytes.len() + to.size();
-        let t = &t[..t.len().min(n)];
-        match kind {
-            Kind::Str => t.iter().for_each(|c| bytes.extend(c.to_ne_bytes())),
-            Kind::Bytes => bytes.extend(t.iter().map(|&c| c as u8)),
+    // Made as code units and seen as strings, so that the buffer is not copied again.
+    let flat = match kind {
+        Kind::Str => {
+            let mut v = vec![0u32; items.len() * n];
+            for (t, o) in items.iter().zip(v.chunks_exact_mut(n)) {
+                let t = &t[..t.len().min(n)];
+                o[..t.len()].copy_from_slice(t);
+            }
+            Array::from_vec(v, &[items.len() * n])?
         }
-        bytes.resize(end, 0);
-    }
-    Array::from_bytes(to, shape, &bytes)
+        Kind::Bytes => {
+            let mut v = vec![0u8; items.len() * n];
+            for (t, o) in items.iter().zip(v.chunks_exact_mut(n)) {
+                t.iter().zip(o).for_each(|(&c, o)| *o = c as u8);
+            }
+            Array::from_vec(v, &[items.len() * n])?
+        }
+    };
+    flat.view_as(to)?.reshape(shape).ok_or(Error::InvalidValue)
 }
 
 fn bools(v: impl Iterator<Item = bool>, shape: &[usize]) -> Result<Array> {
@@ -186,13 +336,25 @@ fn in_table(t: &[u32], c: u32) -> bool {
     pairs.get(i).is_some_and(|p| p[0] <= c)
 }
 
+/// The value of `c` if it is a decimal digit of any script.
+pub(crate) fn decimal(c: char) -> Option<u8> {
+    let c = u32::from(c);
+    let (pairs, _) = ucd::DECIMAL.as_chunks::<2>();
+    let i = pairs.partition_point(|p| p[1] < c);
+    // Each range is whole runs of 0 to 9.
+    let p = pairs.get(i).filter(|p| p[0] <= c)?;
+    Some(((c - p[0]) % 10) as u8)
+}
+
 /// Whether the character `c` is in `class`.
 fn has(kind: Kind, class: Class, c: u32) -> bool {
-    if kind == Kind::Bytes {
+    // ASCII is the same for both kinds but for the separators 0x1c to 0x1f, space to `str`.
+    if kind == Kind::Bytes || c < 0x80 {
         let b = u8::try_from(c).unwrap_or(0x80);
         return match class {
             Class::Alpha => b.is_ascii_alphabetic(),
             Class::Digit | Class::Decimal | Class::Numeric => b.is_ascii_digit(),
+            Class::Space if kind == Kind::Str && (0x1c..=0x1f).contains(&b) => true,
             Class::Space => matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c),
             Class::Alnum => b.is_ascii_alphanumeric(),
             Class::Lower => b.is_ascii_lowercase(),
@@ -274,8 +436,12 @@ pub fn is(a: &Array, class: Class) -> Result<Array> {
         )));
     }
     let shape = a.shape().to_vec();
-    let t = texts(a, &shape)?;
-    bools(t.iter().map(|t| test(kind, class, t)), &shape)
+    let mut v = Vec::with_capacity(a.len());
+    each_text(a, &shape, |_, t| {
+        v.push(test(kind, class, t));
+        Ok(())
+    })?;
+    bools(v.into_iter(), &shape)
 }
 
 /// The case changes of `numpy.strings`.
@@ -335,47 +501,52 @@ fn final_sigma(t: &[u32], i: usize) -> bool {
         && !after.is_some_and(|&c| is_cased(Kind::Str, c))
 }
 
-fn recased(kind: Kind, how: Case, t: &[u32]) -> Text {
-    let mut out = Vec::with_capacity(t.len());
+/// Appends `t` in the case `how` to `out`.
+fn recased(kind: Kind, how: Case, t: &[u32], out: &mut Text) {
     let mut previous = false;
     for (i, &c) in t.iter().enumerate() {
         match how {
-            Case::Upper => push_upper(kind, c, &mut out),
-            Case::Lower => push_lower(kind, t, i, &mut out),
-            Case::SwapCase if has(kind, Class::Upper, c) => push_lower(kind, t, i, &mut out),
-            Case::SwapCase if has(kind, Class::Lower, c) => push_upper(kind, c, &mut out),
+            Case::Upper => push_upper(kind, c, out),
+            Case::Lower => push_lower(kind, t, i, out),
+            Case::SwapCase if has(kind, Class::Upper, c) => push_lower(kind, t, i, out),
+            Case::SwapCase if has(kind, Class::Lower, c) => push_upper(kind, c, out),
             Case::SwapCase => out.push(c),
-            Case::Capitalize if i == 0 => push_title(kind, c, &mut out),
-            Case::Capitalize => push_lower(kind, t, i, &mut out),
+            Case::Capitalize if i == 0 => push_title(kind, c, out),
+            Case::Capitalize => push_lower(kind, t, i, out),
             Case::Title => {
                 if previous {
-                    push_lower(kind, t, i, &mut out);
+                    push_lower(kind, t, i, out);
                 } else {
-                    push_title(kind, c, &mut out);
+                    push_title(kind, c, out);
                 }
                 previous = is_cased(kind, c);
             }
         }
     }
-    out
 }
 
 /// `numpy.strings.upper`, `lower`, `swapcase`, `capitalize` and `title`, in the width of `a`.
 pub fn recase(a: &Array, how: Case) -> Result<Array> {
     let kind = Kind::of("upper", a)?;
     let shape = a.shape().to_vec();
-    let t: Vec<Text> = texts(a, &shape)?
-        .iter()
-        .map(|t| recased(kind, how, t))
-        .collect();
-    strings(kind, &t, &shape, Some(width_of(a.dtype())))
+    let mut out = Texts::with_capacity(a.len());
+    each_text(a, &shape, |_, t| {
+        recased(kind, how, t, &mut out.chars);
+        out.ends.push(out.chars.len());
+        Ok(())
+    })?;
+    strings(kind, &out, &shape, Some(width_of(a.dtype())))
 }
 
 /// `numpy.strings.str_len`: the number of characters of each string.
 pub fn str_len(a: &Array) -> Result<Array> {
     Kind::of("str_len", a)?;
     let shape = a.shape().to_vec();
-    let n = texts(a, &shape)?.iter().map(|t| t.len() as i64).collect();
+    let mut n = Vec::with_capacity(a.len());
+    each_text(a, &shape, |_, t| {
+        n.push(t.len() as i64);
+        Ok(())
+    })?;
     Array::from_vec::<i64>(n, &shape)
 }
 
@@ -416,8 +587,14 @@ fn position(t: &[u32], sub: &[u32], last: bool) -> Option<usize> {
         return Some(if last { t.len() } else { 0 });
     }
     // ponytail: a plain scan, O(len * sub); a two-way search if long patterns get common.
-    let mut hits = t.windows(sub.len()).enumerate().filter(|(_, w)| *w == sub);
-    if last { hits.next_back() } else { hits.next() }.map(|(i, _)| i)
+    let n = (t.len() + 1).checked_sub(sub.len())?;
+    let (first, rest) = (sub[0], &sub[1..]);
+    let hit = |&i: &usize| t[i] == first && t[i + 1..i + sub.len()] == *rest;
+    if last {
+        (0..n).rev().find(hit)
+    } else {
+        (0..n).find(hit)
+    }
 }
 
 fn count(t: &[u32], sub: &[u32]) -> usize {
@@ -437,27 +614,17 @@ fn count(t: &[u32], sub: &[u32]) -> usize {
 pub fn find(a: &Array, sub: &Array, start: &Array, end: &Array, how: Find) -> Result<Array> {
     Kind::all("find", &[a, sub])?;
     let shape = shape_of(&[a, sub, start, end])?;
-    let (t, s) = (texts(a, &shape)?, texts(sub, &shape)?);
+    let s = texts(sub, &shape)?;
     let (start, end) = (ints(start, &shape, "start")?, ints(end, &shape, "end")?);
-    let window = |i: usize| -> Option<&[u32]> {
-        let (from, to) = bounds(t[i].len(), start[i], end[i]);
-        (to - from >= s[i].len() as i64).then(|| &t[i][from as usize..to as usize])
-    };
-    if matches!(how, Find::StartsWith | Find::EndsWith) {
-        let found = (0..t.len()).map(|i| {
-            window(i).is_some_and(|w| match how {
-                Find::StartsWith => w.starts_with(&s[i]),
-                _ => w.ends_with(&s[i]),
-            })
-        });
-        return bools(found, &shape);
-    }
-    let mut found = Vec::with_capacity(t.len());
-    for i in 0..t.len() {
-        let from = bounds(t[i].len(), start[i], end[i]).0;
-        let at = |last| window(i).and_then(|w| position(w, &s[i], last));
+    let mut found = Vec::with_capacity(s.len());
+    each_text(a, &shape, |i, t| {
+        let (from, to) = bounds(t.len(), start[i], end[i]);
+        let window = (to - from >= s[i].len() as i64).then(|| &t[from as usize..to as usize]);
+        let at = |last| window.and_then(|w| position(w, &s[i], last));
         let n = match how {
-            Find::Count => window(i).map_or(0, |w| count(w, &s[i]) as i64),
+            Find::StartsWith => i64::from(window.is_some_and(|w| w.starts_with(&s[i]))),
+            Find::EndsWith => i64::from(window.is_some_and(|w| w.ends_with(&s[i]))),
+            Find::Count => window.map_or(0, |w| count(w, &s[i]) as i64),
             Find::Find | Find::Index => at(false).map_or(-1, |p| p as i64 + from),
             _ => at(true).map_or(-1, |p| p as i64 + from),
         };
@@ -465,6 +632,10 @@ pub fn find(a: &Array, sub: &Array, start: &Array, end: &Array, how: Find) -> Re
             return Err(Error::value("substring not found"));
         }
         found.push(n);
+        Ok(())
+    })?;
+    if matches!(how, Find::StartsWith | Find::EndsWith) {
+        return bools(found.into_iter().map(|n| n != 0), &shape);
     }
     Array::from_vec(found, &shape)
 }
@@ -484,10 +655,9 @@ pub enum Side {
 pub fn strip(a: &Array, chars: Option<&Array>, side: Side) -> Result<Array> {
     let kind = Kind::all("strip", &[a, chars.unwrap_or(a)])?;
     let shape = shape_of(&[a, chars.unwrap_or(a)])?;
-    let t = texts(a, &shape)?;
     let chars = chars.map(|c| texts(c, &shape)).transpose()?;
-    let mut out = Vec::with_capacity(t.len());
-    for (i, t) in t.iter().enumerate() {
+    let mut out = Texts::with_capacity(shape.iter().product());
+    each_text(a, &shape, |i, t| {
         let gone = |c: &u32| match &chars {
             Some(set) => set[i].contains(c),
             None => has(kind, Class::Space, *c),
@@ -500,8 +670,9 @@ pub fn strip(a: &Array, chars: Option<&Array>, side: Side) -> Result<Array> {
             Side::Left => t.len(),
             _ => t.iter().rposition(|c| !gone(c)).map_or(from, |p| p + 1),
         };
-        out.push(t[from..to.max(from)].to_vec());
-    }
+        out.push(&t[from..to.max(from)]);
+        Ok(())
+    })?;
     strings(kind, &out, &shape, Some(width_of(a.dtype())))
 }
 
@@ -511,17 +682,18 @@ pub fn replace(a: &Array, old: &Array, new: &Array, count: &Array) -> Result<Arr
     let (old, new) = (&like(a, old)?, &like(a, new)?);
     let kind = Kind::all("replace", &[a, old, new])?;
     let shape = shape_of(&[a, old, new, count])?;
-    let (t, old, new) = (texts(a, &shape)?, texts(old, &shape)?, texts(new, &shape)?);
+    let (old, new) = (texts(old, &shape)?, texts(new, &shape)?);
     let count = ints(count, &shape, "count")?;
-    let mut out = Vec::with_capacity(t.len());
-    for i in 0..t.len() {
-        let (t, old, new) = (&t[i], &old[i], &new[i]);
+    let mut out = Texts::with_capacity(count.len());
+    let mut r = Text::new();
+    each_text(a, &shape, |i, t| {
+        let (old, new) = (&old[i], &new[i]);
         let mut left = if count[i] < 0 {
             usize::MAX
         } else {
             count[i] as usize
         };
-        let mut r = Vec::with_capacity(t.len());
+        r.clear();
         let mut at = 0;
         if old.is_empty() {
             for (j, &c) in t.iter().enumerate() {
@@ -546,8 +718,9 @@ pub fn replace(a: &Array, old: &Array, new: &Array, count: &Array) -> Result<Arr
             left -= 1;
         }
         r.extend_from_slice(&t[at..]);
-        out.push(r);
-    }
+        out.push(&r);
+        Ok(())
+    })?;
     strings(kind, &out, &shape, None)
 }
 
@@ -565,27 +738,30 @@ pub fn justify(a: &Array, width: &Array, fill: &Array, how: Justify) -> Result<A
     let fill = &like(a, fill)?;
     let kind = Kind::all("center", &[a, fill])?;
     let shape = shape_of(&[a, width, fill])?;
-    let (t, fill) = (texts(a, &shape)?, texts(fill, &shape)?);
+    let fill = texts(fill, &shape)?;
     let width = ints(width, &shape, "width")?;
-    let mut out = Vec::with_capacity(t.len());
-    for i in 0..t.len() {
+    let mut out = Texts::with_capacity(width.len());
+    each_text(a, &shape, |i, t| {
         let [f] = fill[i][..] else {
             return Err(Error::Type(
                 "The fill character must be exactly one character long".into(),
             ));
         };
-        let len = t[i].len() as i64;
+        let len = t.len() as i64;
         let marg = (kind.room(i128::from(width[i].max(0)))? as i64 - len).max(0);
         let left = match how {
             Justify::Left => 0,
             Justify::Right => marg,
             Justify::Center => marg / 2 + (marg & width[i] & 1),
         };
-        let mut r = vec![f; left as usize];
-        r.extend_from_slice(&t[i]);
-        r.resize((len + marg) as usize, f);
-        out.push(r);
-    }
+        let o = &mut out.chars;
+        let end = o.len() + (len + marg) as usize;
+        o.resize(o.len() + left as usize, f);
+        o.extend_from_slice(t);
+        o.resize(end, f);
+        out.ends.push(end);
+        Ok(())
+    })?;
     strings(kind, &out, &shape, None)
 }
 
@@ -593,13 +769,15 @@ pub fn justify(a: &Array, width: &Array, fill: &Array, how: Justify) -> Result<A
 pub fn zfill(a: &Array, width: &Array) -> Result<Array> {
     let kind = Kind::of("zfill", a)?;
     let shape = shape_of(&[a, width])?;
-    let t = texts(a, &shape)?;
     let width = ints(width, &shape, "width")?;
     let zero = u32::from(b'0');
-    let mut out = Vec::with_capacity(t.len());
-    for (t, &w) in t.iter().zip(&width) {
+    let mut out = Texts::with_capacity(width.len());
+    let mut r = Text::new();
+    each_text(a, &shape, |i, t| {
+        let w = width[i];
         let fill = (kind.room(i128::from(w.max(0)))? as i64 - t.len() as i64).max(0) as usize;
-        let mut r = vec![zero; fill];
+        r.clear();
+        r.resize(fill, zero);
         r.extend_from_slice(t);
         if fill > 0
             && matches!(
@@ -609,8 +787,9 @@ pub fn zfill(a: &Array, width: &Array) -> Result<Array> {
         {
             r.swap(0, fill);
         }
-        out.push(r);
-    }
+        out.push(&r);
+        Ok(())
+    })?;
     strings(kind, &out, &shape, None)
 }
 
@@ -620,21 +799,24 @@ pub fn partition(a: &Array, sep: &Array, last: bool) -> Result<[Array; 3]> {
     let sep = &like(a, sep)?;
     let kind = Kind::all("partition", &[a, sep])?;
     let shape = shape_of(&[a, sep])?;
-    let (t, sep) = (texts(a, &shape)?, texts(sep, &shape)?);
-    let mut parts: [Vec<Text>; 3] = Default::default();
-    for (t, sep) in t.iter().zip(&sep) {
+    let sep = texts(sep, &shape)?;
+    let n = sep.len();
+    let mut parts = [0; 3].map(|_| Texts::with_capacity(n));
+    each_text(a, &shape, |i, t| {
+        let sep = &sep[i];
         if sep.is_empty() {
             return Err(Error::value("empty separator"));
         }
         let three = match position(t, sep, last) {
-            Some(p) => [&t[..p], &sep[..], &t[p + sep.len()..]],
-            None if last => [&[][..], &[], &t[..]],
-            None => [&t[..], &[], &[]],
+            Some(p) => [&t[..p], sep, &t[p + sep.len()..]],
+            None if last => [&[][..], &[], t],
+            None => [t, &[], &[]],
         };
         for (part, s) in parts.iter_mut().zip(three) {
-            part.push(s.to_vec());
+            part.push(s);
         }
-    }
+        Ok(())
+    })?;
     let [x, y, z] = parts;
     Ok([
         strings(kind, &x, &shape, None)?,
@@ -645,16 +827,28 @@ pub fn partition(a: &Array, sep: &Array, last: bool) -> Result<[Array; 3]> {
 
 /// `numpy.strings.multiply`: each string `n` times, none if `n` is negative.
 pub fn multiply(a: &Array, n: &Array) -> Result<Array> {
+    multiply_capped(a, n, None)
+}
+
+/// [`multiply`] with each result cut to `cap` characters, as NumPy writes into an `out`.
+pub(crate) fn multiply_capped(a: &Array, n: &Array, cap: Option<usize>) -> Result<Array> {
     let kind = Kind::of("multiply", a)?;
     let shape = shape_of(&[a, n])?;
-    let t = texts(a, &shape)?;
     let n = ints(n, &shape, "i")?;
-    let mut out = Vec::with_capacity(t.len());
-    for (t, &n) in t.iter().zip(&n) {
-        let n = n.max(0) as usize;
-        kind.room(t.len() as i128 * n as i128)?;
-        out.push(t.repeat(n));
-    }
+    let mut out = Texts::with_capacity(n.len());
+    each_text(a, &shape, |i, t| {
+        let n = n[i].max(0) as usize;
+        let len = match cap {
+            Some(_) if t.len() as i128 * n as i128 > i128::from(i64::MAX) => {
+                return Err(Error::Overflow);
+            }
+            Some(cap) => cap.min(t.len() * n),
+            None => kind.room(t.len() as i128 * n as i128)?,
+        };
+        out.chars.extend(t.iter().cycle().take(len));
+        out.ends.push(out.chars.len());
+        Ok(())
+    })?;
     strings(kind, &out, &shape, None)
 }
 
@@ -664,8 +858,9 @@ pub fn expandtabs(a: &Array, tabsize: &Array) -> Result<Array> {
     let shape = shape_of(&[a, tabsize])?;
     let t = texts(a, &shape)?;
     let size = ints(tabsize, &shape, "tabsize")?;
-    let mut out = Vec::with_capacity(t.len());
-    for (t, &size) in t.iter().zip(&size) {
+    let mut out = Texts::with_capacity(t.len());
+    for (i, t) in t.iter().enumerate() {
+        let size = size[i];
         kind.room(t.len() as i128 * i128::from(size.max(1)))?;
         let mut r = Vec::with_capacity(t.len());
         let mut column = 0;
@@ -687,7 +882,7 @@ pub fn expandtabs(a: &Array, tabsize: &Array) -> Result<Array> {
                 }
             }
         }
-        out.push(r);
+        out.push(&r);
     }
     strings(kind, &out, &shape, None)
 }
@@ -704,7 +899,7 @@ pub fn slice(
     let given: Vec<&Array> = [start, stop, step].into_iter().flatten().collect();
     let shape = shape_of(&[&[a][..], &given].concat())?;
     let t = texts(a, &shape)?;
-    let read = |x: Option<&Array>, what| -> Result<Option<Vec<i64>>> {
+    let read = |x: Option<&Array>, what| -> Result<Option<Ints>> {
         x.map(|x| ints(x, &shape, what)).transpose()
     };
     let (start, stop, step) = (
@@ -712,7 +907,7 @@ pub fn slice(
         read(stop, "stop")?,
         read(step, "step")?,
     );
-    let mut out = Vec::with_capacity(t.len());
+    let mut out = Texts::with_capacity(t.len());
     for (i, t) in t.iter().enumerate() {
         let step = step.as_ref().map_or(1, |s| s[i]);
         if step == 0 {
@@ -741,7 +936,7 @@ pub fn slice(
             r.push(t[at as usize]);
             at += step;
         }
-        out.push(r);
+        out.push(&r);
     }
     strings(kind, &out, &shape, Some(width_of(a.dtype())))
 }
@@ -751,15 +946,10 @@ pub fn join(sep: &Array, a: &Array) -> Result<Array> {
     let kind = Kind::all("join", &[sep, a])?;
     let shape = shape_of(&[sep, a])?;
     let (sep, t) = (texts(sep, &shape)?, texts(a, &shape)?);
-    let out: Vec<Text> = t
+    let out: Texts = t
         .iter()
         .zip(&sep)
-        .map(|(t, sep)| {
-            t.iter()
-                .map(|&c| vec![c])
-                .collect::<Vec<_>>()
-                .join(&sep[..])
-        })
+        .map(|(t, sep)| t.iter().map(|&c| vec![c]).collect::<Vec<_>>().join(sep))
         .collect();
     strings(kind, &out, &shape, None)
 }
@@ -772,17 +962,17 @@ pub type Table = HashMap<u32, Option<Vec<u32>>>;
 pub fn translate(a: &Array, table: &Table, delete: &[u32]) -> Result<Array> {
     let kind = Kind::of("translate", a)?;
     let shape = a.shape().to_vec();
-    let mut out = Vec::with_capacity(a.len());
-    for t in texts(a, &shape)? {
+    let mut out = Texts::with_capacity(a.len());
+    for t in &texts(a, &shape)? {
         let mut r = Vec::with_capacity(t.len());
-        for c in t.into_iter().filter(|c| !delete.contains(c)) {
+        for &c in t.iter().filter(|c| !delete.contains(c)) {
             match table.get(&c) {
                 Some(Some(to)) => r.extend_from_slice(to),
                 Some(None) => {}
                 None => r.push(c),
             }
         }
-        out.push(r);
+        out.push(&r);
     }
     strings(kind, &out, &shape, Some(width_of(a.dtype())))
 }
@@ -842,15 +1032,6 @@ impl Errors {
     }
 }
 
-/// Python's `'\xe9'` for a code point in an encoding error.
-fn escaped(c: u32) -> String {
-    match c {
-        0..0x100 => format!("'\\x{c:02x}'"),
-        0x100..0x10000 => format!("'\\u{c:04x}'"),
-        _ => format!("'\\U{c:08x}'"),
-    }
-}
-
 /// `numpy.strings.encode`: `str_` to `bytes_` in `encoding`.
 pub fn encode(a: &Array, encoding: &str, errors: &str) -> Result<Array> {
     if Kind::of("encode", a)? != Kind::Str {
@@ -863,8 +1044,8 @@ pub fn encode(a: &Array, encoding: &str, errors: &str) -> Result<Array> {
         Codec::Latin1 => 0x100,
     };
     let shape = a.shape().to_vec();
-    let mut out = Vec::with_capacity(a.len());
-    for t in texts(a, &shape)? {
+    let mut out = Texts::with_capacity(a.len());
+    for t in &texts(a, &shape)? {
         let mut r = Text::new();
         for (at, &c) in t.iter().enumerate() {
             let ch = char::from_u32(c).filter(|_| c < limit);
@@ -881,15 +1062,18 @@ pub fn encode(a: &Array, encoding: &str, errors: &str) -> Result<Array> {
                         Codec::Utf8 => "surrogates not allowed".to_string(),
                         _ => format!("ordinal not in range({limit})"),
                     };
-                    return Err(Error::Value(format!(
-                        "'{}' codec can't encode character {} in position {at}: {why}",
-                        codec.name(),
-                        escaped(c)
-                    )));
+                    return Err(Error::Codec {
+                        encode: true,
+                        encoding: codec.name(),
+                        input: t.to_vec(),
+                        start: at,
+                        end: at + 1,
+                        reason: why,
+                    });
                 }
             }
         }
-        out.push(r);
+        out.push(&r);
     }
     strings(Kind::Bytes, &out, &shape, None)
 }
@@ -901,19 +1085,20 @@ pub fn decode(a: &Array, encoding: &str, errors: &str) -> Result<Array> {
     }
     let (codec, errors) = (Codec::of(encoding)?, Errors::of(errors)?);
     let shape = a.shape().to_vec();
-    let mut out = Vec::with_capacity(a.len());
-    for t in texts(a, &shape)? {
+    let mut out = Texts::with_capacity(a.len());
+    for t in &texts(a, &shape)? {
         let bytes: Vec<u8> = t.iter().map(|&c| c as u8).collect();
         let mut r = Text::new();
-        let bad = |at: usize, why: &str| {
-            Error::Value(format!(
-                "'{}' codec can't decode byte 0x{:02x} in position {at}: {why}",
-                codec.name(),
-                bytes[at]
-            ))
+        let bad = |at: usize, len: usize, why: &str| Error::Codec {
+            encode: false,
+            encoding: codec.name(),
+            input: t.to_vec(),
+            start: at,
+            end: at + len,
+            reason: why.into(),
         };
         match codec {
-            Codec::Latin1 => r = t,
+            Codec::Latin1 => r = t.to_vec(),
             Codec::Ascii => {
                 for (at, &b) in bytes.iter().enumerate() {
                     match (b.is_ascii(), errors) {
@@ -921,7 +1106,7 @@ pub fn decode(a: &Array, encoding: &str, errors: &str) -> Result<Array> {
                         (false, Errors::Ignore) => {}
                         (false, Errors::Replace) => r.push(0xfffd),
                         (false, Errors::Strict) => {
-                            return Err(bad(at, "ordinal not in range(128)"));
+                            return Err(bad(at, 1, "ordinal not in range(128)"));
                         }
                     }
                 }
@@ -948,14 +1133,14 @@ pub fn decode(a: &Array, encoding: &str, errors: &str) -> Result<Array> {
                             } else {
                                 "invalid continuation byte"
                             };
-                            return Err(bad(at, why));
+                            return Err(bad(at, chunk.invalid().len(), why));
                         }
                     }
                     at += chunk.invalid().len();
                 }
             }
         }
-        out.push(r);
+        out.push(&r);
     }
     strings(Kind::Str, &out, &shape, None)
 }
@@ -1308,11 +1493,11 @@ pub fn mod_(a: &Array, values: &Array) -> Result<Array> {
     let values: Vec<Value> = match values.dtype() {
         DType::Str(_) => texts(values, &shape)?
             .into_iter()
-            .map(|t| Value::Text(Kind::Str, t))
+            .map(|t| Value::Text(Kind::Str, t.to_vec()))
             .collect(),
         DType::Bytes(_) => texts(values, &shape)?
             .into_iter()
-            .map(|t| Value::Text(Kind::Bytes, t))
+            .map(|t| Value::Text(Kind::Bytes, t.to_vec()))
             .collect(),
         d if d.is_numeric() => {
             let mut v = Vec::with_capacity(t.len());
@@ -1332,7 +1517,9 @@ pub fn mod_(a: &Array, values: &Array) -> Result<Array> {
         .iter()
         .zip(&values)
         .map(|(t, v)| format_one(kind, t, v))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .collect();
     strings(kind, &out, &shape, None)
 }
 
@@ -1408,5 +1595,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.to_strings().unwrap(), ["+1.234e+04", "1e+08", "0o10"]);
+    }
+
+    #[test]
+    fn multiply_into_out_makes_only_what_fits() {
+        // A count this large would need gigabytes if the whole repeat were made first.
+        let m = multiply_capped(&s(&["ab", "c"]), &i(1 << 40), Some(3)).unwrap();
+        assert_eq!(m.to_strings().unwrap(), ["aba", "ccc"]);
+        assert!(multiply_capped(&s(&["ab"]), &i(i64::MAX), Some(3)).is_err());
+    }
+
+    #[test]
+    fn ascii_separators_are_space_to_str_only() {
+        let r = strip(&s(&["\u{1c}a\u{1f} "]), None, Side::Both).unwrap();
+        assert_eq!(r.to_strings().unwrap(), ["a"]);
+        let b = Array::from_bytes(DType::Bytes(2), &[1], b"\x1ca").unwrap();
+        let r = strip(&b, None, Side::Both).unwrap();
+        assert_eq!(r.element_bytes(), [b"\x1ca"]);
     }
 }

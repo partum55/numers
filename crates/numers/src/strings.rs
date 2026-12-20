@@ -120,10 +120,14 @@ pub fn scalar_text(s: Scalar) -> String {
 /// The text of `bytes`, which must be ASCII.
 pub(crate) fn ascii(bytes: &[u8]) -> Result<String> {
     if let Some(at) = bytes.iter().position(|b| !b.is_ascii()) {
-        return Err(Error::Value(format!(
-            "'ascii' codec can't decode byte 0x{:02x} in position {at}: ordinal not in range(128)",
-            bytes[at]
-        )));
+        return Err(Error::Codec {
+            encode: false,
+            encoding: "ascii",
+            input: bytes.iter().map(|&b| u32::from(b)).collect(),
+            start: at,
+            end: at + 1,
+            reason: "ordinal not in range(128)".into(),
+        });
     }
     Ok(bytes.iter().map(|&b| char::from(b)).collect())
 }
@@ -143,7 +147,15 @@ pub(crate) fn number(text: &str, to: DType) -> Result<Scalar> {
             _ => format!("could not convert string to float: {}", quote(text)),
         })
     };
-    let t = text.trim();
+    // Python reads decimal digits of any script, as `int('١٢')` is 12.
+    let t: String = text
+        .chars()
+        .map(|c| match crate::string_ops::decimal(c) {
+            Some(d) if !c.is_ascii() => char::from(b'0' + d),
+            _ => c,
+        })
+        .collect();
+    let t = t.trim();
     // Python takes `_` between two digits.
     let b = t.as_bytes();
     let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
@@ -164,7 +176,9 @@ pub(crate) fn number(text: &str, to: DType) -> Result<Scalar> {
             (_, Ok(v)) => Scalar::U64(v),
             _ => return Err(Error::Overflow),
         };
-        return s.cast_checked(to);
+        return s
+            .cast_checked(to)
+            .map_err(|_| Error::Bounds(format!("Python integer {v} out of bounds for {to}")));
     }
     if to.is_complex() {
         let z = crate::io_text::complex(&t).ok_or_else(bad)?;
@@ -201,11 +215,15 @@ pub(crate) fn write(e: &Element, to: DType, out: &mut Vec<u8>) -> Result<()> {
         encode(text, n, out);
         return Ok(());
     }
-    if let Some((at, c)) = text.chars().enumerate().find(|(_, c)| !c.is_ascii()) {
-        return Err(Error::Value(format!(
-            "'ascii' codec can't encode character {} in position {at}: ordinal not in range(128)",
-            quote(&c.to_string())
-        )));
+    if let Some(at) = text.chars().position(|c| !c.is_ascii()) {
+        return Err(Error::Codec {
+            encode: true,
+            encoding: "ascii",
+            input: text.chars().map(u32::from).collect(),
+            start: at,
+            end: at + 1,
+            reason: "ordinal not in range(128)".into(),
+        });
     }
     pad(text.as_bytes(), to.size(), out);
     Ok(())
@@ -261,14 +279,11 @@ fn unprintable(c: u32) -> bool {
 // What the rest of the library asks of this family; see `crate::element`.
 
 /// Every cast to or from string dtypes except those with records.
-/// Numbers are read as Python's `int`, `float` and `complex` do. Datetimes are not there yet.
+/// Numbers are read as Python's `int`, `float` and `complex` do, datetimes as ISO 8601.
 pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
     let from = src.dtype();
-    if from.is_time() || to.is_time() {
-        return Err(Error::NotYet {
-            op: "casts between strings and other dtypes",
-            dtype: if from.is_text() { from } else { to },
-        });
+    if to.is_time() {
+        return to_time(src, to);
     }
     if to == DType::Bool {
         let full = src
@@ -288,7 +303,7 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         }
         return flat.reshape(src.shape()).ok_or(Error::InvalidValue);
     }
-    let to = match (to, width(from)) {
+    let to = match (to, width(from).or_else(|| time_width(from))) {
         (DType::Str(0), Some(n)) => DType::Str(n.max(1)),
         (DType::Bytes(0), Some(n)) => DType::Bytes(n.max(1)),
         _ => to,
@@ -300,7 +315,7 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         )));
     }
     let mut bytes = Vec::with_capacity(src.len() * to.size());
-    if from.is_numeric() {
+    if from.is_numeric() || from.is_time() {
         let mut done = Ok(());
         src.for_each_scalar(|_, s| {
             if done.is_ok() {
@@ -322,6 +337,60 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         write(&e, to, &mut bytes)?;
     }
     Array::from_bytes(to, src.shape(), &bytes)
+}
+
+/// Characters that hold any value of the datetime or timedelta `d`, as NumPy casts it to `U`.
+fn time_width(d: DType) -> Option<u32> {
+    use crate::datetime::TimeBase::*;
+    Some(match d {
+        DType::Timedelta(_) => 21,
+        DType::Datetime(u) => match u.base() {
+            Year => 22,
+            Month => 25,
+            Week | Day => 28,
+            Hour => 32,
+            Minute => 35,
+            Second => 38,
+            Milli => 42,
+            Micro => 45,
+            Nano => 48,
+            Pico => 51,
+            Femto => 54,
+            Atto => 57,
+            Generic => 4,
+        },
+        _ => return None,
+    })
+}
+
+/// The strings `src` read as the datetimes or timedeltas `to`. A datetime without a unit takes
+/// the finest unit of the strings, as in NumPy.
+fn to_time(src: &Array, to: DType) -> Result<Array> {
+    let texts = src.element_bytes().into_iter().map(|b| match src.dtype() {
+        DType::Str(_) => decode(b),
+        _ => ascii(trimmed(b)),
+    });
+    let mut to = to;
+    let values: Vec<i64> = match to {
+        DType::Datetime(u) if u.is_generic() => {
+            let parsed: Vec<(i64, crate::TimeUnit)> = texts
+                .map(|t| crate::datetime::parse_iso(&t?, None))
+                .collect::<Result<_>>()?;
+            let mut unit = u;
+            for &(_, v) in &parsed {
+                unit = crate::datetime::common_unit(unit, v, false)?;
+            }
+            to = DType::Datetime(unit);
+            parsed
+                .into_iter()
+                .map(|(v, u)| crate::datetime::convert_datetime(v, u, unit))
+                .collect::<Result<_>>()?
+        }
+        _ => texts
+            .map(|t| crate::datetime::from_element(&Element::Str(t?), to))
+            .collect::<Result<_>>()?,
+    };
+    Array::from_vec(values, src.shape())?.view_as(to)
 }
 
 /// The dtype that `a` and `b`, at least one of them of this family and none a record, promote to.
@@ -425,8 +494,8 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
     Array::from_vec(found.collect(), &shape)
 }
 
-/// NumPy's `multiply(a, n, out=...)` of strings `a`, before it is cut to the width of `out`.
-pub(crate) fn multiply_into_out(a: &Array, n: &Input) -> Result<Array> {
+/// NumPy's `multiply(a, n, out=...)` of strings `a`, no wider than `out`: only what fits is made.
+pub(crate) fn multiply_into_out(a: &Array, n: &Input, out: &Array) -> Result<Array> {
     let n = match *n {
         Input::Array(n) => n.clone(),
         Input::Int(v) => Array::from_vec(vec![v], &[])?,
@@ -437,7 +506,11 @@ pub(crate) fn multiply_into_out(a: &Array, n: &Input) -> Result<Array> {
             ));
         }
     };
-    crate::string_ops::multiply(a, &n)
+    let cap = out
+        .dtype()
+        .is_text()
+        .then(|| width(out.dtype()).unwrap_or(0) as usize);
+    crate::string_ops::multiply_capped(a, &n, cap)
 }
 
 /// The bytes of an element of the string dtype `kind` without its padding.
@@ -548,5 +621,30 @@ mod tests {
         assert_eq!(b.element_bytes(), [b"ab\0", b"c\0\0"]);
         let back = b.astype(DType::Str(0)).unwrap();
         assert_eq!(back.to_strings().unwrap(), ["ab", "c"]);
+    }
+
+    #[test]
+    fn numbers_and_errors_as_python() {
+        let n = |v: &[&str], to| Array::from_strs(v, &[v.len()]).unwrap().astype(to);
+        let r = n(&["\u{661}\u{662}", " 7 "], DType::I64).unwrap();
+        assert_eq!(r.to_vec::<i64>().unwrap(), [12, 7]);
+        assert!(matches!(n(&["300"], DType::U8), Err(Error::Bounds(_))));
+        assert!(matches!(n(&["-129"], DType::I8), Err(Error::Bounds(_))));
+        let e = n(&["\u{e9}"], DType::Bytes(0)).unwrap_err();
+        assert!(matches!(e, Error::Codec { encode: true, .. }));
+        let b = Array::from_bytes(DType::Bytes(1), &[1], b"\xff").unwrap();
+        let e = b.astype(DType::Str(0)).unwrap_err();
+        assert!(matches!(e, Error::Codec { encode: false, .. }));
+        assert_eq!(
+            e.to_string(),
+            "'ascii' codec can't decode byte 0xff in position 0: ordinal not in range(128)"
+        );
+    }
+
+    #[test]
+    fn strings_to_datetimes() {
+        let a = Array::from_strs(&["2020-01-02", "2020-01-01T10"], &[2]).unwrap();
+        let d = a.astype(DType::Datetime(crate::TimeUnit::GENERIC)).unwrap();
+        assert_eq!(d.dtype().to_string(), "datetime64[h]");
     }
 }

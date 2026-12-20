@@ -258,8 +258,11 @@ pub(crate) fn ufunc(
 ) -> Result<Done> {
     let dtypes = args.iter().filter_map(input_dtype).chain(dtype);
     let r = match (op, out, args) {
-        (Ufunc::Multiply, Some(_), [Input::Array(a), n]) if a.dtype().is_text() => {
-            strings::multiply_into_out(a, n)?
+        (Ufunc::Multiply, Some(o), [Input::Array(a), n]) if a.dtype().is_text() => {
+            strings::multiply_into_out(a, n, o)?
+        }
+        (Ufunc::Multiply, Some(o), [n, Input::Array(a)]) if a.dtype().is_text() => {
+            strings::multiply_into_out(a, n, o)?
         }
         _ => family!(dtypes, ufunc(op, args, dtype))?,
     };

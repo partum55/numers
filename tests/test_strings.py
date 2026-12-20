@@ -163,3 +163,34 @@ def test_inplace_multiply_cuts_to_width():
     a = nr.array(["a", "bc"])
     a *= 3
     assert a.tolist() == ["aa", "bc"]
+
+
+def test_multiply_into_out_does_not_build_the_whole_repeat():
+    a = nr.array(["ab"] * 4)
+    nr.multiply(a, 10**12, out=a)
+    assert a.tolist() == ["ab"] * 4
+
+
+@pytest.mark.parametrize("code", [
+    "xp.multiply(3, xp.asarray(['ab']), out=xp.empty(1, 'U6'))", "xp.multiply(2, xp.asarray([b'ab', b'c']), out=xp.empty(2, 'S3'))",
+    "xp.asarray(['\u0661\u0662', '\uff17']).astype(int)", "xp.asarray(['2020-01-01']).astype('M8[D]')",
+    "xp.asarray(['2020-01-01', '2020-01-01T10']).astype('M8')", "xp.asarray(['1', 'NaT']).astype('m8[s]')",
+    "xp.asarray(['a', 'b']) == None", "xp.asarray(['a']) != object()", "xp.asarray([['a'], ['b']]) == None",
+])
+def test_review_fixes_as_numpy(code):
+    test_strings_as_numpy(code)
+
+
+@pytest.mark.parametrize("code, error", [
+    ("xp.asarray(['300']).astype('u1')", OverflowError), ("xp.asarray(['-1']).astype('u1')", OverflowError),
+    ("xp.asarray(['-129']).astype('i1')", OverflowError),
+    ("xp.strings.decode(xp.asarray([b'\\xff']))", UnicodeDecodeError),
+    ("xp.strings.encode(xp.asarray(['\u00df']), 'ascii')", UnicodeEncodeError),
+    ("xp.asarray(['\u00e9']).astype('S')", UnicodeEncodeError), ("xp.asarray([b'\\xff']).astype('U')", UnicodeDecodeError),
+    ("xp.strings.center(xp.asarray([b'a']), 3, '\u00e9')", UnicodeEncodeError),
+    ("xp.char.array(['\u00e9'], unicode=False)", UnicodeEncodeError),
+])
+def test_error_types_as_numpy(code, error):
+    for xp in (np, nr):
+        with pytest.raises(error):
+            eval(code, {"xp": xp})

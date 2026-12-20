@@ -4216,6 +4216,15 @@ fn two_out_unary(
     Ok((r1, r2))
 }
 
+/// NumPy's `a == b` (`op` is [`Ufunc::Equal`]) and `a != b` ([`Ufunc::NotEqual`]) for operands of
+/// shapes `a` and `b` that `op` has no loop for, a string and a number say: all unequal. The
+/// ufunc itself raises; only the operators do this.
+pub fn unequal_operands(op: Ufunc, a: &[usize], b: &[usize]) -> Result<Array> {
+    let shape = broadcast_many(&[a, b])?;
+    let n = shape.iter().product();
+    Array::from_vec(vec![RawBool::from(op == Ufunc::NotEqual); n], &shape)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

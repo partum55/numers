@@ -14,7 +14,7 @@
   <a href="https://github.com/partum55/numers/actions/workflows/ci.yml"><img src="https://github.com/partum55/numers/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://crates.io/crates/numers"><img src="https://img.shields.io/crates/v/numers" alt="crates.io"></a>
   <img src="https://img.shields.io/badge/rust-1.89%2B-b7410e" alt="Rust 1.89+">
-  <img src="https://img.shields.io/badge/status-release%20candidate-blue" alt="Release candidate">
+  <a href="https://docs.rs/numers"><img src="https://img.shields.io/docsrs/numers" alt="docs.rs"></a>
   <a href="https://github.com/partum55/numers/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
@@ -43,6 +43,8 @@ assert_eq!(x.to_vec::<f64>().unwrap()[0], 0.7739560485559633);
   rounding and error messages follow NumPy 2.x. `Generator` draws the same numbers as NumPy for
   the same seed. The differences are listed in
   [COMPATIBILITY.md](https://github.com/partum55/numers/blob/main/COMPATIBILITY.md).
+- **More than numbers.** Strings with the functions of `numpy.strings` (`string_ops`), dates and times with
+  business days (`datetime`, `busday`), fields of structured arrays (`structured`) and masked arrays (`ma`).
 - **Pure Rust.** The same crate is the core of the [numers](https://pypi.org/project/numers/) Python package.
 - Rust 1.89 or newer. Large loops run on threads; `NUMERS_NUM_THREADS=1` turns that off.
 

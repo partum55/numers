@@ -332,6 +332,19 @@ under `numers::`.
 | `np.polynomial.chebyshev.chebval` | `poly::val(Basis::Chebyshev, ..)` |
 | `np.testing.assert_allclose` | `testing::assert_allclose` |
 
+### Strings, dates, records and masks
+
+| NumPy | numers |
+| --- | --- |
+| `np.strings.upper`, `lower`, `title`, ... | `string_ops::recase(&a, Case::Upper)`, ... |
+| `np.strings.find`, `count`, `startswith`, ... | `string_ops::find(&a, &sub, &start, &end, Find::..)` |
+| `np.strings.strip`, `replace`, `zfill`, `partition` | `string_ops::strip`, `replace`, `zfill`, `partition` |
+| `a.astype("M8[s]")`, `d + t`, `d - e` | `a.astype(DType::Datetime(TimeUnit::parse("s")?))`, `ufunc::call(Ufunc::Add, ..)`, ... |
+| `np.isnat`, `np.datetime_as_string` | `datetime::isnat`, `datetime::datetime_as_string` |
+| `np.busday_count`, `busday_offset`, `is_busday` | `busday::busday_count`, `busday_offset`, `is_busday` with a `busday::BusdayCalendar` |
+| `a["x"]`, `a["x"] = v` | `structured::field(&a, "x")`, `structured::set_field(&a, "x", &v)` |
+| `np.ma.masked_array(a, mask=m)` | `ma::MaskedArray::new(a, Some(m))` |
+
 ### Files
 
 | NumPy | numers |

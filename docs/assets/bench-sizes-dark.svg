@@ -19,45 +19,45 @@
 <text x="526.0" y="392" font-size="12" text-anchor="middle" fill="#9198a1">1M</text>
 <text x="640.0" y="392" font-size="12" text-anchor="middle" fill="#9198a1">10M</text>
 <text x="355.0" y="414" font-size="12" text-anchor="middle" fill="#9198a1">elements in the array</text>
-<path d="M70.0 324.2 L184.0 308.7 L298.0 207.4 L412.0 212.2 L526.0 128.3 L640.0 170.8" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="70.0" cy="324.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 100 elements: 0.39×</title></circle>
-<circle cx="184.0" cy="308.7" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 1,000 elements: 0.45×</title></circle>
-<circle cx="298.0" cy="207.4" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 10,000 elements: 1.21×</title></circle>
-<circle cx="412.0" cy="212.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 100,000 elements: 1.15×</title></circle>
-<circle cx="526.0" cy="128.3" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 1,000,000 elements: 2.6×</title></circle>
-<circle cx="640.0" cy="170.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 10,000,000 elements: 1.72×</title></circle>
-<path d="M70.0 305.4 L184.0 284.7 L298.0 243.8 L412.0 210.6 L526.0 178.3 L640.0 130.7" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="70.0" cy="305.4" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 100 elements: 0.47×</title></circle>
-<circle cx="184.0" cy="284.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 1,000 elements: 0.57×</title></circle>
-<circle cx="298.0" cy="243.8" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 10,000 elements: 0.85×</title></circle>
-<circle cx="412.0" cy="210.6" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 100,000 elements: 1.17×</title></circle>
-<circle cx="526.0" cy="178.3" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 1,000,000 elements: 1.60×</title></circle>
-<circle cx="640.0" cy="130.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 10,000,000 elements: 2.5×</title></circle>
-<path d="M70.0 243.3 L184.0 297.6 L298.0 343.1 L412.0 286.2 L526.0 221.2 L640.0 242.7" fill="none" stroke="#00a888" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="70.0" cy="243.3" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 100 elements: 0.85×</title></circle>
-<circle cx="184.0" cy="297.6" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 1,000 elements: 0.50×</title></circle>
-<circle cx="298.0" cy="343.1" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 10,000 elements: 0.32×</title></circle>
-<circle cx="412.0" cy="286.2" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 100,000 elements: 0.56×</title></circle>
-<circle cx="526.0" cy="221.2" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 1,000,000 elements: 1.06×</title></circle>
-<circle cx="640.0" cy="242.7" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 10,000,000 elements: 0.86×</title></circle>
-<path d="M70.0 316.6 L184.0 298.1 L298.0 308.5 L412.0 306.7 L526.0 202.7 L640.0 196.0" fill="none" stroke="#d28e05" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="70.0" cy="316.6" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 100 elements: 0.42×</title></circle>
-<circle cx="184.0" cy="298.1" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 1,000 elements: 0.50×</title></circle>
-<circle cx="298.0" cy="308.5" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 10,000 elements: 0.45×</title></circle>
-<circle cx="412.0" cy="306.7" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 100,000 elements: 0.46×</title></circle>
-<circle cx="526.0" cy="202.7" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 1,000,000 elements: 1.27×</title></circle>
-<circle cx="640.0" cy="196.0" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 10,000,000 elements: 1.35×</title></circle>
-<rect x="654" y="117.7" width="10" height="10" rx="2" fill="#e76624"/>
-<text x="670" y="126.7" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" fill="#e6edf3">a.sum()</text>
-<text x="670" y="142.7" font-size="12" fill="#9198a1">2.5× at 10M</text>
-<rect x="654" y="157.8" width="10" height="10" rx="2" fill="#338ced"/>
-<text x="670" y="166.8" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" fill="#e6edf3">a + b</text>
-<text x="670" y="182.8" font-size="12" fill="#9198a1">1.72× at 10M</text>
-<rect x="654" y="191.8" width="10" height="10" rx="2" fill="#d28e05"/>
-<text x="670" y="200.8" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" fill="#e6edf3">np.exp(a)</text>
-<text x="670" y="216.8" font-size="12" fill="#9198a1">1.35× at 10M</text>
-<rect x="654" y="229.7" width="10" height="10" rx="2" fill="#00a888"/>
-<text x="670" y="238.7" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" fill="#e6edf3">np.sort(a)</text>
-<text x="670" y="254.7" font-size="12" fill="#9198a1">0.86× at 10M</text>
-<text x="24" y="446" font-size="11" fill="#9198a1">Intel(R) Xeon(R) Processor @ 2.10GHz, 4 threads (both on all of them, virtual machine) · Python 3.13.18 · NumPy 2.5.5 · numers 1.0.0rc4 (5a40b8e) · 2026-12-19</text>
+<path d="M70.0 316.6 L184.0 294.9 L298.0 267.1 L412.0 235.3 L526.0 130.1 L640.0 163.0" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="70.0" cy="316.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 100 elements: 0.42×</title></circle>
+<circle cx="184.0" cy="294.9" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 1,000 elements: 0.52×</title></circle>
+<circle cx="298.0" cy="267.1" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 10,000 elements: 0.68×</title></circle>
+<circle cx="412.0" cy="235.3" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 100,000 elements: 0.92×</title></circle>
+<circle cx="526.0" cy="130.1" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 1,000,000 elements: 2.6×</title></circle>
+<circle cx="640.0" cy="163.0" r="4" fill="#338ced" stroke="#0d1117" stroke-width="2"><title>a + b, 10,000,000 elements: 1.86×</title></circle>
+<path d="M70.0 280.2 L184.0 266.6 L298.0 234.7 L412.0 209.7 L526.0 125.0 L640.0 127.2" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="70.0" cy="280.2" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 100 elements: 0.60×</title></circle>
+<circle cx="184.0" cy="266.6" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 1,000 elements: 0.68×</title></circle>
+<circle cx="298.0" cy="234.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 10,000 elements: 0.93×</title></circle>
+<circle cx="412.0" cy="209.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 100,000 elements: 1.18×</title></circle>
+<circle cx="526.0" cy="125.0" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 1,000,000 elements: 2.7×</title></circle>
+<circle cx="640.0" cy="127.2" r="4" fill="#e76624" stroke="#0d1117" stroke-width="2"><title>a.sum(), 10,000,000 elements: 2.6×</title></circle>
+<path d="M70.0 251.2 L184.0 306.8 L298.0 309.2 L412.0 299.7 L526.0 226.4 L640.0 235.6" fill="none" stroke="#00a888" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="70.0" cy="251.2" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 100 elements: 0.79×</title></circle>
+<circle cx="184.0" cy="306.8" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 1,000 elements: 0.46×</title></circle>
+<circle cx="298.0" cy="309.2" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 10,000 elements: 0.45×</title></circle>
+<circle cx="412.0" cy="299.7" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 100,000 elements: 0.49×</title></circle>
+<circle cx="526.0" cy="226.4" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 1,000,000 elements: 1.01×</title></circle>
+<circle cx="640.0" cy="235.6" r="4" fill="#00a888" stroke="#0d1117" stroke-width="2"><title>np.sort(a), 10,000,000 elements: 0.92×</title></circle>
+<path d="M70.0 307.7 L184.0 301.2 L298.0 299.1 L412.0 300.0 L526.0 156.5 L640.0 202.8" fill="none" stroke="#d28e05" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="70.0" cy="307.7" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 100 elements: 0.46×</title></circle>
+<circle cx="184.0" cy="301.2" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 1,000 elements: 0.49×</title></circle>
+<circle cx="298.0" cy="299.1" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 10,000 elements: 0.50×</title></circle>
+<circle cx="412.0" cy="300.0" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 100,000 elements: 0.49×</title></circle>
+<circle cx="526.0" cy="156.5" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 1,000,000 elements: 1.98×</title></circle>
+<circle cx="640.0" cy="202.8" r="4" fill="#d28e05" stroke="#0d1117" stroke-width="2"><title>np.exp(a), 10,000,000 elements: 1.26×</title></circle>
+<rect x="654" y="114.2" width="10" height="10" rx="2" fill="#e76624"/>
+<text x="670" y="123.2" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" fill="#e6edf3">a.sum()</text>
+<text x="670" y="139.2" font-size="12" fill="#9198a1">2.6× at 10M</text>
+<rect x="654" y="150.0" width="10" height="10" rx="2" fill="#338ced"/>
+<text x="670" y="159.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" fill="#e6edf3">a + b</text>
+<text x="670" y="175.0" font-size="12" fill="#9198a1">1.86× at 10M</text>
+<rect x="654" y="189.8" width="10" height="10" rx="2" fill="#d28e05"/>
+<text x="670" y="198.8" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" fill="#e6edf3">np.exp(a)</text>
+<text x="670" y="214.8" font-size="12" fill="#9198a1">1.26× at 10M</text>
+<rect x="654" y="223.8" width="10" height="10" rx="2" fill="#00a888"/>
+<text x="670" y="232.8" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" fill="#e6edf3">np.sort(a)</text>
+<text x="670" y="248.8" font-size="12" fill="#9198a1">0.92× at 10M</text>
+<text x="24" y="446" font-size="11" fill="#9198a1">Intel(R) Xeon(R) Processor, 4 threads (both on all of them, virtual machine) · Python 3.13.18 · NumPy 2.5.5 · numers 1.1.0 (5a74cbd) · 2026-12-21</text>
 </svg>

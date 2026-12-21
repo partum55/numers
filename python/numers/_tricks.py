@@ -1,11 +1,13 @@
 """Indexing syntax helpers (``r_``, ``mgrid``, ``s_``), ``broadcast`` and ``piecewise``."""
 
 import math as _math
+import sys as _sys
 
 from . import _numers as _n
 from ._create import linspace
 from ._misc import isscalar, result_type
 from ._shape import concatenate
+from .matrixlib import bmat, matrix
 
 
 def _asarray(a, dtype=None, ndmin=0):
@@ -72,15 +74,17 @@ class _Concatenator:
 
     def __getitem__(self, key):
         axis, ndmin, trans1d = self._how
-        if isinstance(key, str):
-            raise NotImplementedError("numers: matrix strings need numpy.matrix, which numers does not have")
-        parts, kinds = [], []
+        if isinstance(key, str):  # ``r_['A,B; C,D']``, names of the caller
+            frame = _sys._getframe().f_back
+            return bmat(key, frame.f_globals, frame.f_locals)
+        parts, kinds, row_or_column = [], [], None
         for k, item in enumerate(key if isinstance(key, tuple) else (key,)):
             if isinstance(item, str):
                 if k != 0:
                     raise ValueError("special directives must be the first entry.")
                 if item in ("r", "c"):
-                    raise NotImplementedError("numers: r_['r', ...] makes a numpy.matrix, which numers does not have")
+                    row_or_column = item
+                    continue
                 try:
                     numbers = [int(x) for x in item.split(",")]
                     if len(numbers) == 1:
@@ -119,7 +123,11 @@ class _Concatenator:
         if kinds:
             dtype = result_type(*kinds)
             parts = [_asarray(p, dtype, ndmin) for p in parts]
-        return concatenate(parts, axis)
+        out = concatenate(parts, axis)
+        if row_or_column is None:
+            return out
+        made = matrix(out)
+        return made.T if out.ndim == 1 and row_or_column == "c" else made
 
 
 r_, c_ = _Concatenator(), _Concatenator(-1, 2, 0)

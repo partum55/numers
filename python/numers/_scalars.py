@@ -45,9 +45,14 @@ __all__ = [
 ]
 
 
+def _defers(b):
+    """Whether ``b`` is an array subclass with a say in the result (``matrix``), whose own operator then runs."""
+    return type(b) is not _n.Array and isinstance(b, _n.Array) and b.__array_priority__ > _n.Array.__array_priority__
+
+
 def _binary(name):
     def op(a, b):
-        return _n._ufunc(name, a, b)
+        return NotImplemented if _defers(b) else _n._ufunc(name, a, b)
 
     def rop(a, b):
         return _n._ufunc(name, b, a)

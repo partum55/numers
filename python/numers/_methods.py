@@ -102,7 +102,7 @@ around = round
 
 
 def ravel(a, order="C"):
-    return _a(a).ravel(order)
+    return _n.Array.ravel(_a(a), order)  # 1-D of a matrix too, as ``diagonal`` and ``trace``
 
 
 def squeeze(a, axis=None):
@@ -130,11 +130,11 @@ def reshape(a, shape=None, order="C", *, newshape=None, copy=None):
 
 
 def diagonal(a, offset=0, axis1=0, axis2=1):
-    return _a(a).diagonal(offset, axis1, axis2)
+    return _n.Array.diagonal(_a(a), offset, axis1, axis2)
 
 
 def trace(a, offset=0, axis1=0, axis2=1, dtype=None, out=None):
-    return _a(a).trace(offset, axis1, axis2, dtype, out)
+    return _n.Array.trace(_a(a), offset, axis1, axis2, dtype, out)
 
 
 def take(a, indices, axis=None, out=None, mode="raise"):

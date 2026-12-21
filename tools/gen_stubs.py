@@ -14,12 +14,13 @@ import textwrap
 import types
 
 import numers
+import numers.matlib  # loaded on first use, but a name of numers
 import numpy
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent / "python"
 MODULES = ["numers", "numers.exceptions", "numers.fft", "numers.linalg", "numers.random", "numers.testing",
            "numers.polynomial", "numers.polynomial.polyutils", "numers.strings", "numers.char", "numers.rec",
-           "numers.lib", "numers.lib.recfunctions", "numers.ma",
+           "numers.lib", "numers.lib.recfunctions", "numers.ma", "numers.matlib", "numers.matrixlib",
            *(f"numers.polynomial.{m}" for m in ("polynomial", "chebyshev", "legendre", "laguerre", "hermite",
                                                  "hermite_e"))]
 # Modules whose ``__getattr__`` says which NumPy names are still to come.
@@ -139,6 +140,8 @@ def module_stub(modname):
             parent, _, leaf = o.__name__.rpartition(".")
             if parent == modname:
                 imports.add(f"from . import {leaf} as {n}")
+            elif parent == "numers" and leaf == n:
+                imports.add(f"from numers import {leaf} as {n}")
             else:
                 imports.add(f"import {o.__name__} as {n}")
         elif isinstance(o, numers.ufunc):

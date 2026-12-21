@@ -79,13 +79,19 @@ euler_gamma = 0.5772156649015329
 
 
 def asarray(a, dtype=None, order=None, *, device=None, copy=None):
-    """``a`` as an array: ``a`` itself if it is one already, no copy of buffer-protocol data."""
+    """``a`` as an array: ``a`` itself if it is a plain one already, no copy of buffer-protocol data."""
+    if device is not None:
+        _check_device(device)
+    out = _numers._asarray(a, dtype, copy, order)
+    # A subclass (``matrix``) is seen as a plain array on the same memory, as NumPy sees it.
+    return out if type(out) is Array or not isinstance(out, Array) else Array.view(out)
+
+
+def asanyarray(a, dtype=None, order=None, *, device=None, copy=None):
+    """``asarray``, but an array of a subclass (``matrix``, ``recarray``) stays one."""
     if device is not None:
         _check_device(device)
     return _numers._asarray(a, dtype, copy, order)
-
-
-asanyarray = asarray
 
 
 def array(object, dtype=None, *, copy=True, order="K", ndmin=0, ndmax=64):
@@ -107,9 +113,13 @@ def _reconstruct(shape, typestr, data):
 
 
 def __getattr__(name):
+    if name == "matlib":  # loaded on first use: importing it warns
+        from importlib import import_module
+        return import_module(".matlib", __name__)
     raise _missing.missing(__name__, name)
 
 
 from . import char, ma, strings
+from .matrixlib import asmatrix, bmat, matrix
 
 _docs.fill(globals())

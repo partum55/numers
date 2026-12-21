@@ -160,13 +160,13 @@ def array2string(a, max_line_width=None, precision=None, suppress_small=None, se
 
 def array_repr(arr, max_line_width=None, precision=None, suppress_small=None):
     """``repr(arr)`` with these print options."""
-    from . import asarray
+    from . import asanyarray
     with _options(precision=precision, linewidth=max_line_width, suppress=suppress_small):
-        return repr(asarray(arr))
+        return repr(asanyarray(arr))
 
 
 def array_str(a, max_line_width=None, precision=None, suppress_small=None):
     """``str(a)`` with these print options."""
-    from . import asarray
+    from . import asanyarray
     with _options(precision=precision, linewidth=max_line_width, suppress=suppress_small):
-        return str(asarray(a))
+        return str(asanyarray(a))

@@ -6,6 +6,18 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- `numers.matrix`, `numers.asmatrix`, `numers.bmat`, `numers.matlib` and `r_['r', ...]`, `r_['c', ...]` and matrix
+  strings in `r_` and `c_`, deprecated as in NumPy (`PendingDeprecationWarning`). Operators, methods and indexing of
+  a matrix keep it a matrix; other functions (`numers.sin`, `concatenate`, `linalg.inv`, ...) return a plain `Array`.
+
+### Changed
+
+- `numers.asarray` of an array subclass (`matrix`, `recarray`) returns a plain `Array` on the same memory, as
+  NumPy does; `numers.asanyarray` keeps the subclass. `ravel`, `diagonal` and `trace` give plain results for a
+  matrix.
+
 ## [1.1.0] - 2026-12-21
 
 numers 1.1.0 computes with the dtypes that 1.0.0 could only store (strings, dates and times, structured arrays),

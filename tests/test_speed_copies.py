@@ -1,5 +1,5 @@
 """roll, fftshift, tile, repeat, byteswap, put, choose, real and imag copy runs of elements instead of one
-element at a time since 1.0.0; they give NumPy's results for every element size and layout."""
+element at a time since 1.1.0; they give NumPy's results for every element size and layout."""
 
 import numers as nr
 import pytest

@@ -1,4 +1,4 @@
-"""partition and argpartition select by the radix key of the dtype since 1.0.0 (integer compares instead
+"""partition and argpartition select by the radix key of the dtype since 1.1.0 (integer compares instead
 of NaN-aware float compares); the results are valid partitions in NumPy's order: NaNs last, -0.0 equal
 to 0.0."""
 

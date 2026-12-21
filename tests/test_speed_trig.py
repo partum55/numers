@@ -1,4 +1,4 @@
-"""sin, cos and tan, computed with vector code since 1.0.0 instead of the C library, are within 1 ULP of
+"""sin, cos and tan, computed with vector code since 1.1.0 instead of the C library, are within 1 ULP of
 NumPy's (both are within 1 ULP of the exact values) at every magnitude, give NumPy's special values, and
 raise NumPy's warnings. Blocks with huge inputs take the slower full reduction; the rest the fast one."""
 

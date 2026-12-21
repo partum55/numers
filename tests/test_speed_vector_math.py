@@ -1,5 +1,5 @@
 """exp2, log2, log10, expm1, log1p, sinh, cosh, arcsinh, arccosh and arctanh, computed with vector code
-since 1.0.0 instead of the C library, are within 1 ULP of NumPy's (both are within 1 ULP of the exact
+since 1.1.0 instead of the C library, are within 1 ULP of NumPy's (both are within 1 ULP of the exact
 values), give NumPy's special values, and raise NumPy's warnings."""
 
 import warnings

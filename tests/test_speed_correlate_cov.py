@@ -1,5 +1,5 @@
 """correlate and convolve take one tap at a time across blocks of outputs, cov and corrcoef of real data
-read float64 once and use the dot kernel, and integer index arrays are read with one cast, since 1.0.0.
+read float64 once and use the dot kernel, and integer index arrays are read with one cast, since 1.1.0.
 correlate and convolve give the same bits as before (same products in the same order)."""
 
 import numers as nr

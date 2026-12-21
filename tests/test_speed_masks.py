@@ -1,5 +1,5 @@
 """``a[m]`` and ``a[m] = v`` copy stretches of a bool mask that are all false or all true at once, and
-place few true elements one by one, since 1.0.0; the results are NumPy's for every mask pattern, dtype
+place few true elements one by one, since 1.1.0; the results are NumPy's for every mask pattern, dtype
 and size."""
 
 import numers as nr

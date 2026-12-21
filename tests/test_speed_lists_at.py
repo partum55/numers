@@ -1,5 +1,5 @@
 """Arrays from Python lists, fromiter, and ufunc.at with the loops it shares with reduceat and
-accumulate, which take faster paths since 1.0.0, give what NumPy gives: dtypes found, mixes of bools,
+accumulate, which take faster paths since 1.1.0, give what NumPy gives: dtypes found, mixes of bools,
 ints and floats, big ints, NaN, signed zeros, nesting, errors, duplicate and negative indices, warnings."""
 
 import warnings
@@ -39,7 +39,7 @@ LISTS = [
 @pytest.mark.parametrize("dtype", [None, "float64", "int64", "bool", "float32", "int8", "uint64"])
 def test_array_from_lists(obj, dtype):
     if dtype == "bool" and obj and isinstance(obj[0], complex):
-        pytest.skip("numers refuses complex to bool here, NumPy casts: as before 1.0.0's faster path")
+        pytest.skip("numers refuses complex to bool here, NumPy casts: as before 1.1.0's faster path")
     check("xp.array(o, dtype=d)", text=False, o=lambda xp: obj, d=lambda xp: dtype and getattr(xp, dtype))
     check("xp.asarray(o)", text=False, o=lambda xp: obj)
 

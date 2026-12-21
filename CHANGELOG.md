@@ -11,9 +11,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `numers.ma.testutils`, the assertions of `numpy.ma.testutils` for masked arrays, and `build_err_msg`,
   `assert_array_compare` and `assert_array_almost_equal_nulp` in `numers.testing`.
 
-
 ### Changed
 
+- `matmul` (`@`) of a big float matrix that is the transpose of a C-contiguous one (`X.T @ y`, `X.T @ X`) hands
+  the original to faer as a transposed view instead of copying `X.T` first: 12x faster for `X.T @ g` with `X` of
+  400,000 x 26, and `X.T @ X` faster than NumPy there.
 - `sort` of fewer than 32,768 elements whose keys need five radix passes or more (float64, 64-bit integers that
   vary in most of their bits) compares the same keys instead: 1.4x–2.3x faster from 1,500 elements, with the same
   order. `argsort` and arrays of 32-bit keys keep the radix sort, which is faster for them.

@@ -104,6 +104,46 @@ fn matmul_strided_and_10d_batch() {
     assert_eq!(reals(&p), [2.0, 3.0, 6.0, 11.0, 10.0, 19.0, 14.0, 27.0]);
 }
 
+/// `x.T @ y` and `y @ x.T` big enough for faer, where `x.T` goes in as a view: the same as with copies.
+#[test]
+fn matmul_of_big_transposes_matches_copies() {
+    let (n, k) = (300, 40);
+    let x = f64a(
+        &(0..n * k)
+            .map(|i| ((i * 7919) % 1000) as f64 / 7.0)
+            .collect::<Vec<_>>(),
+        &[n, k],
+    );
+    let v = f64a(
+        &(0..n).map(|i| (i % 13) as f64 - 6.0).collect::<Vec<_>>(),
+        &[n],
+    );
+    let xt = x.t();
+    let copy = xt.copy(Order::C);
+    for (got, want) in [
+        (linalg::matmul(&xt, &v), linalg::matmul(&copy, &v)),
+        (linalg::matmul(&xt, &x), linalg::matmul(&copy, &x)),
+        (linalg::matmul(&x, &xt), linalg::matmul(&x, &copy)),
+        (
+            linalg::matmul(
+                &xt.astype(DType::F32).unwrap(),
+                &x.astype(DType::F32).unwrap(),
+            ),
+            linalg::matmul(
+                &copy.astype(DType::F32).unwrap(),
+                &x.astype(DType::F32).unwrap(),
+            ),
+        ),
+    ] {
+        let (got, want) = (got.unwrap(), want.unwrap());
+        assert_eq!(got.shape(), want.shape());
+        let (g, w) = (reals(&got), reals(&want));
+        for (g, w) in g.iter().zip(&w) {
+            assert!((g - w).abs() <= 1e-9 * w.abs().max(1.0), "{g} != {w}");
+        }
+    }
+}
+
 #[test]
 fn products_empty_and_complex() {
     let p = linalg::dot(&ones(DType::F64, &[2, 0]), &ones(DType::F64, &[0, 3])).unwrap();

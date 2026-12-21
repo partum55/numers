@@ -375,11 +375,22 @@ fn matmul_loop<T: Copy>(
 }
 
 /// [`matmul_loop`] with faer's matrix product, for float and complex elements.
+/// `s` as a `rows` by `cols` matrix for faer; `t` if `s` holds its transpose in C order (`x.T` of a
+/// C-contiguous `x`), which faer then reads through `.transpose()`, with no copy.
+fn faer_view<E>(s: &[E], rows: usize, cols: usize, t: bool) -> MatRef<'_, E> {
+    if t {
+        MatRef::from_row_major_slice(s, cols, rows).transpose()
+    } else {
+        MatRef::from_row_major_slice(s, rows, cols)
+    }
+}
+
 fn matmul_faer<E: faer::traits::ComplexField + Copy + Send + Sync>(
     a: &[E],
     b: &[E],
     starts: &[(usize, usize)],
     [m, k, n]: [usize; 3],
+    [ta, tb]: [bool; 2],
     zero: E,
     one: E,
 ) -> Vec<E> {
@@ -390,8 +401,8 @@ fn matmul_faer<E: faer::traits::ComplexField + Copy + Send + Sync>(
             faer::linalg::matmul::matmul(
                 MatMut::from_row_major_slice_mut(o, m, n),
                 Accum::Replace,
-                MatRef::from_row_major_slice(&a[sa..sa + m * k], m, k),
-                MatRef::from_row_major_slice(&b[sb..sb + k * n], k, n),
+                faer_view(&a[sa..sa + m * k], m, k, ta),
+                faer_view(&b[sb..sb + k * n], k, n, tb),
                 one,
                 get_global_parallelism(),
             );
@@ -416,10 +427,18 @@ where
     let to_faer = |s: &[Complex<F>]| s.iter().map(|&z| F::to_faer(z)).collect::<Vec<_>>();
     let zero = F::to_faer(Complex::zero());
     let one = F::to_faer(Complex::new(F::ONE, F::ZERO));
-    matmul_faer(&to_faer(a), &to_faer(b), starts, dims, zero, one)
-        .into_iter()
-        .map(F::from_faer)
-        .collect()
+    matmul_faer(
+        &to_faer(a),
+        &to_faer(b),
+        starts,
+        dims,
+        [false; 2],
+        zero,
+        one,
+    )
+    .into_iter()
+    .map(F::from_faer)
+    .collect()
 }
 
 /// Multiplications from which faer's matrix product beats the plain loop.
@@ -475,13 +494,22 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
         return Array::zeros(run, &out_shape, Order::C);
     }
 
-    let (a_c, b_c) = (c_copy_if_needed(&a), c_copy_if_needed(&b));
+    let big = am.saturating_mul(ak).saturating_mul(bn) >= GEMM_FROM;
+    // `x.T @ y` of a C-contiguous `x`: faer takes `x` itself and transposes it, instead of a copy of `x.T`.
+    let faer_floats = big && batch.is_empty() && matches!(run, DType::F32 | DType::F64);
+    let transposed = |x: &Array| -> Option<Array> {
+        let t = x.t();
+        (faer_floats && x.ndim() == 2 && !x.is_c_contiguous() && t.is_c_contiguous()).then_some(t)
+    };
+    let (a_t, b_t) = (transposed(&a), transposed(&b));
+    let flags = [a_t.is_some(), b_t.is_some()];
+    let a_c = a_t.unwrap_or_else(|| c_copy_if_needed(&a));
+    let b_c = b_t.unwrap_or_else(|| c_copy_if_needed(&b));
     let starts: Vec<(usize, usize)> = batch_starts(&batch, stack_a, am * ak)
         .into_iter()
         .zip(batch_starts(&batch, stack_b, ak * bn))
         .collect();
     let dims = [am, ak, bn];
-    let big = am.saturating_mul(ak).saturating_mul(bn) >= GEMM_FROM;
 
     macro_rules! exact {
         ($t:ty) => {{
@@ -494,7 +522,7 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
         ($t:ty) => {{
             let (x, y) = (c_slice::<$t>(&a_c)?, c_slice::<$t>(&b_c)?);
             if big {
-                matmul_faer(x, y, &starts, dims, 0.0, 1.0)
+                matmul_faer(x, y, &starts, dims, flags, 0.0, 1.0)
             } else {
                 matmul_loop(x, y, &starts, dims, 0.0, |o: $t, x: $t, y: $t| o + x * y)
             }

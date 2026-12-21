@@ -4,6 +4,7 @@ NumPy deprecates it, so it is all Python over ``Array``, following ``numpy/matri
 """
 
 import ast
+import functools
 import sys
 import warnings
 
@@ -12,6 +13,7 @@ from . import linalg
 from ._config import get_printoptions, printoptions
 from ._misc import isscalar
 from ._products import dot
+from ._scalars import generic
 from ._shape import concatenate
 from ._stats import ptp
 
@@ -21,9 +23,9 @@ _Array = _n.Array
 
 
 def _m(a):
-    """``a`` as a matrix on the same memory if it is an array (or a tuple of them), else ``a``."""
-    if isinstance(a, tuple):
-        return tuple(map(_m, a))
+    """``a`` as a matrix on the same memory if it is an array (or a tuple or list of them), else ``a``."""
+    if type(a) in (tuple, list):
+        return type(a)(map(_m, a))
     if not isinstance(a, _Array) or isinstance(a, matrix) and a.ndim == 2:
         return a
     if a.ndim != 2:
@@ -102,10 +104,12 @@ class matrix(_Array):
         return _Array.view(out, matrix)
 
     def __setitem__(self, index, value):
-        # NumPy assigns to a column as to its (n, 1) matrix.
-        if type(index) is tuple and len(index) == 2 and type(index[0]) is slice and isscalar(index[1]):
-            index = index[0], [index[1]]
-        _Array.__setitem__(self, index, value)
+        # As NumPy, a view is assigned through ``__getitem__``, so a column takes an (n, 1) value.
+        target = self[index]
+        if isinstance(target, matrix) and _n.may_share_memory(target, self):
+            _Array.__setitem__(target, ..., value)
+        else:  # one element, or a selection that is a copy
+            _Array.__setitem__(self, index, value)
 
     def __iter__(self):
         return (self[i] for i in range(len(self)))
@@ -142,7 +146,8 @@ class matrix(_Array):
 
     def __rpow__(self, other):
         # Elementwise for an array on the left, as NumPy; no number to the power of a matrix.
-        return _m(_Array.__rpow__(self, other)) if isinstance(other, _Array) else NotImplemented
+        # A numers scalar is a NumPy scalar here, which gives the elementwise power.
+        return _m(_Array.__rpow__(self, other)) if isinstance(other, (_Array, generic)) else NotImplemented
 
     def view(self, dtype=None, type=None):
         """The same memory, seen as ``dtype``, as a matrix or an array of ``type``."""
@@ -239,10 +244,20 @@ class matrix(_Array):
         """The real part, a view."""
         return _m(_Array.real.__get__(self))
 
+    @real.setter
+    def real(self, value):
+        _Array.real.__set__(self, value)
+
     @property
     def imag(self):
         """The imaginary part."""
         return _m(_Array.imag.__get__(self))
+
+    @imag.setter
+    def imag(self, value):
+        _Array.imag.__set__(self, value)
+
+    __numers_wrap__ = staticmethod(_m)  # for the results of ufuncs
 
 
 builtins_type = type  # ``view`` has a parameter named ``type``
@@ -311,3 +326,78 @@ def bmat(obj, ldict=None, gdict=None):
 
 
 matrix.__module__ = asmatrix.__module__ = bmat.__module__ = "numers"
+
+
+def _same(out, args, kwargs):
+    return _m(out)
+
+
+def _along(position, default=None):
+    """A reduction's 1-D result as a column if its axis, ``args[position]``, is the last one, else as a row."""
+    def made(out, args, kwargs):
+        if isinstance(out, tuple):  # ``average(returned=True)``: the sum of the weights stays an array
+            mean = made(out[0], args, kwargs)
+            return mean, _n.broadcast_to(out[1], mean.shape).copy()
+        axis = kwargs.get("axis", args[position] if len(args) > position else default)
+        column = isinstance(out, _Array) and out.ndim == 1 and axis in (1, -1)
+        return _m(out).T if column else _m(out)
+
+    return made
+
+
+def _fields(*which):
+    """The arrays ``which`` of a tuple result as matrices."""
+    def made(out, args, kwargs):
+        if not isinstance(out, tuple):  # ``qr(mode="r")`` is a matrix, ``svd(compute_uv=False)`` is not
+            return out if out.ndim == 1 else _m(out)
+        parts = [_m(x) if i in which else x for i, x in enumerate(out)]
+        return type(out)(*parts) if hasattr(out, "_fields") else tuple(parts)
+
+    return made
+
+
+# The functions that give a matrix for a matrix in NumPy, beside the ufuncs and the methods of ``Array``.
+_SAME = ("angle append apply_along_axis array_split cumulative_prod cumulative_sum delete diagflat diff dot "
+         "empty_like fix flip fliplr flipud full_like gradient hsplit inner insert isclose isneginf isposinf isreal "
+         "kron moveaxis nan_to_num nancumprod nancumsum nanpercentile nanquantile ones_like percentile piecewise "
+         "ptp quantile real_if_close roll rollaxis rot90 split take_along_axis tile trim_zeros unstack vsplit zeros_like")
+_JOINS = "block column_stack concat concatenate hstack vstack"
+_ALONG = "average median nanargmax nanargmin nanmax nanmean nanmedian nanmin nanprod nanstd nansum nanvar"
+
+
+def _keeping(function, made=_same, of=slice(None), joins=False):
+    """``function``, its result made by ``made`` when an argument among ``of`` is a matrix (or, if it ``joins``, a
+    sequence with one in it)."""
+    @functools.wraps(function)
+    def keeping(*args, **kwargs):
+        out = function(*args, **kwargs)
+        for a in (*args, *kwargs.values())[of]:
+            if isinstance(a, matrix) or joins and type(a) in (tuple, list) and any(isinstance(x, matrix) for x in a):
+                return out if kwargs.get("subok") is False else made(out, args, kwargs)
+        return out
+
+    return keeping
+
+
+def _keep_matrices(numers):
+    """Wraps the functions of the ``numers`` namespace and of ``numers.linalg`` that keep a matrix a matrix."""
+    linear = numers["linalg"].__dict__
+    table = [(numers, name, {}) for name in _SAME.split()]
+    table += [(numers, name, {"joins": True}) for name in _JOINS.split()]
+    table += [(numers, name, {"made": _along(1)}) for name in _ALONG.split()]
+    table += [(numers, "trapezoid", {"made": _along(3, -1)})]
+    table += [(linear, name, {}) for name in ("cholesky", "inv", "matmul", "matrix_power", "pinv")]
+    table += [(linear, "multi_dot", {"joins": True}),
+              (linear, "solve", {"of": slice(1, 2)}),  # as ``b``
+              (linear, "lstsq", {"made": _fields(0, 1), "of": slice(1, 2)}),
+              (linear, "qr", {"made": _fields(0, 1)}),
+              (linear, "svd", {"made": _fields(0, 2)}),
+              (linear, "eig", {"made": _fields(1)}),
+              (linear, "eigh", {"made": _fields(1)})]
+    made = {}
+    for namespace, name, how in table:
+        function = namespace[name]
+        if function not in made:  # ``concat`` is ``concatenate``
+            made[function] = _keeping(function, **how)
+            made[function].__module__ = namespace["__name__"]  # pickled by this name
+        namespace[name] = made[function]

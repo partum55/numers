@@ -188,4 +188,4 @@ def size(a, axis=None):
 
 
 def copy(a, order="K"):
-    return _a(a).copy(order)
+    return _n.Array.copy(_a(a), order)  # a plain array of a matrix too

@@ -9,14 +9,15 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 ### Added
 
 - `numers.matrix`, `numers.asmatrix`, `numers.bmat`, `numers.matlib` and `r_['r', ...]`, `r_['c', ...]` and matrix
-  strings in `r_` and `c_`, deprecated as in NumPy (`PendingDeprecationWarning`). Operators, methods and indexing of
-  a matrix keep it a matrix; other functions (`numers.sin`, `concatenate`, `linalg.inv`, ...) return a plain `Array`.
+  strings in `r_` and `c_`, deprecated as in NumPy (`PendingDeprecationWarning`). Operators, methods, indexing,
+  ufuncs and the functions for which NumPy does (`concatenate`, `dot`, `linalg.inv`, `median`, ...) keep a matrix a
+  matrix.
 
 ### Changed
 
 - `numers.asarray` of an array subclass (`matrix`, `recarray`) returns a plain `Array` on the same memory, as
-  NumPy does; `numers.asanyarray` keeps the subclass. `ravel`, `diagonal` and `trace` give plain results for a
-  matrix.
+  NumPy does; `numers.asanyarray` keeps the subclass. `array`, `copy`, `ascontiguousarray`, `require` with `'E'`,
+  `asarray_chkfinite`, `ravel`, `diagonal`, `trace` and `apply_over_axes` give plain results for a matrix.
 
 ## [1.1.0] - 2026-12-21
 

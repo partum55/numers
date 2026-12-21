@@ -193,7 +193,7 @@ class generic:
     __ge__ = _binary("greater_equal")[0]
 
     def __divmod__(self, other):
-        return _n._divmod(self, other)
+        return NotImplemented if _defers(other) else _n._divmod(self, other)
 
     def __rdivmod__(self, other):
         return _n._divmod(other, self)

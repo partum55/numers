@@ -7,7 +7,7 @@ from . import _numers as _n
 from ._create import linspace
 from ._misc import isscalar, result_type
 from ._shape import concatenate
-from .matrixlib import bmat, matrix
+from .matrixlib import _m, bmat, matrix
 
 
 def _asarray(a, dtype=None, ndmin=0):
@@ -78,7 +78,8 @@ class _Concatenator:
             frame = _sys._getframe().f_back
             return bmat(key, frame.f_globals, frame.f_locals)
         parts, kinds, row_or_column = [], [], None
-        for k, item in enumerate(key if isinstance(key, tuple) else (key,)):
+        items = key if isinstance(key, tuple) else (key,)
+        for k, item in enumerate(items):
             if isinstance(item, str):
                 if k != 0:
                     raise ValueError("special directives must be the first entry.")
@@ -125,7 +126,7 @@ class _Concatenator:
             parts = [_asarray(p, dtype, ndmin) for p in parts]
         out = concatenate(parts, axis)
         if row_or_column is None:
-            return out
+            return _m(out) if any(isinstance(x, matrix) for x in items) else out
         made = matrix(out)
         return made.T if out.ndim == 1 and row_or_column == "c" else made
 

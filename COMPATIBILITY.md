@@ -55,7 +55,10 @@ and `expm1` of complex infinities is not NaN throughout.
 
 ### Architecture
 - **A single `int64`.** NumPy's `long` and `long long` distinction is gone.
-- **No `numpy.matrix`.** Use 2-d arrays.
+- **`numers.matrix` is deprecated, as in NumPy.** Ufuncs, linear algebra, joins, reductions and shape functions keep a
+  matrix a matrix, but `vectorize` and `frompyfunc` give a plain array. Where NumPy's result for a matrix is an accident
+  of its methods, numers does not copy it: `ptp`, `median` and `percentile` of all elements give a scalar, `roll`
+  without an axis does roll, and `append`, `concatenate` with `axis=None` give a row.
 - **No `legacy='1.13'` print options.**
 - **Up to 64 dimensions.** `Layout` keeps up to 8 axes inline and handles up to 64 in total.
 - **Rust-native state.** `ErrState` and `PrintOptions` are thread-local Rust state. Python's `with errstate(...)` and `with printoptions(...)` wrap them.
@@ -75,7 +78,6 @@ and `expm1` of complex infinities is not NaN throughout.
 - **`nanvar` and `nanstd` take no `mean=`.** A quantile between two equal infinities is that infinity, not NaN.
 - **`Array.resize` never invalidates another array's memory.** With `refcheck=False`, views and buffers of the array keep the old memory, where NumPy leaves them pointing at freed memory. Weak references are not checked (arrays do not support them). As in NumPy, `refcheck` can refuse a lone array from Python 3.14 on, and cannot always tell a second name for it.
 - **`Array.flat`** has no public type (`numpy.flatiter`), and works for more than 32 dimensions.
-- **`r_`/`c_` make no matrices:** the `'r'`/`'c'` directives and matrix strings raise `NotImplementedError`.
 - **`shares_memory` is always exact:** `max_work` never makes it give up with `TooHardError`.
 - **`typecodes`, `sctypeDict` and `ScalarType` list only the dtypes numers has.** `setbufsize` is accepted and changes nothing but `getbufsize()`.
 - **`trim_zeros` of nested lists returns an array**; a 1-d list or tuple gives a list or tuple.

@@ -91,19 +91,22 @@ def asanyarray(a, dtype=None, order=None, *, device=None, copy=None):
     """``asarray``, but an array of a subclass (``matrix``, ``recarray``) stays one."""
     if device is not None:
         _check_device(device)
-    return _numers._asarray(a, dtype, copy, order)
+    out = _numers._asarray(a, dtype, copy, order)
+    # A conversion gives a plain array: see it as the subclass again.
+    return Array.view(out, type(a)) if isinstance(a, Array) and type(out) is not type(a) else out
 
 
 def array(object, dtype=None, *, copy=True, order="K", ndmin=0, ndmax=64):
     """A new array of ``object`` (a copy, unless ``copy`` is ``None`` or ``False``).
 
     Nested lists deeper than ``ndmax`` raise ``ValueError``."""
-    return _numers._asarray(object, dtype, copy, order, ndmin, ndmax)
+    out = _numers._asarray(object, dtype, copy, order, ndmin, ndmax)
+    return out if type(out) is Array else Array.view(out)
 
 
 def ascontiguousarray(a, dtype=None):
     """``a`` as a C-contiguous array of at least one dimension."""
-    out = _numers._asarray(a, dtype, None, "C")
+    out = asarray(a, dtype, "C")
     return out.reshape(1) if out.ndim == 0 else out
 
 
@@ -123,3 +126,4 @@ from . import char, ma, strings
 from .matrixlib import asmatrix, bmat, matrix
 
 _docs.fill(globals())
+matrixlib._keep_matrices(globals())

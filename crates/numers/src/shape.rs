@@ -781,6 +781,9 @@ pub fn join_with(
         Some(d) => d,
         None => common_join_dtype(arrays)?,
     };
+    if target.is_none() {
+        crate::datetime::join_check(arrays, common, casting)?;
+    }
     if let Some(a) = arrays
         .iter()
         .find(|a| !can_cast(a.dtype(), common, casting))

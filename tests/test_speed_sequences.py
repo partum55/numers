@@ -48,7 +48,7 @@ def test_list_of_arrays_shapes_and_mixtures():
         ours_in = type(case)(ours_in)
         try:
             want = np.asarray(case)
-        except ValueError as e:
+        except ValueError:
             with pytest.raises(ValueError):
                 nr.asarray(ours_in)
             continue

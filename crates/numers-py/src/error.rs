@@ -3,10 +3,10 @@
 
 use pyo3::exceptions::{
     PyFloatingPointError, PyIndexError, PyNotImplementedError, PyOSError, PyOverflowError,
-    PyRuntimeWarning, PyTypeError, PyValueError,
+    PyRuntimeWarning, PyTypeError, PyUnicodeDecodeError, PyUnicodeEncodeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::PyString;
+use pyo3::types::{PyBytes, PyString};
 
 use numers::{ErrAction, Error, capture_events};
 
@@ -116,8 +116,43 @@ pub fn to_py(py: Python<'_>, e: Error, op: &str) -> PyErr {
         }
         Error::NotImplemented(_) | Error::NotYet { .. } => PyNotImplementedError::new_err(msg),
         Error::Io(_) => PyOSError::new_err(msg),
+        Error::Runtime(_) => pyo3::exceptions::PyRuntimeError::new_err(msg),
+        Error::Bounds(_) => PyOverflowError::new_err(msg),
+        Error::Codec {
+            encode,
+            encoding,
+            input,
+            start,
+            end,
+            reason,
+        } => codec_error(py, encode, encoding, &input, start, end, &reason).unwrap_or_else(|e| e),
         _ => PyValueError::new_err(msg),
     }
+}
+
+/// Python's `UnicodeEncodeError` or `UnicodeDecodeError` for a failed codec.
+fn codec_error(
+    py: Python<'_>,
+    encode: bool,
+    encoding: &str,
+    input: &[u32],
+    start: usize,
+    end: usize,
+    reason: &str,
+) -> PyResult<PyErr> {
+    let e = if encode {
+        let text: String = input
+            .iter()
+            .map(|&c| char::from_u32(c).unwrap_or('\u{fffd}'))
+            .collect();
+        let args = (encoding, text, start, end, reason);
+        py.get_type::<PyUnicodeEncodeError>().call1(args)?
+    } else {
+        let bytes: Vec<u8> = input.iter().map(|&b| b as u8).collect();
+        let args = (encoding, PyBytes::new(py, &bytes), start, end, reason);
+        py.get_type::<PyUnicodeDecodeError>().call1(args)?
+    };
+    Ok(PyErr::from_value(e))
 }
 
 /// An exception class that numers defines in Python (`numers.linalg.LinAlgError`), made lazily.

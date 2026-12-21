@@ -13,7 +13,7 @@ DTYPES = ["i1", "u2", "f2", "i4", "f4", "i8", "f8", "c8", "c16", "?", "U3", "S5"
 def sample(shape, dtype):
     n = int(np.prod(shape))
     base = R.integers(0, 120, n)
-    if dtype.startswith("U") or dtype.startswith("S"):
+    if dtype.startswith(("U", "S")):
         x = np.array([str(v) for v in base]).astype(dtype)
     elif dtype == "?":
         x = base % 2 == 0

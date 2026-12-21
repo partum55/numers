@@ -233,8 +233,7 @@ fn eval_on(
             .map_unary::<Complex<f64>, Complex<f64>>(move |x| g(&c, x))
     } else {
         let Work::R(c) = c else { unreachable!("real") };
-        x.astype(DType::F64)?
-            .map_unary::<f64, f64>(move |x| f(&c, x))
+        crate::create::cast_checked_array(x, DType::F64)?.map_unary::<f64, f64>(move |x| f(&c, x))
     }
 }
 

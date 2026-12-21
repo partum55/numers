@@ -820,7 +820,15 @@ pub fn _asarray<'py>(
         Ok(arr) => Ok(Bound::new(py, PyArray::derived(arr, out))?.into_any()),
         Err(_) => {
             let base = base.filter(|_| out.shares_storage(&a));
-            Ok(Bound::new(py, PyArray { inner: out, base })?.into_any())
+            Ok(Bound::new(
+                py,
+                PyArray {
+                    inner: out,
+                    base,
+                    writeback: None,
+                },
+            )?
+            .into_any())
         }
     }
 }
@@ -962,6 +970,9 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Cpu {
     }
 }
 
+/// A new array of the given shape and dtype, filled with zeros.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.zeros.html
 #[pyfunction]
 #[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
 pub fn zeros(
@@ -981,6 +992,9 @@ pub fn zeros(
     )
 }
 
+/// A new array of the given shape and dtype, filled with ones.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.ones.html
 #[pyfunction]
 #[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
 pub fn ones(
@@ -1000,6 +1014,9 @@ pub fn ones(
     )
 }
 
+/// A new array of the given shape and dtype, without initializing the elements.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.empty.html
 #[pyfunction]
 #[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
 pub fn empty(
@@ -1023,6 +1040,9 @@ fn dtype_or_float(dtype: Option<&Bound<'_, PyAny>>) -> PyResult<DType> {
     dtype.map_or(Ok(DType::F64), to_dtype)
 }
 
+/// A new array of the given shape and dtype, filled with a value.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.full.html
 #[pyfunction]
 #[pyo3(signature = (shape, fill_value, dtype=None, order="C", *, device=None))]
 pub fn full(
@@ -1104,6 +1124,9 @@ pub fn axis_index(py: Python<'_>, axis: isize, ndim: usize) -> PyResult<usize> {
     numers::layout::resolve_axis(axis, ndim).map_err(|e| crate::error::to_py(py, e, ""))
 }
 
+/// Evenly spaced values within a half-open interval.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.arange.html
 #[pyfunction]
 #[pyo3(signature = (start=None, stop=None, step=None, dtype=None, *, device=None))]
 pub fn arange(
@@ -1115,7 +1138,15 @@ pub fn arange(
     device: Option<Cpu>,
 ) -> PyResult<Py<PyArray>> {
     let _ = device;
-    let number = |o: &Bound<'_, PyAny>| {
+    let dtype = dtype.map(to_dtype).transpose()?;
+    let number = |o: &Bound<'_, PyAny>, dated: bool| {
+        // Dates as text, for a datetime dtype or after a datetime start.
+        let dated = dated || matches!(dtype, Some(DType::Datetime(_)));
+        if let (true, Ok(text)) = (dated, o.cast::<PyString>()) {
+            let (v, unit) = numers::datetime::parse_iso(&text.to_cow()?, None)
+                .map_err(|e| crate::error::to_py(py, e, "arange"))?;
+            return Ok(Scalar::Datetime(v, unit));
+        }
         let s = infer(o).map_err(|e| match e.is_instance_of::<PyOverflowError>(py) {
             true => PyValueError::new_err("Maximum allowed size exceeded"),
             false => e,
@@ -1128,20 +1159,24 @@ pub fn arange(
         })
     };
     let (start, stop) = match (start, stop) {
-        (Some(start), Some(stop)) => (number(start)?, number(stop)?),
-        (None, Some(stop)) | (Some(stop), None) => (Scalar::I64(0), number(stop)?),
+        (Some(start), Some(stop)) => {
+            let start = number(start, false)?;
+            let stop = number(stop, matches!(start, Scalar::Datetime(..)))?;
+            (Some(start), stop)
+        }
+        (None, Some(stop)) | (Some(stop), None) => (None, number(stop, false)?),
         (None, None) => {
             return Err(PyTypeError::new_err(
                 "arange() requires stop to be specified.",
             ));
         }
     };
-    let step = step.map_or(Ok(Scalar::I64(1)), number)?;
-    let dtype = dtype.map(to_dtype).transpose()?;
+    let step = step.map_or(Ok(Scalar::I64(1)), |s| number(s, false))?;
     new_array(
         py,
-        crate::error::run(py, "arange", || {
-            numers::create::arange(start, stop, step, dtype)
+        crate::error::run(py, "arange", || match start {
+            Some(start) => numers::create::arange(start, stop, step, dtype),
+            None => numers::create::arange_to(stop, step, dtype),
         })?
         .map_err(|e| match e {
             numers::Error::ZeroStep => PyZeroDivisionError::new_err("division by zero"),

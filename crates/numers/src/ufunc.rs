@@ -1990,6 +1990,9 @@ impl Ufunc {
         out: Option<&Array>,
     ) -> Result<Array> {
         self.check_binary("accumulate")?;
+        if self == Ufunc::Add && matches!(a.dtype(), DType::Timedelta(_)) {
+            return crate::reduce::cumsum(a, Some(axis), dtype, out);
+        }
         let out_dtype = out.map(Array::dtype);
         crate::element::numbers_only("accumulate", [Some(a.dtype()), dtype, out_dtype])?;
         let ax = resolve_axis(axis, a.ndim())?;
@@ -3068,6 +3071,13 @@ pub fn assign(dst: &Array, src: &Array) -> Result<()> {
         return Ok(());
     }
     if !(dst.dtype().is_numeric() && src.dtype().is_numeric()) {
+        // NumPy has no loops that write numbers or text into an `out=` of records.
+        if dst.dtype().fields().is_some() && src.dtype().fields().is_none() {
+            return Err(Error::CastError {
+                from: src.dtype(),
+                to: dst.dtype(),
+            });
+        }
         let cast = crate::element::cast(src, dst.dtype())?;
         return crate::kernels::shape::copy_into(&cast, dst);
     }
@@ -3748,6 +3758,15 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
 pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Array, bool)> {
     if args.len() != 2 {
         return Err(Error::InvalidValue);
+    }
+    if args
+        .iter()
+        .any(|a| matches!(a, Arg::Array(x) if x.dtype().is_time()))
+        && out.is_none()
+    {
+        let inputs: Vec<Input<'_>> = args.iter().map(|&a| Input::from(a)).collect();
+        let (q, r) = crate::datetime::divmod(&inputs)?;
+        return Ok((q, r, false));
     }
     for a in args {
         if let Arg::Array(x) = a {
@@ -4469,6 +4488,15 @@ fn two_out_unary(
         _ => unreachable!(),
     }
     Ok((r1, r2))
+}
+
+/// NumPy's `a == b` (`op` is [`Ufunc::Equal`]) and `a != b` ([`Ufunc::NotEqual`]) for operands of
+/// shapes `a` and `b` that `op` has no loop for, a string and a number say: all unequal. The
+/// ufunc itself raises; only the operators do this.
+pub fn unequal_operands(op: Ufunc, a: &[usize], b: &[usize]) -> Result<Array> {
+    let shape = broadcast_many(&[a, b])?;
+    let n = shape.iter().product();
+    Array::from_vec(vec![RawBool::from(op == Ufunc::NotEqual); n], &shape)
 }
 
 #[cfg(test)]

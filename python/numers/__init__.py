@@ -3,7 +3,7 @@
 import math as _math
 import sys as _sys
 
-from . import _interop, _numers, exceptions, fft, linalg, polynomial, random, testing
+from . import _docs, _interop, _missing, _numers, exceptions, fft, linalg, polynomial, random, testing
 from ._array_api import __array_api_version__, __array_namespace_info__, _check_device
 from ._config import (array2string, array_repr, array_str, errstate, getbufsize, geterr, geterrcall, get_printoptions,
                       printoptions, setbufsize, seterr, seterrcall, set_printoptions, show_config, show_runtime)
@@ -37,14 +37,19 @@ from ._types import ScalarType, common_type, mintypecode, sctypeDict, typecodes,
 from ._tricks import broadcast, c_, index_exp, mgrid, ogrid, piecewise, r_, s_
 from ._poly import poly, poly1d, polyadd, polyder, polydiv, polyfit, polyint, polymul, polysub, polyval, roots
 from ._products import cross, dot, einsum, einsum_path, inner, kron, outer, tensordot, vdot
-from ._io import (frombuffer, fromfile, fromstring, genfromtxt, load, loadtxt, save, savetxt, savez,
+from ._io import (frombuffer, fromfile, fromregex, fromstring, genfromtxt, load, loadtxt, save, savetxt, savez,
                   savez_compressed)
 from ._numers import (Array, __version__, arange, dtype, empty, from_dlpack, full, may_share_memory, min_scalar_type,
                       ones, shares_memory, ufunc, zeros)
 from ._scalars import (bool, bytes_, character, complex64, complex128, complexfloating, datetime64, flexible, float16,
                        float32, float64, floating, generic, inexact, int8, int16, int32, int64, integer, number,
                        signedinteger, str_, timedelta64, uint8, uint16, uint32, uint64, unsignedinteger, void)
+from ._datetime import (busday_count, busday_offset, busdaycalendar, datetime_as_string, datetime_data, is_busday,
+                        isnat)
+from . import lib, rec
+from .rec import recarray, record
 
+ndarray = Array
 bool_ = bool
 True_, False_ = bool(True), bool(False)
 byte, ubyte = int8, uint8
@@ -102,4 +107,9 @@ def _reconstruct(shape, typestr, data):
 
 
 def __getattr__(name):
-    raise AttributeError(f"numers.{name} is not implemented yet")
+    raise _missing.missing(__name__, name)
+
+
+from . import char, ma, strings
+
+_docs.fill(globals())

@@ -83,6 +83,9 @@ pub fn _unique(
     .unbind())
 }
 
+/// The indirect stable sort by several keys, the last key first.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.lexsort.html
 #[pyfunction]
 #[pyo3(signature = (keys, axis=-1))]
 pub fn lexsort(py: Python<'_>, keys: &Obj<'_>, axis: isize) -> PyResult<Py<PyAny>> {
@@ -90,6 +93,9 @@ pub fn lexsort(py: Python<'_>, keys: &Obj<'_>, axis: isize) -> PyResult<Py<PyAny
     new(py, guard(py, "lexsort", || math_fn::lexsort(&k, axis))?)
 }
 
+/// Whether each element is in the test elements.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.isin.html
 #[pyfunction]
 #[pyo3(signature = (element, test_elements, assume_unique=false, invert=false, *, kind=None))]
 pub fn isin(
@@ -119,6 +125,9 @@ pub fn isin(
     )
 }
 
+/// The sorted unique values that are in both arrays.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.intersect1d.html
 #[pyfunction]
 #[pyo3(signature = (ar1, ar2, assume_unique=false, return_indices=false))]
 pub fn intersect1d(
@@ -156,6 +165,9 @@ pub fn _setop(
     new(py, r)
 }
 
+/// The indices of the non-zero elements, one row per element.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.argwhere.html
 #[pyfunction]
 pub fn argwhere(py: Python<'_>, a: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let x = arr(a)?;
@@ -259,6 +271,9 @@ pub fn putmask(
     guard(py, "putmask", || manip::putmask(&x, &m, &v))
 }
 
+/// Elements chosen from a list of arrays by a list of conditions.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.select.html
 #[pyfunction]
 #[pyo3(signature = (condlist, choicelist, default=None))]
 pub fn select(
@@ -334,6 +349,9 @@ fn coordinates(o: &Obj<'_>) -> PyResult<Array> {
     Ok(a)
 }
 
+/// The flat indices of tuples of coordinate arrays.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.ravel_multi_index.html
 #[pyfunction]
 #[pyo3(signature = (multi_index, dims, mode=None, order="C"))]
 pub fn ravel_multi_index(
@@ -364,6 +382,9 @@ pub fn ravel_multi_index(
     result(py, r, None)
 }
 
+/// The coordinate arrays of flat indices.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.unravel_index.html
 #[pyfunction]
 #[pyo3(signature = (indices, shape, order="C"))]
 pub fn unravel_index(
@@ -387,6 +408,9 @@ pub fn unravel_index(
     Ok(PyTuple::new(py, items)?.into_any().unbind())
 }
 
+/// An open mesh of index arrays from several sequences.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.ix_.html
 #[pyfunction]
 #[pyo3(name = "ix_", signature = (*args))]
 pub fn ix(py: Python<'_>, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
@@ -401,6 +425,9 @@ pub fn ix(py: Python<'_>, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
     tuple(py, guard(py, "ix_", || manip::ix(&a))?)
 }
 
+/// Fills the main diagonal of an array in place.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.fill_diagonal.html
 #[pyfunction]
 #[pyo3(signature = (a, val, wrap=false))]
 pub fn fill_diagonal(
@@ -420,6 +447,9 @@ pub fn fill_diagonal(
     guard(py, "fill_diagonal", || manip::fill_diagonal(&x, &v, wrap))
 }
 
+/// Copies values from one array into another, with broadcasting.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.copyto.html
 #[pyfunction]
 #[pyo3(signature = (dst, src, casting="same_kind", r#where=None))]
 pub fn copyto(
@@ -453,6 +483,9 @@ fn bit_order(o: &str) -> PyResult<BitOrder> {
     }
 }
 
+/// The elements of a binary array packed into the bits of uint8.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.packbits.html
 #[pyfunction]
 #[pyo3(signature = (a, axis=None, bitorder="big"))]
 pub fn packbits(
@@ -465,6 +498,9 @@ pub fn packbits(
     new(py, guard(py, "packbits", || manip::packbits(&x, axis, o))?)
 }
 
+/// The bits of a uint8 array unpacked into a binary array.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.unpackbits.html
 #[pyfunction]
 #[pyo3(signature = (a, axis=None, count=None, bitorder="big"))]
 pub fn unpackbits(

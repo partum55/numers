@@ -7,6 +7,7 @@ Python's ``float`` and ``complex``, as in NumPy.
 
 import builtins as _b
 import numbers as _numbers
+import operator as _operator
 import types as _types
 
 from . import _numers as _n
@@ -215,6 +216,8 @@ for _name in ("__array__", "__array_namespace__", "__copy__", "__deepcopy__"):
 
 
 class number(generic):
+    """Base of the numeric scalar types."""
+
     __slots__ = ()
     __class_getitem__ = classmethod(_types.GenericAlias)
 
@@ -225,6 +228,8 @@ def _round(self, ndigits=None):
 
 
 class integer(number):
+    """Base of the integer scalar types."""
+
     __slots__ = ()
     __round__ = _round
     numerator = property(lambda self: self)
@@ -242,18 +247,26 @@ class integer(number):
 
 
 class signedinteger(integer):
+    """Base of the signed integer scalar types."""
+
     __slots__ = ()
 
 
 class unsignedinteger(integer):
+    """Base of the unsigned integer scalar types."""
+
     __slots__ = ()
 
 
 class inexact(number):
+    """Base of the floating-point and complex scalar types."""
+
     __slots__ = ()
 
 
 class floating(inexact):
+    """Base of the floating-point scalar types."""
+
     __slots__ = ()
     __round__ = _round
 
@@ -265,11 +278,14 @@ class floating(inexact):
 
 
 class complexfloating(inexact):
+    """Base of the complex scalar types."""
+
     __slots__ = ()
 
 
 def _concrete(name, base, builtin=None):
-    ns = {"__slots__": () if builtin else ("_v",), "dtype": _n.dtype(name), "__module__": "numers"}
+    ns = {"__slots__": () if builtin else ("_v",), "dtype": _n.dtype(name), "__module__": "numers",
+          "__doc__": f"The scalar type of dtype ``{name}``.\n\nSee https://numpy.org/doc/stable/reference/arrays.scalars.html"}
     if builtin is not None:
         ns["__new__"] = lambda cls, value=0: builtin.__new__(cls, _n._scalar_value(cls.dtype, value))
         ns["_v"] = property(getattr(builtin, f"__{builtin.__name__}__"))  # the plain float or complex
@@ -292,10 +308,14 @@ complex64 = _concrete("complex64", complexfloating)
 complex128 = _concrete("complex128", complexfloating, complex)
 
 class flexible(generic):
+    """Base of the scalar types of flexible length (str_, bytes_, void)."""
+
     __slots__ = ()
 
 
 class character(flexible):
+    """Base of the str_ and bytes_ scalar types."""
+
     __slots__ = ()
 
 
@@ -442,13 +462,31 @@ class void(flexible):
             raise TypeError("object of type 'numers.void' has no len()")
         return len(self.dtype)
 
-    def __getitem__(self, key):
-        if self.dtype.names is None:
+    def __iter__(self):
+        return iter([self[i] for i in range(len(self))])
+
+    def _name(self, key):
+        names = self.dtype.names
+        if names is None:
             raise IndexError("invalid index to scalar variable.")
-        raise NotImplementedError("numers does not support access to the fields of records yet")
+        if isinstance(key, (str, list)):
+            return key
+        try:
+            i = _operator.index(key)
+        except TypeError:
+            raise IndexError("invalid index") from None
+        if not -len(names) <= i < len(names):
+            raise IndexError(f"index {i} is out of bounds for size {len(names)}")
+        return names[i]
+
+    def __getitem__(self, key):
+        v = self._a[self._name(key)]
+        if isinstance(key, list):
+            return v[()]
+        return v[()] if v.ndim == 0 else v
 
     def __setitem__(self, key, value):
-        self[key]
+        self._a[self._name(key)] = value
 
     def __eq__(self, other):
         same = _n._same_element(self, other)

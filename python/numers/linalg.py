@@ -3,6 +3,7 @@
 from collections import namedtuple as _nt
 
 from . import _numers as _n
+from ._missing import missing as _missing
 from ._misc import _asarray
 from ._numers import cond, lstsq as _lstsq, matrix_norm, matrix_power, matrix_rank, multi_dot, norm, tensorinv, \
     tensorsolve, vector_norm
@@ -152,4 +153,4 @@ def diagonal(x, /, *, offset=0):
 
 
 def __getattr__(name):
-    raise AttributeError(f"numers.linalg.{name} is not implemented yet")
+    raise _missing(__name__, name)

@@ -273,6 +273,35 @@ MOVES = {
 SETS = {"set element", "set row", "set all", "set overlap", "set mask", "set fancy", "fill", "flat set", "put", "place",
         "putmask", "copyto", "copyto where", "put_along_axis", "fill_diagonal"}
 MUST_WORK = {name: MOVES | SETS for name in SAMPLES}
+# Datetimes and timedeltas: casts, comparisons, arithmetic, reductions, sorting and searching.
+TIMES = {"add int", "add ints", "all", "any", "apply_along_axis", "argmax", "argmin", "argsort", "argwhere", "array_equal",
+         "array_equiv", "astype M8", "astype bool", "astype bytes", "astype float", "astype int", "astype m8", "astype str",
+         "byteswap", "count_nonzero", "diag", "element repr", "element str", "equal", "equal.outer", "fmin", "isin",
+         "isfinite", "isnan", "less", "less_equal", "max", "maximum", "min axis", "nonzero", "not_equal", "ones_like",
+         "result_type", "searchsorted", "select", "set None", "set zero", "sort", "subtract", "unique", "unique all"}
+for _name in ("M8", "M8us"):
+    MUST_WORK[_name] |= TIMES | {"arange"}
+for _name in ("m8", "m8nat"):
+    MUST_WORK[_name] |= TIMES | {"absolute", "add", "add.reduce", "cumsum", "divide", "divide self", "divmod", "equal int",
+                                 "floor_divide", "iadd", "mean", "multiply", "negative", "remainder", "set string",
+                                 "sign", "sum", "sum axis"}
+MUST_WORK["m8"] |= {"arange"}
+# T1 strings: what str_ and bytes_ arrays do besides moving about.
+STRINGS = {
+    "diag", "ones_like", "element str", "element repr", "byteswap", "select", "nonzero", "count_nonzero", "argwhere",
+    "astype bool", "sort", "argsort", "partition", "searchsorted", "lexsort", "unique", "unique all", "isin", "union1d",
+    "intersect1d", "setdiff1d", "setxor1d", "array_equal", "array_equiv", "equal", "not_equal", "less", "less_equal",
+    "add", "equal int", "any", "all", "argmax", "argmin", "min_scalar_type", "result_type", "iscomplexobj",
+    "apply_along_axis", "vectorize", "equal.outer", "set zero", "set string", "iadd",
+}
+MUST_WORK["U"] |= STRINGS | {"astype str"}
+MUST_WORK["S"] |= STRINGS | {"astype bytes"}
+# Records and raw bytes compare and sort field by field; records take numbers in every field.
+for _name in ("V", "record", "aligned"):
+    MUST_WORK[_name] |= {"equal", "not_equal", "sort", "argsort", "searchsorted", "unique", "unique all", "isin",
+                         "select", "diag", "apply_along_axis", "vectorize", "element repr", "element str"}
+for _name in ("record", "aligned"):
+    MUST_WORK[_name] |= {"set zero", "set string", "ones_like"}
 
 
 def outcome(call, np, a, inplace):
@@ -621,7 +650,7 @@ def test_creation_from_scalars_and_arrays():
     ([5], "M8", ValueError), ([5.5], "M8[s]", ValueError), ([5.5], "m8[s]", ValueError), (["x"], "M8[s]", ValueError),
     (["2020-13"], "M8", ValueError), (["\xe9"], "S", ValueError), ([b"\xff"], "U", ValueError), (["x"], int, ValueError),
     ([(1, 2, 3)], "i4,f8", ValueError), ([1], "V4", TypeError), (["ab"], "V4", TypeError), ([b"abcdef", b"a"], "V", TypeError), ([None], "U3", TypeError),
-    ([dt.datetime(2020, 1, 1, tzinfo=dt.UTC)], "M8[s]", NotImplementedError), (["now"], "M8[s]", NotImplementedError),
+    ([dt.datetime(2020, 1, 1, tzinfo=dt.UTC)], "M8[s]", NotImplementedError), (["2020-01-01T00+01"], "M8[h]", NotImplementedError),
 ], ids=repr)
 def test_creation_errors(value, dtype, error):
     with pytest.raises(error):
@@ -737,21 +766,21 @@ def test_times_are_not_taken_for_numbers():
 def test_files(name):
     a, b = numers.array(SAMPLES[name]), io.BytesIO()
     text = io.StringIO("1 2")
-    for call in (lambda: numers.save(b, a), lambda: numers.savez(b, a), lambda: numers.savetxt(b, a),
-                 lambda: numers.loadtxt(text, a.dtype), lambda: numers.genfromtxt(text, a.dtype),
-                 lambda: numers.fromstring("1 2", a.dtype, sep=" ")):
-        with pytest.raises(NotImplementedError):
+    calls = (lambda: numers.savetxt(b, a), lambda: numers.fromstring("1 2", a.dtype, sep=" "))
+    if a.dtype.names is None:  # records read text files
+        calls += (lambda: numers.loadtxt(text, a.dtype), lambda: numers.genfromtxt(text, a.dtype))
+    for call in calls:
+        # Records with a str field are written, but not with a number format, as in NumPy.
+        with pytest.raises((NotImplementedError, TypeError) if a.dtype.names else NotImplementedError):
             call()
     assert b.getvalue() == b""
 
 
 def test_errors_say_whose_they_are():
     s = numers.array(["a"])
-    with pytest.raises(NotImplementedError, match="<U1"):
+    with pytest.raises(TypeError, match="<U1"):
         s.max()
     with pytest.raises(TypeError):
         numers.linalg.svd(numers.array([["a"]]))
-    with pytest.raises(NotImplementedError, match="fields"):
-        numers.array([(1, 2)], "i4,i4")["f0"]
     with pytest.raises(BufferError):
         s.__dlpack__()

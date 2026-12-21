@@ -361,6 +361,14 @@ pub(crate) fn cast_checked_array(src: &Array, dtype: DType) -> Result<Array> {
     if src.dtype() == dtype {
         return Ok(src.clone());
     }
+    if src.dtype().is_time() && dtype.is_numeric() && dtype != DType::Bool {
+        // Only `astype` turns times into numbers; NumPy's functions take them as numbers safely.
+        return Err(Error::Type(format!(
+            "Cannot cast array data from dtype('{}') to dtype('{}') according to the rule 'safe'",
+            src.dtype().typestr(),
+            dtype.typestr()
+        )));
+    }
     if !src.dtype().is_numeric() || !dtype.is_numeric() {
         return crate::element::cast(src, dtype);
     }
@@ -627,6 +635,14 @@ pub fn full_like(
     Ok(out)
 }
 
+/// [`arange`] from 0 to `stop`; datetimes have no such range.
+pub fn arange_to(stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Array> {
+    if dtype.is_some_and(DType::is_time) || [stop, step].iter().any(|s| s.dtype().is_time()) {
+        return crate::datetime::arange(None, stop, step, dtype);
+    }
+    arange(Scalar::I64(0), stop, step, dtype)
+}
+
 /// Maximum number of elements allowed in [`arange`] to prevent accidental OOM.
 const MAX_ARANGE_LEN: usize = 1 << 30;
 
@@ -635,6 +651,10 @@ const MAX_ARANGE_LEN: usize = 1 << 30;
 /// As in NumPy, the first two elements are `start` and `start + step` cast to the dtype, and the
 /// others continue with their difference: `arange(0, 3, 0.5)` of an integer dtype is all 0.
 pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Array> {
+    if dtype.is_some_and(DType::is_time) || [start, stop, step].iter().any(|s| s.dtype().is_time())
+    {
+        return crate::datetime::arange(Some(start), stop, step, dtype);
+    }
     let target = match dtype {
         Some(dt) => dt,
         None => promote_types(promote_types(start.dtype(), stop.dtype())?, step.dtype())?,
@@ -1669,11 +1689,7 @@ mod tests {
                 geomspace(one, t, 3, true, Some(d)),
                 arange(one, t, one, Some(d)),
             ];
-            assert!(
-                refused
-                    .iter()
-                    .all(|r| matches!(r, Err(Error::NotYet { .. })))
-            );
+            assert!(refused.iter().all(Result::is_err));
         }
     }
     use crate::dtype::result_type;

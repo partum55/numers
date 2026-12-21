@@ -32,15 +32,25 @@ def test_genfromtxt_infers(text, kw):
 
 
 @pytest.mark.parametrize("text, kw", [
-    ("1 2.5\n3 4", {}), ("1 nan\n3 4", {}), ("a 1", {}), ("0x10 1", {}), ("1__0 2", {}),
+    ("1 2.5\n3 4", {}), ("1 nan\n3 4", {}), ("a 1", {}), ("1__0 2", {}),
     ("99999999999999999999 1", {}), (",\n,", {"delimiter": ","}), ("true,\n,false", {"delimiter": ","}),
     ("true, false", {"delimiter": ","}), ("1 2\n3.5 4", {"skip_footer": 1}),
-    ("1 2", {"converters": {0: lambda s: float(s)}}), ("1 2", {"converters": {0: lambda s: "a"}}),
+    ("1 2", {"converters": {0: lambda s: float(s)}}),
 ])
 def test_genfromtxt_structured(text, kw):
-    """Where NumPy makes a structured array, numers has none to make, so it says so."""
+    """Where the columns differ NumPy makes records, and so does numers."""
+    want = np.genfromtxt(io.StringIO(text), dtype=None, **kw)
+    assert want.dtype.names is not None
+    got = nr.genfromtxt(io.StringIO(text), dtype=None, **kw)
+    assert str(got.dtype) == str(want.dtype)
+    assert repr(got.tolist()) == repr(want.tolist())
+
+
+@pytest.mark.parametrize("text, kw", [("0x10 1", {}), ("1 2", {"converters": {0: lambda s: "a"}})])
+def test_genfromtxt_structured_not_yet(text, kw):
+    """A column of longdouble, or converters that give text: numers has neither."""
     assert np.genfromtxt(io.StringIO(text), dtype=None, **kw).dtype.names is not None
-    with pytest.raises(NotImplementedError, match="structured"):
+    with pytest.raises(NotImplementedError):
         nr.genfromtxt(io.StringIO(text), dtype=None, **kw)
 
 
@@ -48,8 +58,7 @@ def test_genfromtxt_empty():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         assert np.genfromtxt(io.StringIO("# c\n"), dtype=None).dtype.names == ()
-    with pytest.raises(NotImplementedError, match="structured"):
-        nr.genfromtxt(io.StringIO("# c\n"), dtype=None)
+    assert nr.genfromtxt(io.StringIO("# c\n"), dtype=None).dtype.names == ()
 
 
 @pytest.mark.parametrize("key, value", [

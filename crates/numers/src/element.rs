@@ -257,7 +257,15 @@ pub(crate) fn ufunc(
     casting: Casting,
 ) -> Result<Done> {
     let dtypes = args.iter().filter_map(input_dtype).chain(dtype);
-    let r = family!(dtypes, ufunc(op, args, dtype))?;
+    let r = match (op, out, args) {
+        (Ufunc::Multiply, Some(o), [Input::Array(a), n]) if a.dtype().is_text() => {
+            strings::multiply_into_out(a, n, o)?
+        }
+        (Ufunc::Multiply, Some(o), [n, Input::Array(a)]) if a.dtype().is_text() => {
+            strings::multiply_into_out(a, n, o)?
+        }
+        _ => family!(dtypes, ufunc(op, args, dtype))?,
+    };
     let array = match (out, mask) {
         (None, None) => r,
         (out, mask) => {
@@ -388,11 +396,15 @@ pub(crate) fn unique(a: &Array, opts: UniqueOptions) -> Result<UniqueResult> {
     )?;
     let first = found.indices.ok_or(Error::InvalidValue)?;
     let axis = opts.axis.filter(|_| a.ndim() > 1);
-    Ok(UniqueResult {
+    let found = UniqueResult {
         values: a.take(&first, axis)?,
         indices: opts.index.then_some(first),
         ..found
-    })
+    };
+    if !opts.equal_nan && axis.is_none() && matches!(a.dtype(), DType::Timedelta(_)) {
+        return crate::datetime::nat_apart(a, found);
+    }
+    Ok(found)
 }
 
 /// `numpy.where(cond, x, y)` where `x` or `y` is not numeric.

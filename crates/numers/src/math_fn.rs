@@ -392,6 +392,18 @@ pub fn allclose(a: &Array, b: &Array, rtol: f64, atol: f64, equal_nan: bool) -> 
 }
 
 fn equal_broadcast_check(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> {
+    if a.dtype().is_time() || b.dtype().is_time() {
+        return crate::datetime::all_equal(a, b, equal_nan);
+    }
+    if a.dtype().kind_char() == 'V' || b.dtype().kind_char() == 'V' {
+        let mut all = true;
+        crate::structured::compare(a, b, false)?
+            .for_each_strided::<RawBool>(|v| all &= bool::from(v))?;
+        return Ok(all);
+    }
+    if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
+        return all_equal(a, b);
+    }
     a.dtype().numeric("array_equal")?;
     b.dtype().numeric("array_equal")?;
     if (a.dtype() == DType::I64 && b.dtype() == DType::U64)
@@ -462,6 +474,41 @@ pub fn array_equiv(a: &Array, b: &Array) -> Result<bool> {
         return Ok(false);
     }
     equal_broadcast_check(a, b, false)
+}
+
+/// Whether `a == b` everywhere, for dtypes that are not numeric; `false` if they do not compare.
+fn all_equal(a: &Array, b: &Array) -> Result<bool> {
+    let eq = match call(Ufunc::Equal, &[Arg::Array(a), Arg::Array(b)], None) {
+        Ok(eq) => eq.array,
+        Err(Error::UnsupportedDType { .. } | Error::Type(_) | Error::Promotion(_)) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut all = true;
+    eq.for_each_strided::<RawBool>(|v| all &= bool::from(v))?;
+    Ok(all)
+}
+
+/// The numeric set routine `f` run on the ranks of `a` and `b`, of which one is not numeric
+/// (see [`crate::element::ranks`]), with the ranks it returns turned back into elements.
+fn by_ranks(
+    a: &Array,
+    b: &Array,
+    f: impl FnOnce(&Array, &Array) -> Result<Array>,
+) -> Result<Array> {
+    let r = crate::element::ranks(&[a, b])?;
+    let both = crate::shape::concatenate(&[a, b], None)?;
+    let keys = crate::shape::concatenate(&[&r[0], &r[1]], None)?;
+    let keys: Vec<i64> = keys.to_vec().ok_or(Error::InvalidValue)?;
+    let mut at = vec![0i64; keys.len()];
+    for (i, &k) in keys.iter().enumerate() {
+        at[k as usize] = i as i64;
+    }
+    let out = f(&r[0], &r[1])?.astype(DType::I64)?;
+    let out: Vec<i64> = out.to_vec().ok_or(Error::InvalidValue)?;
+    let picks = Array::from_vec(out.iter().map(|&k| at[k as usize]).collect(), &[out.len()])?;
+    both.take(&picks, None)
 }
 
 /// Normalized sinc function `sin(pi * x) / (pi * x)` (`numpy.sinc`).
@@ -2255,7 +2302,7 @@ pub fn histogram2d(
 // Total-order RankKey for lexsort, isin, set ops, and unique_*
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct FloatKey(u64);
+pub(crate) struct FloatKey(u64);
 
 impl FloatKey {
     fn from_f64(v: f64) -> Self {
@@ -2274,7 +2321,7 @@ impl FloatKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum RankKey {
+pub(crate) enum RankKey {
     Bool(bool),
     Signed(i64),
     Unsigned(u64),
@@ -2283,7 +2330,7 @@ enum RankKey {
 }
 
 impl RankKey {
-    fn from_scalar(s: Scalar) -> (Self, bool) {
+    pub(crate) fn from_scalar(s: Scalar) -> (Self, bool) {
         match s {
             Scalar::Bool(v) => (Self::Bool(v), false),
             // Their callers refuse times, which `element::ranks` orders.
@@ -2363,11 +2410,15 @@ pub fn lexsort(keys: &[Array], axis: isize) -> Result<Array> {
         .first()
         .ok_or_else(|| Error::dtype("need sequence of keys with len > 0 in lexsort"))?;
     let shape = first.shape();
-    if let Some(k) = keys.iter().find(|k| !k.dtype().is_numeric()) {
-        return Err(Error::NotYet {
-            op: "lexsort",
-            dtype: k.dtype(),
-        });
+    if keys.iter().any(|k| !k.dtype().is_numeric()) {
+        let ranked = keys
+            .iter()
+            .map(|k| match k.dtype().is_numeric() {
+                true => Ok(k.clone()),
+                false => Ok(crate::element::ranks(&[k])?.remove(0)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return lexsort(&ranked, axis);
     }
     if keys.iter().any(|k| k.shape() != shape) {
         return Err(Error::value("all keys need to be the same shape"));
@@ -2447,7 +2498,11 @@ pub fn isin(
 ) -> Result<Array> {
     if !(element.dtype().is_numeric() && test_elements.dtype().is_numeric()) {
         let r = crate::element::ranks(&[element, test_elements])?;
-        return isin(&r[0], &r[1], assume_unique, invert, false);
+        let found = isin(&r[0], &r[1], assume_unique, invert, false)?;
+        if element.dtype().is_time() {
+            return crate::datetime::nat_not_in(found, element, invert);
+        }
+        return Ok(found);
     }
     let dt = promote_types(element.dtype(), test_elements.dtype())?;
     if table && (dt.is_float() || dt.is_complex()) {
@@ -2605,8 +2660,12 @@ pub fn intersect1d(
     assume_unique: bool,
     return_indices: bool,
 ) -> Result<(Array, Option<(Array, Array)>)> {
-    a.dtype().numeric("intersect1d")?;
-    b.dtype().numeric("intersect1d")?;
+    if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
+        let r = crate::element::ranks(&[a, b])?;
+        let found = intersect1d(&r[0], &r[1], assume_unique, return_indices)?.1;
+        let values = by_ranks(a, b, |x, y| Ok(intersect1d(x, y, assume_unique, false)?.0))?;
+        return Ok((values, found));
+    }
     let dt = promote_types(a.dtype(), b.dtype())?;
     let ac = cast_checked_array(a, dt)?;
     let bc = cast_checked_array(b, dt)?;
@@ -2667,8 +2726,9 @@ pub fn intersect1d(
 
 /// Sorted union of unique elements from `a` and `b` (`numpy.union1d`).
 pub fn union1d(a: &Array, b: &Array) -> Result<Array> {
-    a.dtype().numeric("union1d")?;
-    b.dtype().numeric("union1d")?;
+    if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
+        return by_ranks(a, b, union1d);
+    }
     let dt = promote_types(a.dtype(), b.dtype())?;
     let ac = cast_checked_array(a, dt)?;
     let bc = cast_checked_array(b, dt)?;
@@ -2693,8 +2753,14 @@ pub fn union1d(a: &Array, b: &Array) -> Result<Array> {
 
 /// Unique elements in `a` that are not in `b` (`numpy.setdiff1d`).
 pub fn setdiff1d(a: &Array, b: &Array, assume_unique: bool) -> Result<Array> {
-    a.dtype().numeric("setdiff1d")?;
-    b.dtype().numeric("setdiff1d")?;
+    if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
+        // NumPy's order: `unique(a)`, in the dtype of `a`, without what is in `b`.
+        let u = match assume_unique {
+            true => a.flatten(Order::C),
+            false => crate::sort::unique(a, false, false, false)?.values,
+        };
+        return crate::manip::extract(&isin(&u, b, assume_unique, true, false)?, &u);
+    }
     let cmp_dt = promote_types(a.dtype(), b.dtype())?;
     let a_cmp = cast_checked_array(a, cmp_dt)?;
     let b_cmp = cast_checked_array(b, cmp_dt)?;
@@ -2727,8 +2793,9 @@ pub fn setdiff1d(a: &Array, b: &Array, assume_unique: bool) -> Result<Array> {
 
 /// Sorted exclusive-or of unique elements in `a` and `b` (`numpy.setxor1d`).
 pub fn setxor1d(a: &Array, b: &Array, assume_unique: bool) -> Result<Array> {
-    a.dtype().numeric("setxor1d")?;
-    b.dtype().numeric("setxor1d")?;
+    if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
+        return by_ranks(a, b, |x, y| setxor1d(x, y, assume_unique));
+    }
     let dt = promote_types(a.dtype(), b.dtype())?;
     let ac = cast_checked_array(a, dt)?;
     let bc = cast_checked_array(b, dt)?;

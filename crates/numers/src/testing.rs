@@ -20,8 +20,10 @@ use crate::dtype::DType;
 use crate::error::Error;
 use crate::io_text::{format_printf, scalar_str};
 use crate::kernels::complex::Complex;
+use crate::kernels::element::RawBool;
 use crate::print::{array_repr, array2string, get_printoptions};
 use crate::scalar::Scalar;
+use crate::ufunc::{Arg, Ufunc};
 
 /// Why two arrays were found to differ.
 #[derive(Clone, Debug, PartialEq)]
@@ -252,6 +254,45 @@ impl Check<'_> {
         }
     }
 
+    /// `run` for elements that are not numbers (strings, say): compared with `==` or `<`.
+    fn run_elements(&self) -> Result<(), AssertionDiff> {
+        let op = match self.test {
+            Test::Equal => Ufunc::Equal,
+            Test::Less => Ufunc::Less,
+            _ => {
+                return Err(self.fail(Reason::Invalid(Error::NotImplemented(
+                    "comparing opaque elements",
+                ))));
+            }
+        };
+        let invalid = |e| self.fail(Reason::Invalid(e));
+        let args = [Arg::Array(self.x), Arg::Array(self.y)];
+        let held = crate::ufunc::call(op, &args, None).map_err(invalid)?.array;
+        let held: Vec<RawBool> = held.to_vec().ok_or_else(|| invalid(Error::InvalidValue))?;
+        let failing: Vec<usize> = (0..held.len()).filter(|&i| !bool::from(held[i])).collect();
+        let Some(&first) = failing.first() else {
+            return Ok(());
+        };
+        let shape = if self.x.ndim() == 0 {
+            self.y.shape()
+        } else {
+            self.x.shape()
+        };
+        let mut first_index = vec![0; shape.len()];
+        let mut rem = first;
+        for (k, &d) in shape.iter().enumerate().rev() {
+            first_index[k] = rem % d;
+            rem /= d;
+        }
+        Err(self.fail(Reason::Mismatch(Mismatch {
+            mismatched: failing.len(),
+            total: held.len(),
+            first_index,
+            max_abs: None,
+            max_rel: None,
+        })))
+    }
+
     /// NumPy's `assert_array_compare`.
     fn run(&self) -> Result<(), AssertionDiff> {
         let (x, y) = (self.x, self.y);
@@ -266,9 +307,7 @@ impl Check<'_> {
             }));
         }
         if !x.dtype().is_numeric() || !y.dtype().is_numeric() {
-            return Err(self.fail(Reason::Invalid(Error::NotImplemented(
-                "comparing opaque elements",
-            ))));
+            return self.run_elements();
         }
         let complex = x.dtype().is_complex() || y.dtype().is_complex();
         let float = |d: DType| matches!(d, DType::F32 | DType::F64);

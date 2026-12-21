@@ -252,7 +252,7 @@ fn as_value_error(e: PyErr) -> PyErr {
 }
 
 #[pyfunction]
-#[pyo3(signature = (data, dtype, comments, delimiter, skip_header, skip_footer, usecols, missing_values, filling_values, ndmin, encoding_name, convert))]
+#[pyo3(signature = (data, dtype, comments, delimiter, skip_header, skip_footer, usecols, missing_values, filling_values, ndmin, encoding_name, convert, names=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn _genfromtxt(
     py: Python<'_>,
@@ -262,18 +262,46 @@ pub fn _genfromtxt(
     delimiter: Option<String>,
     skip_header: usize,
     skip_footer: usize,
-    usecols: Option<Vec<isize>>,
+    usecols: Option<Vec<Obj<'_>>>,
     missing_values: Vec<String>,
     filling_values: Option<&Obj<'_>>,
     ndmin: usize,
     encoding_name: Option<&str>,
     convert: Option<&Obj<'_>>,
+    names: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    // `True` reads them from the file; a string has them between commas.
+    let flag = names.filter(|n| n.is_instance_of::<pyo3::types::PyBool>());
+    let from_header = flag.is_some_and(|n| n.is_truthy().unwrap_or(false));
+    let names = match names.filter(|n| !n.is_none() && flag.is_none()) {
+        None => None,
+        Some(n) => Some(match n.cast::<PyString>() {
+            Ok(s) => s.to_str()?.split(',').map(str::to_string).collect(),
+            Err(_) => n.extract::<Vec<String>>()?,
+        }),
+    };
     let fill = match filling_values.filter(|f| !f.is_none()) {
         Some(f) => Some(
             infer(f)?.ok_or_else(|| PyValueError::new_err("filling_values must be a number"))?,
         ),
         None => None,
+    };
+    // Columns by number, or by the name of their field.
+    let mut usecol_names = Vec::new();
+    let usecols = match usecols {
+        None => None,
+        Some(cols) => Some(
+            cols.iter()
+                .enumerate()
+                .map(|(i, c)| match c.cast::<PyString>() {
+                    Ok(s) => {
+                        usecol_names.push((i, s.to_str()?.trim().to_string()));
+                        Ok(0)
+                    }
+                    Err(_) => c.extract::<isize>(),
+                })
+                .collect::<PyResult<Vec<isize>>>()?,
+        ),
     };
     let o = GenFromTxt {
         dtype: dtype.filter(|d| !d.is_none()).map(to_dtype).transpose()?,
@@ -286,6 +314,9 @@ pub fn _genfromtxt(
         filling_values: fill,
         ndmin,
         encoding: encoding(encoding_name)?,
+        names,
+        names_from_header: from_header,
+        usecol_names,
     };
     let raised = Raised::default();
     let bytes = encoding_name == Some("bytes");
@@ -331,6 +362,9 @@ pub fn _savetxt<'py>(
     Ok(PyBytes::new(py, &out))
 }
 
+/// A 1-D array of the numbers in a string.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.fromstring.html
 #[pyfunction]
 #[pyo3(signature = (string, dtype=None, count=-1, sep=" "))]
 pub fn fromstring(
@@ -422,6 +456,7 @@ pub fn frombuffer(
         PyArray {
             inner,
             base: Some(buffer.clone().unbind()),
+            writeback: None,
         },
     )?
     .into_any())

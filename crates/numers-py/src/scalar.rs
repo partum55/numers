@@ -475,6 +475,14 @@ impl Operand {
         if let Ok(c) = obj.cast_exact::<PyComplex>() {
             return Ok(Some(Operand::Complex(Complex::new(c.real(), c.imag()))));
         }
+        // NEP 13: an object with `__array_ufunc__ = None` (a masked array) handles the operator.
+        if obj
+            .get_type()
+            .getattr("__array_ufunc__")
+            .is_ok_and(|u| u.is_none())
+        {
+            return Ok(None);
+        }
         match to_array(obj, None) {
             Ok((a, _)) => Ok(Some(Operand::Array(a))),
             Err(e) if e.is_instance_of::<PyTypeError>(obj.py()) => Ok(None),

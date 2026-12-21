@@ -127,6 +127,9 @@ impl PyRandomState {
         self.set_state(state)
     }
 
+    /// Reseeds the generator.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.seed.html
     #[pyo3(signature = (seed=None))]
     fn seed(&self, py: Python<'_>, seed: Option<&Obj<'_>>) -> PyResult<()> {
         let bits = self.bits(py);
@@ -142,6 +145,9 @@ impl PyRandomState {
         })
     }
 
+    /// The internal state of the generator.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.get_state.html
     #[pyo3(signature = (legacy=true))]
     fn get_state<'py>(&self, py: Python<'py>, legacy: bool) -> PyResult<Obj<'py>> {
         let (rng, gauss) = self.run(py, "get_state", |r| Ok((r.generator.rng.clone(), r.gauss)))?;
@@ -162,6 +168,9 @@ impl PyRandomState {
         Ok(d.into_any())
     }
 
+    /// Sets the internal state of the generator.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.set_state.html
     fn set_state(&self, state: &Obj<'_>) -> PyResult<()> {
         let py = state.py();
         let state = if let Ok(d) = state.cast::<PyDict>() {
@@ -187,21 +196,33 @@ impl PyRandomState {
         })
     }
 
+    /// Uniform floats over [0, 1).
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.random.html
     #[pyo3(signature = (size=None))]
     fn random(&self, py: Python<'_>, size: Option<Size>) -> Draw {
         self.random_sample(py, size)
     }
 
+    /// Uniform samples over [0, 1) of the given shape.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.rand.html
     #[pyo3(signature = (*args))]
     fn rand(&self, py: Python<'_>, args: Vec<Obj<'_>>) -> Draw {
         self.random_sample(py, dims(args)?)
     }
 
+    /// Standard normal samples of the given shape.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.randn.html
     #[pyo3(signature = (*args))]
     fn randn(&self, py: Python<'_>, args: Vec<Obj<'_>>) -> Draw {
         self.standard_normal(py, dims(args)?)
     }
 
+    /// Random integers from low (inclusive) to high (exclusive).
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.randint.html
     #[pyo3(signature = (low, high=None, size=None, dtype=None))]
     fn randint(
         &self,
@@ -226,6 +247,9 @@ impl PyRandomState {
         sample(py, a, sz.is_none())
     }
 
+    /// Random integers from low to high, both inclusive.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.random_integers.html
     #[pyo3(signature = (low, high=None, size=None))]
     fn random_integers(
         &self,
@@ -247,11 +271,17 @@ impl PyRandomState {
         self.randint(py, low, Some(&end), size, None)
     }
 
+    /// Random bytes.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.bytes.html
     fn bytes<'py>(&self, py: Python<'py>, length: usize) -> PyResult<Bound<'py, PyBytes>> {
         let b = self.run(py, "bytes", |r| Ok(r.bytes(length)))?;
         Ok(PyBytes::new(py, &b))
     }
 
+    /// A random sample of the given array or range.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.choice.html
     #[pyo3(signature = (a, size=None, replace=true, p=None))]
     fn choice(
         &self,
@@ -277,6 +307,9 @@ impl PyRandomState {
         sample(py, r, false)
     }
 
+    /// Shuffles a sequence in place, along an axis.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.shuffle.html
     fn shuffle(&self, py: Python<'_>, x: &Obj<'_>) -> PyResult<()> {
         if let Some(a) = in_place(x)? {
             return self.run(py, "shuffle", |r| r.shuffle(&a));
@@ -284,6 +317,9 @@ impl PyRandomState {
         shuffle_items(x, |n| self.run(py, "shuffle", |r| r.permutation_range(n)))
     }
 
+    /// A randomly permuted sequence or range.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.permutation.html
     fn permutation(&self, py: Python<'_>, x: &Obj<'_>) -> PyResult<PyArray> {
         let r = match int_like(x) {
             Some(n) => {
@@ -298,6 +334,9 @@ impl PyRandomState {
         Ok(PyArray::new(r))
     }
 
+    /// Samples of a multinomial distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.multinomial.html
     #[pyo3(signature = (n, pvals, size=None))]
     fn multinomial(
         &self,
@@ -311,12 +350,18 @@ impl PyRandomState {
         self.draw(py, "multinomial", size, |r, s| r.multinomial(n, &p, s))
     }
 
+    /// Samples of the Dirichlet distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.dirichlet.html
     #[pyo3(signature = (alpha, size=None))]
     fn dirichlet(&self, py: Python<'_>, alpha: &Obj<'_>, size: Option<Size>) -> Draw {
         let a = arr(alpha)?;
         self.draw(py, "dirichlet", size, |r, s| r.dirichlet(&a, s))
     }
 
+    /// Samples of a multivariate normal distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.multivariate_normal.html
     #[pyo3(signature = (mean, cov, size=None, check_valid="warn", tol=1e-8))]
     fn multivariate_normal(
         &self,
@@ -365,11 +410,17 @@ fn dims(args: Vec<Obj<'_>>) -> PyResult<Option<Size>> {
 /// The distributions: `size=`, and parameters that broadcast.
 #[pymethods]
 impl PyRandomState {
+    /// Samples of the standard normal distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.standard_normal.html
     #[pyo3(signature = (size=None))]
     fn standard_normal(&self, py: Python<'_>, size: Option<Size>) -> Draw {
         self.draw(py, "standard_normal", size, |r, s| r.standard_normal(s))
     }
 
+    /// Samples of the standard exponential distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.standard_exponential.html
     #[pyo3(signature = (size=None))]
     fn standard_exponential(&self, py: Python<'_>, size: Option<Size>) -> Draw {
         self.draw(py, "standard_exponential", size, |r, s| {
@@ -377,31 +428,49 @@ impl PyRandomState {
         })
     }
 
+    /// Samples of the standard Cauchy distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.standard_cauchy.html
     #[pyo3(signature = (size=None))]
     fn standard_cauchy(&self, py: Python<'_>, size: Option<Size>) -> Draw {
         self.draw(py, "standard_cauchy", size, |r, s| r.standard_cauchy(s))
     }
 
+    /// Uniform floats over [0, 1).
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.random_sample.html
     #[pyo3(signature = (size=None))]
     fn random_sample(&self, py: Python<'_>, size: Option<Size>) -> Draw {
         self.draw(py, "random_sample", size, |r, s| r.random_sample(s))
     }
 
+    /// Random integers between 0 and the maximum of a C long.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.tomaxint.html
     #[pyo3(signature = (size=None))]
     fn tomaxint(&self, py: Python<'_>, size: Option<Size>) -> Draw {
         self.draw(py, "tomaxint", size, |r, s| r.tomaxint(s))
     }
 
+    /// Samples of a uniform distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.uniform.html
     #[pyo3(signature = (low=F::S(0.0), high=F::S(1.0), size=None))]
     fn uniform(&self, py: Python<'_>, low: F, high: F, size: Option<Size>) -> Draw {
         self.draw(py, "uniform", size, |r, s| r.uniform(low.p(), high.p(), s))
     }
 
+    /// Samples of a normal (Gaussian) distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.normal.html
     #[pyo3(signature = (loc=F::S(0.0), scale=F::S(1.0), size=None))]
     fn normal(&self, py: Python<'_>, loc: F, scale: F, size: Option<Size>) -> Draw {
         self.draw(py, "normal", size, |r, s| r.normal(loc.p(), scale.p(), s))
     }
 
+    /// Samples of a log-normal distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.lognormal.html
     #[pyo3(signature = (mean=F::S(0.0), sigma=F::S(1.0), size=None))]
     fn lognormal(&self, py: Python<'_>, mean: F, sigma: F, size: Option<Size>) -> Draw {
         self.draw(py, "lognormal", size, |r, s| {
@@ -409,11 +478,17 @@ impl PyRandomState {
         })
     }
 
+    /// Samples of an exponential distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.exponential.html
     #[pyo3(signature = (scale=F::S(1.0), size=None))]
     fn exponential(&self, py: Python<'_>, scale: F, size: Option<Size>) -> Draw {
         self.draw(py, "exponential", size, |r, s| r.exponential(scale.p(), s))
     }
 
+    /// Samples of a standard Gamma distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.standard_gamma.html
     #[pyo3(signature = (shape, size=None))]
     fn standard_gamma(&self, py: Python<'_>, shape: F, size: Option<Size>) -> Draw {
         self.draw(py, "standard_gamma", size, |r, s| {
@@ -421,21 +496,33 @@ impl PyRandomState {
         })
     }
 
+    /// Samples of a Gamma distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.gamma.html
     #[pyo3(signature = (shape, scale=F::S(1.0), size=None))]
     fn gamma(&self, py: Python<'_>, shape: F, scale: F, size: Option<Size>) -> Draw {
         self.draw(py, "gamma", size, |r, s| r.gamma(shape.p(), scale.p(), s))
     }
 
+    /// Samples of a Beta distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.beta.html
     #[pyo3(signature = (a, b, size=None))]
     fn beta(&self, py: Python<'_>, a: F, b: F, size: Option<Size>) -> Draw {
         self.draw(py, "beta", size, |r, s| r.beta(a.p(), b.p(), s))
     }
 
+    /// Samples of a chi-square distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.chisquare.html
     #[pyo3(signature = (df, size=None))]
     fn chisquare(&self, py: Python<'_>, df: F, size: Option<Size>) -> Draw {
         self.draw(py, "chisquare", size, |r, s| r.chisquare(df.p(), s))
     }
 
+    /// Samples of a noncentral chi-square distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.noncentral_chisquare.html
     #[pyo3(signature = (df, nonc, size=None))]
     fn noncentral_chisquare(&self, py: Python<'_>, df: F, nonc: F, size: Option<Size>) -> Draw {
         self.draw(py, "noncentral_chisquare", size, |r, s| {
@@ -443,11 +530,17 @@ impl PyRandomState {
         })
     }
 
+    /// Samples of an F distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.f.html
     #[pyo3(signature = (dfnum, dfden, size=None))]
     fn f(&self, py: Python<'_>, dfnum: F, dfden: F, size: Option<Size>) -> Draw {
         self.draw(py, "f", size, |r, s| r.f(dfnum.p(), dfden.p(), s))
     }
 
+    /// Samples of a noncentral F distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.noncentral_f.html
     #[pyo3(signature = (dfnum, dfden, nonc, size=None))]
     fn noncentral_f(
         &self,
@@ -462,11 +555,17 @@ impl PyRandomState {
         })
     }
 
+    /// Samples of a Student's t distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.standard_t.html
     #[pyo3(signature = (df, size=None))]
     fn standard_t(&self, py: Python<'_>, df: F, size: Option<Size>) -> Draw {
         self.draw(py, "standard_t", size, |r, s| r.standard_t(df.p(), s))
     }
 
+    /// Samples of a von Mises distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.vonmises.html
     #[pyo3(signature = (mu, kappa, size=None))]
     fn vonmises(&self, py: Python<'_>, mu: F, kappa: F, size: Option<Size>) -> Draw {
         self.draw(py, "vonmises", size, |r, s| {
@@ -474,31 +573,49 @@ impl PyRandomState {
         })
     }
 
+    /// Samples of a Pareto II (Lomax) distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.pareto.html
     #[pyo3(signature = (a, size=None))]
     fn pareto(&self, py: Python<'_>, a: F, size: Option<Size>) -> Draw {
         self.draw(py, "pareto", size, |r, s| r.pareto(a.p(), s))
     }
 
+    /// Samples of a Weibull distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.weibull.html
     #[pyo3(signature = (a, size=None))]
     fn weibull(&self, py: Python<'_>, a: F, size: Option<Size>) -> Draw {
         self.draw(py, "weibull", size, |r, s| r.weibull(a.p(), s))
     }
 
+    /// Samples of a power distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.power.html
     #[pyo3(signature = (a, size=None))]
     fn power(&self, py: Python<'_>, a: F, size: Option<Size>) -> Draw {
         self.draw(py, "power", size, |r, s| r.power(a.p(), s))
     }
 
+    /// Samples of a Laplace distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.laplace.html
     #[pyo3(signature = (loc=F::S(0.0), scale=F::S(1.0), size=None))]
     fn laplace(&self, py: Python<'_>, loc: F, scale: F, size: Option<Size>) -> Draw {
         self.draw(py, "laplace", size, |r, s| r.laplace(loc.p(), scale.p(), s))
     }
 
+    /// Samples of a Gumbel distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.gumbel.html
     #[pyo3(signature = (loc=F::S(0.0), scale=F::S(1.0), size=None))]
     fn gumbel(&self, py: Python<'_>, loc: F, scale: F, size: Option<Size>) -> Draw {
         self.draw(py, "gumbel", size, |r, s| r.gumbel(loc.p(), scale.p(), s))
     }
 
+    /// Samples of a logistic distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.logistic.html
     #[pyo3(signature = (loc=F::S(0.0), scale=F::S(1.0), size=None))]
     fn logistic(&self, py: Python<'_>, loc: F, scale: F, size: Option<Size>) -> Draw {
         self.draw(py, "logistic", size, |r, s| {
@@ -506,16 +623,25 @@ impl PyRandomState {
         })
     }
 
+    /// Samples of a Rayleigh distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.rayleigh.html
     #[pyo3(signature = (scale=F::S(1.0), size=None))]
     fn rayleigh(&self, py: Python<'_>, scale: F, size: Option<Size>) -> Draw {
         self.draw(py, "rayleigh", size, |r, s| r.rayleigh(scale.p(), s))
     }
 
+    /// Samples of a Wald (inverse Gaussian) distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.wald.html
     #[pyo3(signature = (mean, scale, size=None))]
     fn wald(&self, py: Python<'_>, mean: F, scale: F, size: Option<Size>) -> Draw {
         self.draw(py, "wald", size, |r, s| r.wald(mean.p(), scale.p(), s))
     }
 
+    /// Samples of a triangular distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.triangular.html
     #[pyo3(signature = (left, mode, right, size=None))]
     fn triangular(&self, py: Python<'_>, left: F, mode: F, right: F, size: Option<Size>) -> Draw {
         self.draw(py, "triangular", size, |r, s| {
@@ -523,11 +649,17 @@ impl PyRandomState {
         })
     }
 
+    /// Samples of a Poisson distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.poisson.html
     #[pyo3(signature = (lam=F::S(1.0), size=None))]
     fn poisson(&self, py: Python<'_>, lam: F, size: Option<Size>) -> Draw {
         self.draw(py, "poisson", size, |r, s| r.poisson(lam.p(), s))
     }
 
+    /// Samples of a negative binomial distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.negative_binomial.html
     #[pyo3(signature = (n, p, size=None))]
     fn negative_binomial(&self, py: Python<'_>, n: F, p: F, size: Option<Size>) -> Draw {
         self.draw(py, "negative_binomial", size, |r, s| {
@@ -535,26 +667,41 @@ impl PyRandomState {
         })
     }
 
+    /// Samples of a Zipf distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.zipf.html
     #[pyo3(signature = (a, size=None))]
     fn zipf(&self, py: Python<'_>, a: F, size: Option<Size>) -> Draw {
         self.draw(py, "zipf", size, |r, s| r.zipf(a.p(), s))
     }
 
+    /// Samples of a geometric distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.geometric.html
     #[pyo3(signature = (p, size=None))]
     fn geometric(&self, py: Python<'_>, p: F, size: Option<Size>) -> Draw {
         self.draw(py, "geometric", size, |r, s| r.geometric(p.p(), s))
     }
 
+    /// Samples of a logarithmic series distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.logseries.html
     #[pyo3(signature = (p, size=None))]
     fn logseries(&self, py: Python<'_>, p: F, size: Option<Size>) -> Draw {
         self.draw(py, "logseries", size, |r, s| r.logseries(p.p(), s))
     }
 
+    /// Samples of a binomial distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.binomial.html
     #[pyo3(signature = (n, p, size=None))]
     fn binomial(&self, py: Python<'_>, n: I, p: F, size: Option<Size>) -> Draw {
         self.draw(py, "binomial", size, |r, s| r.binomial(n.p(), p.p(), s))
     }
 
+    /// Samples of a hypergeometric distribution.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.hypergeometric.html
     #[pyo3(signature = (ngood, nbad, nsample, size=None))]
     fn hypergeometric(
         &self,

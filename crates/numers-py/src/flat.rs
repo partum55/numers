@@ -125,7 +125,14 @@ impl FlatIter {
 
     fn array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray>> {
         let (inner, base) = self.ravel(py)?;
-        Bound::new(py, PyArray { inner, base })
+        Bound::new(
+            py,
+            PyArray {
+                inner,
+                base,
+                writeback: None,
+            },
+        )
     }
 }
 
@@ -268,6 +275,9 @@ impl FlatIter {
 
 #[pymethods]
 impl PyArray {
+    /// A 1-D iterator over the array.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.flat.html
     #[getter]
     fn flat(slf: &Bound<'_, Self>) -> FlatIter {
         FlatIter::new(slf)

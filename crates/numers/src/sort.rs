@@ -665,7 +665,6 @@ fn argsort_rows<T: Sortable, O: radix::Index + Item>(
 
 /// Partitions `a` at `kth` along `axis`, returning a new array.
 pub fn partition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array> {
-    a.dtype().numeric("partition")?;
     let (src, ax) = match axis {
         None => (a.flatten(Order::C), 0usize),
         Some(ax) => {
@@ -679,9 +678,12 @@ pub fn partition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array>
 
 /// Partitions `a` in place at `kth` along `axis`.
 pub fn partition_in_place(a: &Array, kth: &[isize], axis: isize) -> Result<()> {
-    a.dtype().numeric("partition")?;
     let ax = resolve_axis(axis, a.ndim())?;
     let positions = resolve_kth(kth, a.shape()[ax], a.is_empty())?;
+    // Other dtypes (records, strings) are sorted whole, which partitions them too.
+    if !a.dtype().is_numeric() {
+        return crate::element::sort_in_place(a, axis, SortKind::Stable, false);
+    }
     with_numeric!(a.dtype(), T => {
         a.for_each_row_mut::<T>(axis, |_, row| partition_slice(row, &positions))
     })
@@ -689,9 +691,11 @@ pub fn partition_in_place(a: &Array, kth: &[isize], axis: isize) -> Result<()> {
 
 /// Returns indices that partition `a` at `kth` along `axis`.
 pub fn argpartition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array> {
-    a.dtype().numeric("argpartition")?;
     let (src, ax) = prep_axis(a, axis)?;
     let positions = resolve_kth(kth, src.shape()[ax], src.is_empty())?;
+    if !a.dtype().is_numeric() {
+        return crate::element::argsort(&src, Some(ax as isize), SortKind::Stable, false);
+    }
     if src.is_empty() {
         return Array::zeros(INTP, src.shape(), Order::C);
     }

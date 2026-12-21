@@ -23,6 +23,7 @@ pub mod io_npz;
 pub mod io_text;
 pub mod layout;
 pub mod limits;
+pub mod ma;
 pub mod manip;
 pub mod math_fn;
 pub mod misc;
@@ -40,6 +41,7 @@ pub mod testing;
 mod kernels;
 mod overlap;
 
+pub mod busday;
 pub mod complex;
 pub mod fft;
 pub mod half;
@@ -47,6 +49,7 @@ pub mod linalg;
 pub mod random;
 mod random_legacy;
 mod random_mt19937;
+pub mod string_ops;
 pub mod ufunc;
 
 pub use array::Array;

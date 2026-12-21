@@ -71,6 +71,20 @@ pub enum Error {
     Type(String),
     /// A matrix that the linear algebra cannot work with, with NumPy's message (its `LinAlgError`).
     LinAlg(String),
+    /// A failure that NumPy reports as its `RuntimeError`, with NumPy's message.
+    Runtime(String),
+    /// An integer that does not fit a dtype, with NumPy's message (its `OverflowError`).
+    Bounds(String),
+    /// Text that a codec cannot encode or decode (Python's `UnicodeEncodeError` or
+    /// `UnicodeDecodeError`): `input` holds the code points or bytes, `start..end` the bad ones.
+    Codec {
+        encode: bool,
+        encoding: &'static str,
+        input: Vec<u32>,
+        start: usize,
+        end: usize,
+        reason: String,
+    },
 }
 
 impl Error {
@@ -152,7 +166,37 @@ impl fmt::Display for Error {
             | Error::Index(msg)
             | Error::Type(msg)
             | Error::Promotion(msg)
-            | Error::LinAlg(msg) => f.write_str(msg),
+            | Error::LinAlg(msg)
+            | Error::Runtime(msg)
+            | Error::Bounds(msg) => f.write_str(msg),
+            Error::Codec {
+                encode,
+                encoding,
+                input,
+                start,
+                end,
+                reason,
+            } => {
+                let (verb, what) = if *encode {
+                    ("encode", "character")
+                } else {
+                    ("decode", "byte")
+                };
+                write!(f, "'{encoding}' codec can't {verb} ")?;
+                match input.get(*start) {
+                    Some(&c) if end - start == 1 && *encode => match c {
+                        0..0x100 => write!(f, "{what} '\\x{c:02x}'")?,
+                        0x100..0x10000 => write!(f, "{what} '\\u{c:04x}'")?,
+                        _ => write!(f, "{what} '\\U{c:08x}'")?,
+                    },
+                    Some(&c) if end - start == 1 => write!(f, "{what} 0x{c:02x}")?,
+                    _ => write!(f, "{what}s")?,
+                }
+                match end - start {
+                    1 => write!(f, " in position {start}: {reason}"),
+                    _ => write!(f, " in position {start}-{}: {reason}", end - 1),
+                }
+            }
         }
     }
 }

@@ -688,6 +688,7 @@ fn concat_axis(arrays: &[&Array], axis: usize) -> Result<Array> {
             .checked_add(arr.shape()[axis])
             .ok_or(Error::Overflow)?;
     }
+    crate::datetime::join_check(arrays, dtype, Casting::SameKind)?;
 
     let out = Array::zeros(dtype, &out_shape, Order::C)?;
     let mut offset = 0usize;
@@ -1595,6 +1596,13 @@ pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
         return Err(Error::value("putmask: mask and data must be the same size"));
     };
     let safe_mask = detach_if_shares(a, &b_mask);
+    if vals.dtype().is_time() && !a.dtype().is_time() {
+        return Err(Error::Type(format!(
+            "Cannot cast array data from dtype('{}') to dtype('{}') according to the rule 'safe'",
+            vals.dtype().typestr(),
+            a.dtype().typestr()
+        )));
+    }
     let bool_mask = cast_checked_array(&safe_mask, DType::Bool)?;
     if !a.dtype().is_numeric() {
         return put_cyclic(a, &true_positions(&bool_mask)?, vals, |_, p| p);

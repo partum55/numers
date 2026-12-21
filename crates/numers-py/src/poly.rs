@@ -68,6 +68,9 @@ pub fn _legacy(
     new(py, r)
 }
 
+/// The derivative of a polynomial.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.polyder.html
 #[pyfunction]
 #[pyo3(signature = (p, m=1))]
 pub fn polyder(py: Python<'_>, p: &Obj<'_>, m: usize) -> PyResult<Py<PyAny>> {
@@ -75,6 +78,9 @@ pub fn polyder(py: Python<'_>, p: &Obj<'_>, m: usize) -> PyResult<Py<PyAny>> {
     new(py, guard(py, "polyder", || poly::polyder(&x, m))?)
 }
 
+/// The antiderivative of a polynomial.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.polyint.html
 #[pyfunction]
 #[pyo3(signature = (p, m=1, k=None))]
 pub fn polyint(py: Python<'_>, p: &Obj<'_>, m: usize, k: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {

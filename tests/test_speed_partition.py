@@ -42,7 +42,7 @@ def test_partition_and_argpartition(dtype):
     for n in [5, 17, 100, 3000]:
         x = values(n, dtype)
         for kths in [[0], [n - 1], [n // 2], [1, n // 3, n - 2]]:
-            kths = sorted(set(k % n for k in kths))
+            kths = sorted({k % n for k in kths})
             p = np.asarray(nr.partition(nr.asarray(x), kths))
             check(p, x, kths)
             idx = np.asarray(nr.argpartition(nr.asarray(x), kths))

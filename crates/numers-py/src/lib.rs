@@ -5,6 +5,7 @@
 mod array;
 mod convert;
 mod create;
+mod datetime;
 mod dtype;
 mod error;
 #[allow(unsafe_code)]
@@ -14,6 +15,7 @@ mod flat;
 mod indexing;
 mod io;
 mod linalg;
+mod ma;
 mod math;
 mod methods;
 mod misc;
@@ -24,6 +26,7 @@ mod random_legacy;
 mod scalar;
 mod shape;
 mod stats;
+mod strings;
 mod ufunc;
 
 use pyo3::prelude::*;
@@ -215,6 +218,15 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(io::fromstring, m)?)?;
     m.add_function(wrap_pyfunction!(io::_fromfile, m)?)?;
     m.add_function(wrap_pyfunction!(io::frombuffer, m)?)?;
+    m.add_function(wrap_pyfunction!(strings::_strings, m)?)?;
     random::register(m)?;
+    m.add_function(wrap_pyfunction!(datetime::_isnat, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::_datetime_as_string, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::datetime_data, m)?)?;
+    m.add_class::<datetime::PyBusdayCalendar>()?;
+    m.add_function(wrap_pyfunction!(datetime::busday_offset, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::busday_count, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime::is_busday, m)?)?;
+    ma::register(m)?;
     Ok(())
 }

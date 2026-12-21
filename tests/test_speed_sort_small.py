@@ -1,5 +1,5 @@
 """Fewer than 32,768 elements whose keys take five radix passes or more (float64, wide 64-bit integers) sort
-by comparison of the same keys since 1.0.0; the order is NumPy's, NaN and signed zeros included."""
+by comparison of the same keys since 1.1.0; the order is NumPy's, NaN and signed zeros included."""
 
 import numers as nr
 import pytest

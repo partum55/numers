@@ -1,4 +1,4 @@
-"""arctan2, computed with vector code since 1.0.0 instead of the C library, is within 1 ULP of NumPy's
+"""arctan2, computed with vector code since 1.1.0 instead of the C library, is within 1 ULP of NumPy's
 (both are within 1 ULP of the exact values), gives NumPy's values for zeros, infinities and NaN, and raises
 NumPy's warnings."""
 

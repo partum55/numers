@@ -1,6 +1,6 @@
 """String comparisons compare code points without making a list of them, equality of strings of one
 width compares bytes, and sorting, ``unique`` and searching order strings by a number made of their
-first 16 bytes after the prefix they share, since 1.0.0; the results are NumPy's."""
+first 16 bytes after the prefix they share, since 1.1.0; the results are NumPy's."""
 
 import numers as nr
 import pytest

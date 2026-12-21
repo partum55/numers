@@ -1,5 +1,5 @@
 """`a[i]`, `a[i, j]` and `a.item(i)` read the element directly, scalars are made without their Python
-`__new__`, and `broadcast` makes its iterators when first needed, since 1.0.0; the results are
+`__new__`, and `broadcast` makes its iterators when first needed, since 1.1.0; the results are
 NumPy's for every dtype, layout and key."""
 
 import numers as nr

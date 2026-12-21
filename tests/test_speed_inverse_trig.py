@@ -1,4 +1,4 @@
-"""cbrt, arctan, arcsin and arccos, computed with vector code since 1.0.0 instead of the C library, are
+"""cbrt, arctan, arcsin and arccos, computed with vector code since 1.1.0 instead of the C library, are
 within 1 ULP of the exact values, give NumPy's special values, and raise NumPy's warnings.
 
 The float64 results are checked against NumPy's functions in long double where that is wider than

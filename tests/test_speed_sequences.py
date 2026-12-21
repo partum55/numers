@@ -1,5 +1,5 @@
 """A list of arrays becomes an array with one cast per array, iterating a 1-d array reads its elements
-directly, and ``ndenumerate`` reads through ``a.flat``, since 1.0.0; ``piecewise`` gains from the first.
+directly, and ``ndenumerate`` reads through ``a.flat``, since 1.1.0; ``piecewise`` gains from the first.
 The results are NumPy's."""
 
 import numers as nr

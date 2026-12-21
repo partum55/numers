@@ -612,6 +612,75 @@ case("s < t", lambda L, s, t: s < t, lambda r, n: [Str(r, n), Str(r, n)], sizes=
 case("np.add(s, t)", lambda L, s, t: L.add(s, t), lambda r, n: [Str(r, n), Str(r, n)], sizes=LIST, group=ST)
 case("s.astype(float64)", lambda L, s: s.astype(L.float64), one(Str), sizes=LIST, group=ST)
 case("i.astype('U8')", lambda L, a: a.astype("U8"), lambda r, n: [I(r, n, 10**6)], sizes=LIST, group=ST)
+case("np.strings.upper(w)", lambda L, s: L.strings.upper(s), lambda r, n: [Word(r, n)], sizes=LIST, group=ST)
+case("np.strings.str_len(w)", lambda L, s: L.strings.str_len(s), lambda r, n: [Word(r, n)], sizes=LIST, group=ST)
+case("np.strings.find(s, '12')", lambda L, s: L.strings.find(s, "12"), one(Str), sizes=LIST, group=ST)
+case("np.strings.startswith(s, '1')", lambda L, s: L.strings.startswith(s, "1"), one(Str), sizes=LIST, group=ST)
+case("np.strings.replace(s, '1', 'one')", lambda L, s: L.strings.replace(s, "1", "one"), one(Str), sizes=LIST,
+     group=ST)
+case("np.strings.strip(s, '0')", lambda L, s: L.strings.strip(s, "0"), one(Str), sizes=LIST, group=ST)
+case("np.strings.zfill(s, 10)", lambda L, s: L.strings.zfill(s, 10), one(Str), sizes=LIST, group=ST)
+
+
+def Word(r, n):  # lowercase words of 3 to 8 letters
+    letters = numpy.frombuffer(b"abcdefghijklmnopqrstuvwxyz", dtype="S1")
+    w = letters[r.integers(0, 26, (n, 8))].view("S8").ravel()
+    keep = r.integers(3, 9, n)
+    return numpy.array([x[:k] for x, k in zip(w.tolist(), keep.tolist())], dtype="S8").astype("U8")
+
+
+# ---------------------------------------------------------------- dates and times
+DT = "dates and times"
+
+
+def D(r, n):  # datetime64[s] from 2000 to 2030
+    return r.integers(946_684_800, 1_893_456_000, n).astype("M8[s]")
+
+
+def Td(r, n):  # timedelta64[s] of up to about 11 days either way
+    return r.integers(-10**6, 10**6, n).astype("m8[s]")
+
+
+def Days(r, n):  # datetime64[D] from 1997 to 2024
+    return r.integers(10_000, 20_000, n).astype("M8[D]")
+
+
+case("d + t", lambda L, d, t: d + t, lambda r, n: [D(r, n), Td(r, n)], group=DT)
+case("d - e", lambda L, d, e: d - e, two(D), group=DT)
+case("d < e", lambda L, d, e: d < e, two(D), group=DT)
+case("np.isnat(d)", lambda L, d: L.isnat(d), one(D), group=DT)
+case("d.astype('M8[D]')", lambda L, d: d.astype("M8[D]"), one(D), group=DT)
+case("t.sum()", lambda L, t: t.sum(), one(Td), group=DT)
+case("np.sort(d)", lambda L, d: L.sort(d), one(D), sizes=LIST, group=DT)
+case("np.datetime_as_string(d)", lambda L, d: L.datetime_as_string(d), one(D), sizes=PY, group=DT)
+case("np.is_busday(d)", lambda L, d: L.is_busday(d), one(Days), group=DT)
+case("np.busday_count(d, e)", lambda L, d, e: L.busday_count(d, e), two(Days), group=DT)
+case("np.busday_offset(d, 5, roll='forward')", lambda L, d: L.busday_offset(d, 5, roll="forward"), one(Days),
+     group=DT)
+
+
+# ---------------------------------------------------------------- masked arrays
+MA = "masked arrays"
+
+
+def masked(L, n, count=1):  # float64 with 10% of the elements masked, the same data for both libraries
+    r = numpy.random.default_rng(n + count)
+    out = []
+    for _ in range(count):
+        a, m = r.random(n), r.random(n) < 0.1
+        out.append(numpy.ma.masked_array(a, mask=m) if L is numpy else L.ma.masked_array(L.asarray(a), mask=L.asarray(m)))
+    return out
+
+
+case("np.ma: (x + y).filled(0)", lambda L, x, y: (x + y).filled(0), per_lib=lambda L, n: masked(L, n, 2), sizes=LIST,
+     group=MA)
+case("np.ma: x.sum()", lambda L, x: x.sum(), per_lib=lambda L, n: masked(L, n), sizes=LIST, group=MA)
+case("np.ma: x.mean()", lambda L, x: x.mean(), per_lib=lambda L, n: masked(L, n), sizes=LIST, group=MA)
+case("np.ma: np.ma.log(x).filled(0)", lambda L, x: L.ma.log(x).filled(0), per_lib=lambda L, n: masked(L, n),
+     sizes=LIST, group=MA)
+case("np.ma: x.compressed()", lambda L, x: x.compressed(), per_lib=lambda L, n: masked(L, n), sizes=LIST, group=MA)
+case("np.ma: np.ma.sort(x).filled(0)", lambda L, x: L.ma.sort(x).filled(0), per_lib=lambda L, n: masked(L, n),
+     sizes=LIST, group=MA)
 
 
 # ---------------------------------------------------------------- what is not timed
@@ -623,6 +692,8 @@ IO = "file I/O"
 DTYPE = "a question about dtypes, not arrays"
 ATTR = "an attribute of the array, read without computing"
 MODULE = "a submodule; its functions are timed under its own name"
+PART = "a submodule; its most used functions are timed in their own group, not all of them"
+LEGACY = "a submodule of legacy wrappers (numpy.char, numpy.rec, numpy.lib); not timed"
 
 SKIP_TOP = {
     **dict.fromkeys(["e", "euler_gamma", "inf", "nan", "newaxis", "pi", "False_", "True_", "ScalarType", "sctypeDict",
@@ -632,15 +703,18 @@ SKIP_TOP = {
                      "int64", "int8", "intc", "integer", "intp", "long", "longlong", "number", "short", "signedinteger",
                      "single", "ubyte", "ufunc", "uint16", "uint32", "uint64", "uint8", "uintc", "uintp", "ulong",
                      "ulonglong", "unsignedinteger", "ushort", "finfo", "iinfo", "int_", "uint", "bytes_", "character",
-                     "datetime64", "flexible", "str_", "timedelta64", "void"], TYPES),
+                     "datetime64", "flexible", "str_", "timedelta64", "void", "busdaycalendar", "ndarray", "recarray",
+                     "record"], TYPES),
     **dict.fromkeys(["can_cast", "isdtype", "issubdtype", "promote_types", "result_type", "isscalar", "iterable",
-                     "common_type", "min_scalar_type", "mintypecode", "typename"], DTYPE),
+                     "common_type", "min_scalar_type", "mintypecode", "typename", "datetime_data"], DTYPE),
     **dict.fromkeys(["array2string", "array_repr", "array_str", "base_repr", "binary_repr", "format_float_positional",
                      "format_float_scientific", "get_printoptions", "printoptions", "set_printoptions"], PRINT),
     **dict.fromkeys(["errstate", "geterr", "geterrcall", "seterr", "seterrcall", "getbufsize", "setbufsize",
                      "show_config", "show_runtime"], CONFIG),
-    **dict.fromkeys(["fromfile", "genfromtxt", "load", "loadtxt", "save", "savetxt", "savez", "savez_compressed"], IO),
+    **dict.fromkeys(["fromfile", "fromregex", "genfromtxt", "load", "loadtxt", "save", "savetxt", "savez", "savez_compressed"], IO),
     **dict.fromkeys(["exceptions", "fft", "linalg", "polynomial", "random", "testing"], MODULE),
+    **dict.fromkeys(["strings", "ma"], PART),
+    **dict.fromkeys(["char", "rec", "lib"], LEGACY),
 }
 SKIP_LINALG = {"LinAlgError": TYPES}
 SKIP_RANDOM = {

@@ -1,5 +1,5 @@
 """``reduceat`` of ``add``, ``maximum``, ``minimum``, ``fmax`` and ``fmin`` on real numbers runs a loop for
-the one function, without a check of floating point errors per element, since 1.0.0; results that are not
+the one function, without a check of floating point errors per element, since 1.1.0; results that are not
 finite, and zeros from ``maximum`` and ``minimum``, are computed again by the checked loop, so the
 results and warnings are as before. They are NumPy's."""
 

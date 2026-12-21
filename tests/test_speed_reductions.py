@@ -1,5 +1,5 @@
 """sum over leading axes of a contiguous array adds rows in turn, as NumPy does, and vecdot of floats uses
-the dot kernel's vector lanes, since 1.0.0; results match NumPy's."""
+the dot kernel's vector lanes, since 1.1.0; results match NumPy's."""
 
 import numers as nr
 import pytest

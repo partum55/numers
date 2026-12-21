@@ -16,14 +16,18 @@ differs from NumPy, and what is still missing.
 | array creation, `manip`, math functions, histograms, set routines | `create`, `manip`, `math_fn` |
 | complex helpers, `numpy.fft`, `numpy.linalg`, `numpy.random` (`Generator`, `RandomState`) | `complex`, `fft`, `linalg`, `random` |
 | `array_repr`, `array_str`, `array2string`, print options | `print` |
-| `str_`, `bytes_`, `datetime64`, `timedelta64`, `void` and structured dtypes (see [Not yet implemented](#not-yet-implemented)) | `strings`, `datetime`, `structured` |
-| `.npy`: `save` / `load` | `io` |
+| `str_`, `bytes_`, `datetime64`, `timedelta64`, `void` and structured dtypes | `strings`, `datetime`, `structured` |
+| `numpy.strings`, `numpy.char` | `string_ops` |
+| `datetime64` and `timedelta64` arithmetic, `isnat`, `datetime_as_string`, `busday_count`, `busday_offset`, `is_busday`, `busdaycalendar` | `datetime`, `busday` |
+| fields of structured arrays, `numpy.rec`, `numpy.lib.recfunctions` | `structured` |
+| `numpy.ma` | `ma` |
+| `.npy`: `save` / `load`, records included | `io` |
 | `.npz`: `savez`, `savez_compressed`, `load` | `io_npz` |
-| `loadtxt`, `savetxt`, `genfromtxt`, `fromstring` | `io_text` |
+| `loadtxt`, `savetxt`, `genfromtxt`, `fromregex`, `fromstring` | `io_text` |
 | `frombuffer`, `fromfile`, `ndarray.tofile` | `io_binary` |
 | `poly`, `roots`, `polyval`, `polyfit`, `polyadd`/`sub`/`mul`/`div`/`der`/`int` | `poly` |
 | `numpy.polynomial`: the classes `Polynomial`, `Chebyshev`, `Legendre`, `Laguerre`, `Hermite` and `HermiteE`, the functions of their modules, and `polyutils` | `poly` (`Basis`) |
-| `numpy.testing`: `assert_array_equal`, `assert_allclose`, `assert_almost_equal`, `assert_approx_equal`, `assert_array_less`, `assert_array_max_ulp` | `testing` |
+| `numpy.testing`: `assert_array_equal`, `assert_allclose`, `assert_almost_equal`, `assert_approx_equal`, `assert_array_less`, `assert_array_max_ulp`, `assert_array_almost_equal_nulp`; `numpy.ma.testutils` | `testing` |
 | `finfo`, `iinfo` | `limits` (`DType::finfo`, `DType::iinfo`) |
 | `base_repr`, `binary_repr`, `format_float_positional`, `format_float_scientific`, `fix`, `isfortran`, `isdtype`, `issubdtype` | `misc` |
 
@@ -60,7 +64,7 @@ and `expm1` of complex infinities is not NaN throughout.
 - **`ldexp` has no `reduce`, `accumulate`, `reduceat` or `at`**, and `resolve_dtypes` covers only ufuncs with one result and one loop dtype. `power.reduce` and `arctan2.reduce` combine every element from left to right; NumPy 2.5 skips elements of contiguous float data.
 - **`signature=` selects only loops with one dtype throughout**; a mix of dtypes raises `NotImplementedError`.
 - **Error handling has no `'log'` mode**, and `seterrcall` takes only callables (called as `func(kind, flag)`). `errstate` is thread-local, not a context variable.
-- **`Array` methods not ported:** `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `sort`/`argsort` take no `order=`; `setflags` changes only `write`.
+- **`Array` methods not ported:** `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `setflags` changes only `write`.
 - **Float `dot`, `vdot`, `inner` and `linalg.norm` of 1-d arrays sum in numers' own order** (32 lanes in pieces of
   65536 elements, as BLAS kernels do), so they can differ from NumPy's BLAS in the last bits, as BLAS libraries differ
   from each other. Integer dots and `linalg.vector_norm` give NumPy's result exactly.
@@ -77,7 +81,7 @@ and `expm1` of complex infinities is not NaN throughout.
 - **`trim_zeros` of nested lists returns an array**; a 1-d list or tuple gives a list or tuple.
 - **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `frompyfunc` returns a plain function over broadcast arrays (no object dtype).
 - **`linalg`:** `svd(hermitian=True)` is the plain SVD.
-- **I/O:** `load` reads whole files (no `mmap_mode=`) and `NpzFile` loads every entry at once; text encodings are UTF-8 and Latin-1.
+- **I/O:** `load` reads whole files (no `mmap_mode=`, no `memmap`) and `NpzFile` loads every entry at once; text encodings are UTF-8 and Latin-1.
 - **NumPy interop:** NumPy functions and ufuncs called on numers arrays run in numers, under NumPy's `errstate`, and return numers arrays. What numers lacks runs in NumPy on converted arguments. A NumPy ufunc called with `out=...` on 0-d numers arrays returns a scalar, because NumPy does not pass `out=...` on. `__array_namespace__` returns `numers`. DLPack export is versioned (1.0, with the read-only flag) when the consumer asks for it, else legacy.
 - **NumPy takes numers types as dtypes.** `numpy.dtype(numers.float64)` and `numpy.zeros(3, dtype=numers.dtype('f4'))` work through `__numpy_dtype__`, which looks NumPy up in `sys.modules` and never imports it. `metadata` is not passed on.
 - **`dtype.newbyteorder` raises `NotImplementedError` for a non-native order** of dtypes of several bytes, and `dtype * n` raises too (no subarray dtypes outside structured dtypes).
@@ -90,8 +94,7 @@ and `expm1` of complex infinities is not NaN throughout.
 - **`frombuffer` copies a borrowed slice.** `frombuffer_owned` takes over an owned buffer without copying when its elements are aligned, and returns a read-only array in that case. The Python layer is responsible for zero-copy views of Python buffers.
 - **`fromstring` supports text mode only.** An element that cannot be parsed is an error. NumPy instead stops at that element with a `DeprecationWarning`. The binary mode (`sep=""`) is `frombuffer`.
 - **`savez` refuses duplicate names.** It writes ZIP64 records only where sizes need them, whereas NumPy forces them on every entry. NumPy reads both forms.
-- **`genfromtxt` has no `names` or structured output**, and its `converters` must return the array's dtype. Missing, empty and unparseable fields become `filling_values`. The defaults are NaN for floats, `-1` for integers and `False` for booleans.
-- **`genfromtxt(dtype=None)` infers the type as NumPy does** (bool, int64, float64, complex128, per column) where all columns come out alike. Where NumPy would return a structured array (columns of different types, a string or `longdouble` column, a converter that returns another type, empty input), it raises `NotImplementedError`.
+- **`genfromtxt` converters must return the array's dtype.** Missing, empty and unparseable fields become `filling_values`. The defaults are NaN for floats, `-1` for integers and `False` for booleans.
 - **The printf formatter used by `savetxt` and `tofile` is a subset.** It supports conversions `d i u f F e E g G x X o s` with flags `-+ 0#`, width and precision. It does not support `%r`, `%c` or mapping keys.
 
 ### Polynomials
@@ -121,17 +124,16 @@ and `expm1` of complex infinities is not NaN throughout.
 
 ## Not yet implemented
 
-**`datetime64`, `timedelta64`, `void` and structured dtypes can be stored and moved, but not yet computed with; strings
-(`U`, `S`) also cast to and from numbers, compare, join with `+`, sort and go through `searchsorted` and `unique`.** What works: dtypes in every spelling NumPy takes, promotion and `can_cast`, creating arrays, copying,
-shape manipulation, joining, indexing and assignment, `where`, `tolist`, printing, pickling, scalars, and exchange with
-NumPy without a copy where the data is aligned. What is missing raises `NotImplementedError`:
-- casts between strings and times; comparisons, ufuncs, sorting, searching and `unique` of times and records; reductions
-  of all these dtypes;
-- `numpy.strings` and `numpy.char`;
-- datetime arithmetic, `"now"` and `"today"`, objects with a time zone, and the business-day functions;
-- fields of arrays (`a["x"]`), `sort(order=)`, `genfromtxt(names=...)`, records and `recarray`;
-- these dtypes in `.npy` and text files;
-- `numpy.ma`.
+Since 1.1.0 strings (`U`, `S`), `datetime64`, `timedelta64` and structured dtypes are computed with, not only stored:
+`numers.strings` and `numers.char`, date and time arithmetic, casts, comparisons, sorting and the business-day
+functions, fields of records, `sort(order=)`, `numers.rec`, `numers.lib.recfunctions`, records in `.npy` and text
+files, and `numers.ma`. What is still missing raises `NotImplementedError` (or `AttributeError` for a missing name):
+- for times: `diff`, `clip`, `histogram`, the `nan*` functions and `median`, `percentile` and `quantile`; time zones in
+  date strings; `savetxt` of times. `"today"` is the date in UTC, where NumPy takes the local one;
+- `numers.char.split`, `rsplit` and `splitlines` (they need object arrays), and `encode`/`decode` with encodings other
+  than UTF-8, ASCII and Latin-1;
+- `numers.ma`: structured masked arrays, `out=` in masked reductions, and `mr_` with a string directive;
+- `memmap` and `load(mmap_mode=...)`, `nditer`, `longdouble`, and `PCG64DXSM`, `Philox` and `SFC64` in `numers.random`.
 
 The object dtype, `StringDType` and non-native byte order are not planned.
 

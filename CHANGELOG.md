@@ -6,10 +6,42 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
+numers 1.1.0 computes with the dtypes that 1.0.0 could only store (strings, dates and times, structured arrays),
+adds `numers.strings`, `numers.char`, `numers.rec` and `numers.ma`, and makes many functions faster. Over the
+3,261 timings of the README's benchmark that 1.0.0 also had, numers runs at 1.10x NumPy's speed on average (geometric
+mean), up from 0.94x; the [README](https://github.com/partum55/numers/blob/main/README.md#benchmarks) has the details.
+
 ### Added
 
+- `numers.strings`, every function of `numpy.strings`, computed in the Rust core (`numers::string_ops`): case changes,
+  character classes (`isalpha`, `isdigit`, ... with Python 3.13's Unicode tables), `find`, `rfind`, `index`, `count`,
+  `startswith`, `endswith`, `strip`, `replace`, `center`, `ljust`, `rjust`, `zfill`, `partition`, `rpartition`,
+  `multiply`, `expandtabs`, `slice`, `translate`, `encode` and `decode` (UTF-8, ASCII and Latin-1) and `%`
+  formatting. Strings also go through `argmax`, `argmin`, `any`, `all`, the casts to `bool`, the set routines,
+  `lexsort`, `partition` and `array_equal`.
+- `numers.char`, the legacy `numpy.char`: `numers.strings` plus the whitespace-blind comparisons,
+  `compare_chararrays`, `join`, `array`, `asarray` and `chararray` (a plain `Array`). `split`, `rsplit` and
+  `splitlines` need object arrays and raise `NotImplementedError`.
+- Computing with `datetime64` and `timedelta64`: casts between units and to and from numbers, `bool` and strings;
+  arithmetic with NumPy's unit promotion and NaT; comparisons, `min`, `max`, `sort`, `argsort`, `searchsorted`,
+  `unique`, `isin` and `array_equal` with NumPy's NaT rules; `sum`, `mean` and `cumsum` of timedeltas; `"now"` and
+  `"today"`; `isnat`, `datetime_as_string`,
+  `datetime_data` and `arange` of dates; the business-day functions `busday_count`, `busday_offset`, `is_busday`
+  and `busdaycalendar` (`numers::busday` in Rust).
+- Structured arrays: field views `a["x"]` and `a[["x", "y"]]` that share memory, assignment of records, casts field
+  by field, `==` and `!=` of records, `sort`, `argsort` and `partition` with `order=`, and `s["x"]` on record
+  scalars. `numers.rec` (`recarray`, `record`, `fromarrays`, `fromrecords`, `fromstring`, `fromfile`, `array`) and
+  `numers.lib.recfunctions`.
+- Records in `.npy` files, `savetxt` and `loadtxt`, `genfromtxt(names=...)`, and `fromregex`.
+- `numers.ma`, masked arrays: `MaskedArray`, `masked`, `nomask` and every public name of `numpy.ma`, on
+  `numers::ma::MaskedArray` in the Rust core. Ufuncs carry masks and mask results outside their domain, reductions
+  skip masked elements, and indexing, sorting, joining, `dot`, `average`, `median`, `cov` and `corrcoef` follow
+  `numpy.ma`. A numers ufunc called with a masked operand hands the call to it through `__numers_ufunc__`.
 - `numers.ma.testutils`, the assertions of `numpy.ma.testutils` for masked arrays, and `build_err_msg`,
   `assert_array_compare` and `assert_array_almost_equal_nulp` in `numers.testing`.
+- `bench/` times functions of `numers.strings`, dates and times, and masked arrays.
 
 ### Changed
 
@@ -387,7 +419,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/partum55/numers/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/partum55/numers/compare/v1.0.0-rc.4...v1.0.0
 [1.0.0-rc.4]: https://github.com/partum55/numers/compare/v1.0.0-rc.3...v1.0.0-rc.4
 [1.0.0-rc.3]: https://github.com/partum55/numers/compare/v1.0.0-rc.2...v1.0.0-rc.3

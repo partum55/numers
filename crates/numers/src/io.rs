@@ -79,26 +79,21 @@ pub fn check_npy(dtype: DType) -> crate::Result<()> {
     }
 }
 
-/// Writes `a` as `numpy.save` does, byte for byte: format 1.0, in native byte order. A C- or
-/// F-contiguous array is written as it lies; any other is copied to C order first.
-pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
-    let descr = descr(a.dtype()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "numers cannot write records with overlapping fields to .npy files",
-        )
-    })?;
-    // Test C first: 0-d, 1-d and empty arrays are both, and NumPy writes them as C.
-    let fortran = !a.is_c_contiguous() && a.is_f_contiguous();
-    let copy;
-    let data = if a.is_c_contiguous() || fortran {
-        a
-    } else {
-        copy = a.copy(Order::C);
-        &copy
-    };
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
 
-    let shape = a.shape();
+/// The start of a `.npy` file up to the elements, in the oldest format that can hold it unless
+/// `version` names one.
+pub fn npy_header(
+    dtype: DType,
+    shape: &[usize],
+    fortran: bool,
+    version: Option<(u8, u8)>,
+) -> io::Result<Vec<u8>> {
+    let descr = descr(dtype).ok_or_else(|| {
+        invalid("numers cannot write records with overlapping fields to .npy files")
+    })?;
     let dims = match shape {
         [] => "()".to_string(),
         [n] => format!("({n},)"),
@@ -126,21 +121,40 @@ pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
     let hlen = header.len() + 1;
     let pad = |len_bytes: usize| ARRAY_ALIGN - (MAGIC.len() + 2 + len_bytes + hlen) % ARRAY_ALIGN;
     let mut out = MAGIC.to_vec();
-    let padlen = if let Ok(total) = u16::try_from(hlen + pad(2)) {
+    let short = u16::try_from(hlen + pad(2)).ok();
+    let padlen = if let (Some(total), None | Some((1, _))) = (short, version) {
         out.extend([1, 0]);
         out.extend(total.to_le_bytes());
         pad(2)
+    } else if version == Some((1, 0)) {
+        return Err(invalid("Header length too big for version=(1, 0)"));
     } else {
-        let total = u32::try_from(hlen + pad(4))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "header too long"))?;
-        out.extend([2, 0]);
+        let total = u32::try_from(hlen + pad(4)).map_err(|_| invalid("header too long"))?;
+        let (major, minor) = version.unwrap_or((2, 0));
+        out.extend([major, minor]);
         out.extend(total.to_le_bytes());
         pad(4)
     };
     out.extend(header.bytes());
     out.extend(std::iter::repeat_n(b' ', padlen));
     out.push(b'\n');
-    w.write_all(&out)?;
+    Ok(out)
+}
+
+/// Writes `a` as `numpy.save` does, byte for byte: format 1.0, in native byte order. A C- or
+/// F-contiguous array is written as it lies; any other is copied to C order first.
+pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
+    // Test C first: 0-d, 1-d and empty arrays are both, and NumPy writes them as C.
+    let fortran = !a.is_c_contiguous() && a.is_f_contiguous();
+    let copy;
+    let data = if a.is_c_contiguous() || fortran {
+        a
+    } else {
+        copy = a.copy(Order::C);
+        &copy
+    };
+
+    w.write_all(&npy_header(a.dtype(), a.shape(), fortran, None)?)?;
 
     let nbytes = data.len() * data.dtype().size();
     if nbytes > 0 {
@@ -151,9 +165,8 @@ pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads a `.npy` file of format 1.0, 2.0 or 3.0. Big-endian data is swapped to native order;
-/// a Fortran-ordered file gives an F-ordered array. Reads exactly the file's bytes, no further.
-pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
+/// Reads a `.npy` file up to the elements.
+pub(crate) fn read_header(r: &mut impl Read) -> Result<Header, NpyError> {
     let mut magic = [0; 8];
     r.read_exact(&mut magic)?;
     if &magic[..6] != MAGIC {
@@ -179,11 +192,17 @@ pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
     }
     let header =
         std::str::from_utf8(&header).map_err(|_| NpyError::BadHeader("not UTF-8".into()))?;
+    parse_header(header)
+}
+
+/// Reads a `.npy` file of format 1.0, 2.0 or 3.0. Big-endian data is swapped to native order;
+/// a Fortran-ordered file gives an F-ordered array. Reads exactly the file's bytes, no further.
+pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
     let Header {
         dtype: (dtype, swap),
         fortran,
         shape,
-    } = parse_header(header)?;
+    } = read_header(r)?;
 
     if shape.len() > MAX_NDIM {
         return Err(NpyError::Array(crate::Error::TooManyDims(shape.len())));
@@ -359,10 +378,10 @@ fn parse_descr(descr: &str) -> Option<(DType, Swaps)> {
     }
 }
 
-struct Header {
-    dtype: (DType, Swaps),
-    fortran: bool,
-    shape: Vec<usize>,
+pub(crate) struct Header {
+    pub dtype: (DType, Swaps),
+    pub fortran: bool,
+    pub shape: Vec<usize>,
 }
 
 /// The three entries of the header dict. Only the literals NumPy writes are understood.

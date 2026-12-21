@@ -26,7 +26,7 @@ pub fn arr<'py>(obj: &Obj<'py>) -> PyResult<Bound<'py, PyArray>> {
 }
 
 fn view(parent: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
-    Ok(Py::new(parent.py(), PyArray::derived(parent, a))?.into_any())
+    Ok(PyArray::wrap_view(parent, a)?.into_any())
 }
 
 fn arrays(seq: &Obj<'_>) -> PyResult<Vec<Array>> {

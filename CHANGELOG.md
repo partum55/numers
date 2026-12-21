@@ -6,6 +6,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- `numers.memmap`, arrays on memory-mapped files (modes `r`, `r+`, `w+` and `c`), `numers.load(..., mmap_mode=)` and
+  `numers.lib._format_impl.open_memmap`. Slices and views stay memory-mapped.
+- `numers.nditer` and `numers.nested_iters`, with buffering, external loops, reductions and allocated operands.
+
 ## [1.1.0] - 2026-12-21
 
 numers 1.1.0 computes with the dtypes that 1.0.0 could only store (strings, dates and times, structured arrays),

@@ -74,6 +74,8 @@ and `expm1` of complex infinities is not NaN throughout.
   would not.
 - **`nanvar` and `nanstd` take no `mean=`.** A quantile between two equal infinities is that infinity, not NaN.
 - **`Array.resize` never invalidates another array's memory.** With `refcheck=False`, views and buffers of the array keep the old memory, where NumPy leaves them pointing at freed memory. Weak references are not checked (arrays do not support them). As in NumPy, `refcheck` can refuse a lone array from Python 3.14 on, and cannot always tell a second name for it.
+- **`memmap`** needs an `offset` aligned for the dtype, and maps only native byte order. `open_memmap` is in `numers.lib._format_impl` (there is no `numers.lib.format`). Only slices and views stay `memmap` instances: copies are plain arrays.
+- **`nditer`** refuses writes to a chunk that repeats one element (the stride-0 chunk of a reduction with `external_loop`), as numers does for every self-overlapping view.
 - **`Array.flat`** has no public type (`numpy.flatiter`), and works for more than 32 dimensions.
 - **`r_`/`c_` make no matrices:** the `'r'`/`'c'` directives and matrix strings raise `NotImplementedError`.
 - **`shares_memory` is always exact:** `max_work` never makes it give up with `TooHardError`.
@@ -81,7 +83,7 @@ and `expm1` of complex infinities is not NaN throughout.
 - **`trim_zeros` of nested lists returns an array**; a 1-d list or tuple gives a list or tuple.
 - **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `frompyfunc` returns a plain function over broadcast arrays (no object dtype).
 - **`linalg`:** `svd(hermitian=True)` is the plain SVD.
-- **I/O:** `load` reads whole files (no `mmap_mode=`, no `memmap`) and `NpzFile` loads every entry at once; text encodings are UTF-8 and Latin-1.
+- **I/O:** `load` without `mmap_mode=` reads whole files and `NpzFile` loads every entry at once; text encodings are UTF-8 and Latin-1.
 - **NumPy interop:** NumPy functions and ufuncs called on numers arrays run in numers, under NumPy's `errstate`, and return numers arrays. What numers lacks runs in NumPy on converted arguments. A NumPy ufunc called with `out=...` on 0-d numers arrays returns a scalar, because NumPy does not pass `out=...` on. `__array_namespace__` returns `numers`. DLPack export is versioned (1.0, with the read-only flag) when the consumer asks for it, else legacy.
 - **NumPy takes numers types as dtypes.** `numpy.dtype(numers.float64)` and `numpy.zeros(3, dtype=numers.dtype('f4'))` work through `__numpy_dtype__`, which looks NumPy up in `sys.modules` and never imports it. `metadata` is not passed on.
 - **`dtype.newbyteorder` raises `NotImplementedError` for a non-native order** of dtypes of several bytes, and `dtype * n` raises too (no subarray dtypes outside structured dtypes).
@@ -133,7 +135,7 @@ files, and `numers.ma`. What is still missing raises `NotImplementedError` (or `
 - `numers.char.split`, `rsplit` and `splitlines` (they need object arrays), and `encode`/`decode` with encodings other
   than UTF-8, ASCII and Latin-1;
 - `numers.ma`: structured masked arrays, `out=` in masked reductions, and `mr_` with a string directive;
-- `memmap` and `load(mmap_mode=...)`, `nditer`, `longdouble`, and `PCG64DXSM`, `Philox` and `SFC64` in `numers.random`.
+- `longdouble`, and `PCG64DXSM`, `Philox` and `SFC64` in `numers.random`.
 
 The object dtype, `StringDType` and non-native byte order are not planned.
 

@@ -33,6 +33,9 @@ impl Array {
     ) -> Result<Self> {
         let layout = Layout::new(shape, strides)?;
         check_bounds(&storage, offset, dtype, &layout)?;
+        if writeable && storage.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
         Ok(Array {
             storage,
             offset,

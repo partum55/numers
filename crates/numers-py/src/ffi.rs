@@ -13,11 +13,11 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList};
 
-use numers::{Array, DType, Order, Storage};
+use numers::{Array, DType, MapMode, Order, Storage};
 
 use crate::array::PyArray;
 use crate::dtype::from_buffer_format;
-use crate::error::unsupported;
+use crate::error::{guard, unsupported};
 
 /// What a buffer view of an Array holds until it is released: the array, which keeps the storage
 /// alive, and the shape and strides the view points into.
@@ -672,3 +672,67 @@ pub fn buffer_writable(obj: &Bound<'_, PyAny>) -> bool {
         }
     }
 }
+
+/// The file behind an open Python file object, as a handle of its own.
+fn file_of(file: &Bound<'_, PyAny>) -> PyResult<std::fs::File> {
+    let fd = file.call_method0("fileno")?;
+    #[cfg(unix)]
+    let owned = {
+        // SAFETY: the Python file, alive for this call, keeps the descriptor open.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd.extract()?) };
+        fd.try_clone_to_owned()?
+    };
+    #[cfg(windows)]
+    let owned = {
+        // Python gives the C runtime's descriptor of the handle.
+        let handle = file
+            .py()
+            .import("msvcrt")?
+            .call_method1("get_osfhandle", (fd,))?;
+        let handle: isize = handle.extract()?;
+        // SAFETY: as above, for the handle.
+        let handle = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle as _) };
+        handle.try_clone_to_owned()?
+    };
+    Ok(owned.into())
+}
+
+/// An array on the bytes of an open Python file (`numpy.memmap`).
+pub fn map_file(
+    file: &Bound<'_, PyAny>,
+    dtype: DType,
+    mode: MapMode,
+    offset: u64,
+    shape: Option<&[usize]>,
+    order: Order,
+) -> PyResult<Array> {
+    let handle = file_of(file)?;
+    guard(file.py(), "memmap", || {
+        // SAFETY: as in NumPy, a memmap is only good while no one shrinks its file.
+        unsafe { numers::memmap::map_file(&handle, dtype, mode, offset, shape, order) }
+    })
+}
+
+/// The array of an open `.npy` file, and the offset of its elements; of a file that is written
+/// here if `new` gives the dtype, shape, Fortran order and format version.
+pub fn map_npy(
+    file: &Bound<'_, PyAny>,
+    mode: MapMode,
+    new: Option<NewNpy>,
+) -> PyResult<(Array, u64)> {
+    let mut handle = file_of(file)?;
+    guard(file.py(), "memmap", || {
+        // SAFETY: as in `map_file`.
+        unsafe {
+            match new {
+                Some((dtype, shape, fortran, version)) => {
+                    numers::memmap::create_npy(&mut handle, dtype, &shape, fortran, version)
+                }
+                None => numers::memmap::map_npy(&mut handle, mode),
+            }
+        }
+    })
+}
+
+/// The dtype, shape, Fortran order and format version of a new `.npy` file.
+pub type NewNpy = (DType, Vec<usize>, bool, Option<(u8, u8)>);

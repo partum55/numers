@@ -46,6 +46,7 @@ from ._scalars import (bool, bytes_, character, complex64, complex128, complexfl
                        signedinteger, str_, timedelta64, uint8, uint16, uint32, uint64, unsignedinteger, void)
 from ._datetime import (busday_count, busday_offset, busdaycalendar, datetime_as_string, datetime_data, is_busday,
                         isnat)
+from ._numers import memmap, nditer, nested_iters
 from . import lib, rec
 from .rec import recarray, record
 

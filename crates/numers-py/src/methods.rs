@@ -23,7 +23,7 @@ fn inner(slf: &Bound<'_, PyArray>) -> Array {
 }
 
 fn view(slf: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
-    Ok(Py::new(slf.py(), PyArray::derived(slf, a))?.into_any())
+    Ok(PyArray::wrap_view(slf, a)?.into_any())
 }
 
 fn out_inner(out: &Option<Bound<'_, PyArray>>) -> Option<Array> {

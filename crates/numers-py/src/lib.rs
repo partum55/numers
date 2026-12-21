@@ -17,8 +17,10 @@ mod io;
 mod linalg;
 mod ma;
 mod math;
+mod memmap;
 mod methods;
 mod misc;
+mod nditer;
 mod options;
 mod poly;
 mod random;
@@ -228,5 +230,9 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(datetime::busday_count, m)?)?;
     m.add_function(wrap_pyfunction!(datetime::is_busday, m)?)?;
     ma::register(m)?;
+    m.add_class::<memmap::Memmap>()?;
+    m.add_function(wrap_pyfunction!(memmap::_open_memmap, m)?)?;
+    m.add_class::<nditer::PyNdIter>()?;
+    m.add_function(wrap_pyfunction!(nditer::nested_iters, m)?)?;
     Ok(())
 }

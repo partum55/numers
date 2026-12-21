@@ -16,6 +16,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `matmul` (`@`) of a big float matrix that is the transpose of a C-contiguous one (`X.T @ y`, `X.T @ X`) hands
   the original to faer as a transposed view instead of copying `X.T` first: 12x faster for `X.T @ g` with `X` of
   400,000 x 26, and `X.T @ X` faster than NumPy there.
+- A matrix times a vector (`X @ v`, `v @ X`, `X.T @ v`, also `matvec` and `vecmat`) of float32 and float64 runs on
+  its own kernels on all threads instead of faer's one-thread matrix product: 2x–4x faster for tall matrices
+  (`X @ v` with `X` of 400,000 x 26 from 11.5 ms to about 3.5 ms) and 4x for wide ones.
 - `sort` of fewer than 32,768 elements whose keys need five radix passes or more (float64, 64-bit integers that
   vary in most of their bits) compares the same keys instead: 1.4x–2.3x faster from 1,500 elements, with the same
   order. `argsort` and arrays of 32-bit keys keep the radix sort, which is faster for them.

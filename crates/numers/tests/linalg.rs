@@ -104,6 +104,37 @@ fn matmul_strided_and_10d_batch() {
     assert_eq!(reals(&p), [2.0, 3.0, 6.0, 11.0, 10.0, 19.0, 14.0, 27.0]);
 }
 
+/// Wide matrices, whose rows are added up by blocks of columns: the last block is a partial one.
+#[test]
+fn vector_times_wide_matrix() {
+    for (m, k) in [(3, 5000), (7, 9000)] {
+        let x = f64a(
+            &(0..m * k)
+                .map(|i| (i % 97) as f64 - 48.0)
+                .collect::<Vec<_>>(),
+            &[m, k],
+        );
+        let w = f64a(&(0..m).map(|i| i as f64 + 1.0).collect::<Vec<_>>(), &[m]);
+        let got = reals(&linalg::matmul(&w, &x).unwrap());
+        let xs = reals(&x);
+        for (j, g) in got.iter().enumerate() {
+            let want: f64 = (0..m).map(|i| (i as f64 + 1.0) * xs[i * k + j]).sum();
+            assert_eq!(*g, want, "column {j}");
+        }
+    }
+}
+
+/// `x @ v` by plain loops, to check the matrix-vector kernels against.
+fn naive_matvec(x: &Array, v: &Array) -> numers::Result<Array> {
+    let (xs, vs) = (reals(x), reals(v));
+    let k = vs.len();
+    let out: Vec<f64> = xs
+        .chunks(k)
+        .map(|r| r.iter().zip(&vs).map(|(a, b)| a * b).sum())
+        .collect();
+    Ok(f64a(&out, &[out.len()]))
+}
+
 /// `x.T @ y` and `y @ x.T` big enough for faer, where `x.T` goes in as a view: the same as with copies.
 #[test]
 fn matmul_of_big_transposes_matches_copies() {
@@ -118,10 +149,20 @@ fn matmul_of_big_transposes_matches_copies() {
         &(0..n).map(|i| (i % 13) as f64 - 6.0).collect::<Vec<_>>(),
         &[n],
     );
+    let k_vec = f64a(
+        &(0..k).map(|i| i as f64 * 0.5 - 3.0).collect::<Vec<_>>(),
+        &[k],
+    );
     let xt = x.t();
     let copy = xt.copy(Order::C);
     for (got, want) in [
         (linalg::matmul(&xt, &v), linalg::matmul(&copy, &v)),
+        (linalg::matmul(&x, &k_vec), naive_matvec(&x, &k_vec)),
+        (
+            linalg::matmul(&v, &x),
+            linalg::matmul(&v, &x.copy(Order::F)),
+        ),
+        (linalg::matmul(&k_vec, &xt), naive_matvec(&x, &k_vec)),
         (linalg::matmul(&xt, &x), linalg::matmul(&copy, &x)),
         (linalg::matmul(&x, &xt), linalg::matmul(&x, &copy)),
         (

@@ -39,6 +39,25 @@ fn overridden<'py>(
     out: Option<&Obj<'py>>,
     kw: &Bound<'py, PyDict>,
 ) -> PyResult<Option<Py<PyAny>>> {
+    // NEP 13: an object of another library, before the masked arrays it may be computed with.
+    let foreign = args.iter().chain(out).find_map(|o| {
+        let u = o.get_type().getattr("__array_ufunc__").ok()?;
+        let own = !o.is_instance_of::<PyArray>() && u.is_instance_of::<pyo3::types::PyFunction>();
+        own.then_some((u, o))
+    });
+    if let Some((u, o)) = foreign {
+        if let Some(o) = out {
+            kw.set_item("out", (o,))?;
+        }
+        let mut all = vec![
+            o.clone(),
+            py.import("numers")?.getattr(name)?,
+            PyString::new(py, "__call__").into_any(),
+        ];
+        all.extend(args.iter().cloned());
+        let r = u.call(PyTuple::new(py, all)?, Some(kw))?;
+        return Ok((!r.is(py.NotImplemented())).then(|| r.unbind()));
+    }
     let Some(h) = args.iter().chain(out).find_map(hook) else {
         return Ok(None);
     };
@@ -49,9 +68,9 @@ fn overridden<'py>(
     Ok((!r.is(py.NotImplemented())).then(|| r.unbind()))
 }
 
-/// The `__numers_ufunc__` of the type of `o`, for objects that are not arrays or numbers.
-fn hook<'py>(o: &Obj<'py>) -> Option<Obj<'py>> {
-    if o.is_instance_of::<PyArray>()
+/// The `__numers_ufunc__` of the type of `o`, for objects that are not plain arrays or numbers.
+pub fn hook<'py>(o: &Obj<'py>) -> Option<Obj<'py>> {
+    if o.is_exact_instance_of::<PyArray>()
         || o.is_none()
         || o.is_exact_instance_of::<PyFloat>()
         || o.is_exact_instance_of::<PyInt>()

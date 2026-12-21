@@ -267,7 +267,11 @@ impl Check<'_> {
         };
         let invalid = |e| self.fail(Reason::Invalid(e));
         let args = [Arg::Array(self.x), Arg::Array(self.y)];
-        let held = crate::ufunc::call(op, &args, None).map_err(invalid)?.array;
+        let held = if matches!(op, Ufunc::Equal) && self.x.dtype().kind_char() == 'V' {
+            crate::structured::compare(self.x, self.y, false).map_err(invalid)?
+        } else {
+            crate::ufunc::call(op, &args, None).map_err(invalid)?.array
+        };
         let held: Vec<RawBool> = held.to_vec().ok_or_else(|| invalid(Error::InvalidValue))?;
         let failing: Vec<usize> = (0..held.len()).filter(|&i| !bool::from(held[i])).collect();
         let Some(&first) = failing.first() else {

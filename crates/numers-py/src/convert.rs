@@ -505,6 +505,11 @@ fn discover<'py>(
         leaves.push(Leaf::Obj(obj.clone()));
         return Ok(());
     }
+    if let Some(x) = masked_element(obj, want)? {
+        check_leaf(depth, &[], shape, leaf_depth)?;
+        leaves.push(Leaf::Obj(x));
+        return Ok(());
+    }
     let a = to_array(obj, None)?.0;
     if depth + a.ndim() > ndmax && ndmax < MAX_NDIM {
         return Err(too_deep());
@@ -519,6 +524,20 @@ fn discover<'py>(
     }
     a.for_each_scalar(|_, s| leaves.push(Leaf::Elem(s)))
         .map_err(|e| numers_err(obj.py(), e))
+}
+
+/// `numers.ma.masked` as an element of an array of `dtype`: NaN, or an error for integers.
+fn masked_element<'py>(
+    obj: &Bound<'py, PyAny>,
+    dtype: Option<DType>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if !obj.is_instance_of::<PyArray>() || obj.is_exact_instance_of::<PyArray>() {
+        return Ok(None);
+    }
+    match obj.getattr_opt("_element")? {
+        Some(f) => f.call1((dtype.is_some_and(|d| d.is_integer()),)).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// A leaf of `sub` shape at `depth`: all leaves must end at the same depth with the same shape.
@@ -816,7 +835,8 @@ pub fn _asarray<'py>(
         out = guard(py, "array", || out.view(0, &shape, &strides))?;
     }
     match obj.cast::<PyArray>() {
-        Ok(_) if !changed => Ok(obj.clone()),
+        // `asarray` of a subclass (a record array, a masked array) is a plain array.
+        Ok(_) if !changed && obj.is_exact_instance_of::<PyArray>() => Ok(obj.clone()),
         Ok(arr) => Ok(Bound::new(py, PyArray::derived(arr, out))?.into_any()),
         Err(_) => {
             let base = base.filter(|_| out.shares_storage(&a));
@@ -1074,6 +1094,8 @@ pub fn full(
 /// `a[key] = value` on the core array.
 pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny>) -> PyResult<()> {
     use numers::index::IndexValue;
+    let held = masked_element(value, Some(a.dtype()))?;
+    let value = held.as_ref().unwrap_or(value);
     let record = a.dtype().fields().is_some();
     if a.dtype().is_numeric() && is_number(value)? {
         let s = coerce(value, a.dtype())?;

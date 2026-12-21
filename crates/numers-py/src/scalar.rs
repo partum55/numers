@@ -451,6 +451,10 @@ impl Operand {
     /// `NotImplemented`). Only exact Python numbers are weak: `numpy.float64` keeps its dtype.
     pub fn of(obj: &Bound<'_, PyAny>) -> PyResult<Option<Operand>> {
         if let Ok(a) = obj.cast::<crate::array::PyArray>() {
+            // A subclass that takes ufunc calls itself (a masked array) handles the operator.
+            if crate::ufunc::hook(obj).is_some() {
+                return Ok(None);
+            }
             return Ok(Some(Operand::Array(a.borrow().inner.clone())));
         }
         if is_scalar(obj)? || obj.is_instance_of::<PyBool>() {
@@ -475,11 +479,12 @@ impl Operand {
         if let Ok(c) = obj.cast_exact::<PyComplex>() {
             return Ok(Some(Operand::Complex(Complex::new(c.real(), c.imag()))));
         }
-        // NEP 13: an object with `__array_ufunc__ = None` (a masked array) handles the operator.
+        // NEP 13: an object with `__array_ufunc__ = None`, or with one of its own (written in
+        // Python, unlike that of NumPy's arrays), handles the operator.
         if obj
             .get_type()
             .getattr("__array_ufunc__")
-            .is_ok_and(|u| u.is_none())
+            .is_ok_and(|u| u.is_none() || u.is_instance_of::<pyo3::types::PyFunction>())
         {
             return Ok(None);
         }

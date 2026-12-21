@@ -582,8 +582,10 @@ impl Array {
         let (expanded, is_advanced) = expand_ellipsis(self.ndim(), key)?;
         if !is_advanced {
             let (view, used_int) = basic_view(self, &expanded)?;
-            // NumPy: `a[()]` on a 0-d array (empty key) yields a scalar too; `a[...]` stays an array.
-            if view.ndim() == 0 && (used_int || key.is_empty()) {
+            // NumPy: `a[()]` on a 0-d array (empty key) yields a scalar too; `a[...]` and `a[0, ...]`
+            // stay arrays.
+            let whole = key.iter().any(|k| matches!(k, IndexItem::Ellipsis));
+            if view.ndim() == 0 && (used_int || key.is_empty()) && !whole {
                 let dtype = self.dtype();
                 if dtype.is_numeric() || dtype.is_time() {
                     return Ok(IndexOutput::Scalar(view.get_scalar(&[])?));

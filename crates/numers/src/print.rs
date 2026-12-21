@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::array::Array;
 use crate::dtype::{DType, Item};
+use crate::error::Result;
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
 use crate::scalar::Scalar;
@@ -227,18 +228,52 @@ pub fn array_str(a: &Array, o: &PrintOptions) -> String {
 
 fn format_array(a: &Array, o: &PrintOptions, sep: &str, prefix: &str, width: isize) -> String {
     assert!(!o.legacy, "NumPy's legacy printing modes are not ported");
-    if a.is_empty() {
-        return "[]".into();
+    laid_out(a.shape(), o, sep, prefix, width, |shown| {
+        Ok(words(a, shown, o))
+    })
+    .expect("the words are there")
+}
+
+/// The words of `word(index)` in brackets, in an array of `shape`, laid out and cut short as
+/// [`array2string`] does.
+pub(crate) fn layout_words(
+    shape: &[usize],
+    o: &PrintOptions,
+    sep: &str,
+    prefix: &str,
+    word: impl Fn(&[usize]) -> Result<String>,
+) -> Result<String> {
+    laid_out(shape, o, sep, prefix, o.linewidth as isize, |shown| {
+        let mut all = vec![Vec::with_capacity(shape.len())];
+        for list in shown {
+            all = all
+                .iter()
+                .flat_map(|at| list.iter().map(move |&i| [at.as_slice(), &[i]].concat()))
+                .collect();
+        }
+        all.iter().map(|at| word(at)).collect()
+    })
+}
+
+fn laid_out(
+    shape: &[usize],
+    o: &PrintOptions,
+    sep: &str,
+    prefix: &str,
+    width: isize,
+    words: impl FnOnce(&[Vec<usize>]) -> Result<Vec<String>>,
+) -> Result<String> {
+    let len: usize = shape.iter().product();
+    if len == 0 {
+        return Ok("[]".into());
     }
     // ponytail: edgeitems 0 is clamped to 1; NumPy then prints "..." and the last element only.
     let edge = o.edgeitems.max(1);
-    let cut: Vec<bool> = a
-        .shape()
+    let cut: Vec<bool> = shape
         .iter()
-        .map(|&n| a.len() > o.threshold && n > 2 * edge)
+        .map(|&n| len > o.threshold && n > 2 * edge)
         .collect();
-    let shown: Vec<Vec<usize>> = a
-        .shape()
+    let shown: Vec<Vec<usize>> = shape
         .iter()
         .zip(&cut)
         .map(|(&n, &c)| {
@@ -250,14 +285,14 @@ fn format_array(a: &Array, o: &PrintOptions, sep: &str, prefix: &str, width: isi
         })
         .collect();
     let layout = Layout {
-        words: words(a, &shown, o),
+        words: words(&shown)?,
         grid: shown.iter().map(Vec::len).collect(),
         cut,
         edge,
         sep,
     };
     let hanging = " ".repeat(1 + prefix.chars().count());
-    layout.recurse(0, 0, &hanging, width)
+    Ok(layout.recurse(0, 0, &hanging, width))
 }
 
 /// The shown elements, formatted, in row-major order: `shown` lists the indices on each axis.

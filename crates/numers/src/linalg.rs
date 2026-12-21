@@ -375,6 +375,31 @@ fn matmul_loop<T: Copy>(
 }
 
 /// [`matmul_loop`] with faer's matrix product, for float and complex elements.
+/// A matrix times a vector, `[m, k, n]` with `n == 1` or `m == 1`, by the kernels for it rather
+/// than a matrix product: faer takes one thread below `GEMM_THREADS`, and these memory-bound loops
+/// want them all. `x` and `y` hold their operands in C order, or their transposes where `t`.
+fn matrix_vector<T: crate::kernels::element::Element + Send + Sync>(
+    x: &[T],
+    y: &[T],
+    [m, k, n]: [usize; 3],
+    [ta, tb]: [bool; 2],
+) -> Vec<T> {
+    use crate::kernels::reduce::{rows_dot, weighted_rows};
+    if n == 1 {
+        // x @ y: the rows of x (C order) against y, or y weighting the rows of x's transpose.
+        if ta {
+            weighted_rows(x, y, k, m)
+        } else {
+            rows_dot(x, y, m, k)
+        }
+    } else if tb {
+        // x @ y with y the transpose of n rows of k: each row against x.
+        rows_dot(y, x, n, k)
+    } else {
+        weighted_rows(y, x, k, n)
+    }
+}
+
 /// `s` as a `rows` by `cols` matrix for faer; `t` if `s` holds its transpose in C order (`x.T` of a
 /// C-contiguous `x`), which faer then reads through `.transpose()`, with no copy.
 fn faer_view<E>(s: &[E], rows: usize, cols: usize, t: bool) -> MatRef<'_, E> {
@@ -521,7 +546,9 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
     macro_rules! float {
         ($t:ty) => {{
             let (x, y) = (c_slice::<$t>(&a_c)?, c_slice::<$t>(&b_c)?);
-            if big {
+            if big && batch.is_empty() && (bn == 1 || am == 1) {
+                matrix_vector(x, y, dims, flags)
+            } else if big {
                 matmul_faer(x, y, &starts, dims, flags, 0.0, 1.0)
             } else {
                 matmul_loop(x, y, &starts, dims, 0.0, |o: $t, x: $t, y: $t| o + x * y)

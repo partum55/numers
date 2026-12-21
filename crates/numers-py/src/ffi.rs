@@ -11,7 +11,7 @@ use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyBufferError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyMemoryView};
 
 use numers::{Array, DType, Order, Storage};
 
@@ -538,9 +538,17 @@ pub fn from_dlpack_capsule(capsule: &Bound<'_, PyAny>) -> PyResult<Array> {
 
 /// A zero-copy array on the PEP 3118 buffer of `obj`; `None` if it has none.
 pub fn from_buffer(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
-    let Ok(buf) = PyUntypedBuffer::get(obj) else {
-        // Not a buffer (or not one of strided items): try the next protocol.
-        return Ok(None);
+    let buf = match PyUntypedBuffer::get(obj) {
+        Ok(buf) => buf,
+        // ctypes objects leave out the strides, which a memoryview fills in.
+        Err(e) if e.is_instance_of::<PyBufferError>(obj.py()) => {
+            match PyMemoryView::from(obj).and_then(|m| PyUntypedBuffer::get(m.as_any())) {
+                Ok(buf) => buf,
+                Err(_) => return Ok(None),
+            }
+        }
+        // Not a buffer: try the next protocol.
+        Err(_) => return Ok(None),
     };
     if buf.suboffsets().is_some() {
         return Err(unsupported("indirect buffers"));

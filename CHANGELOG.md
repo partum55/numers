@@ -6,6 +6,27 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- `numers.typing` (`NDArray`, `ArrayLike`, `DTypeLike`, `NBitBase`); `ndarray`, `dtype` and the number classes take
+  parameters in annotations, and the stubs say so to type checkers.
+- `numers.random`: the bit generators `PCG64DXSM`, `Philox` and `SFC64`, bit for bit NumPy's, and the modules
+  `random.bit_generator` and `random.mtrand`.
+- `numers.emath`, which gives complex results outside the real domain (`numers::scimath` in Rust).
+- `longdouble` and `float128` as names of `float64`, `clongdouble` and `complex256` as names of `complex128`, also as
+  dtype strings (`'g'`, `'G'`).
+- `numers.lib`: `stride_tricks` (`as_strided`, `sliding_window_view`; `numers::stride_tricks` in Rust), `mixins`,
+  `format`, `array_utils`, `introspect`, `npyio`, `scimath`, `NumpyVersion`, `Arrayterator`.
+- `numers.dtypes`, `numers.ctypeslib`, `flatiter`, `info`, the rest of `numers.testing` and `numers.exceptions`.
+
+### Changed
+
+- The `AttributeError` for `object_`, `f2py`, `core`, `get_include` and `test` says why numers leaves them out.
+
+### Fixed
+
+- `save` writes field names that are not ASCII as NumPy does: Latin-1 in `.npy` format 1.0, else format 3.0.
+
 ## [1.1.0] - 2026-12-21
 
 numers 1.1.0 computes with the dtypes that 1.0.0 could only store (strings, dates and times, structured arrays),

@@ -65,7 +65,12 @@ def load(file, mmap_mode=None, allow_pickle=False, fix_imports=True, encoding="A
 
 
 def save(file, arr, allow_pickle=True, fix_imports=True):
-    _write(file, _n._save_npy(arr), ".npy")
+    data = _n._save_npy(arr)
+    if data[6] > 1:  # the version of the format
+        import warnings
+        warnings.warn(f"Stored array in format {data[6]}.0. It can only be read by NumPy >= "
+                      f"{'1.9' if data[6] == 2 else '1.17'}", UserWarning, stacklevel=2)
+    _write(file, data, ".npy")
 
 
 def _names(args, kwds):

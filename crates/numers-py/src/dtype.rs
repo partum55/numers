@@ -8,8 +8,8 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyMappingProxy, PySequence,
-    PyString, PyTuple, PyType,
+    PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyGenericAlias, PyInt, PyList, PyMappingProxy,
+    PySequence, PyString, PyTuple, PyType,
 };
 
 use numers::{DType, Field, INTP, StructLayout};
@@ -18,7 +18,7 @@ use crate::error::repr;
 
 /// A dtype, its `metadata`, and the shape that a field of several elements has in each record
 /// (empty for every dtype an array can have).
-#[pyclass(name = "dtype", module = "numers", frozen, mapping)]
+#[pyclass(name = "dtype", module = "numers", frozen, mapping, subclass)]
 pub struct PyDType(pub DType, Option<Py<PyDict>>, Vec<usize>);
 
 impl From<DType> for PyDType {
@@ -470,6 +470,15 @@ impl PyDType {
             return Err(subarray());
         }
         Bound::new(py, PyDType(d, metadata, shape))
+    }
+
+    /// `dtype[float64]` in annotations.
+    #[classmethod]
+    fn __class_getitem__<'py>(
+        cls: &Bound<'py, PyType>,
+        item: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyGenericAlias>> {
+        PyGenericAlias::new(cls.py(), cls.as_any(), item)
     }
 
     #[getter]

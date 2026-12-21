@@ -18,7 +18,7 @@ sctypeDict = {name: _n.dtype(name).type for name in (
     "bool", "float16", "float32", "float64", "complex64", "complex128", "int8", "byte", "uint8", "ubyte", "int16",
     "short", "uint16", "ushort", "int32", "intc", "uint32", "uintc", "int64", "long", "uint64", "ulong", "longlong",
     "ulonglong", "intp", "uintp", "double", "cdouble", "single", "csingle", "half", "bool_", "int_", "uint", "float",
-    "complex", "int", "str", "str_", "bytes", "bytes_", "void", "datetime64", "timedelta64")}
+    "complex", "longdouble", "clongdouble", "float128", "complex256", "int", "str", "str_", "bytes", "bytes_", "void", "datetime64", "timedelta64")}
 
 
 def common_type(*arrays):

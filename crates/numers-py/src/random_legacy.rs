@@ -1,5 +1,5 @@
 //! `numers.random.RandomState`, the legacy API, on [`numers::random::RandomState`]. The functions of
-//! the module (`seed`, `rand`, ...) are the methods of one instance, made in `numers/random.py`.
+//! the module (`seed`, `rand`, ...) are the methods of one instance, made in `numers/random/__init__.py`.
 #![forbid(unsafe_code)]
 
 use std::mem::swap;

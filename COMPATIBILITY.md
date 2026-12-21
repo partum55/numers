@@ -74,10 +74,15 @@ and `expm1` of complex infinities is not NaN throughout.
   would not.
 - **`nanvar` and `nanstd` take no `mean=`.** A quantile between two equal infinities is that infinity, not NaN.
 - **`Array.resize` never invalidates another array's memory.** With `refcheck=False`, views and buffers of the array keep the old memory, where NumPy leaves them pointing at freed memory. Weak references are not checked (arrays do not support them). As in NumPy, `refcheck` can refuse a lone array from Python 3.14 on, and cannot always tell a second name for it.
-- **`Array.flat`** has no public type (`numpy.flatiter`), and works for more than 32 dimensions.
+- **`Array.flat`** works for more than 32 dimensions.
 - **`r_`/`c_` make no matrices:** the `'r'`/`'c'` directives and matrix strings raise `NotImplementedError`.
 - **`shares_memory` is always exact:** `max_work` never makes it give up with `TooHardError`.
 - **`typecodes`, `sctypeDict` and `ScalarType` list only the dtypes numers has.** `setbufsize` is accepted and changes nothing but `getbufsize()`.
+- **`longdouble` (`float128`) is `float64` and `clongdouble` (`complex256`) is `complex128`**: numers has no extended precision. Data of 16-byte floats (`'<f16'`) is refused, not misread.
+- **`numers.dtypes` classes** take part in `isinstance` and `issubclass`, but `type(dtype)` is always `numers.dtype`. The C types are other names of the sized ones: `LongLongDType` is `Int64DType`.
+- **`lib.stride_tricks.as_strided` never leaves the memory of its array**: shapes and strides that would raise `ValueError`, whatever `check_bounds` is.
+- **`__array_ufunc__`** of other classes gets the call of a numers ufunc only if they inherit `numers.lib.mixins.NDArrayOperatorsMixin`, and not from methods such as `reduce`.
+- **`numers.lib.format`** reads headers of non-native byte order only as part of the whole file (`read_array`).
 - **`trim_zeros` of nested lists returns an array**; a 1-d list or tuple gives a list or tuple.
 - **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `frompyfunc` returns a plain function over broadcast arrays (no object dtype).
 - **`linalg`:** `svd(hermitian=True)` is the plain SVD.
@@ -115,8 +120,7 @@ and `expm1` of complex infinities is not NaN throughout.
 - **`fix` follows the `trunc` ufunc**, so it has the same dtype rules.
 
 ### numpy.random
-- **The same seed gives NumPy's numbers**, for `Generator` on `PCG64` or `MT19937`, and for the legacy `RandomState` and the module-level functions (`seed`, `rand`, `randn`, `randint`, `normal`, ...), which share one global `RandomState` that threads can use at once. The exceptions are the `multivariate_normal` methods below.
-- **`PCG64DXSM`, `Philox` and `SFC64` are not ported** (`AttributeError`).
+- **The same seed gives NumPy's numbers**, for `Generator` on `PCG64`, `PCG64DXSM`, `MT19937`, `Philox` or `SFC64`, and for the legacy `RandomState` and the module-level functions (`seed`, `rand`, `randn`, `randint`, `normal`, ...), which share one global `RandomState` that threads can use at once. The exceptions are the `multivariate_normal` methods below.
 - **`multivariate_normal` with `method='svd'` or `'eigh'` can draw differently from NumPy for the same seed.** `'svd'` is the default of `Generator` and the only method of `RandomState`. The factor's singular/eigen-vector signs come from faer, not LAPACK; NumPy's own depend on the LAPACK it was built with. The distribution is the same, and so is the number of draws taken. `method='cholesky'` matches NumPy exactly for 2-d covariances; from 3-d on, NumPy's BLAS `x @ L.T` can round the last bit differently. The `svd` positive-semidefinite check of `Generator` is not NumPy's `allclose` test (that of `RandomState` is).
 - **Not ported:** `BitGenerator.lock`/`capsule`/`ctypes`/`cffi`, reading pickles made by NumPy, and `SeedSequence` objects other than numers' own (`ISeedSequence`).
 - **Object and string arrays** cannot be drawn from or shuffled, as elsewhere in numers; lists of any objects can be shuffled.
@@ -133,9 +137,10 @@ files, and `numers.ma`. What is still missing raises `NotImplementedError` (or `
 - `numers.char.split`, `rsplit` and `splitlines` (they need object arrays), and `encode`/`decode` with encodings other
   than UTF-8, ASCII and Latin-1;
 - `numers.ma`: structured masked arrays, `out=` in masked reductions, and `mr_` with a string directive;
-- `memmap` and `load(mmap_mode=...)`, `nditer`, `longdouble`, and `PCG64DXSM`, `Philox` and `SFC64` in `numers.random`.
+- `memmap` and `load(mmap_mode=...)`, and `nditer`.
 
-The object dtype, `StringDType` and non-native byte order are not planned.
+The object dtype, `StringDType` and non-native byte order are not planned. `numpy.object_`, `f2py`, `core`,
+`get_include` (numers has no C API) and `test` are left out by design; the `AttributeError` for them says why.
 
 Differences in what works:
 - A dtype without a buffer format (times and raw bytes) goes to NumPy through `__array_interface__`.

@@ -267,7 +267,12 @@ impl Check<'_> {
         };
         let invalid = |e| self.fail(Reason::Invalid(e));
         let args = [Arg::Array(self.x), Arg::Array(self.y)];
-        let held = crate::ufunc::call(op, &args, None).map_err(invalid)?.array;
+        let records = self.x.dtype().kind_char() == 'V' && self.y.dtype().kind_char() == 'V';
+        let held = if records && op == Ufunc::Equal {
+            crate::structured::compare(self.x, self.y, false).map_err(invalid)?
+        } else {
+            crate::ufunc::call(op, &args, None).map_err(invalid)?.array
+        };
         let held: Vec<RawBool> = held.to_vec().ok_or_else(|| invalid(Error::InvalidValue))?;
         let failing: Vec<usize> = (0..held.len()).filter(|&i| !bool::from(held[i])).collect();
         let Some(&first) = failing.first() else {
@@ -553,12 +558,14 @@ pub fn assert_array_max_ulp(
             x.to_vec::<f32>()
                 .expect("F32")
                 .iter()
+                .map(|v| if v.is_nan() { f32::NAN } else { *v }) // all NaNs are one
                 .map(|v| ordered(i64::from(v.to_bits() as i32), i64::from(i32::MIN)))
                 .collect()
         } else {
             x.to_vec::<f64>()
                 .expect("F64")
                 .iter()
+                .map(|v| if v.is_nan() { f64::NAN } else { *v })
                 .map(|v| ordered(v.to_bits() as i64, i64::MIN))
                 .collect()
         })
@@ -587,6 +594,7 @@ pub fn assert_array_max_ulp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Order;
 
     fn arr(v: &[f64]) -> Array {
         Array::from_vec(v.to_vec(), &[v.len()]).unwrap()
@@ -618,5 +626,16 @@ mod tests {
         assert!(assert_approx_equal(1.2341, 1.2342, 4).is_ok());
         assert!(assert_array_max_ulp(&arr(&[1.0]), &arr(&[1.0 + f64::EPSILON]), 1.0, None).is_ok());
         assert!(assert_array_max_ulp(&arr(&[-0.0]), &arr(&[0.0]), 0.0, None).is_ok());
+        let nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        assert!(assert_array_max_ulp(&arr(&[nan]), &arr(&[-f64::NAN]), 0.0, None).is_ok());
+        let d = DType::parse("i4,f8").unwrap();
+        let (a, b) = (
+            Array::zeros(d, &[2], Order::C).unwrap(),
+            Array::ones(DType::I32, &[2], Order::C).unwrap(),
+        );
+        assert!(assert_array_equal(&a, &a, true).is_ok());
+        let c = a.copy(Order::C);
+        crate::structured::set_field(&c, "f0", &b).unwrap();
+        assert!(assert_array_equal(&a, &c, true).is_err());
     }
 }

@@ -19,7 +19,9 @@ def test_tables():
         assert codes == "".join(c for c in np.typecodes[key] if c in chars or c == "c"), key
         assert all(nr.dtype(c).name == np.dtype(c).name for c in codes)
     for name, cls in nr.sctypeDict.items():
-        assert nr.dtype(cls).name == np.dtype(np.sctypeDict[name]).name, name
+        want = np.dtype(np.sctypeDict[name]).name
+        # The long doubles of numers are doubles.
+        assert nr.dtype(cls).name == {"float128": "float64", "complex256": "complex128"}.get(want, want), name
     theirs = {t.__name__ for t in np.ScalarType}
     assert {t.__name__ for t in nr.ScalarType} <= theirs and bool in nr.ScalarType and nr.bool in nr.ScalarType
 

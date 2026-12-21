@@ -29,7 +29,9 @@ use pyo3::exceptions::{
     PyAttributeError, PyKeyError, PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyMemoryView, PyString, PyTuple};
+use pyo3::types::{
+    PyBytes, PyDict, PyGenericAlias, PyInt, PyList, PyMemoryView, PyString, PyTuple, PyType,
+};
 
 use numers::index::{IndexItem, IndexOutput};
 use numers::reduce::Reduction;
@@ -974,6 +976,15 @@ impl PyArray {
         })
     }
 
+    /// `ndarray[tuple[int, int], dtype[float64]]` in annotations.
+    #[classmethod]
+    fn __class_getitem__<'py>(
+        cls: &Bound<'py, PyType>,
+        item: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyGenericAlias>> {
+        PyGenericAlias::new(cls.py(), cls.as_any(), item)
+    }
+
     /// The tuple of the array's dimensions.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.shape.html
@@ -1710,6 +1721,55 @@ impl Flags {
     #[getter]
     fn writebackifcopy(&self) -> bool {
         false
+    }
+
+    #[getter]
+    fn contiguous(&self, py: Python<'_>) -> bool {
+        self.c_contiguous(py)
+    }
+
+    /// Fortran order and not C order.
+    #[getter]
+    fn fnc(&self, py: Python<'_>) -> bool {
+        self.f_contiguous(py) && !self.c_contiguous(py)
+    }
+
+    #[getter]
+    fn fortran(&self, py: Python<'_>) -> bool {
+        self.f_contiguous(py)
+    }
+
+    /// Fortran order or C order.
+    #[getter]
+    fn forc(&self, py: Python<'_>) -> bool {
+        self.f_contiguous(py) || self.c_contiguous(py)
+    }
+
+    /// Aligned and writeable.
+    #[getter]
+    fn behaved(&self, py: Python<'_>) -> bool {
+        self.aligned(py) && self.writeable(py)
+    }
+
+    #[getter]
+    fn carray(&self, py: Python<'_>) -> bool {
+        self.behaved(py) && self.c_contiguous(py)
+    }
+
+    /// NumPy's test is of any of the three flags, not of all of them.
+    #[getter]
+    fn farray(&self, py: Python<'_>) -> bool {
+        (self.aligned(py) || self.writeable(py) || self.f_contiguous(py)) && !self.c_contiguous(py)
+    }
+
+    /// The flags as the bits of NumPy's C API.
+    #[getter]
+    fn num(&self, py: Python<'_>) -> i32 {
+        i32::from(self.c_contiguous(py))
+            | i32::from(self.f_contiguous(py)) << 1
+            | i32::from(self.owndata(py)) << 2
+            | i32::from(self.aligned(py)) << 8
+            | i32::from(self.writeable(py)) << 10
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<bool> {

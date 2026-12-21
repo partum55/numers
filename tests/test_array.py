@@ -376,7 +376,9 @@ def test_creation():
     same(nr.arange(10, 0, -3), np.arange(10, 0, -3))
     same(nr.ascontiguousarray(nr.arange(6).reshape(2, 3).T), np.ascontiguousarray(np.arange(6).reshape(2, 3).T))
     assert nr.ascontiguousarray(3.0).shape == (1,) and nr.array(1, ndmin=3).shape == (1, 1, 1)
-    assert nr.asanyarray is nr.asarray and nr.newaxis is None and nr.pi == np.pi and nr.euler_gamma == np.euler_gamma
+    assert nr.newaxis is None and nr.pi == np.pi and nr.euler_gamma == np.euler_gamma
+    a = nr.arange(3)
+    assert nr.asanyarray(a) is a
     a = nr.Array((2, 3), dtype="int16")
     assert a.shape == (2, 3) and a.dtype == "int16"
     with pytest.raises(AttributeError, match="numers.memmap is not implemented yet"):

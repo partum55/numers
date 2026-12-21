@@ -111,6 +111,8 @@ sys.meta_path.insert(0, _Finder())
 
 def swap(text):
     text = re.sub(r"^(\s*)import numpy as np\s*$", r"\1import _numers_shim as np", text, flags=re.MULTILINE)
+    text = re.sub(r"^(\s*)import numpy\.ma as ma\s*$", r"\1import _numers_shim.ma as ma", text, flags=re.MULTILINE)
+    text = text.replace("from numpy._core.records import", "from _numers_shim.rec import")
     text = re.sub(r"^(\s*)from numpy import", r"\1from _numers_shim.top import", text, flags=re.MULTILINE)
     return re.sub(r"^(\s*)from numpy((?:\.(?!_)\w+)+) import", r"\1from _numers_shim\2 import", text, flags=re.MULTILINE)
 

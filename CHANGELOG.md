@@ -6,6 +6,28 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+- `numers.ma` works with records: masks with a `bool` for every field, `mvoid`, `make_mask_descr`, `recordmask`,
+  `toflex`/`fromflex`, `flatten_structured_array`, fill values and comparisons field by field, and
+  `numers.ma.mrecords`. Reductions, `cumsum`, `round` and `clip` of masked arrays take `out=`, `ma.average` and
+  `ma.median` several axes, and `ma.mr_` string directives.
+- `array(subok=True)`; `asanyarray` keeps masked and record arrays, and `asarray` makes plain arrays of them;
+  `Array.view(cls)` calls `__array_finalize__`; `Array.choose` takes the choices one by one; `Array.flags` has `fnc`,
+  `forc`, `behaved`, `carray` and `farray`.
+
+### Changed
+- `numers.ma.MaskedArray` is a subclass of `numers.Array` (as in NumPy), and `ma.masked_array` is the class itself.
+  `numers.sum(a)`, `sort`, `zeros_like`, `flip`, `tile` and the like keep or use the mask of `a`.
+- `a[0, ...]` is an array without axes that shares memory with `a`, where it was a scalar.
+
+### Fixed
+- Many differences of `numers.ma` from NumPy that NumPy's own tests found: how masked arrays print, what becomes of the
+  fill value, masks shared with the source, `argsort`, `median` with NaN, `allclose` with infinities, the masks of set
+  operations, assigning `ma.masked` to a plain array, pickling and copying, and the warnings NumPy gives.
+- `numers.save` of a masked array raises instead of dropping the mask. A ufunc called with an object that has its own
+  `__array_ufunc__` leaves the call to it.
+- `a.dtype` is one object for each dtype, so `a.dtype is b.dtype` holds as in NumPy.
+
 ## [1.1.0] - 2026-12-21
 
 numers 1.1.0 computes with the dtypes that 1.0.0 could only store (strings, dates and times, structured arrays),

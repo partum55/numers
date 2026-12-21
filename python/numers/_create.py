@@ -6,24 +6,30 @@ from ._numers import (diag_indices, diag_indices_from, eye, identity, indices, m
                       tril_indices_from, triu_indices, triu_indices_from, vander)
 
 
+def _like(kind, a, dtype, order, subok, shape, *value):
+    out = _n._like(kind, a, dtype, order, shape, *value)
+    like = getattr(type(a), "_numers_like", None) if subok else None  # a masked array passes on its mask
+    return out if like is None else like(a, out)
+
+
 def zeros_like(a, dtype=None, order="K", subok=True, shape=None, *, device=None):
     _check_device(device)
-    return _n._like("zeros", a, dtype, order, shape)
+    return _like("zeros", a, dtype, order, subok, shape)
 
 
 def ones_like(a, dtype=None, order="K", subok=True, shape=None, *, device=None):
     _check_device(device)
-    return _n._like("ones", a, dtype, order, shape)
+    return _like("ones", a, dtype, order, subok, shape)
 
 
 def empty_like(prototype, dtype=None, order="K", subok=True, shape=None, *, device=None):
     _check_device(device)
-    return _n._like("empty", prototype, dtype, order, shape)
+    return _like("empty", prototype, dtype, order, subok, shape)
 
 
 def full_like(a, fill_value, dtype=None, order="K", subok=True, shape=None, *, device=None):
     _check_device(device)
-    return _n._like("full", a, dtype, order, shape, fill_value)
+    return _like("full", a, dtype, order, subok, shape, fill_value)
 
 
 def linspace(start, stop, num=50, endpoint=True, retstep=False, dtype=None, axis=0, *, device=None):

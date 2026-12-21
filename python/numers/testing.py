@@ -106,12 +106,16 @@ def assert_array_compare(comparison, x, y, err_msg="", verbose=True, header="", 
                          equal_inf=True, *, strict=False, names=("ACTUAL", "DESIRED")):
     """Raises ``AssertionError`` unless ``comparison(x, y)`` holds everywhere; NaNs (and infinities of one
     sign) in the same places agree."""
-    from . import asanyarray, isinf, isnan, logical_and, logical_or
+    from . import asanyarray, isinf, isnan, isnat, logical_and, logical_or
     x, y = asanyarray(x), asanyarray(y)
     if x.shape != y.shape and (strict or (x.ndim and y.ndim)):
         raise AssertionError(build_err_msg([x, y], err_msg + f"\n(shapes {x.shape}, {y.shape} mismatch)",
                                            verbose=verbose, header=header, names=names, precision=precision))
     ok = asanyarray(comparison(x, y))
+    if ok.shape != x.shape and ok.size == x.size:
+        ok = ok.reshape(x.shape)
+    if equal_nan and x.dtype.kind in "mM" and x.dtype.kind == y.dtype.kind:
+        ok = logical_or(ok, logical_and(isnat(x), isnat(y)))
     if x.dtype.kind in "fc" and y.dtype.kind in "fc":
         if equal_nan:
             ok = logical_or(ok, logical_and(isnan(x), isnan(y)))

@@ -65,6 +65,8 @@ def load(file, mmap_mode=None, allow_pickle=False, fix_imports=True, encoding="A
 
 
 def save(file, arr, allow_pickle=True, fix_imports=True):
+    if getattr(type(arr), "_numers_methods", None) is not None:
+        arr.tofile(file)  # raises: a file would lose the mask
     _write(file, _n._save_npy(arr), ".npy")
 
 

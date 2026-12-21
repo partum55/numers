@@ -1,7 +1,7 @@
 """Helpers for records (NumPy's ``numpy.lib.recfunctions``), made of the field views, casts, sorts and
 comparisons of the core.
 
-numers.ma has no structured masked arrays yet: where NumPy would mask missing fields (``usemask=True`` and
+These functions do not make masked arrays yet: where NumPy would mask missing fields (``usemask=True`` and
 arrays of different lengths or fields) this raises ``NotImplementedError``; pass ``usemask=False`` to get NumPy's
 fill values. Where nothing is missing the result is a plain array."""
 
@@ -47,7 +47,7 @@ def _fill(a):
 
 
 def _no_mask(what):
-    raise NotImplementedError(f"numers.ma has no structured masked arrays yet: call {what} with usemask=False")
+    raise NotImplementedError(f"{what} does not make masked arrays yet: call it with usemask=False")
 
 
 def _fix_output(output, asrecarray=False):

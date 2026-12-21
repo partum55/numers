@@ -4,7 +4,12 @@ from . import _numers as _n
 
 
 def _a(a):
-    return _n._asarray(a, None, None, None)
+    if type(a) is _n.Array:
+        return a
+    methods = getattr(type(a), "_numers_methods", None)  # a masked array, whose methods take other arguments
+    if methods is not None:
+        return methods(a)
+    return a if isinstance(a, _n.Array) else _n._asarray(a, None, None, None)
 
 
 def _kw(**kw):
@@ -152,7 +157,7 @@ def repeat(a, repeats, axis=None):
 
 
 def choose(a, choices, out=None, mode="raise"):
-    return _a(a).choose(choices, out, mode)
+    return _a(a).choose(choices, out=out, mode=mode)
 
 
 def compress(condition, a, axis=None, out=None):

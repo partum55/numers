@@ -6,6 +6,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- `numers.ma.testutils`, the assertions of `numpy.ma.testutils` for masked arrays, and `build_err_msg`,
+  `assert_array_compare` and `assert_array_almost_equal_nulp` in `numers.testing`.
+
 
 ### Changed
 

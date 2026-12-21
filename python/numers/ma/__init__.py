@@ -26,3 +26,11 @@ def _fill_docs(namespace):
 
 
 _fill_docs(globals())
+
+
+def __getattr__(name):
+    # ``numers.ma.testutils`` loads on first use, as NumPy's does, to keep ``unittest`` out of ``import numers``.
+    if name == "testutils":
+        import importlib
+        return importlib.import_module(".testutils", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

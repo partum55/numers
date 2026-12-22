@@ -47,6 +47,7 @@ from ._scalars import (bool, bytes_, character, complex64, complex128, complexfl
 from ._datetime import (busday_count, busday_offset, busdaycalendar, datetime_as_string, datetime_data, is_busday,
                         isnat)
 from ._info import info
+from ._interop import register_as_ndarray
 from ._numers import flatiter
 from ._numers import memmap, nditer, nested_iters
 from . import lib, rec
@@ -85,17 +86,23 @@ e = _math.e
 euler_gamma = 0.5772156649015329
 
 
-def asarray(a, dtype=None, order=None, *, device=None, copy=None):
+def asarray(a, dtype=None, order=None, *, device=None, copy=None, like=None):
     """``a`` as an array: ``a`` itself if it is a plain one already, no copy of buffer-protocol data."""
+    if like is not None:
+        kwargs = {"dtype": dtype, "order": order, "device": device, "copy": copy}
+        return _interop._like(asarray, like, (a,), kwargs)
     if device is not None:
         _check_device(device)
     return _numers._asarray(a, dtype, copy, order, subok=False)
 
 
-def asanyarray(a, dtype=None, order=None, *, device=None, copy=None):
+def asanyarray(a, dtype=None, order=None, *, device=None, copy=None, like=None):
     """``a`` as an array: like ``asarray``, but a masked array, a record array or a memmap stays one.
 
     See https://numpy.org/doc/stable/reference/generated/numpy.asanyarray.html"""
+    if like is not None:
+        kwargs = {"dtype": dtype, "order": order, "device": device, "copy": copy}
+        return _interop._like(asanyarray, like, (a,), kwargs)
     if device is not None:
         _check_device(device)
     if dtype is None and order is None and not copy and isinstance(a, Array):
@@ -105,11 +112,14 @@ def asanyarray(a, dtype=None, order=None, *, device=None, copy=None):
     return array(a, dtype, copy=copy, order=order, subok=True)
 
 
-def array(object, dtype=None, *, copy=True, order="K", subok=False, ndmin=0, ndmax=64):
+def array(object, dtype=None, *, copy=True, order="K", subok=False, ndmin=0, ndmax=64, like=None):
     """A new array of ``object`` (a copy, unless ``copy`` is ``None`` or ``False``). With ``subok`` a masked
     array or a record array stays one.
 
     Nested lists deeper than ``ndmax`` raise ``ValueError``."""
+    if like is not None:
+        kwargs = {"dtype": dtype, "copy": copy, "order": order, "subok": subok, "ndmin": ndmin, "ndmax": ndmax}
+        return _interop._like(array, like, (object,), kwargs)
     if subok and type(object) is not Array and isinstance(object, Array):
         return _subclass(object, dtype, copy, order, ndmin, ndmax)
     return _numers._asarray(object, dtype, copy, order, ndmin, ndmax)
@@ -124,8 +134,10 @@ def _subclass(a, dtype, copy, order, ndmin, ndmax):
     return data.view(type(a)) if through is None else through(a, data)
 
 
-def ascontiguousarray(a, dtype=None):
+def ascontiguousarray(a, dtype=None, *, like=None):
     """``a`` as a C-contiguous array of at least one dimension."""
+    if like is not None:
+        return _interop._like(ascontiguousarray, like, (a,), {"dtype": dtype})
     out = _numers._asarray(a, dtype, None, "C", subok=False)
     return out.reshape(1) if out.ndim == 0 else out
 

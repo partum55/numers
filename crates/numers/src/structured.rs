@@ -836,6 +836,49 @@ fn field_of(a: &Array, f: &Field) -> Result<Array> {
     Ok(out)
 }
 
+/// The `dtype` values `offset` bytes into every element of `a` (`a.getfield(dtype, offset)`): a
+/// view with the shape of `a`. Values the kernels cannot reach where they lie (unaligned) come as
+/// a read-only copy, so that no write is lost; [`setfield`] writes them.
+///
+/// ```
+/// use numers::{Array, DType, Order, structured};
+///
+/// let a = Array::zeros(DType::parse("i4")?, &[3], Order::C)?;
+/// assert_eq!(structured::getfield(&a, DType::I16, 2)?.strides(), &[4]);
+/// assert!(structured::getfield(&a, DType::I16, 3).is_err());
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn getfield(a: &Array, dtype: DType, offset: isize) -> Result<Array> {
+    let mut out = field_of(a, &field_at(a, dtype, offset)?)?;
+    if !out.shares_storage(a) {
+        out.set_read_only();
+    }
+    Ok(out)
+}
+
+/// Writes `values`, broadcast and cast to their own dtype, `offset` bytes into every element of
+/// `a` (`a.setfield(values, values.dtype(), offset)`).
+pub fn setfield(a: &Array, values: &Array, offset: isize) -> Result<()> {
+    put(a, &field_at(a, values.dtype(), offset)?, values)
+}
+
+/// A `dtype` at `offset` of the elements of `a` as a field without a name.
+fn field_at(a: &Array, dtype: DType, offset: isize) -> Result<Field> {
+    let (new, old) = (dtype.size(), a.itemsize());
+    if new > old {
+        return Err(Error::value("new type is larger than original type"));
+    }
+    let offset = usize::try_from(offset).map_err(|_| Error::value("offset is negative"))?;
+    if offset > old - new {
+        return Err(Error::value(
+            "new type plus offset is larger than original type",
+        ));
+    }
+    let mut field = Field::new("", dtype);
+    field.offset = offset;
+    Ok(field)
+}
+
 /// Writes `value`, broadcast and cast, into the field `name` of every record of `a`
 /// (`a['x'] = value`).
 pub fn set_field(a: &Array, name: &str, value: &Array) -> Result<()> {

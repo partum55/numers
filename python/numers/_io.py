@@ -2,6 +2,7 @@
 
 import os as _os
 
+from . import _interop
 from . import _numers as _n
 from ._numers import frombuffer, fromstring
 
@@ -108,6 +109,11 @@ def _cols(usecols):
 
 def loadtxt(fname, dtype=float, comments="#", delimiter=None, converters=None, skiprows=0, usecols=None,
             unpack=False, ndmin=0, encoding=None, max_rows=None, *, quotechar=None, like=None):
+    if like is not None:
+        kwargs = {"dtype": dtype, "comments": comments, "delimiter": delimiter, "converters": converters,
+                  "skiprows": skiprows, "usecols": usecols, "unpack": unpack, "ndmin": ndmin, "encoding": encoding,
+                  "max_rows": max_rows, "quotechar": quotechar}
+        return _interop._like(loadtxt, like, (fname,), kwargs)
     comments = [] if comments is None else [comments] if isinstance(comments, str) else list(comments)
     out = _n._loadtxt(_read(fname, encoding or "utf-8"), dtype, comments, delimiter, skiprows, _cols(usecols),
                        unpack, ndmin, encoding, max_rows, quotechar, converters)
@@ -140,7 +146,14 @@ class ConverterError(Exception):
 
 
 def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, skip_footer=0, converters=None,
-               missing_values=None, filling_values=None, usecols=None, names=None, ndmin=0, encoding=None, **kw):
+               missing_values=None, filling_values=None, usecols=None, names=None, ndmin=0, encoding=None, *,
+               like=None, **kw):
+    if like is not None:
+        kwargs = {"dtype": dtype, "comments": comments, "delimiter": delimiter, "skip_header": skip_header,
+                  "skip_footer": skip_footer, "converters": converters, "missing_values": missing_values,
+                  "filling_values": filling_values, "usecols": usecols, "names": names, "ndmin": ndmin,
+                  "encoding": encoding, **kw}
+        return _interop._like(genfromtxt, like, (fname,), kwargs)
     if any(v not in (None, False) for v in kw.values()):
         raise NotImplementedError(f"numers: genfromtxt takes none of {', '.join(kw)}")
     if not (converters is None or isinstance(converters, dict)):
@@ -169,4 +182,7 @@ def savetxt(fname, X, fmt="%.18e", delimiter=" ", newline="\n", header="", foote
 
 
 def fromfile(file, dtype=float, count=-1, sep="", offset=0, *, like=None):
+    if like is not None:
+        kwargs = {"dtype": dtype, "count": count, "sep": sep, "offset": offset}
+        return _interop._like(fromfile, like, (file,), kwargs)
     return _n._fromfile(_read(file), dtype, count, sep, offset)

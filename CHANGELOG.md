@@ -18,6 +18,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `numers.lib`: `stride_tricks` (`as_strided`, `sliding_window_view`; `numers::stride_tricks` in Rust), `mixins`,
   `format`, `array_utils`, `introspect`, `npyio`, `scimath`, `NumpyVersion`, `Arrayterator`.
 - `numers.dtypes`, `numers.ctypeslib`, `flatiter`, `info`, the rest of `numers.testing` and `numers.exceptions`.
+- `getfield`, `setfield`, `dump` and `dumps` on arrays and scalars.
+- The `like=` argument of the array creation functions (`__array_function__`, NEP 35).
+- `numers.register_as_ndarray()`, off by default: `isinstance(a, numpy.ndarray)` is true for numers arrays.
 
 ### Changed
 

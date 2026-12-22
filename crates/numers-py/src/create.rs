@@ -4,13 +4,13 @@
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyDict, PyTuple};
 
 use numers::create::{self, Indexing, Space};
 use numers::{Array, DType, Order, Scalar};
 
 use crate::array::{PyArray, result};
-use crate::convert::{parse_order, to_array};
+use crate::convert::{like_call, other_like, parse_order, to_array};
 use crate::dtype::to_dtype;
 use crate::error::guard;
 use crate::scalar::{coerce, infer};
@@ -173,8 +173,8 @@ pub fn _space(
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.eye.html
 #[pyfunction]
-#[pyo3(signature = (N, M=None, k=0, dtype=None, order="C", *, device=None))]
-#[allow(non_snake_case)]
+#[pyo3(signature = (N, M=None, k=0, dtype=None, order="C", *, device=None, like=None))]
+#[allow(non_snake_case, clippy::too_many_arguments)]
 pub fn eye(
     py: Python<'_>,
     N: usize,
@@ -183,7 +183,17 @@ pub fn eye(
     dtype: Option<&Obj<'_>>,
     order: &str,
     device: Option<crate::convert::Cpu>,
+    like: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    if let Some(like) = other_like(like) {
+        let kw = PyDict::new(py);
+        kw.set_item("M", M)?;
+        kw.set_item("k", (k != 0).then_some(k))?;
+        kw.set_item("dtype", dtype)?;
+        kw.set_item("order", (order != "C").then_some(order))?;
+        kw.set_item("device", device.map(|_| "cpu"))?;
+        return like_call("eye", like, (N,), &kw);
+    }
     let _ = device;
     let dtype = dt(dtype)?.unwrap_or(DType::F64);
     let order = if matches!(parse_order(Some(order))?, numers::CopyOrder::F) {
@@ -198,8 +208,18 @@ pub fn eye(
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.identity.html
 #[pyfunction]
-#[pyo3(signature = (n, dtype=None))]
-pub fn identity(py: Python<'_>, n: usize, dtype: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (n, dtype=None, *, like=None))]
+pub fn identity(
+    py: Python<'_>,
+    n: usize,
+    dtype: Option<&Obj<'_>>,
+    like: Option<&Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    if let Some(like) = other_like(like) {
+        let kw = PyDict::new(py);
+        kw.set_item("dtype", dtype)?;
+        return like_call("identity", like, (n,), &kw);
+    }
     let dtype = dt(dtype)?.unwrap_or(DType::F64);
     new(py, guard(py, "identity", || create::identity(n, dtype))?)
 }
@@ -208,7 +228,7 @@ pub fn identity(py: Python<'_>, n: usize, dtype: Option<&Obj<'_>>) -> PyResult<P
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.tri.html
 #[pyfunction]
-#[pyo3(signature = (N, M=None, k=0, dtype=None))]
+#[pyo3(signature = (N, M=None, k=0, dtype=None, *, like=None))]
 #[allow(non_snake_case)]
 pub fn tri(
     py: Python<'_>,
@@ -216,7 +236,15 @@ pub fn tri(
     M: Option<usize>,
     k: isize,
     dtype: Option<&Obj<'_>>,
+    like: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    if let Some(like) = other_like(like) {
+        let kw = PyDict::new(py);
+        kw.set_item("M", M)?;
+        kw.set_item("k", (k != 0).then_some(k))?;
+        kw.set_item("dtype", dtype)?;
+        return like_call("tri", like, (N,), &kw);
+    }
     let dtype = dt(dtype)?.unwrap_or(DType::F64);
     new(py, guard(py, "tri", || create::tri(N, M, k, dtype))?)
 }

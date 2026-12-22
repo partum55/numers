@@ -1,9 +1,12 @@
 """NumPy's override protocols (NEP 13 and NEP 18): NumPy functions called on numers arrays run in numers.
 
 What numers cannot do (no such function, another dtype or keyword) runs in NumPy on converted arguments, so
-every call that NumPy can do still works. numers never imports NumPy here: NumPy is the caller.
+every call that NumPy can do still works. numers never imports NumPy here: NumPy is the caller (only
+``register_as_ndarray``, which the user calls, does).
 """
 
+import gc as _gc
+import inspect as _inspect
 import sys as _sys
 
 from ._config import errstate, geterr
@@ -61,12 +64,57 @@ def _in_numers(func, args, kwargs):
         return func(*args, **kwargs)
 
 
+def _like(func, like, args, kwargs):
+    """``func(*args, like=like, **kwargs)`` of a numers creation function (NEP 35): ``like`` makes the array."""
+    kind = type(like)
+    if kind is Array:
+        return func(*args, **kwargs)
+    override = getattr(kind, "__array_function__", None)
+    if override is None or isinstance(like, generic):  # NumPy's scalars have no override
+        raise TypeError("The `like` argument must be an array-like that implements the `__array_function__` protocol.")
+    if override is _array_function:  # a subclass without its own
+        return func(*args, **kwargs)
+    numpy = _sys.modules.get("numpy")
+    if numpy is not None and override is numpy.ndarray.__array_function__:
+        return getattr(numpy, func.__name__)(*args, **kwargs)
+    # As NumPy does, pass on what the caller passed: a default is not a keyword that ``like`` has to know.
+    params = _inspect.signature(func).parameters
+    kwargs = {k: v for k, v in kwargs.items() if k not in params or v is not params[k].default}
+    r = override(like, func, (kind,), args, kwargs)
+    if r is NotImplemented:
+        raise TypeError(f"no implementation found for 'numers.{func.__name__}' on types that implement "
+                        f"__array_function__: [{kind!r}]")
+    return r
+
+
+def register_as_ndarray(on=True):
+    """Makes ``isinstance(a, numpy.ndarray)`` true for numers arrays, or with ``on=False`` undoes that; off by default.
+
+    It imports NumPy and makes ``a.__class__`` of every numers array (``numers.ma``, ``matrix`` and other
+    subclasses too) be ``numpy.ndarray``, for code that checks with ``isinstance``. Nothing else changes:
+    ``type(a)`` stays the numers class, numers scalars are not affected, and an array does not become an
+    ``ndarray`` in memory. C and Cython code that needs a real one refuses it with a ``TypeError`` as before;
+    pass ``numpy.asarray(a)`` there, which shares the data. Code that reads ``a.__class__``
+    (``functools.singledispatch``) sees ``numpy.ndarray``. The switch is for the whole process.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.html"""
+    # ``__class__`` cannot be assigned on a type (that changes the type's own class), so the entry goes into
+    # the dictionary of ``Array`` itself. Without the switch ``Array`` is untouched and nothing costs more.
+    namespace = _gc.get_referents(Array.__dict__)[0]
+    if on:
+        import numpy
+        namespace["__class__"] = property(lambda self: numpy.ndarray)
+    else:
+        namespace.pop("__class__", None)
+    Array._numers_registered = on  # setting an attribute drops CPython's cache of the lookups on the type
+
+
 def _array_ufunc(self, ufunc, method, *inputs, **kwargs):
     ndarray = _sys.modules["numpy"].ndarray
     out = kwargs.get("out") or ()
     subclass = False
     for x in (*inputs, *out, kwargs.get("where")):
-        if isinstance(x, ndarray):
+        if issubclass(type(x), ndarray):  # not ``isinstance``: see ``register_as_ndarray``
             subclass |= type(x) is not ndarray
         if not isinstance(x, _OURS) and getattr(type(x), "__array_ufunc__", None) not in (None, ndarray.__array_ufunc__):
             return NotImplemented
@@ -81,6 +129,8 @@ def _array_ufunc(self, ufunc, method, *inputs, **kwargs):
 
 
 def _array_function(self, func, types, args, kwargs):
+    if (func.__module__ or "").startswith("numers"):  # ``like=`` of a subclass that calls ``super()``
+        return func(*args, **kwargs) if all(issubclass(t, _OURS) for t in types) else NotImplemented
     ndarray = _sys.modules["numpy"].ndarray
     subclass = False
     for t in types:

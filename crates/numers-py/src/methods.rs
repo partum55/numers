@@ -974,6 +974,41 @@ impl PyArray {
         into_out(slf.py(), r, out)
     }
 
+    /// The values of `dtype` at byte `offset` of every element, a view where it can be.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.getfield.html
+    #[pyo3(signature = (dtype, offset=0))]
+    fn getfield(slf: &Bound<'_, Self>, dtype: &Obj<'_>, offset: isize) -> PyResult<Py<PyAny>> {
+        let (a, dtype) = (inner(slf), to_dtype(dtype)?);
+        let r = guard(slf.py(), "getfield", || {
+            numers::structured::getfield(&a, dtype, offset)
+        })?;
+        view(slf, r)
+    }
+
+    /// Writes `val` as `dtype` at byte `offset` of every element.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.setfield.html
+    #[pyo3(signature = (val, /, dtype, offset=0))]
+    fn setfield(
+        slf: &Bound<'_, Self>,
+        val: &Obj<'_>,
+        dtype: &Obj<'_>,
+        offset: isize,
+    ) -> PyResult<()> {
+        let (py, a, dtype) = (slf.py(), inner(slf), to_dtype(dtype)?);
+        // `val` is converted as `values[...] = val` converts it, then written through raw bytes,
+        // which need no alignment.
+        let values = guard_sized(py, "setfield", 0, || {
+            Array::zeros(dtype, a.shape(), Order::C)
+        })?;
+        crate::convert::set(py, &values, &[numers::index::IndexItem::Ellipsis], val)?;
+        guard(py, "setfield", || {
+            numers::structured::setfield(&a, &values, offset)
+        })?;
+        slf.borrow().write_back(py)
+    }
+
     /// The array with the bytes of every number reversed; `inplace` changes the array itself.
     #[pyo3(signature = (inplace=false))]
     fn byteswap(slf: &Bound<'_, Self>, inplace: bool) -> PyResult<Py<PyAny>> {

@@ -1131,6 +1131,14 @@ class MaskedArray(np.Array):
                 r._records()
         return r
 
+    def getfield(self, dtype, offset=0):
+        """The values of ``dtype`` at byte ``offset`` of every element of the data, with a copy of the mask.
+
+        See https://numpy.org/doc/stable/reference/generated/numpy.ma.MaskedArray.html"""
+        d = np.Array.getfield(self._data, dtype, offset)
+        m = None if self._mask is nomask else self.recordmask.astype(make_mask_descr(d.dtype), copy=True)
+        return _new(d, m, self)
+
     def byteswap(self, inplace=False):
         """The array with the bytes of every number of its data reversed, the mask kept."""
         d = np.Array.byteswap(self._data, inplace)
@@ -1748,7 +1756,7 @@ class mvoid(MaskedArray):
     def view(self, dtype=None, type=None, fill_value=None):
         """The record as another dtype or class of array."""
         r = self._plain().view(dtype, type, fill_value)
-        if r.__class__ is MaskedArray and MaskedArray not in (dtype, type) and r.dtype.names is not None:
+        if type(r) is MaskedArray and MaskedArray not in (dtype, type) and r.dtype.names is not None:
             return mvoid(r._data[()], mask=r._mask[()], hardmask=self._hardmask)
         return r
 

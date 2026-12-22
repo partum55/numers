@@ -87,7 +87,7 @@ impl PyArray {
 
     /// Copies a field that `a['x']` copied, or the one this array is a view of, back into its
     /// records.
-    fn write_back(&self, py: Python<'_>) -> PyResult<()> {
+    pub(crate) fn write_back(&self, py: Python<'_>) -> PyResult<()> {
         let base = self
             .base
             .as_ref()
@@ -972,8 +972,8 @@ impl PyArray {
         strides: Option<Vec<isize>>,
         order: &str,
     ) -> PyResult<Self> {
-        let a = crate::convert::empty(py, shape, dtype, order, None)?;
-        let a = a.borrow(py).inner.clone();
+        let a = crate::convert::empty(py, shape, dtype, order, None, None)?;
+        let a = a.bind(py).cast::<PyArray>()?.borrow().inner.clone();
         let Some(buffer) = buffer.filter(|b| !b.is_none()) else {
             return Ok(PyArray::new(a));
         };

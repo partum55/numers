@@ -8,6 +8,7 @@ Python's ``float`` and ``complex``, as in NumPy.
 import builtins as _b
 import numbers as _numbers
 import operator as _operator
+import pickle as _pickle
 import types as _types
 
 from . import _numers as _n
@@ -217,6 +218,47 @@ class generic:
 
     def __invert__(self):
         return _n._ufunc("invert", self)
+
+
+def dump(self, /, file):
+    """Pickles to ``file``, a path or a binary file object.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dump.html"""
+    if hasattr(file, "write"):
+        _pickle.dump(self, file, protocol=2)
+    else:
+        with open(file, "wb") as f:
+            _pickle.dump(self, f, protocol=2)
+
+
+def dumps(self, /):
+    """The pickle of the array, as bytes.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dumps.html"""
+    return _pickle.dumps(self, protocol=2)
+
+
+_n.Array.dump = generic.dump = dump
+_n.Array.dumps = generic.dumps = dumps
+
+
+def getfield(self, /, dtype, offset=0):
+    """The value of ``dtype`` at byte ``offset``.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.getfield.html"""
+    return _scalar(_frozen(self).getfield(dtype, offset))
+
+
+def setfield(self, val, /, dtype, offset=0):
+    """Writes a field of a ``void`` scalar; the other scalars cannot change.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.setfield.html"""
+    if not isinstance(self, void):
+        raise TypeError("Can't set fields in a non-void array scalar.")
+    self._a.setfield(val, dtype, offset)
+
+
+generic.getfield, generic.setfield = getfield, setfield
 
 
 # What NumPy's scalars do not have stays with arrays.

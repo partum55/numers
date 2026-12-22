@@ -12,7 +12,7 @@ use numers::shape::{Block, JoinMode};
 use numers::{Array, Casting, Error};
 
 use crate::array::{PyArray, axes_of, result};
-use crate::convert::to_array;
+use crate::convert::{check_len, sized, to_array};
 use crate::error::{broadcast_error, cast_error, guard, guard_sized, run};
 use crate::methods::dtype_opt;
 use crate::scalar::Operand;
@@ -37,6 +37,7 @@ fn plain_view(parent: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
 }
 
 fn arrays(seq: &Obj<'_>) -> PyResult<Vec<Array>> {
+    check_len(seq)?;
     seq.try_iter()?
         .map(|x| to_array(&x?, None).map(|a| a.0))
         .collect()
@@ -49,7 +50,7 @@ fn ints(obj: &Obj<'_>) -> PyResult<Vec<isize>> {
     }
     obj.extract::<isize>()
         .map(|i| vec![i])
-        .or_else(|_| obj.extract())
+        .or_else(|_| sized(obj))
 }
 
 fn sizes(obj: &Obj<'_>) -> PyResult<Vec<usize>> {
@@ -311,7 +312,11 @@ pub fn flip(m: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
 /// See https://numpy.org/doc/stable/reference/generated/numpy.rot90.html
 #[pyfunction]
 #[pyo3(signature = (m, k=1, axes=vec![0, 1]))]
-pub fn rot90(m: &Obj<'_>, k: isize, axes: Vec<isize>) -> PyResult<Py<PyAny>> {
+pub fn rot90(
+    m: &Obj<'_>,
+    k: isize,
+    #[pyo3(from_py_with = sized)] axes: Vec<isize>,
+) -> PyResult<Py<PyAny>> {
     let p = arr(m)?;
     let x = p.borrow().inner.clone();
     let [a0, a1] = axes[..] else {

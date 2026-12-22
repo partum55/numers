@@ -10,7 +10,7 @@ use numers::misc::{self, FloatPos, FloatSci, Kind, Trim};
 use numers::{Array, Casting, DType, testing};
 
 use crate::array::PyArray;
-use crate::convert::to_array;
+use crate::convert::{sized, to_array};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::guard;
 use crate::scalar::{infer, to_py};
@@ -203,7 +203,10 @@ fn dtype_arg(o: &Obj<'_>) -> PyResult<DType> {
 
 /// `isdtype(dtype, kinds)` / `issubdtype`, kinds named as NumPy's (`'integral'`, ...) or dtypes.
 #[pyfunction]
-pub fn _isdtype(dtype: &Obj<'_>, kinds: Vec<Bound<'_, PyAny>>) -> PyResult<bool> {
+pub fn _isdtype(
+    dtype: &Obj<'_>,
+    #[pyo3(from_py_with = sized)] kinds: Vec<Bound<'_, PyAny>>,
+) -> PyResult<bool> {
     let d = dtype_arg(dtype)?;
     let mut ks = Vec::with_capacity(kinds.len());
     for k in &kinds {
@@ -249,7 +252,7 @@ pub fn min_scalar_type(a: &Obj<'_>) -> PyResult<PyDType> {
 }
 
 #[pyfunction]
-pub fn _common_type(dtypes: Vec<Obj<'_>>) -> PyResult<PyDType> {
+pub fn _common_type(#[pyo3(from_py_with = sized)] dtypes: Vec<Obj<'_>>) -> PyResult<PyDType> {
     let dtypes = dtypes.iter().map(to_dtype).collect::<PyResult<Vec<_>>>()?;
     let d = numers::common_type(&dtypes)
         .map_err(|_| PyTypeError::new_err("can't get common type for non-numeric array"))?;

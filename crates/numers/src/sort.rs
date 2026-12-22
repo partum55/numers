@@ -816,7 +816,7 @@ pub fn searchsorted_with_sorter(
     let common = promote_types(ordered_a.dtype(), v.dtype())?;
     let a_c = cast_array(&ordered_a, common)?;
     let v_c = cast_array(v, common)?;
-    let mut positions = Vec::with_capacity(v_c.len());
+    let mut positions = crate::memory::room(v_c.len())?;
 
     with_numeric!(common, T => {
         let a_vec = a_c.values::<T>()?;

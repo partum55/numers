@@ -603,15 +603,13 @@ pub fn assert_array_max_ulp(
     let ints = |x: &Array| -> Result<Vec<i128>, Error> {
         let x = x.astype(dtype)?;
         Ok(if dtype == DType::F32 {
-            x.to_vec::<f32>()
-                .expect("F32")
+            x.values::<f32>()?
                 .iter()
                 .map(|v| if v.is_nan() { f32::NAN } else { *v }) // all NaNs are one
                 .map(|v| ordered(i64::from(v.to_bits() as i32), i64::from(i32::MIN)))
                 .collect()
         } else {
-            x.to_vec::<f64>()
-                .expect("F64")
+            x.values::<f64>()?
                 .iter()
                 .map(|v| if v.is_nan() { f64::NAN } else { *v })
                 .map(|v| ordered(v.to_bits() as i64, i64::MIN))

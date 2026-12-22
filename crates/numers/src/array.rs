@@ -1168,11 +1168,7 @@ impl Array {
         let row_len = shape[shape.len() - 1];
         let inner_step = es[es.len() - 1];
         let base = view.as_ptr().cast::<T>().cast_const();
-        let mut scratch = if inner_step == 1 {
-            Vec::new()
-        } else {
-            Vec::with_capacity(row_len)
-        };
+        let mut scratch = crate::memory::room(if inner_step == 1 { 0 } else { row_len })?;
         crate::kernels::walk::lines(shape, [&es], |idx, at| {
             // SAFETY: `lines` yields valid lane starts within `view`.
             unsafe {
@@ -1208,11 +1204,7 @@ impl Array {
         let row_len = shape[shape.len() - 1];
         let inner_step = es[es.len() - 1];
         let base = view.as_ptr().cast::<T>();
-        let mut scratch = if inner_step == 1 {
-            Vec::new()
-        } else {
-            Vec::with_capacity(row_len)
-        };
+        let mut scratch = crate::memory::room(if inner_step == 1 { 0 } else { row_len })?;
         crate::kernels::walk::lines(shape, [&es], |idx, at| {
             // SAFETY: `writeable`, non-overlapping (`!has_internal_overlap()`), valid bounds.
             unsafe {
@@ -1312,6 +1304,9 @@ impl Array {
                 }
             }
         };
+        // The threads cannot report a failure to make their buffers.
+        crate::memory::fits::<I>(if in_step == 1 { 0 } else { in_len })?;
+        crate::memory::fits::<O>(if out_step == 1 { 0 } else { out_len })?;
         let grain = ((1usize << 15) / lane_work.max(1)).max(1);
         // SAFETY: `run` only reads shared data and writes disjoint lanes (see above); `init` and
         // `f` are `Sync`, and `I`/`O` are `Send + Sync`.

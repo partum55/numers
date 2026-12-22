@@ -10,7 +10,7 @@ use numers::create::{self, Indexing, Space};
 use numers::{Array, DType, Order, Scalar};
 
 use crate::array::{PyArray, result};
-use crate::convert::{parse_order, to_array};
+use crate::convert::{parse_order, sized, to_array};
 use crate::dtype::to_dtype;
 use crate::error::guard;
 use crate::scalar::{coerce, infer};
@@ -27,7 +27,7 @@ fn dims(shape: Option<&Obj<'_>>) -> PyResult<Option<Vec<usize>>> {
         Some(s) => Ok(Some(
             s.extract::<usize>()
                 .map(|n| vec![n])
-                .or_else(|_| s.extract())?,
+                .or_else(|_| sized(s))?,
         )),
     }
 }
@@ -293,7 +293,7 @@ pub fn meshgrid(
 #[pyo3(signature = (dimensions, dtype=None, sparse=false))]
 pub fn indices(
     py: Python<'_>,
-    dimensions: Vec<usize>,
+    #[pyo3(from_py_with = sized)] dimensions: Vec<usize>,
     dtype: Option<&Obj<'_>>,
     sparse: bool,
 ) -> PyResult<Py<PyAny>> {

@@ -8,7 +8,7 @@ use numers::Array;
 use numers::fft::{self, Norm};
 
 use crate::array::{PyArray, axes_of, result};
-use crate::convert::to_array;
+use crate::convert::{sized, to_array};
 use crate::error::guard;
 use crate::methods::write_out;
 
@@ -86,7 +86,7 @@ pub fn _fftn(
     py: Python<'_>,
     kind: &str,
     a: &Obj<'_>,
-    s: Option<Vec<i64>>,
+    #[pyo3(from_py_with = sized)] s: Option<Vec<i64>>,
     axes: Option<&Obj<'_>>,
     norm: Option<&str>,
     out: Option<Obj<'_>>,

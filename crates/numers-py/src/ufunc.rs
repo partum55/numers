@@ -15,7 +15,7 @@ use numers::ufunc::{Arg, Gufunc, GufuncOptions, Input, MixedUfunc, Ufunc};
 use numers::{Array, Casting, DType, Error, Scalar};
 
 use crate::array::{_matmul, PyArray, casting_name, no_loop, result, ufunc_with};
-use crate::convert::{foreign, index_key, parse_order, to_array};
+use crate::convert::{check_len, foreign, index_key, parse_order, sized, to_array};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::{guard, run, shape_text, to_py};
 use crate::scalar::{Operand, infer};
@@ -364,7 +364,7 @@ fn unexpected(name: &str, keyword: &str) -> PyErr {
 #[derive(FromPyObject)]
 pub enum AxisArg {
     One(isize),
-    Many(Vec<isize>),
+    Many(#[pyo3(from_py_with = sized)] Vec<isize>),
 }
 
 /// `axis=` of a method that works along one axis only.
@@ -425,7 +425,7 @@ impl<'py> Extra<'py> {
                 }
                 "sig" | "signature" => x.signature = Some(v).filter(|v| !v.is_none()),
                 "axes" if product => x.axes = Some(v),
-                "axis" if product => x.axis = Some(v.extract()?),
+                "axis" if product => x.axis = Some(sized(&v)?),
                 "keepdims" if product => x.keepdims = v.extract()?,
                 k => return Err(unexpected(name, k)),
             }
@@ -646,7 +646,8 @@ impl PyUfunc {
         }
         let cores = op.core_dims(a.ndim(), b.ndim());
         let axes = match (&extra.axes, extra.axis) {
-            (Some(list), _) => Some(
+            (Some(list), _) => Some({
+                check_len(list)?;
                 list.try_iter()?
                     .enumerate()
                     .map(|(i, item)| {
@@ -669,10 +670,10 @@ impl PyUfunc {
                                 "axes item {i} should be a tuple, or a single integer."
                             ))
                         })?;
-                        t.extract()
+                        sized(t.as_any())
                     })
-                    .collect::<PyResult<Vec<Vec<isize>>>>()?,
-            ),
+                    .collect::<PyResult<Vec<Vec<isize>>>>()?
+            }),
             (None, Some(ax)) if extra.keepdims => Some(vec![vec![ax]; 3]),
             (None, Some(ax)) => Some(vec![vec![ax]; 2]),
             (None, None) => None,

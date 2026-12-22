@@ -1204,7 +1204,7 @@ pub fn unstack(a: &Array, axis: isize) -> Result<Vec<Array>> {
     let st_ax = strides[ax];
     let mut nst = strides.to_vec();
     nst.remove(ax);
-    let mut out = Vec::with_capacity(len);
+    let mut out = crate::memory::room(len)?;
     for i in 0..len {
         let delta = if ns.contains(&0) {
             0

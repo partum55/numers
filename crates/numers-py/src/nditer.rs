@@ -10,7 +10,7 @@ use numers::nditer::{self, IterOptions, NdIter, Nested, OpSpec, flag};
 use numers::{Array, Casting, DType};
 
 use crate::array::PyArray;
-use crate::convert::{parse_order, to_array};
+use crate::convert::{check_len, parse_order, sized, to_array};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::{guard, to_py};
 
@@ -39,6 +39,7 @@ fn is_list(obj: &Obj<'_>) -> bool {
 }
 
 fn items<'py>(obj: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
+    check_len(obj)?;
     obj.try_iter()?.collect()
 }
 
@@ -561,7 +562,11 @@ impl PyNdIter {
     }
 
     #[setter]
-    fn set_multi_index(&mut self, py: Python<'_>, index: Vec<isize>) -> PyResult<()> {
+    fn set_multi_index(
+        &mut self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = sized)] index: Vec<isize>,
+    ) -> PyResult<()> {
         self.moved(py, |it| it.set_multi_index(&index))
     }
 }

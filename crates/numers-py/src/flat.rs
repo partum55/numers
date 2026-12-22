@@ -12,7 +12,7 @@ use numers::index::{IndexItem, IndexOutput, flat_get, flat_set};
 use numers::{Array, Error, INTP, Order};
 
 use crate::array::PyArray;
-use crate::convert::{index_item, to_array};
+use crate::convert::{index_item, sized, to_array};
 use crate::error::{guard, guard_sized};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -310,7 +310,7 @@ impl PyArray {
                 let one = new_shape.get_item(0)?;
                 match one.extract::<isize>() {
                     Ok(n) => vec![n],
-                    Err(_) => one.extract()?,
+                    Err(_) => sized(&one)?,
                 }
             }
             _ => new_shape.extract()?,

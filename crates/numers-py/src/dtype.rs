@@ -20,6 +20,7 @@ use std::cell::Cell;
 use numers::structured::MAX_DTYPE_DEPTH;
 use numers::{DType, Field, INTP, StructLayout};
 
+use crate::convert::{check_len, sized};
 use crate::error::repr;
 
 /// A dtype, its `metadata`, and the shape that a field of several elements has in each record
@@ -309,6 +310,8 @@ fn from_dict(d: &Bound<'_, PyDict>, align: bool) -> PyResult<DType> {
         Some(a) => a.is_truthy()? || align,
         None => align,
     };
+    check_len(&names)?;
+    check_len(&formats)?;
     // Sequences only: a set has no order to give the fields.
     let names = names
         .cast::<PySequence>()?
@@ -319,8 +322,8 @@ fn from_dict(d: &Bound<'_, PyDict>, align: bool) -> PyResult<DType> {
         .cast::<PySequence>()?
         .try_iter()?
         .collect::<PyResult<Vec<_>>>()?;
-    let offsets: Option<Vec<usize>> = get("offsets")?.map(|o| o.extract()).transpose()?;
-    let titles: Option<Vec<Option<String>>> = get("titles")?.map(|t| t.extract()).transpose()?;
+    let offsets: Option<Vec<usize>> = get("offsets")?.map(|o| sized(&o)).transpose()?;
+    let titles: Option<Vec<Option<String>>> = get("titles")?.map(|t| sized(&t)).transpose()?;
     if formats.len() != names.len()
         || offsets.as_ref().is_some_and(|o| o.len() != names.len())
         || titles.as_ref().is_some_and(|t| t.len() != names.len())
@@ -821,6 +824,7 @@ impl PyDType {
                 f.ok_or_else(|| PyIndexError::new_err(format!("Field index {i} out of range.")))?;
             return Ok(field_dtype(py, f)?.unbind());
         }
+        check_len(key)?;
         let Ok(names) = key.extract::<Vec<String>>() else {
             return Err(PyTypeError::new_err(
                 "Field key must be an integer field offset, single field name, or list of field names.",

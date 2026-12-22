@@ -13,7 +13,7 @@ use numers::ufunc::Ufunc;
 use numers::{Array, DType, Element, Scalar};
 
 use crate::array::{PyArray, axes_of, result};
-use crate::convert::{index_key, to_array};
+use crate::convert::{check_len, index_key, sized, to_array};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::guard;
 use crate::math::conv_mode;
@@ -402,7 +402,7 @@ pub fn _ma_argsort(
     kind: Option<&str>,
     endwith: bool,
     fill: Option<&Obj<'_>>,
-    order: Vec<String>,
+    #[pyo3(from_py_with = sized)] order: Vec<String>,
 ) -> PyResult<Py<PyAny>> {
     let x = masked(data, mask)?;
     let fill = self::mask(fill)?;
@@ -425,7 +425,7 @@ pub fn _ma_sort(
     kind: Option<&str>,
     endwith: bool,
     fill: Option<&Obj<'_>>,
-    order: Vec<String>,
+    #[pyo3(from_py_with = sized)] order: Vec<String>,
 ) -> PyResult<Pair> {
     let x = masked(data, mask)?;
     let fill = self::mask(fill)?;
@@ -442,7 +442,7 @@ pub fn _ma_sort(
 #[pyo3(signature = (pairs, mode, axis=Some(0)))]
 pub fn _ma_join(
     py: Python<'_>,
-    pairs: Vec<(Obj<'_>, Obj<'_>)>,
+    #[pyo3(from_py_with = sized)] pairs: Vec<(Obj<'_>, Obj<'_>)>,
     mode: &str,
     axis: Option<isize>,
 ) -> PyResult<Pair> {
@@ -618,6 +618,7 @@ fn record_fill(obj: &Obj<'_>) -> PyResult<RecordFill> {
     if let Some(e) = element_of(obj)? {
         return Ok(RecordFill::One(e));
     }
+    check_len(obj)?;
     let items = obj.try_iter()?.map(|x| record_fill(&x?));
     Ok(RecordFill::Each(items.collect::<PyResult<_>>()?))
 }
@@ -913,7 +914,7 @@ pub fn _ma_where(
 pub fn _ma_choose(
     py: Python<'_>,
     indices: Operands<'_>,
-    choices: Vec<Option<Operands<'_>>>,
+    #[pyo3(from_py_with = sized)] choices: Vec<Option<Operands<'_>>>,
     mode: &str,
 ) -> PyResult<Pair> {
     let at = operand_of(&indices)?;
@@ -1159,7 +1160,7 @@ pub fn _ma_from_text(
     delimiter: Option<&str>,
     comment: &str,
     missing: &str,
-    dtypes: Option<Vec<Obj<'_>>>,
+    #[pyo3(from_py_with = sized)] dtypes: Option<Vec<Obj<'_>>>,
 ) -> PyResult<(Vec<String>, Vec<Pair>, bool)> {
     let dtypes = dtypes
         .map(|t| t.iter().map(to_dtype).collect::<PyResult<Vec<_>>>())

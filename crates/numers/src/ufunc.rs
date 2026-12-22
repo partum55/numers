@@ -2435,7 +2435,7 @@ fn extract_axis0_indices(indices: &Array, len: usize) -> Result<Vec<usize>> {
     // The usual index dtypes, read straight from memory.
     macro_rules! typed {
         ($t:ty) => {{
-            let mut out = Vec::with_capacity(indices.len());
+            let mut out = crate::memory::room(indices.len())?;
             let mut err = None;
             indices.for_each_strided::<$t>(|v| {
                 if err.is_some() {
@@ -2464,7 +2464,7 @@ fn extract_axis0_indices(indices: &Array, len: usize) -> Result<Vec<usize>> {
         DType::I32 => typed!(i32),
         _ => {}
     }
-    let mut out = Vec::with_capacity(indices.len());
+    let mut out = crate::memory::room(indices.len())?;
     let mut err = None;
     indices.for_each_scalar(|_, s| {
         if err.is_some() {
@@ -4496,7 +4496,7 @@ fn two_out_unary(
 /// ufunc itself raises; only the operators do this.
 pub fn unequal_operands(op: Ufunc, a: &[usize], b: &[usize]) -> Result<Array> {
     let shape = broadcast_many(&[a, b])?;
-    let n = shape.iter().product();
+    let n = crate::memory::elements::<RawBool>(&shape)?;
     Array::from_vec(vec![RawBool::from(op == Ufunc::NotEqual); n], &shape)
 }
 

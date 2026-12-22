@@ -743,7 +743,7 @@ pub fn ediff1d(a: &Array, to_end: Option<&Array>, to_begin: Option<&Array>) -> R
             });
         }
         let c = cast_checked_array(p, dtype)?;
-        let mut out = Vec::with_capacity(c.len());
+        let mut out = crate::memory::room(c.len())?;
         c.for_each_scalar(|_, s| out.push(s))?;
         Ok(out)
     };
@@ -760,7 +760,7 @@ pub fn ediff1d(a: &Array, to_end: Option<&Array>, to_begin: Option<&Array>) -> R
     }
     macro_rules! build_ediff {
         ($t:ty) => {{
-            let mut out = Vec::with_capacity(total);
+            let mut out = crate::memory::room(total)?;
             for s in begin {
                 out.push(ScalarConv::from_scalar(s));
             }
@@ -2377,7 +2377,7 @@ impl RankKey {
 
 fn array_rank_keys(a: &Array) -> Result<Vec<RankKey>> {
     a.dtype().numeric("set routines")?;
-    let mut keys = Vec::with_capacity(a.len());
+    let mut keys = crate::memory::room(a.len())?;
     a.for_each_scalar(|_, s| keys.push(RankKey::from_scalar(s).0))?;
     Ok(keys)
 }

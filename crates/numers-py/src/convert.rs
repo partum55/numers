@@ -3,6 +3,7 @@
 //! the creation functions.
 #![forbid(unsafe_code)]
 
+use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::{
     PyIndexError, PyMemoryError, PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError,
     PyZeroDivisionError,
@@ -517,6 +518,10 @@ fn discover<'py>(
         return Err(too_deep());
     }
     check_leaf(depth, a.shape(), shape, leaf_depth)?;
+    // Room for its elements first: a view may have more of them than there is memory for.
+    leaves
+        .try_reserve(a.len())
+        .map_err(|_| PyMemoryError::new_err(format!("Unable to allocate {} elements", a.len())))?;
     if !a.dtype().is_numeric() {
         let flat = guard(obj.py(), "array", || a.ravel(Order::C))?;
         for i in 0..flat.len() {
@@ -572,6 +577,28 @@ fn fits_elements(py: Python<'_>, shape: &[usize]) -> PyResult<usize> {
         _ => PyMemoryError::new_err(format!("Unable to allocate {n} elements")),
     })?;
     Ok(n)
+}
+
+/// Fails where `obj` says it holds more items than there is memory for. PyO3 makes room for
+/// `len(obj)` items before it reads one, which aborts, and a huge view yields items until memory
+/// is gone.
+pub fn check_len(obj: &Bound<'_, PyAny>) -> PyResult<()> {
+    if obj.is_none() {
+        return Ok(());
+    }
+    match obj.len() {
+        // An item of these sequences takes at most four words.
+        Ok(n) => fits_elements(obj.py(), &[n.saturating_mul(4)]).map(drop),
+        // More than `isize` counts: a `range` can say so.
+        Err(e) if e.is_instance_of::<PyOverflowError>(obj.py()) => Err(e),
+        Err(_) => Ok(()),
+    }
+}
+
+/// `obj.extract()` for a sequence of the caller's, after [`check_len`].
+pub fn sized<'py, T: FromPyObjectOwned<'py>>(obj: &Bound<'py, PyAny>) -> PyResult<T> {
+    check_len(obj)?;
+    obj.extract::<T>().map_err(Into::into)
 }
 
 fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>, ndmax: usize) -> PyResult<Array> {
@@ -980,7 +1007,7 @@ pub fn shape_of(shape: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
             Err(_) if shape.is_instance_of::<PyInt>() => {
                 return Err(PyValueError::new_err("Maximum allowed dimension exceeded"));
             }
-            Err(_) => shape.extract()?,
+            Err(_) => sized(shape)?,
         },
     };
     dims.into_iter()

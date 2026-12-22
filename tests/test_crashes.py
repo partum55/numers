@@ -79,6 +79,9 @@ KINDS = {
         "np.hanning(M)",
         "np.kaiser(M, 1.0)",
         "np.diag_indices(B)",
+        "np.diag_indices(1, B)",
+        "np.tril_indices(4, k=B, m=B)",
+        "np.triu_indices(B)",
         "np.diag(big(2**31))",
         "np.vander([1, 2], N=M)",
         "np.arange(np.datetime64('2020-01-01'), M)",
@@ -106,6 +109,32 @@ KINDS = {
         "np.flatnonzero(big())",
         "np.max(big().reshape(2, -1), axis=0)",
         "np.ma.zeros(M)",
+        "int(next(iter(big(M))))",
+        "list(big(M))",
+        "np.concatenate(big())",
+        "np.column_stack(big())",
+        "np.digitize(big(M), big(M))",
+        "np.ediff1d(big(M), big(M))",
+        "np.asarray([big(M)])",
+        ("np.testing.assert_array_max_ulp(np.broadcast_to(1.0, (M,)), np.broadcast_to(1.0, (M,)))", "AssertionError"),
+        ("big(M) == 'a'", "MemoryError"),
+        ("np.unstack(big(M))", "MemoryError"),
+    ],
+    "sequences": [
+        ("np.zeros(range(M))", "MemoryError"),
+        ("np.zeros(range(2**64))", "OverflowError"),
+        ("np.broadcast_to(np.arange(3), range(M))", "MemoryError"),
+        ("np.arange(3).reshape(big(M))", "MemoryError"),
+        ("np.arange(3).transpose(big(M))", "MemoryError"),
+        ("np.arange(3).item(big(M))", "MemoryError"),
+        ("np.sum(np.arange(3), axis=range(M))", "MemoryError"),
+        "np.add.reduce(np.arange(3), range(M))",
+        ("np.abs.reduce(big(M), big(M))", "TypeError"),
+        ("np.partition(np.arange(3), range(M))", "MemoryError"),
+        ("np.arange(3).repeat(range(M))", "MemoryError"),
+        ("np.roll([1], range(M))", "MemoryError"),
+        ("np.indices(range(M))", "MemoryError"),
+        ("np.fft.fftn(np.eye(2), s=range(M))", "MemoryError"),
     ],
     "shapes": [
         "np.repeat(1, M)",
@@ -206,6 +235,19 @@ KINDS = {
     ],
 }
 
+# NumPy loops over these for years instead of allocating, so only numers is run.
+ENDLESS = [
+    "np.all(big(M))",
+    "np.any(big(M))",
+    "np.max(big(M))",
+    "np.min(big(M))",
+    "np.maximum.reduce(big(M))",
+    "np.max(np.broadcast_to(np.uint8(1), (2, M // 2)), axis=1)",
+    "np.ma.array(big(M)).max()",
+    "np.add.at(np.arange(3.0), big(M), 1)",
+    "np.busday_count([big(M)], np.arange(3))",
+]
+
 RUN = """
 import numpy, numers
 KINDS = (MemoryError, RecursionError, OverflowError, ValueError, TypeError, RuntimeError)
@@ -243,11 +285,34 @@ def test_raises_and_does_not_crash(kind):
     assert not wrong
 
 
+def test_reductions_of_views_past_memory_raise():
+    code = """
+    for case in json.loads(sys.stdin.read()):
+        print(case, file=sys.stderr, flush=True)
+        try:
+            exec(case)
+        except MemoryError:
+            continue
+        sys.exit(f"{case}: no MemoryError")
+    """
+    run(PRELUDE + "import numers as np\n" + textwrap.dedent(code), json.dumps(ENDLESS))
+
+
+def test_iteration_is_lazy():
+    a = nm.arange(3)
+    it = iter(a)
+    assert next(it) == 0
+    a[1] = 7
+    assert [int(x) for x in it] == [7, 2]
+    assert [r.tolist() for r in nm.eye(2)] == [[1.0, 0.0], [0.0, 1.0]]
+
+
 def test_views_past_memory_still_work():
     code = """
     import numers as np
     a = np.broadcast_to(np.uint8(1), (2**62,))
     print(a.shape[0], int(a[-1]), a[:3].tolist())
+    assert np.triu_indices(2**62, m=0)[0].size == 0
     """
     assert run(textwrap.dedent(code)).split() == [str(2**62), "1", "[1,", "1,", "1]"]
     # NumPy itself runs out of memory and dies here, so there is nothing to compare with.

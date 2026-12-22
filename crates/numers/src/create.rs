@@ -1551,6 +1551,10 @@ pub fn indices_sparse(dims: &[usize], dtype: DType) -> Result<Vec<Array>> {
 }
 
 fn tri_indices_impl(n: usize, m: usize, k: isize, upper: bool) -> Result<(Array, Array)> {
+    // NumPy makes an `(n, m)` mask first; its limits also keep `count` from wrapping.
+    crate::memory::elements::<u8>(&[n, m])?;
+    // No rows to count where they are all empty.
+    let n = if m == 0 { 0 } else { n };
     let count = tri_indices_count(n, m, k, upper);
     crate::memory::fits::<[isize; 2]>(count)?;
     let mut rows = Vec::with_capacity(count);
@@ -1605,7 +1609,9 @@ pub fn diag_indices(n: usize, ndim: usize) -> Result<Vec<Array>> {
         return Err(Error::InvalidValue);
     }
     let idx = intp_from_isize((0..n as isize).collect(), &[n])?;
-    Ok(vec![idx; ndim])
+    let mut out = crate::memory::room(ndim)?;
+    out.resize(ndim, idx);
+    Ok(out)
 }
 
 /// Indices to access the main diagonal of an equal-sided array (`ndim >= 2`, `numpy.diag_indices_from`).

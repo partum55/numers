@@ -17,7 +17,7 @@ use numers::io_text::{self, Converter, Encoding, Fmt, GenFromTxt, LoadTxt, SaveT
 use numers::{Array, DType, Error, Scalar, io_binary, io_npz};
 
 use crate::array::PyArray;
-use crate::convert::to_array;
+use crate::convert::{sized, to_array};
 use crate::dtype::to_dtype;
 use crate::error::guard;
 use crate::scalar::{coerce, infer};
@@ -205,10 +205,10 @@ pub fn _loadtxt(
     py: Python<'_>,
     data: &[u8],
     dtype: Option<&Obj<'_>>,
-    comments: Vec<String>,
+    #[pyo3(from_py_with = sized)] comments: Vec<String>,
     delimiter: Option<String>,
     skiprows: usize,
-    usecols: Option<Vec<isize>>,
+    #[pyo3(from_py_with = sized)] usecols: Option<Vec<isize>>,
     unpack: bool,
     ndmin: usize,
     encoding_name: Option<&str>,
@@ -278,8 +278,8 @@ pub fn _genfromtxt(
     delimiter: Option<String>,
     skip_header: usize,
     skip_footer: usize,
-    usecols: Option<Vec<Obj<'_>>>,
-    missing_values: Vec<String>,
+    #[pyo3(from_py_with = sized)] usecols: Option<Vec<Obj<'_>>>,
+    #[pyo3(from_py_with = sized)] missing_values: Vec<String>,
     filling_values: Option<&Obj<'_>>,
     ndmin: usize,
     encoding_name: Option<&str>,
@@ -293,7 +293,7 @@ pub fn _genfromtxt(
         None => None,
         Some(n) => Some(match n.cast::<PyString>() {
             Ok(s) => s.to_str()?.split(',').map(str::to_string).collect(),
-            Err(_) => n.extract::<Vec<String>>()?,
+            Err(_) => sized(n)?,
         }),
     };
     let fill = match filling_values.filter(|f| !f.is_none()) {
@@ -363,7 +363,7 @@ pub fn _savetxt<'py>(
     let a = to_array(x, None)?.0;
     let fmt = match fmt.cast::<PyString>() {
         Ok(s) => Fmt::Str(s.to_string()),
-        Err(_) => Fmt::Columns(fmt.extract()?),
+        Err(_) => Fmt::Columns(sized(fmt)?),
     };
     let o = SaveTxt {
         fmt,

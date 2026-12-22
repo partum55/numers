@@ -19,7 +19,7 @@ use numers::random::{
 use numers::{Array, DType, Generator, Pcg64, SeedSequence};
 
 use crate::array::{PyArray, result};
-use crate::convert::{shape_of, to_array};
+use crate::convert::{check_len, shape_of, to_array};
 use crate::dtype::to_dtype;
 use crate::error::{guard, repr, to_py};
 use crate::scalar::builtin;
@@ -61,6 +61,7 @@ fn words(obj: &Obj<'_>) -> PyResult<Vec<u32>> {
             .collect());
     }
     let mut out = Vec::new();
+    check_len(obj)?;
     for item in obj.try_iter().map_err(|_| not_int(obj))? {
         let item = item?;
         let nested = !item.is_instance_of::<PyString>() && item.hasattr("__len__")?;

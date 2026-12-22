@@ -16,6 +16,14 @@ pub fn fits<T>(count: usize) -> Result<()> {
     check(count, size_of::<T>()).map(drop)
 }
 
+/// An empty `Vec` with room for `count` values, or [`Error::Memory`].
+pub(crate) fn room<T>(count: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(count)
+        .map_err(|_| out_of_memory(count.saturating_mul(size_of::<T>())))?;
+    Ok(v)
+}
+
 /// The number of elements of `shape`, after [`fits`] for that many values of `T`.
 pub fn elements<T>(shape: &[usize]) -> Result<usize> {
     let n = crate::layout::checked_count(shape).ok_or_else(too_big)?;

@@ -11,7 +11,7 @@ use numers::sort::UniqueOptions;
 use numers::{Array, BitOrder, Casting, IndexMode, PadMode, manip, math_fn};
 
 use crate::array::{PyArray, result};
-use crate::convert::to_array;
+use crate::convert::{check_len, sized, to_array};
 use crate::error::{cast_error, guard};
 use crate::methods::{common_arrays, index_mode};
 use crate::scalar::{coerce, is_number};
@@ -23,6 +23,7 @@ fn arr(o: &Obj<'_>) -> PyResult<Array> {
 }
 
 fn arrays(seq: &Obj<'_>) -> PyResult<Vec<Array>> {
+    check_len(seq)?;
     seq.try_iter()?.map(|x| arr(&x?)).collect()
 }
 
@@ -284,6 +285,7 @@ pub fn select(
 ) -> PyResult<Py<PyAny>> {
     let c = arrays(condlist)?;
     // The default takes part in the common dtype like one more choice.
+    check_len(choicelist)?;
     let mut ch: Vec<Obj<'_>> = choicelist.try_iter()?.collect::<PyResult<_>>()?;
     ch.push(match default {
         Some(d) => d.clone(),
@@ -357,10 +359,11 @@ fn coordinates(o: &Obj<'_>) -> PyResult<Array> {
 pub fn ravel_multi_index(
     py: Python<'_>,
     multi_index: &Obj<'_>,
-    dims: Vec<usize>,
+    #[pyo3(from_py_with = sized)] dims: Vec<usize>,
     mode: Option<&Obj<'_>>,
     order: &str,
 ) -> PyResult<Py<PyAny>> {
+    check_len(multi_index)?;
     let parts = multi_index.try_iter()?;
     let m = parts
         .map(|x| coordinates(&x?))
@@ -369,7 +372,7 @@ pub fn ravel_multi_index(
         None => vec![IndexMode::Raise],
         Some(m) if m.is_instance_of::<PyString>() => vec![index_mode(&m.extract::<String>()?)?],
         Some(all) => {
-            let names: Vec<String> = all.extract()?;
+            let names: Vec<String> = sized(all)?;
             names
                 .iter()
                 .map(|m| index_mode(m))
@@ -397,7 +400,7 @@ pub fn unravel_index(
     let dims: Vec<usize> = shape
         .extract::<usize>()
         .map(|n| vec![n])
-        .or_else(|_| shape.extract())?;
+        .or_else(|_| sized(shape))?;
     let parts = guard(py, "unravel_index", || {
         manip::unravel_index(&i, &dims, order == "F")
     })?;
@@ -524,7 +527,7 @@ pub fn unpackbits(
 pub fn _pad(
     py: Python<'_>,
     array: &Obj<'_>,
-    pad_width: Vec<(usize, usize)>,
+    #[pyo3(from_py_with = sized)] pad_width: Vec<(usize, usize)>,
     mode: &str,
     values: Option<&Obj<'_>>,
     stat_length: Option<Vec<(Option<usize>, Option<usize>)>>,

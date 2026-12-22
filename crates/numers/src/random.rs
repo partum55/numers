@@ -4435,7 +4435,7 @@ impl Generator {
         let front = a.permute(&perm)?;
         let n = front.shape()[0];
         let row_elems = a.len() / n;
-        // Strings, records and the other byte order: move whole rows by their shuffled numbers.
+        // Strings, times, records and the other byte order: move whole rows by their shuffled numbers.
         if !a.dtype().is_numeric() {
             let mut order: Vec<i64> = (0..n as i64).collect();
             for i in (1..n).rev() {

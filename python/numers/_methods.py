@@ -57,12 +57,22 @@ def mean(a, axis=None, dtype=None, out=None, keepdims=False, *, where=None):
     return _a(a).mean(axis, dtype, out, keepdims, where=where)
 
 
-def var(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, correction=None):
-    return _a(a).var(axis, dtype, out, ddof if correction is None else correction, keepdims, where=where)
+def _ddof(ddof, correction):
+    if correction is None:
+        return ddof
+    if ddof != 0:
+        raise ValueError("ddof and correction can't be provided simultaneously.")
+    return correction
 
 
-def std(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, correction=None):
-    return _a(a).std(axis, dtype, out, ddof if correction is None else correction, keepdims, where=where)
+def var(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
+    given = {} if mean is None else {"mean": mean}  # subclasses such as `matrix` take no `mean=`
+    return _a(a).var(axis, dtype, out, _ddof(ddof, correction), keepdims, where=where, **given)
+
+
+def std(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
+    given = {} if mean is None else {"mean": mean}  # subclasses such as `matrix` take no `mean=`
+    return _a(a).std(axis, dtype, out, _ddof(ddof, correction), keepdims, where=where, **given)
 
 
 def any(a, axis=None, out=None, keepdims=False, *, where=None):

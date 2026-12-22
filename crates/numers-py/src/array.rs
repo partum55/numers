@@ -30,7 +30,8 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBytes, PyDict, PyGenericAlias, PyInt, PyList, PyMemoryView, PyString, PyTuple, PyType,
+    PyBytes, PyDict, PyFloat, PyGenericAlias, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+    PyType,
 };
 
 use numers::index::{IndexItem, IndexOutput};
@@ -283,7 +284,32 @@ pub fn ufunc_with(
         .iter()
         .all(|o| !matches!(o, Operand::Array(_) | Operand::Scalar(_)))
     {
-        ops = ops.into_iter().map(Operand::strong).collect();
+        let ints = ops.len() == 2
+            && dtype.is_none()
+            && ops
+                .iter()
+                .all(|o| matches!(o, Operand::Int(_) | Operand::BigInt(_)));
+        let long = ints
+            && ops
+                .iter()
+                .any(|o| !matches!(o, Operand::Int(v) if i64::try_from(*v).is_ok()));
+        if long && op.compares() {
+            // Python ints compare exactly however large: as their order compares with 0.
+            let order = args[0].compare(args[1])? as i64;
+            ops = [order, 0].map(|v| Operand::Scalar(Scalar::I64(v))).into();
+        } else {
+            // NumPy takes the Python ints of a binary ufunc as `int64`, unless its loop is a
+            // float one.
+            let int64 = [Input::Scalar(Scalar::I64(0)); 2];
+            if long
+                && op
+                    .types_inputs(&int64)
+                    .is_some_and(|(run, _)| run.is_integer() || run == DType::Bool)
+            {
+                return Err(crate::scalar::too_big());
+            }
+            ops = ops.into_iter().map(Operand::strong).collect();
+        }
     }
     let name = ufunc_name(op);
     let foreign = {
@@ -515,7 +541,23 @@ pub fn no_loop(op: Ufunc, ops: &[Operand]) -> PyErr {
 
 fn binary(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
     let py = a.py();
+    if outranks(b, a)? {
+        return Ok(py.NotImplemented());
+    }
     Ok(ufunc(py, op, &[a, b], None)?.unwrap_or_else(|| py.NotImplemented()))
+}
+
+/// NumPy's operators leave an object that is no array to its own reflected operator where its
+/// `__array_priority__` is higher than the array's and it has no `__array_ufunc__`.
+fn outranks(b: &Bound<'_, PyAny>, a: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let number = b.is_exact_instance_of::<PyInt>() || b.is_exact_instance_of::<PyFloat>();
+    if number || b.is_instance_of::<PyArray>() || b.get_type().hasattr("__array_ufunc__")? {
+        return Ok(false);
+    }
+    let Some(theirs) = b.getattr_opt("__array_priority__")? else {
+        return Ok(false);
+    };
+    Ok(theirs.extract::<f64>()? > a.getattr("__array_priority__")?.extract::<f64>()?)
 }
 
 /// `a == b` and `a != b`: where the ufunc has no loop for the two (a string and a number, say),
@@ -1057,6 +1099,9 @@ impl PyArray {
     }
 
     fn __matmul__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
+        if outranks(other, slf.as_any())? {
+            return Ok(slf.py().NotImplemented());
+        }
         _matmul(slf.as_any(), other)
     }
 
@@ -1065,6 +1110,9 @@ impl PyArray {
     }
 
     fn __divmod__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
+        if outranks(other, slf.as_any())? {
+            return Ok(slf.py().NotImplemented());
+        }
         _divmod(slf.as_any(), other)
     }
 
@@ -1249,6 +1297,10 @@ impl PyArray {
     #[getter]
     fn real(slf: &Bound<'_, Self>) -> PyResult<Py<PyArray>> {
         let a = slf.borrow().inner.clone();
+        // As in NumPy, an array that is not complex is its own real part.
+        if !a.dtype().is_complex() {
+            return Ok(slf.clone().unbind());
+        }
         Self::wrap_view(slf, guard(slf.py(), "real", || numers::complex::real(&a))?)
     }
 
@@ -1444,15 +1496,18 @@ impl PyArray {
     /// A copy of the array cast to the given dtype.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.astype.html
-    #[pyo3(signature = (dtype, order="K", casting="unsafe", copy=true))]
+    #[pyo3(signature = (dtype, order="K", casting="unsafe", subok=true, copy=true))]
     fn astype(
         slf: &Bound<'_, Self>,
         dtype: &Bound<'_, PyAny>,
         order: &str,
         casting: &str,
+        subok: bool,
         copy: bool,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
+        // Without `subok` a subclass (`matrix`, `memmap`) comes back as an `Array`.
+        let keep = subok || slf.is_exact_instance_of::<PyArray>();
         let (to, order) = (to_dtype(dtype)?, parse_order(Some(order))?);
         let same_value = casting == "same_value";
         let rule = Casting::parse(if same_value { "unsafe" } else { casting }).map_err(|_| {
@@ -1471,7 +1526,7 @@ impl PyArray {
             CopyOrder::F => a.is_f_contiguous(),
             _ => true,
         };
-        if !copy && to == a.dtype() && fits {
+        if !copy && keep && to == a.dtype() && fits {
             return Ok(slf.clone().into_any().unbind());
         }
         check_imaginary(py, a.dtype(), to)?;
@@ -1865,6 +1920,13 @@ pub struct Flags(Py<PyArray>);
 
 #[pymethods]
 impl Flags {
+    /// Two sets of flags are equal if every flag is.
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .cast::<Flags>()
+            .is_ok_and(|o| o.borrow().num(py) == self.num(py))
+    }
+
     #[getter]
     fn c_contiguous(&self, py: Python<'_>) -> bool {
         self.0.borrow(py).inner.is_c_contiguous()
@@ -1954,10 +2016,6 @@ impl Flags {
             | i32::from(self.owndata(py)) << 2
             | i32::from(self.aligned(py)) << 8
             | i32::from(self.writeable(py)) << 10
-    }
-
-    fn __eq__(&self, py: Python<'_>, other: PyRef<'_, Flags>) -> bool {
-        self.num(py) == other.num(py)
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<bool> {

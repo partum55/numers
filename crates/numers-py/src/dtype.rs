@@ -112,6 +112,17 @@ fn align_of(align: Option<&Bound<'_, PyAny>>, copy: Option<&Bound<'_, PyAny>>) -
     Ok(on)
 }
 
+/// The element dtype of `obj` for a new array, which takes the axes of a subarray dtype after its
+/// own `shape`.
+pub fn array_dtype(obj: Option<&Bound<'_, PyAny>>, shape: &mut Vec<usize>) -> PyResult<DType> {
+    let Some(obj) = obj else {
+        return Ok(DType::F64);
+    };
+    let (d, sub) = shaped_dtype(obj, false)?;
+    shape.extend(sub);
+    Ok(d)
+}
+
 /// [`to_dtype`] that also takes what only a field can be: several elements of a dtype, with their
 /// shape. With `align`, fields without offsets are placed as in C.
 fn shaped_dtype(obj: &Bound<'_, PyAny>, align: bool) -> PyResult<(DType, Vec<usize>)> {
@@ -142,6 +153,16 @@ fn shaped_dtype(obj: &Bound<'_, PyAny>, align: bool) -> PyResult<(DType, Vec<usi
             Some(f) if align => StructLayout::packed(f.fields().to_vec(), true).map_err(core)?,
             _ => d,
         });
+    }
+    if let Ok(b) = obj.cast::<PyBytes>()
+        && let Ok(s) = std::str::from_utf8(b.as_bytes())
+    {
+        return shaped_dtype(PyString::new(py, s).as_any(), align);
+    }
+    if let Ok(t) = obj.cast::<PyType>()
+        && let Some(found) = from_ctypes(t)?
+    {
+        return Ok(found);
     }
     if let Ok(list) = obj.cast::<PyList>() {
         let fields = list
@@ -209,6 +230,77 @@ fn shaped_dtype(obj: &Bound<'_, PyAny>, align: bool) -> PyResult<(DType, Vec<usi
     parsed.map_or_else(|| Err(not_understood(obj)), one)
 }
 
+/// The dtype of a `ctypes` type: a number, an array of them, a `Structure` or a `Union`; `None`
+/// for other types.
+fn from_ctypes(t: &Bound<'_, PyType>) -> PyResult<Option<(DType, Vec<usize>)>> {
+    let is_record = t.hasattr("_fields_")?;
+    if !is_record && !t.hasattr("_type_")? {
+        return Ok(None);
+    }
+    let py = t.py();
+    let ctypes = py.import("ctypes")?;
+    let is = |base: &str| -> PyResult<bool> { t.is_subclass(&ctypes.getattr(base)?) };
+    let size = || -> PyResult<usize> { ctypes.call_method1("sizeof", (t,))?.extract() };
+    if is("Array")? {
+        let inner = t.getattr("_type_")?;
+        let inner = inner.cast::<PyType>()?;
+        let Some((d, mut shape)) = from_ctypes(inner)? else {
+            return Err(not_understood(t));
+        };
+        shape.insert(0, t.getattr("_length_")?.extract()?);
+        return Ok(Some((d, shape)));
+    }
+    if is("Structure")? || is("Union")? {
+        let union = is("Union")?;
+        let mut fields = Vec::new();
+        for item in t.getattr("_fields_")?.try_iter()? {
+            let item = item?;
+            let Ok((name, kind)) = item.extract::<(String, Bound<'_, PyType>)>() else {
+                return Err(PyTypeError::new_err("ctypes bitfields have no dtype"));
+            };
+            let Some((dtype, shape)) = from_ctypes(&kind)? else {
+                return Err(not_understood(&kind));
+            };
+            let offset = t.getattr(name.as_str())?.getattr("offset")?.extract()?;
+            fields.push(Field {
+                shape,
+                offset,
+                ..Field::new(&name, dtype)
+            });
+        }
+        let align = !union && !t.hasattr("_pack_")?;
+        let d = StructLayout::placed(fields, Some(size()?), align)
+            .map_err(|e| crate::error::to_py(py, e, "dtype"))?;
+        return Ok(Some((d, Vec::new())));
+    }
+    if !is("_SimpleCData")? {
+        return Ok(None);
+    }
+    let code: String = t.getattr("_type_")?.extract()?;
+    let name = match code.as_str() {
+        "?" => "?".to_string(),
+        "c" => "S1".to_string(),
+        "f" => "f4".to_string(),
+        "d" => "f8".to_string(),
+        "b" | "h" | "i" | "l" | "q" => format!("i{}", size()?),
+        "B" | "H" | "I" | "L" | "Q" | "P" => format!("u{}", size()?),
+        _ => return Err(not_understood(t)),
+    };
+    // A byte-swapped type (`c_int.__ctype_be__`) is not the machine's.
+    let other = if cfg!(target_endian = "little") {
+        "__ctype_be__"
+    } else {
+        "__ctype_le__"
+    };
+    if size()? > 1 && t.getattr(other).is_ok_and(|o| o.is(t)) {
+        return Err(PyNotImplementedError::new_err(
+            "not implemented: dtypes in non-native byte order",
+        ));
+    }
+    let d = DType::parse(&name).map_err(|e| crate::error::to_py(py, e, "dtype"))?;
+    Ok(Some((d, Vec::new())))
+}
+
 fn not_understood(obj: &Bound<'_, PyAny>) -> PyErr {
     PyTypeError::new_err(format!("data type {} not understood", repr(obj)))
 }
@@ -220,15 +312,21 @@ fn from_pair(
     align: bool,
 ) -> PyResult<(DType, Vec<usize>)> {
     let (d, mut inner) = shaped_dtype(base, align)?;
+    // An int, or any sequence of ints: a tuple, a list, an array.
+    let bad = || PyValueError::new_err("invalid shape in fixed-type tuple.");
     let dims = match n.extract::<isize>() {
         Ok(n) => vec![n],
-        Err(_) if n.is_instance_of::<PyTuple>() => n
-            .extract()
-            .map_err(|_| PyValueError::new_err("invalid shape in fixed-type tuple."))?,
-        Err(_) => {
-            return Err(PyValueError::new_err("invalid shape in fixed-type tuple."));
-        }
+        Err(_) if n.is_instance_of::<PyDict>() => return Err(bad()),
+        Err(_) => n
+            .try_iter()
+            .and_then(|items| items.map(|i| i?.extract()).collect())
+            .map_err(|_| bad())?,
     };
+    if dims.iter().any(|&n| i32::try_from(n).is_err()) {
+        return Err(PyValueError::new_err(
+            "invalid shape in fixed-type tuple: dimension does not fit into a C int.",
+        ));
+    }
     let shape = dims
         .into_iter()
         .map(usize::try_from)
@@ -595,9 +693,6 @@ impl PyDType {
             }
         };
         let (d, shape) = shaped_dtype(dtype, align)?;
-        if !shape.is_empty() && old.is_none() {
-            return Err(subarray());
-        }
         Bound::new(py, PyDType(d, metadata, shape))
     }
 
@@ -607,6 +702,15 @@ impl PyDType {
         cls: &Bound<'py, PyType>,
         item: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyGenericAlias>> {
+        if let Ok(t) = item.cast::<PyTuple>()
+            && t.len() != 1
+        {
+            let which = if t.is_empty() { "few" } else { "many" };
+            return Err(PyTypeError::new_err(format!(
+                "Too {which} arguments for {}",
+                cls.name()?
+            )));
+        }
         PyGenericAlias::new(cls.py(), cls.as_any(), item)
     }
 
@@ -642,12 +746,18 @@ impl PyDType {
 
     #[getter]
     fn kind(&self) -> char {
-        self.0.kind_char()
+        match self.2[..] {
+            [] => self.0.kind_char(),
+            _ => 'V',
+        }
     }
 
     #[getter]
     fn char(&self) -> char {
-        self.0.char_code()
+        match self.2[..] {
+            [] => self.0.char_code(),
+            _ => 'V',
+        }
     }
 
     #[getter]
@@ -688,7 +798,10 @@ impl PyDType {
 
     #[getter]
     fn num(&self) -> usize {
-        self.0.num()
+        match self.2[..] {
+            [] => self.0.num(),
+            _ => 20, // NumPy's `void`
+        }
     }
 
     #[getter]
@@ -854,23 +967,29 @@ impl PyDType {
         Py::new(py, Self::from(d))
     }
 
-    /// `dtype * n` is a subarray dtype in NumPy.
-    fn __mul__(&self, n: isize) -> PyResult<()> {
-        Err(if n < 0 {
-            PyValueError::new_err(format!("Array length must be >= 0, not {n}"))
-        } else {
-            PyNotImplementedError::new_err("numers has no subarray dtypes")
-        })
+    /// `dtype * n`: a subarray dtype, or a flexible dtype of length `n`.
+    fn __mul__(slf: Bound<'_, Self>, n: isize) -> PyResult<Bound<'_, Self>> {
+        if n < 0 {
+            return Err(PyValueError::new_err(format!(
+                "Array length must be >= 0, not {n}"
+            )));
+        }
+        let py = slf.py();
+        let (d, shape) = from_pair(slf.as_any(), PyInt::new(py, n).as_any(), false)?;
+        Bound::new(py, PyDType(d, None, shape))
     }
 
-    fn __rmul__(&self, n: isize) -> PyResult<()> {
-        self.__mul__(n)
+    fn __rmul__(slf: Bound<'_, Self>, n: isize) -> PyResult<Bound<'_, Self>> {
+        Self::__mul__(slf, n)
     }
 
     /// The scalar type: `numers.float64` for `dtype('float64')`.
     #[getter]
     fn r#type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        crate::scalar::class_of(py, self.0)
+        match self.2[..] {
+            [] => crate::scalar::class_of(py, self.0),
+            _ => crate::scalar::class_of(py, DType::Opaque { size: 0, align: 1 }),
+        }
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -910,15 +1029,16 @@ impl PyDType {
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyType>, Bound<'py, PyTuple>)> {
-        if !self.2.is_empty() {
-            return Err(subarray());
-        }
         let s = match self.0.fields() {
             None => PyString::new(py, &self.0.typestr()).into_any(),
             Some(layout) => {
                 let nested = |d| Ok(Bound::new(py, Self::from(d))?.into_any());
                 spec(py, layout, &nested)?.into_any()
             }
+        };
+        let s = match self.2.is_empty() {
+            true => s,
+            false => (s, self.shape(py)?).into_pyobject(py)?.into_any(),
         };
         let args = match &self.1 {
             Some(m) => (s, false, false, m).into_pyobject(py)?,
@@ -929,6 +1049,12 @@ impl PyDType {
 }
 
 impl PyDType {
+    /// Whether this object can stand for `out`, the result of a promotion.
+    pub fn is_promotion(&self, out: DType) -> bool {
+        let flexible = out.is_text() || out.is_opaque();
+        self.0 == out && self.2.is_empty() && (self.1.is_none() || flexible)
+    }
+
     /// The fields, unless this is the dtype of a field with several elements.
     fn layout(&self) -> Option<&'static StructLayout> {
         self.0.fields().filter(|_| self.2.is_empty())

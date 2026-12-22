@@ -97,7 +97,10 @@ and `expm1` of complex infinities is not NaN throughout.
 - **I/O:** `load` without `mmap_mode=` reads whole files and `NpzFile` loads every entry at once; text encodings are UTF-8 and Latin-1.
 - **NumPy interop:** NumPy functions and ufuncs called on numers arrays run in numers, under NumPy's `errstate`, and return numers arrays. What numers lacks runs in NumPy on converted arguments. A NumPy ufunc called with `out=...` on 0-d numers arrays returns a scalar, because NumPy does not pass `out=...` on. `__array_namespace__` returns `numers`. DLPack export is versioned (1.0, with the read-only flag) when the consumer asks for it, else legacy.
 - **NumPy takes numers types as dtypes.** `numpy.dtype(numers.float64)` and `numpy.zeros(3, dtype=numers.dtype('f4'))` work through `__numpy_dtype__`, which looks NumPy up in `sys.modules` and never imports it. `metadata` is not passed on.
-- **`dtype * n` raises** (no subarray dtypes outside structured dtypes).
+- **Subarray dtypes** (`dtype(('i4', (2, 3)))`) exist as dtype objects and fields, and `zeros`, `ones`, `empty` and
+  `full` take their axes; `array`, `asarray`, `astype` and the other functions raise `NotImplementedError` for them.
+- **Arrays are always aligned:** a view or buffer whose elements would not be aligned for its dtype raises
+  `ValueError`; copy the bytes first.
 - **Scalars** have no `getfield`, `setfield`, `dump`, `dumps`, `__array_struct__`, `__array_wrap__` or `__setstate__`. Their `__array_interface__["data"]` is a `memoryview`, not a `(pointer, readonly)` tuple. `round` of booleans keeps bool; NumPy gives float16.
 - **`dtype(..., metadata=)` lives on the Python dtype object only.** It survives `dtype(d)`, pickling, copying, `promote_types(d, d)`, `result_type(d)` and `iinfo(d).dtype`. Arrays do not keep it: `zeros(3, dtype=d).dtype.metadata` is `None` (NumPy keeps it on the array, its views, copies and some results), and so `asarray(a, dtype=d)` is `a` itself when only the metadata differs. `copy=` is accepted and has no effect.
 - **Known gaps:** Python-int scalar arithmetic does not warn on overflow beyond what the core reports. `arange` takes no complex endpoints.

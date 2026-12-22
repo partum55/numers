@@ -257,6 +257,12 @@ class matrix(_Array):
     def imag(self, value):
         _Array.imag.__set__(self, value)
 
+    def astype(self, dtype, order="K", casting="unsafe", subok=True, copy=True):
+        out = _Array.astype(self, dtype, order, casting, subok, copy)
+        return _m(out) if subok else out
+
+    astype.__doc__ = _Array.astype.__doc__
+
     __numers_wrap__ = staticmethod(_m)  # for the results of ufuncs
 
 
@@ -278,7 +284,7 @@ for _name in ("add", "radd", "sub", "rsub", "truediv", "rtruediv", "floordiv", "
               "rdivmod", "lshift", "rlshift", "rshift", "rrshift", "and", "rand", "or", "ror", "xor", "rxor", "eq",
               "ne", "lt", "le", "gt", "ge", "neg", "pos", "abs", "invert", "matmul", "rmatmul"):
     setattr(matrix, f"__{_name}__", _as_matrix(f"__{_name}__"))
-for _name in ("__copy__", "__deepcopy__", "argpartition", "argsort", "astype", "byteswap", "choose", "clip", "compress",
+for _name in ("__copy__", "__deepcopy__", "argpartition", "argsort", "byteswap", "choose", "clip", "compress",
               "conj", "conjugate", "copy", "cumprod", "cumsum", "diagonal", "dot", "flatten", "ravel", "repeat",
               "reshape", "round", "squeeze", "swapaxes", "transpose"):
     setattr(matrix, _name, _as_matrix(_name))

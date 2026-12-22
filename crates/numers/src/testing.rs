@@ -417,7 +417,7 @@ impl Check<'_> {
             return self.run_elements();
         }
         let complex = xd.is_complex() || yd.is_complex();
-        let float = |d: DType| matches!(d, DType::F32 | DType::F64);
+        let float = |d: DType| matches!(d, DType::F16 | DType::F32 | DType::F64);
         let mode = match self.test {
             _ if complex => Mode::Complex,
             Test::Equal | Test::Less if !float(xd) && !float(yd) => Mode::Int,
@@ -605,12 +605,15 @@ pub fn assert_array_max_ulp(
         reason: Box::new(Reason::Invalid(e)),
         operands: Vec::new(),
     };
-    let dtype = dtype.unwrap_or(if a.dtype() == DType::F32 && b.dtype() == DType::F32 {
-        DType::F32
+    let narrow = matches!(a.dtype(), DType::F16 | DType::F32);
+    let dtype = dtype.unwrap_or(if narrow && a.dtype() == b.dtype() {
+        a.dtype()
     } else {
         DType::F64
     });
-    if !matches!(dtype, DType::F32 | DType::F64) || a.dtype().is_complex() || b.dtype().is_complex()
+    if !matches!(dtype, DType::F16 | DType::F32 | DType::F64)
+        || a.dtype().is_complex()
+        || b.dtype().is_complex()
     {
         return Err(invalid(Error::IncompatibleDType {
             expected: DType::F64,
@@ -622,7 +625,14 @@ pub fn assert_array_max_ulp(
     }
     let ints = |x: &Array| -> Result<Vec<i128>, Error> {
         let x = x.astype(dtype)?;
-        Ok(if dtype == DType::F32 {
+        Ok(if dtype == DType::F16 {
+            x.to_vec::<crate::f16>()
+                .expect("F16")
+                .iter()
+                .map(|v| if v.is_nan() { crate::f16::NAN } else { *v })
+                .map(|v| ordered(i64::from(v.to_bits() as i16), i64::from(i16::MIN)))
+                .collect()
+        } else if dtype == DType::F32 {
             x.to_vec::<f32>()
                 .expect("F32")
                 .iter()

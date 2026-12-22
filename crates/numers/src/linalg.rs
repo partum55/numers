@@ -2223,7 +2223,8 @@ fn identity_stack(dtype: DType, batch: &[usize], m: usize) -> Result<Array> {
 }
 
 /// `numpy.linalg.matrix_power`: raises a square matrix (or stack) to integer power `n`.
-pub fn matrix_power(a: &Array, n: i64) -> Result<Array> {
+pub fn matrix_power(a: &Array, n: impl Into<i128>) -> Result<Array> {
+    let n: i128 = n.into();
     ensure_numeric(a.dtype())?;
     let nd = a.ndim();
     check_square(a)?;
@@ -2233,7 +2234,7 @@ pub fn matrix_power(a: &Array, n: i64) -> Result<Array> {
     let (mut base, mut exp) = if n < 0 {
         (inv(a)?, n.unsigned_abs())
     } else {
-        (a.clone(), n as u64)
+        (a.clone(), n as u128)
     };
     if exp == 0 {
         return identity_stack(base.dtype(), batch, m);

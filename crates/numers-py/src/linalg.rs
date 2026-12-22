@@ -374,7 +374,7 @@ pub fn cond(py: Python<'_>, x: &Obj<'_>, p: Option<&Obj<'_>>) -> PyResult<Py<PyA
 #[pyfunction]
 pub fn matrix_power(py: Python<'_>, a: &Obj<'_>, n: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let x = arr(a)?;
-    let n: i64 = n
+    let n: i128 = n
         .extract()
         .map_err(|e: PyErr| match e.is_instance_of::<PyTypeError>(py) {
             true => PyTypeError::new_err("exponent must be an integer"),

@@ -10,13 +10,14 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::types::{
     PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySequence, PySlice, PyString, PyTuple,
+    PyType,
 };
 
 use numers::index::IndexItem;
 use numers::{Array, CopyOrder, DType, Element, INTP, MAX_NDIM, Order, Scalar, TimeUnit};
 
 use crate::array::PyArray;
-use crate::dtype::to_dtype;
+use crate::dtype::{array_dtype, to_dtype};
 use crate::error::{check_imaginary, guard, guard_casts, guard_sized, unsupported};
 use crate::scalar::{builtin, coerce, element_builtin, element_of, infer, is_number, is_scalar};
 
@@ -93,11 +94,20 @@ pub fn to_array_kept(
     if let Some(a) = foreign(obj)? {
         return Ok((a, Some(obj.clone().unbind())));
     }
-    if let Ok(made) = obj.call_method0("__array__") {
+    // What `__array__` raises is the caller's to see; a class only has it for its instances.
+    if !obj.is_instance_of::<PyType>()
+        && let Some(method) = obj.getattr_opt("__array__")?
+    {
+        let made = method.call0()?;
         let a = foreign(&made)?.ok_or_else(|| unsupported(crate::error::repr(&made)))?;
         return Ok((a, Some(made.unbind())));
     }
-    if obj.cast::<PySequence>().is_ok() && !obj.is_instance_of::<PyDict>() {
+    // A sequence, as NumPy sees one: registered as such, or with `__len__` and `__getitem__`.
+    let kind = obj.get_type();
+    if !obj.is_instance_of::<PyDict>()
+        && (obj.cast::<PySequence>().is_ok()
+            || kind.hasattr("__len__")? && kind.hasattr("__getitem__")?)
+    {
         return Ok((from_sequence(obj, dtype, MAX_NDIM)?, None));
     }
     Err(PyTypeError::new_err(format!(
@@ -1051,7 +1061,8 @@ pub fn zeros(
         return like_call("zeros", like, (shape,), &kw);
     }
     let _ = device;
-    let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
+    let (mut shape, order) = (shape_of(shape)?, layout(order)?);
+    let dtype = array_dtype(dtype, &mut shape)?;
     any_array(
         py,
         guard_sized(py, "zeros", size_of(&shape), || {
@@ -1081,7 +1092,8 @@ pub fn ones(
         return like_call("ones", like, (shape,), &kw);
     }
     let _ = device;
-    let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
+    let (mut shape, order) = (shape_of(shape)?, layout(order)?);
+    let dtype = array_dtype(dtype, &mut shape)?;
     any_array(
         py,
         guard_sized(py, "ones", size_of(&shape), || {
@@ -1111,7 +1123,8 @@ pub fn empty(
         return like_call("empty", like, (shape,), &kw);
     }
     let _ = device;
-    let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
+    let (mut shape, order) = (shape_of(shape)?, layout(order)?);
+    let dtype = array_dtype(dtype, &mut shape)?;
     any_array(
         py,
         guard_sized(py, "empty", size_of(&shape), || {
@@ -1149,10 +1162,6 @@ fn any_array(py: Python<'_>, a: Array) -> PyResult<Py<PyAny>> {
     Ok(new_array(py, a)?.into_any())
 }
 
-fn dtype_or_float(dtype: Option<&Bound<'_, PyAny>>) -> PyResult<DType> {
-    dtype.map_or(Ok(DType::F64), to_dtype)
-}
-
 /// A new array of the given shape and dtype, filled with a value.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.full.html
@@ -1175,9 +1184,9 @@ pub fn full(
         return like_call("full", like, (shape, fill_value), &kw);
     }
     let _ = device;
-    let (shape, order) = (shape_of(shape)?, layout(order)?);
+    let (mut shape, order) = (shape_of(shape)?, layout(order)?);
     let dtype = match dtype {
-        Some(d) => to_dtype(d)?,
+        Some(d) => array_dtype(Some(d), &mut shape)?,
         None => to_array(fill_value, None)?.0.dtype(),
     };
     if dtype.is_numeric() && is_number(fill_value)? {

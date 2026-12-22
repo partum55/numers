@@ -968,12 +968,22 @@ impl PyUfunc {
             let (i, o): (String, String) = (i.iter().collect(), o.iter().collect());
             format!("{i}->{o}")
         };
-        self.loops().into_iter().map(text).collect()
+        let mut all: Vec<String> = self.loops().into_iter().map(text).collect();
+        // NumPy lists `long long` loops (`q`) after those of `long`, which numers has once.
+        let long_long: Vec<String> = all
+            .iter()
+            .filter(|t| t.starts_with(['l', 'L']))
+            .map(|t| t.replace('l', "q").replace('L', "Q"))
+            .collect();
+        if let Some(at) = all.iter().rposition(|t| t.starts_with('L')) {
+            all.splice(at + 1..at + 1, long_long);
+        }
+        all
     }
 
     #[getter]
     fn ntypes(&self) -> usize {
-        self.loops().len()
+        self.types().len()
     }
 
     #[getter]

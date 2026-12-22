@@ -3754,9 +3754,10 @@ fn f16_via_f32(
     let Some(o) = out else {
         return Ok(done);
     };
-    if o.shape() != done.array.shape() {
+    // As the other loops: the inputs broadcast to the shape of `out`, never `out` to theirs.
+    let Ok(fit) = done.array.broadcast_to(o.shape()) else {
         return Err(Error::ShapeMismatch);
-    }
+    };
     if !o.is_writeable() {
         return Err(Error::ReadOnly);
     }
@@ -3764,12 +3765,8 @@ fn f16_via_f32(
         return Err(Error::InvalidValue);
     }
     reporting_casts(name, || match where_mask {
-        Some(m) => assign_masked(
-            o,
-            &done.array,
-            &m.broadcast_to(o.shape())?.astype(DType::Bool)?,
-        ),
-        None => assign(o, &done.array),
+        Some(m) => assign_masked(o, &fit, &m.broadcast_to(o.shape())?.astype(DType::Bool)?),
+        None => assign(o, &fit),
     })?;
     Ok(Done {
         array: o.clone(),
@@ -4126,6 +4123,15 @@ pub fn call_dtype(
             Input::Scalar(s) => {
                 check(s.dtype())?;
                 Input::Scalar(s.cast_unsafe(dtype)?)
+            }
+            // A Python number of a higher kind than `dtype` must cast to it like any operand.
+            Input::Float(v) if !dtype.is_float() && !dtype.is_complex() => {
+                check(DType::F64)?;
+                Input::Scalar(Scalar::F64(v).cast_unsafe(dtype)?)
+            }
+            Input::Complex(v) if !dtype.is_complex() => {
+                check(DType::C128)?;
+                Input::Scalar(Scalar::C128(v).cast_unsafe(dtype)?)
             }
             weak => weak,
         });

@@ -26,6 +26,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   works on registered arrays.
 - The other byte order (`dtype(">f8")`, `newbyteorder`, `DType::Swapped` in Rust): buffers, `.npy` files and memory
   maps keep it, `astype` converts both ways, rearrangements keep it too, and computations give native results.
+- Subarray dtypes on their own (`dtype(('i4', (2, 3)))`, `dtype * n`), taken by `zeros`, `ones`, `empty` and `full`;
+  `dtype()` of `bytes` and of `ctypes` types; `var(mean=)` and `std(mean=)` (`numers::reduce::moment_about`);
+  `conjugate(out)`, `astype(subok=)`, `shares_memory(max_work=None)`.
 
 ### Changed
 
@@ -37,6 +40,18 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   is broadcast.
 - `numers.testing.assert_array_equal` takes NaT as equal to NaT, `shuffle` works on strings and records, `byteswap`
   on records, and `a.flags` compare by value.
+- As in NumPy: `shuffle` of arrays of any dtype; `dtype=`/`signature=` also cast Python floats; `real` and `conj` of
+  an array that is not complex give the array itself; `promote_types` returns an argument that already is the result;
+  `flags` compare; `assert_array_equal` passes NaT against NaT and works in `float16`; `fromstring` takes `bytes` and
+  `tofile(sep=)` writes text files; `matrix_power` takes any exponent; `float16` ufuncs broadcast into `out`;
+  `ufunc.types` lists the `long long` loops; scalars are never equal to text, defer to `__array_ufunc__ = None`, can
+  be subclassed, make an array of a sequence, and only take the type arguments NumPy's take; `ddof=` with
+  `correction=` is an error.
+- `var(mean=)` and `std(mean=)` write `out=`, keep the input precision for Python scalar means, divide by the count of
+  the input, square integers as NumPy does and refuse `timedelta64`; `conj(out)` broadcasts and refuses unsafe casts;
+  `astype(subok=False)` gives an `Array`; huge Python ints compare exactly and overflow as in NumPy; errors from
+  `__array__` reach the caller; `__len__`/`__getitem__` objects are sequences; subarray shapes may be lists; `bool`,
+  `bytes_` and `void` make arrays of sequences; operators defer to a higher `__array_priority__`; `str_` has a signature.
 - `save` writes field names that are not ASCII as NumPy does: Latin-1 in `.npy` format 1.0, else format 3.0.
 - `numers.ma` works with records: masks with a `bool` for every field, `mvoid`, `make_mask_descr`, `recordmask`,
   `toflex`/`fromflex`, `flatten_structured_array`, fill values and comparisons field by field, and

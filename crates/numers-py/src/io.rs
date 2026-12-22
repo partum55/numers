@@ -380,7 +380,7 @@ pub fn _savetxt<'py>(
 #[pyo3(signature = (string, dtype=None, count=-1, sep=" ", *, like=None))]
 pub fn fromstring(
     py: Python<'_>,
-    string: &str,
+    string: &Obj<'_>,
     dtype: Option<&Obj<'_>>,
     count: i64,
     sep: &str,
@@ -393,6 +393,10 @@ pub fn fromstring(
         kw.set_item("sep", (sep != " ").then_some(sep))?;
         return like_call("fromstring", like, (string,), &kw);
     }
+    let string = match string.cast::<PyBytes>() {
+        Ok(b) => String::from_utf8_lossy(b.as_bytes()).into_owned(),
+        Err(_) => string.extract::<String>()?,
+    };
     if sep.is_empty() {
         return Err(PyValueError::new_err(
             "The binary mode of fromstring is removed, use frombuffer instead",
@@ -402,7 +406,7 @@ pub fn fromstring(
     new(
         py,
         guard(py, "fromstring", || {
-            io_text::fromstring(string, d, self::count(count), sep)
+            io_text::fromstring(&string, d, self::count(count), sep)
         })
         .map_err(as_value_error)?,
     )

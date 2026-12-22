@@ -257,6 +257,9 @@ pub fn diff(
     prepend: Option<&Obj<'_>>,
     append: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    if n == 0 {
+        return Ok(a.clone().unbind()); // NumPy gives the argument itself back
+    }
     let n = usize::try_from(n)
         .map_err(|_| PyValueError::new_err(format!("order must be non-negative but got {n}")))?;
     let (x, pre, app) = (arr(a)?, opt(prepend)?, opt(append)?);
@@ -645,6 +648,16 @@ fn bins_of<'a>(b: &Obj<'_>, edges: &'a mut Option<Array>) -> PyResult<Bins<'a>> 
     Ok(Bins::Array(edges.as_ref().expect("just set")))
 }
 
+fn estimator_takes_no_weights(bins: Option<&Obj<'_>>, weights: Option<&Obj<'_>>) -> PyResult<()> {
+    if weights.is_some_and(|w| !w.is_none()) && bins.is_some_and(|b| b.is_instance_of::<PyString>())
+    {
+        return Err(PyTypeError::new_err(
+            "Automated estimation of the number of bins is not supported for weighted data",
+        ));
+    }
+    Ok(())
+}
+
 fn range_of(r: Option<&Obj<'_>>) -> PyResult<Option<(f64, f64)>> {
     let Some(r) = r.filter(|r| !r.is_none()) else {
         return Ok(None);
@@ -669,6 +682,7 @@ pub fn histogram(
     density: Option<bool>,
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    estimator_takes_no_weights(bins, weights)?;
     let x = arr(a)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {
@@ -695,11 +709,7 @@ pub fn histogram_bin_edges(
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     // Weights do not move the edges; only the estimators cannot take them.
-    if weights.is_some() && bins.is_some_and(|b| b.is_instance_of::<PyString>()) {
-        return Err(PyTypeError::new_err(
-            "Automated estimation of the number of bins is not supported for weighted data",
-        ));
-    }
+    estimator_takes_no_weights(bins, weights)?;
     let x = arr(a)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {

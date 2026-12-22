@@ -70,7 +70,8 @@ pub fn _like(
         let r = guard(py, kind, || {
             create::empty_like(&x, dtype, order, shape.as_deref())
         })?;
-        crate::convert::set(py, &r, &[numers::index::IndexItem::Ellipsis], v)?;
+        let v = crate::convert::nan_is_nat(r.dtype(), v);
+        crate::convert::set(py, &r, &[numers::index::IndexItem::Ellipsis], &v)?;
         return new(py, r);
     }
     let fill = match fill_value {

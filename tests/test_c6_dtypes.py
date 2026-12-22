@@ -765,10 +765,21 @@ def test_times_are_not_taken_for_numbers():
 @params
 def test_files(name):
     a, b = numers.array(SAMPLES[name]), io.BytesIO()
-    text = io.StringIO("1 2")
     calls = (lambda: numers.savetxt(b, a), lambda: numers.fromstring("1 2", a.dtype, sep=" "))
-    if a.dtype.names is None:  # records read text files
-        calls += (lambda: numers.loadtxt(text, a.dtype), lambda: numers.genfromtxt(text, a.dtype))
+    if a.dtype.kind in "USMm":  # strings and times are read from text, and written with a `%s` format
+        for read in ("loadtxt", "genfromtxt"):
+            line = ["2020-01-02 2021-03-04" if a.dtype.kind == "M" else "1 2"]
+            assert same(getattr(numers, read)(line, a.dtype), getattr(numpy, read)(line, SAMPLES[name].dtype))
+        written = io.BytesIO()
+        numpy.savetxt(written, SAMPLES[name], fmt="%s")
+        numers.savetxt(b, a, fmt="%s")
+        assert b.getvalue() == written.getvalue()
+        b = io.BytesIO()
+        calls = (lambda: numers.fromstring("1 2", a.dtype, sep=" "),)
+        with pytest.raises(TypeError):
+            numers.savetxt(b, a)
+    elif a.dtype.names is None:  # records read text files
+        calls += (lambda: numers.loadtxt(["1 2"], a.dtype), lambda: numers.genfromtxt(["1 2"], a.dtype))
     for call in calls:
         # Records with a str field are written, but not with a number format, as in NumPy.
         with pytest.raises((NotImplementedError, TypeError) if a.dtype.names else NotImplementedError):

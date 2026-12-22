@@ -605,7 +605,7 @@ pub fn atleast_nd(a: &Array, target_nd: usize) -> Result<Array> {
     }
 }
 
-/// Broadcasts `arrays` to a common shape as read-only zero-copy views.
+/// Broadcasts `arrays` to a common shape as zero-copy views, read-only unless the shape stays.
 pub fn broadcast_arrays(arrays: &[&Array]) -> Result<Vec<Array>> {
     if arrays.is_empty() {
         return Err(Error::Empty);
@@ -619,7 +619,10 @@ pub fn broadcast_arrays(arrays: &[&Array]) -> Result<Vec<Array>> {
         .iter()
         .map(|a| {
             let mut view = a.broadcast_to(&target)?;
-            view.set_read_only();
+            // One that has the shape already stays writeable, as in NumPy.
+            if *a.shape() != *target {
+                view.set_read_only();
+            }
             Ok(view)
         })
         .collect()

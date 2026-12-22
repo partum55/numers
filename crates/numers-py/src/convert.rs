@@ -1089,8 +1089,21 @@ pub fn full(
         return new_array(py, out);
     }
     let out = guard(py, "full", || Array::empty(dtype, &shape, order))?;
-    set(py, &out, &[IndexItem::Ellipsis], fill_value)?;
+    set(
+        py,
+        &out,
+        &[IndexItem::Ellipsis],
+        &nan_is_nat(dtype, fill_value),
+    )?;
     new_array(py, out)
+}
+
+/// `full` casts its value rather than assigning it, so a NaN is a NaT in an array of times.
+pub fn nan_is_nat<'py>(dtype: DType, value: &Bound<'py, PyAny>) -> Bound<'py, PyAny> {
+    if dtype.is_time() && value.extract::<f64>().is_ok_and(f64::is_nan) {
+        return PyString::new(value.py(), "NaT").into_any();
+    }
+    value.clone()
 }
 
 /// `a[key] = value` on the core array.

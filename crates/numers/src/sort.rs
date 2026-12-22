@@ -896,6 +896,12 @@ pub fn median_with(
     ignore_nan: bool,
 ) -> Result<Array> {
     let dtype = a.dtype();
+    // NumPy takes the mean of the middle elements, which datetimes do not have.
+    if matches!(dtype, DType::Timedelta(_)) {
+        return crate::datetime::order_statistic(a, true, |x| {
+            median_with(x, axes, keepdims, ignore_nan)
+        });
+    }
     let reduced = reduced_axes(axes, a.ndim())?;
     let out_shape = reduced_shape(a, &reduced, keepdims);
     let out_dtype = if dtype.is_float() || dtype.is_complex() {
@@ -1073,6 +1079,9 @@ pub fn quantile_with(
     opts: QuantileOptions<'_>,
 ) -> Result<Array> {
     let dtype = a.dtype();
+    if dtype.is_time() && opts.weights.is_none() {
+        return crate::datetime::order_statistic(a, false, |x| quantile_with(x, q, axes, opts));
+    }
     // Whole quantiles (the minimum and the maximum) need no interpolation either.
     let whole = (q.dtype().is_integer() || q.dtype().is_bool()) && !opts.percent;
     let discrete = opts.method.is_discrete() || (opts.method == QuantileMethod::Linear && whole);

@@ -112,6 +112,8 @@ class generic:
     def __new__(cls, value=0):
         if "dtype" not in cls.__dict__:
             raise TypeError(f"cannot create 'numers.{cls.__name__}' instances")
+        if isinstance(value, _n.Array) and value.ndim:  # ``np.float32(a)`` is the array in that dtype
+            return value.astype(cls.dtype)
         self = object.__new__(cls)
         self._v = _n._scalar_value(cls.dtype, value)
         return self

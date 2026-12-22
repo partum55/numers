@@ -14,7 +14,7 @@ use numers::sort::{QuantileMethod, QuantileOptions};
 
 use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::to_array;
-use crate::error::{guard, run};
+use crate::error::guard;
 use crate::methods::{dtype_opt, into_out, no_numbers_in_text, write_out};
 use crate::scalar::infer;
 
@@ -66,10 +66,29 @@ pub fn _nan(
         initial,
         where_: mask.as_ref(),
     };
-    let r = run(py, kind, || {
-        numers::reduce::nan_reduce_with(&x, what, axes.as_deref(), opts)
-    })?
-    .map_err(|e| match e {
+    // What is invalid here is a slice of NaN alone, which NumPy warns about in words of its own,
+    // whatever `errstate` says.
+    let warn = numers::ErrState {
+        invalid: numers::ErrAction::Warn,
+        ..numers::get_err()
+    };
+    let (r, events) = py.detach(|| {
+        numers::capture_events(|| {
+            numers::with_errstate(warn, || {
+                numers::reduce::nan_reduce_with(&x, what, axes.as_deref(), opts)
+            })
+        })
+    });
+    if r.is_ok() && !events.is_empty() {
+        let msg = match what {
+            NanOp::Min | NanOp::Max => c"All-NaN slice encountered",
+            NanOp::Mean => c"Mean of empty slice",
+            NanOp::Var | NanOp::Std => c"Degrees of freedom <= 0 for slice.",
+            _ => c"invalid value encountered in reduce",
+        };
+        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), msg, 1)?;
+    }
+    let r = r.map_err(|e| match e {
         Error::UnsupportedDType { .. } if matches!(what, NanOp::Mean | NanOp::Var | NanOp::Std) => {
             PyTypeError::new_err("If a is inexact, then dtype must be inexact")
         }
@@ -92,10 +111,12 @@ pub fn _nanarg(
     let r = guard(py, "nanarg", || {
         numers::reduce::nan_arg(&x, axis, keepdims, largest)
     })
-    .map_err(|e| match e.is_instance_of::<PyValueError>(py) {
-        true => PyValueError::new_err("All-NaN slice encountered"),
-        false => e,
-    })?;
+    .map_err(
+        |e| match e.is_instance_of::<PyValueError>(py) && !x.is_empty() {
+            true => PyValueError::new_err("All-NaN slice encountered"),
+            false => e,
+        },
+    )?;
     into_out(py, r, crate::ufunc::out_of(out)?)
 }
 
@@ -172,15 +193,23 @@ pub fn _median(
     if !events.is_empty() {
         let lanes_empty = x.is_empty();
         let category = py.get_type::<PyRuntimeWarning>();
-        PyErr::warn(
-            py,
-            &category,
-            match lanes_empty {
-                true => c"Mean of empty slice",
-                false => c"All-NaN slice encountered",
-            },
-            1,
-        )?;
+        // NumPy's `nanmedian` warns once for every slice of NaN alone.
+        let mut slices = 0;
+        if nan && !lanes_empty {
+            r.for_each_scalar(|_, s| slices += usize::from(s.is_nan()))
+                .map_err(|e| crate::error::to_py(py, e, "divide"))?;
+        }
+        for _ in 0..slices.max(1) {
+            PyErr::warn(
+                py,
+                &category,
+                match lanes_empty {
+                    true => c"Mean of empty slice",
+                    false => c"All-NaN slice encountered",
+                },
+                1,
+            )?;
+        }
         if !nan {
             PyErr::warn(
                 py,

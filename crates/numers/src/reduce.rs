@@ -3045,6 +3045,9 @@ pub fn nan_reduce(
 ) -> Result<Array> {
     let ddof = ddof.into();
     let dtype = a.dtype();
+    if dtype.is_time() {
+        return nan_reduce_time(a, what, axes, keepdims);
+    }
     dtype.numeric("nan functions")?;
     if dtype == DType::F16 {
         return match what {
@@ -3153,6 +3156,42 @@ pub fn nan_reduce(
     }
     assign(&k_out, &shaped)?;
     Ok(k_out)
+}
+
+/// [`nan_reduce`] of times: the minimum and the maximum skip NaT, a sum and a mean do not.
+fn nan_reduce_time(
+    a: &Array,
+    what: NanOp,
+    axes: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<Array> {
+    use crate::ufunc::Ufunc;
+    let op = match what {
+        NanOp::Sum => return reduce(a, Sum, axes, keepdims, 0),
+        NanOp::Mean => return reduce(a, Mean, axes, keepdims, 0),
+        NanOp::Min => Ufunc::Fmin,
+        NanOp::Max => Ufunc::Fmax,
+        NanOp::Ptp => {
+            let hi = reduce(a, Max, axes, keepdims, 0)?;
+            let lo = reduce(a, Min, axes, keepdims, 0)?;
+            return ptp_subtract(&hi, &lo);
+        }
+        _ => {
+            a.dtype().numeric("nan functions")?;
+            return Err(Error::InvalidValue);
+        }
+    };
+    let opts = ReduceOptions {
+        keepdims,
+        ..Default::default()
+    };
+    let r = op.reduce(a, axes, opts)?;
+    let mut all_nat = false;
+    r.for_each_scalar(|_, s| all_nat |= s.is_nan())?;
+    if all_nat {
+        report(FpFlags::INVALID, nan_op_name(what))?;
+    }
+    Ok(r)
 }
 
 /// [`nan_reduce`] with all options of a reduction. `ptp` takes only `out` and `keepdims`, and only
@@ -3623,6 +3662,18 @@ where
 /// or over the flattened array when `axis` is `None`. Returns [`Error::Empty`] on empty axes or
 /// all-NaN slices.
 pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) -> Result<Array> {
+    // NumPy does not skip NaT here.
+    if a.dtype().is_time() {
+        let what = if largest { Argmax } else { Argmin };
+        let axes = axis.map(|x| [x]);
+        return reduce(
+            a,
+            what,
+            axes.as_ref().map(<[isize; 1]>::as_slice),
+            keepdims,
+            0,
+        );
+    }
     a.dtype().numeric("nanargmax and nanargmin")?;
     let orig_ndim = a.ndim();
     let (src, ax) = match axis {

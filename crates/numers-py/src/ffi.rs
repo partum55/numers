@@ -82,7 +82,12 @@ impl PyArray {
             v.len = a.nbytes() as ffi::Py_ssize_t;
             v.itemsize = a.itemsize() as ffi::Py_ssize_t;
             v.readonly = c_int::from(!a.is_writeable());
-            v.ndim = a.ndim() as c_int;
+            // Without a shape there are no axes: `hashlib` refuses a buffer that has two.
+            v.ndim = if has(ffi::PyBUF_ND) {
+                a.ndim() as c_int
+            } else {
+                0
+            };
             v.format = if has(ffi::PyBUF_FORMAT) {
                 exported.format.as_ptr().cast_mut()
             } else {

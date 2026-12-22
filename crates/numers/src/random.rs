@@ -3300,6 +3300,8 @@ pub enum IntParam<'a> {
     Scalar(i64),
     /// A number past `i64`: `2**64` is a valid open upper bound for `uint64`.
     Wide(i128),
+    /// Numbers of which some fit no integer dtype, and their shape.
+    WideArray(&'a [i128], &'a [usize]),
     Array(&'a Array),
 }
 
@@ -3362,6 +3364,7 @@ pub(crate) fn int_param_shape<'a>(p: &'a IntParam<'a>) -> &'a [usize] {
     match p {
         IntParam::Scalar(_) | IntParam::Wide(_) => &[],
         IntParam::Array(a) => a.shape(),
+        IntParam::WideArray(_, shape) => shape,
     }
 }
 
@@ -3405,6 +3408,22 @@ fn to_vec_req<T: Item>(a: &Array) -> Result<Vec<T>> {
         expected: T::DTYPE,
         got: a.dtype(),
     })
+}
+
+/// `p` of `choice` as `float64`. A sum of `float16` or `float32` weights is 1 only within their
+/// precision (NumPy's tolerance), so they are scaled to it.
+fn probabilities(p: &Array) -> Result<Vec<f64>> {
+    let mut w = extract_array_as_f64(p)?;
+    let eps = match p.dtype() {
+        DType::F16 => 2f64.powi(-10),
+        DType::F32 => f64::from(f32::EPSILON),
+        _ => return Ok(w),
+    };
+    let sum: f64 = w.iter().sum();
+    if (sum - 1.0).abs() <= eps.sqrt() {
+        w.iter_mut().for_each(|w| *w /= sum);
+    }
+    Ok(w)
 }
 
 pub(crate) fn extract_array_as_f64(a: &Array) -> Result<Vec<f64>> {
@@ -3507,6 +3526,23 @@ pub(crate) fn resolve_i128_param(
                 return Err(Error::InvalidValue);
             }
             Ok(ResolvedI128::Scalar(v))
+        }
+        IntParam::WideArray(values, shape) => {
+            if values.iter().any(|&v| !check(v)) {
+                return Err(Error::InvalidValue);
+            }
+            let n: usize = out_shape.iter().product();
+            let strides = crate::layout::contiguous_strides(shape, 1, Order::C)?;
+            let strides = crate::layout::broadcast_strides(shape, &strides, out_shape)?;
+            let at = |mut i: usize| {
+                let mut offset = 0;
+                for (&n, &s) in out_shape.iter().zip(strides.iter()).rev() {
+                    offset += (i % n) as isize * s;
+                    i /= n;
+                }
+                values[offset as usize]
+            };
+            Ok(ResolvedI128::Vec((0..n).map(at).collect()))
         }
         IntParam::Array(a) => {
             let raw = extract_array_as_i128(a)?;
@@ -4413,6 +4449,9 @@ impl Generator {
 
     /// `Generator.shuffle(a, axis)`: shuffles sub-arrays along `axis` in place.
     pub fn shuffle(&mut self, a: &Array, axis: isize) -> Result<()> {
+        if a.ndim() == 0 {
+            return Err(Error::Type("len() of unsized object".into()));
+        }
         let ax = resolve_axis(axis, a.ndim())?;
         if !a.is_writeable() {
             return Err(Error::ReadOnly);
@@ -4428,6 +4467,15 @@ impl Generator {
         perm.insert(0, ax);
         let front = a.permute(&perm)?;
         let n = front.shape()[0];
+        // Strings and the like move by index, with the same draws.
+        if !a.dtype().is_numeric() {
+            let mut from: Vec<i64> = (0..n as i64).collect();
+            for i in (1..n).rev() {
+                from.swap(i, self.rng.random_interval(i as u64) as usize);
+            }
+            let taken = front.take(&Array::from_vec(from, &[n])?, Some(0))?;
+            return crate::kernels::shape::copy_into(&taken, &front);
+        }
         let row_elems = a.len() / n;
         dispatch_item!(a.dtype(), |T| {
             let mut buf = to_vec_req::<T>(&front)?;
@@ -4517,6 +4565,8 @@ impl Generator {
 
     /// `Generator.permutation(a, axis)`: returns a shuffled copy of `a` along `axis`.
     pub fn permutation(&mut self, a: &Array, axis: isize) -> Result<Array> {
+        // No axis to go along is an `AxisError` here, a `TypeError` in `shuffle`, as in NumPy.
+        resolve_axis(axis, a.ndim())?;
         let out = a.copy(Order::C);
         self.shuffle(&out, axis)?;
         Ok(out)
@@ -4552,7 +4602,7 @@ impl Generator {
                 if pa.ndim() != 1 {
                     return Err(Error::ShapeMismatch);
                 }
-                Some(extract_array_as_f64(pa)?)
+                Some(probabilities(pa)?)
             }
             None => None,
         };
@@ -4596,7 +4646,7 @@ impl Generator {
                 if pa.ndim() != 1 {
                     return Err(Error::ShapeMismatch);
                 }
-                Some(extract_array_as_f64(pa)?)
+                Some(probabilities(pa)?)
             }
             None => None,
         };

@@ -347,6 +347,10 @@ impl PyRandomState {
     ) -> Draw {
         let n: i64 = py.get_type::<PyInt>().call1((n,))?.extract()?;
         let p = arr(pvals)?;
+        if p.ndim() == 0 {
+            // `RandomState` says so with another error than `Generator`.
+            return Err(PyTypeError::new_err("pvals must be a 1-d sequence"));
+        }
         self.draw(py, "multinomial", size, |r, s| r.multinomial(n, &p, s))
     }
 

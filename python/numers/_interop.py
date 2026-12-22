@@ -4,6 +4,7 @@ What numers cannot do (no such function, another dtype or keyword) runs in NumPy
 every call that NumPy can do still works. numers never imports NumPy here: NumPy is the caller.
 """
 
+import abc as _abc
 import sys as _sys
 
 from ._config import errstate, geterr
@@ -101,3 +102,24 @@ for _cls in _OURS:
     _cls.__array_ufunc__ = _array_ufunc
     _cls.__array_function__ = _array_function
 Array.__array_priority__ = 1.0  # scalars have NumPy's own, the lowest
+
+
+def _array_wrap(self, array, context=None, return_scalar=False):
+    """``array`` as an array of the class of this one."""
+    from . import asarray
+    out = asarray(array)
+    if type(self) is not Array:
+        out = out.view(type(self))
+    return out[()] if return_scalar and not out.ndim else out
+
+
+Array.__array_wrap__ = _array_wrap
+
+
+class _SequencePattern(metaclass=_abc.ABCMeta):
+    """``match`` takes arrays apart, as NumPy's do, though they are no ``collections.abc.Sequence``."""
+
+    __abc_tpflags__ = 1 << 5  # Py_TPFLAGS_SEQUENCE, also for the subclasses (memmap, matrix)
+
+
+_SequencePattern.register(Array)

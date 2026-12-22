@@ -670,7 +670,10 @@ pub fn diff(
         ));
     }
     let ax = resolve_axis(axis, nd)?;
-    a.dtype().numeric("diff")?;
+    let time = a.dtype().is_time() && prepend.is_none() && append.is_none();
+    if !time {
+        a.dtype().numeric("diff")?;
+    }
     if prepend.is_none() && append.is_none() {
         return diff_compute(a, n, ax);
     }
@@ -732,23 +735,24 @@ pub fn ediff1d(a: &Array, to_end: Option<&Array>, to_begin: Option<&Array>) -> R
     if dtype == DType::Bool || !dtype.is_numeric() {
         return Err(Error::InvalidValue);
     }
-    let check_part = |p: Option<&Array>| -> Result<Vec<Scalar>> {
+    let check_part = |p: Option<&Array>, name: &str| -> Result<Vec<Scalar>> {
         let Some(p) = p else {
             return Ok(Vec::new());
         };
         if !can_cast(p.dtype(), dtype, Casting::SameKind) {
-            return Err(Error::CastError {
-                from: p.dtype(),
-                to: dtype,
-            });
+            return Err(Error::Type(format!(
+                "dtype of `{name}` must be compatible with input `ary` under the `same_kind` \
+                 casting rule."
+            )));
         }
-        let c = cast_checked_array(p, dtype)?;
+        // As NumPy assigns them: integers that do not fit wrap.
+        let c = p.astype(dtype)?;
         let mut out = Vec::with_capacity(c.len());
         c.for_each_scalar(|_, s| out.push(s))?;
         Ok(out)
     };
-    let begin = check_part(to_begin)?;
-    let end = check_part(to_end)?;
+    let begin = check_part(to_begin, "to_begin")?;
+    let end = check_part(to_end, "to_end")?;
 
     let flat = ravel_c(a);
     let n = flat.len();
@@ -1345,6 +1349,10 @@ pub fn interp(
     if period.is_some_and(|p| !p.is_finite()) {
         return Err(Error::InvalidValue);
     }
+    // Nothing to look up in nothing is nothing.
+    if xp.is_empty() && fp.is_empty() && x.is_empty() {
+        return cast_checked_array(x, DType::F64);
+    }
     if xp.is_empty() {
         return Err(Error::value("array of sample points is empty"));
     }
@@ -1853,6 +1861,7 @@ fn estimate_bin_count(
     first: f64,
     last: f64,
     has_range: bool,
+    integral: bool,
 ) -> Result<usize> {
     let trimmed: Vec<f64> = if has_range {
         data.iter()
@@ -1972,6 +1981,8 @@ fn estimate_bin_count(
     if width == 0.0 || !width.is_finite() {
         return Ok(1);
     }
+    // NumPy: a bin of integers is at least one wide.
+    let width = if integral { width.max(1.0) } else { width };
     let count = ((last - first) / width).ceil() as usize;
     Ok(count.max(1))
 }
@@ -2016,7 +2027,10 @@ fn bin_edges(
             let n_bins = match bins {
                 Bins::Count(0) => return Err(Error::InvalidValue),
                 Bins::Count(k) => k,
-                other => estimate_bin_count(flat, other, first, last, range.is_some())?,
+                other => {
+                    let integral = a.dtype().is_integer();
+                    estimate_bin_count(flat, other, first, last, range.is_some(), integral)?
+                }
             };
             let out_dt = if a.dtype() == DType::F32 {
                 DType::F32
@@ -2074,8 +2088,47 @@ fn find_bin(edges: &[f64], val: f64) -> Option<usize> {
     Some(lo)
 }
 
-/// Computes a 1-D histogram `(hist, bin_edges)` (`numpy.histogram`).
+/// Computes a 1-D histogram `(hist, bin_edges)` (`numpy.histogram`). With `weights` and without
+/// `density` the histogram has their dtype.
 pub fn histogram(
+    a: &Array,
+    bins: Bins<'_>,
+    range: Option<(f64, f64)>,
+    density: bool,
+    weights: Option<&Array>,
+) -> Result<(Array, Array)> {
+    let Some(w) = weights else {
+        return histogram_f64(a, bins, range, density, None);
+    };
+    if w.dtype().is_complex() {
+        // The real and the imaginary parts add up on their own.
+        let parts: Vec<Complex<f64>> =
+            w.astype(DType::C128)?.to_vec().ok_or(Error::InvalidValue)?;
+        let part = |f: fn(&Complex<f64>) -> f64| -> Result<(Vec<f64>, Array)> {
+            let w = Array::from_vec(parts.iter().map(f).collect(), w.shape())?;
+            let (h, edges) = histogram_f64(a, bins, range, density, Some(&w))?;
+            Ok((h.to_vec().ok_or(Error::InvalidValue)?, edges))
+        };
+        let ((re, edges), (im, _)) = (part(|z| z.re)?, part(|z| z.im)?);
+        let both: Vec<_> = re
+            .into_iter()
+            .zip(im)
+            .map(|(re, im)| Complex::new(re, im))
+            .collect();
+        let hist = Array::from_vec(both, &[edges.len() - 1])?;
+        return Ok((hist.astype(w.dtype())?, edges));
+    }
+    let (hist, edges) = histogram_f64(a, bins, range, density, weights)?;
+    let hist = if density {
+        hist
+    } else {
+        hist.astype(w.dtype())?
+    };
+    Ok((hist, edges))
+}
+
+/// [`histogram`] with real weights added up in `float64`.
+fn histogram_f64(
     a: &Array,
     bins: Bins<'_>,
     range: Option<(f64, f64)>,

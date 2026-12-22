@@ -6,7 +6,28 @@ from . import _numers as _n
 from ._numers import frombuffer, fromstring
 
 
-def _read(file, encoding="utf-8"):
+_COMPRESSED = {".gz": "gzip", ".bz2": "bz2", ".xz": "lzma", ".lzma": "lzma"}
+
+
+def _opener(path):
+    """``open``, or that of the module that unpacks a file with the suffix of ``path``."""
+    module = _COMPRESSED.get(_os.path.splitext(path)[1])
+    return __import__(module).open if module else open
+
+
+def _text(file, encoding):
+    """The bytes of a text file and the encoding they are in for the core, which reads utf-8 and latin1."""
+    import codecs
+    if encoding in (None, "bytes"):
+        return _read(file, "utf-8", True), encoding
+    name = codecs.lookup(encoding).name
+    if name in ("utf-8", "iso8859-1"):
+        return _read(file, encoding, True), encoding
+    data = _read(file, "utf-8", True, decode=encoding)
+    return data, "utf-8"
+
+
+def _read(file, encoding="utf-8", unpack=False, decode=None):
     if hasattr(file, "read"):
         data = file.read()
     elif isinstance(file, (list, tuple)) or (hasattr(file, "__iter__") and not isinstance(file, (str, bytes)) and
@@ -14,27 +35,64 @@ def _read(file, encoding="utf-8"):
         data = "\n".join(line.rstrip("\n") if isinstance(line, str) else line.decode(encoding).rstrip("\n")
                          for line in file)
     else:
-        with open(_os.fspath(file), "rb") as f:
+        path = _os.fspath(file)
+        with (_opener(path) if unpack else open)(path, "rb") as f:
             data = f.read()
+    if decode and isinstance(data, bytes):
+        data = data.decode(decode)
     return data.encode(encoding if encoding not in (None, "bytes") else "utf-8") if isinstance(data, str) else data
 
 
-def _write(file, data, suffix=None, text=False):
+def _write(file, data, suffix=None, text=False, encoding=None):
+    """Writes ``data`` to a file or a path. Text comes in utf-8; a text file gets it as ``str``, a binary file in
+    ``encoding`` or else latin1, a path in ``encoding`` or else utf-8, as in NumPy."""
+    if text:
+        string = data.decode("utf-8")
+        if hasattr(file, "write"):
+            import io
+            if isinstance(file, io.TextIOBase):
+                file.write(string)
+                return
+            data = string.encode(encoding or "latin1")
+        elif encoding:
+            data = string.encode(encoding)
     if hasattr(file, "write"):
         try:
             file.write(data)
         except TypeError:  # a text-mode file
-            file.write(data.decode("latin1" if text else "utf-8"))
+            file.write(string if text else data.decode("utf-8"))
         return
     path = _os.fspath(file)
     if suffix and not path.endswith(suffix):
         path += suffix
-    with open(path, "wb") as f:
+    with (_opener(path) if text else open)(path, "wb") as f:
         f.write(data)
+
+
+class _Bag:
+    """The entries of a dict as the only attributes."""
+
+    def __init__(self, entries):
+        self.__dict__.update(entries)
+
+    def __dir__(self):
+        return list(self.__dict__)
 
 
 class NpzFile(dict):
     """The arrays of an ``.npz`` archive by name (read at once); ``files`` lists the names."""
+
+    fid = None  # nothing stays open
+    _name = "object"
+
+    @property
+    def f(self):
+        """The arrays as attributes."""
+        return _Bag(self)
+
+    def __repr__(self):
+        names = ", ".join(self.files[:5]) + ("..." if len(self) > 5 else "")
+        return f"NpzFile {self._name!r} with keys: {names}"
 
     @property
     def files(self):
@@ -63,7 +121,11 @@ def load(file, mmap_mode=None, allow_pickle=False, fix_imports=True, encoding="A
     data = _read(file)
     kind = _n._file_kind(data[:6])
     if kind == "npz":
-        return NpzFile(_n._load_npz(data))
+        out = NpzFile(_n._load_npz(data))
+        name = getattr(file, "name", None) if hasattr(file, "read") else _os.fspath(file)
+        if isinstance(name, str):
+            out._name = name
+        return out
     if kind == "npy":
         return _n._load_npy(data)
     if not allow_pickle:
@@ -108,9 +170,24 @@ def _cols(usecols):
 
 def loadtxt(fname, dtype=float, comments="#", delimiter=None, converters=None, skiprows=0, usecols=None,
             unpack=False, ndmin=0, encoding=None, max_rows=None, *, quotechar=None, like=None):
-    comments = [] if comments is None else [comments] if isinstance(comments, str) else list(comments)
-    out = _n._loadtxt(_read(fname, encoding or "utf-8"), dtype, comments, delimiter, skiprows, _cols(usecols),
+    comments = [] if comments is None else [comments] if isinstance(comments, (str, bytes)) else comments
+    comments = [c.decode("latin1") if isinstance(c, bytes) else c for c in comments]
+    if isinstance(delimiter, bytes):
+        delimiter = delimiter.decode("latin1")
+    if ndmin not in (0, 1, 2):
+        raise ValueError(f"Illegal value of ndmin keyword: {ndmin}")
+    for count in (skiprows, max_rows):  # before the file is opened
+        if count is not None:
+            if not hasattr(count, "__index__"):
+                raise TypeError("argument must be an integer")
+            if count < 0:
+                raise ValueError("argument must be nonnegative")
+    data, encoding = _text(fname, encoding)
+    out = _n._loadtxt(data, dtype, comments, delimiter, skiprows, _cols(usecols),
                        unpack, ndmin, encoding, max_rows, quotechar, converters)
+    if out.size == 0:
+        import warnings
+        warnings.warn(f'loadtxt: input contained no data: "{fname}"', UserWarning, stacklevel=2)
     if unpack and out.dtype.names is not None:
         return [out[n] for n in out.dtype.names]
     return out
@@ -139,8 +216,26 @@ class ConverterError(Exception):
     """A converter of ``genfromtxt(dtype=None)`` failed on a field (NumPy's ``lib._iotools.ConverterError``)."""
 
 
+def _as_bytes(out):
+    """NumPy's ``genfromtxt(encoding="bytes")``: the text columns it finds are byte strings, and it warns."""
+    import warnings
+
+    from .exceptions import VisibleDeprecationWarning
+    warnings.warn("Reading unicode strings without specifying the encoding argument is deprecated. "
+                  "Set the encoding, use None for the system default.", VisibleDeprecationWarning, stacklevel=3)
+    def narrow(t):
+        return f"S{t.itemsize // 4}" if t.kind == "U" else t.str
+    try:
+        if out.dtype.names:
+            return out.astype([(n, narrow(out.dtype[n])) for n in out.dtype.names])
+        return out.astype(narrow(out.dtype)) if out.dtype.kind == "U" else out
+    except UnicodeEncodeError:  # text beyond ASCII stays text
+        return out
+
+
 def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, skip_footer=0, converters=None,
-               missing_values=None, filling_values=None, usecols=None, names=None, ndmin=0, encoding=None, **kw):
+               missing_values=None, filling_values=None, usecols=None, names=None, ndmin=0, encoding=None,
+               unpack=None, **kw):
     if any(v not in (None, False) for v in kw.values()):
         raise NotImplementedError(f"numers: genfromtxt takes none of {', '.join(kw)}")
     if not (converters is None or isinstance(converters, dict)):
@@ -152,10 +247,17 @@ def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, 
         missing = missing_values.split(",")
     else:
         missing = [str(m) for m in missing_values]
+    comments = comments.decode("latin1") if isinstance(comments, bytes) else comments
+    delimiter = delimiter.decode("latin1") if isinstance(delimiter, bytes) else delimiter
+    data, encoding = _text(fname, encoding)
     try:
-        return _n._genfromtxt(_read(fname, encoding or "utf-8"), dtype, comments or "", delimiter, skip_header,
-                              skip_footer, _cols(usecols), missing, filling_values, ndmin, encoding, converters,
-                              names)
+        out = _n._genfromtxt(data, dtype, comments or "", delimiter, skip_header, skip_footer, _cols(usecols),
+                             missing, filling_values, ndmin, encoding, converters, names)
+        if encoding == "bytes" and dtype is None:
+            out = _as_bytes(out)
+        if not unpack:
+            return out
+        return [out[n] for n in out.dtype.names] if out.dtype.names else out.T
     except ValueError as e:
         if dtype is None and str(e).startswith("Converter #"):
             raise ConverterError(str(e)) from None
@@ -164,8 +266,10 @@ def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, 
 
 def savetxt(fname, X, fmt="%.18e", delimiter=" ", newline="\n", header="", footer="", comments="# ",
             encoding=None):
+    if not isinstance(fmt, (str, list, tuple)):
+        raise ValueError(f"Invalid fmt: {fmt!r}")  # noqa: TRY004, NumPy's error
     data = _n._savetxt(X, fmt if isinstance(fmt, str) else list(fmt), delimiter, newline, header, footer, comments)
-    _write(fname, data, text=True)
+    _write(fname, data, text=True, encoding=encoding)
 
 
 def fromfile(file, dtype=float, count=-1, sep="", offset=0, *, like=None):

@@ -1328,12 +1328,13 @@ impl PyArray {
     /// A copy of the array cast to the given dtype.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.astype.html
-    #[pyo3(signature = (dtype, order="K", casting="unsafe", copy=true))]
+    #[pyo3(signature = (dtype, order="K", casting="unsafe", subok=true, copy=true))]
     fn astype(
         slf: &Bound<'_, Self>,
         dtype: &Bound<'_, PyAny>,
         order: &str,
         casting: &str,
+        subok: bool,
         copy: bool,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
@@ -1353,7 +1354,12 @@ impl PyArray {
             _ => true,
         };
         if !copy && to == a.dtype() && fits {
-            return Ok(slf.clone().into_any().unbind());
+            // A subclass without `subok` gives a view of the base class.
+            return Ok(if subok || slf.is_exact_instance_of::<PyArray>() {
+                slf.clone().into_any().unbind()
+            } else {
+                Py::new(py, PyArray::new(a))?.into_any()
+            });
         }
         let out = guard(py, "astype", || {
             let c = if to == a.dtype() {

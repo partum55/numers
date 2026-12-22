@@ -852,6 +852,42 @@ pub(crate) fn from_element(e: &Element, to: DType) -> Result<i64> {
     }
 }
 
+/// A statistic of the order of times (`median`, `percentile`): `f` takes their counts as `float64`,
+/// from the least of them on and NaN for NaT, and its result is a time of the same unit again.
+/// Fractions are cut toward zero with `toward_zero` (a mean), else down (a step from a time).
+pub(crate) fn order_statistic(
+    a: &Array,
+    toward_zero: bool,
+    f: impl FnOnce(&Array) -> Result<Array>,
+) -> Result<Array> {
+    let ints: Vec<i64> = a
+        .view_as(DType::I64)?
+        .copy(crate::Order::C)
+        .to_vec()
+        .ok_or(Error::InvalidValue)?;
+    // ponytail: exact while the times span less than 2**53 units; work on the integers if not.
+    let base = ints
+        .iter()
+        .copied()
+        .filter(|&v| v != NAT)
+        .min()
+        .unwrap_or(0);
+    let counts = ints.iter().map(|&v| match v {
+        NAT => f64::NAN,
+        v => v.wrapping_sub(base) as f64,
+    });
+    let r = f(&Array::from_vec(counts.collect(), a.shape())?)?;
+    let back = r.to_vec::<f64>().ok_or(Error::InvalidValue)?;
+    let back = back.into_iter().map(|x| {
+        if x.is_nan() {
+            return NAT;
+        }
+        let low = base.wrapping_add(x.floor() as i64);
+        low + i64::from(toward_zero && low < 0 && x.fract() != 0.0)
+    });
+    Array::from_vec(back.collect(), r.shape())?.view_as(a.dtype())
+}
+
 // What the rest of the library asks of this family; see `crate::element`.
 
 /// Every cast to or from these dtypes except those with strings and records. Numbers are counts of

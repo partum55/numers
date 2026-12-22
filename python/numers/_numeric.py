@@ -59,25 +59,35 @@ def angle(z, deg=False):
 
 
 def real(val):
-    if isinstance(val, _n.Array):  # no conversion to make: skip the import
+    if isinstance(val, (_n.Array, int, float, complex)):  # a number stays a number, as in NumPy
         return val.real
     from . import asarray
     return asarray(val).real
 
 
 def imag(val):
-    if isinstance(val, _n.Array):
+    if isinstance(val, (_n.Array, int, float, complex)):
         return val.imag
     from . import asarray
     return asarray(val).imag
 
 
 def histogramdd(sample, bins=10, range=None, density=None, weights=None):
-    from . import asarray
-    s = asarray(sample)
-    cols = [s[:, k] for k in builtins_range(s.shape[1])] if s.ndim == 2 else list(sample)
-    if isinstance(bins, (int, str)):
+    from . import asarray, ndim
+    if hasattr(sample, "shape") and len(sample.shape) == 2:  # (N, D): a column for each coordinate
+        s = asarray(sample)
+        cols = [s[:, k] for k in builtins_range(s.shape[1])]
+    elif len(sample) and all(ndim(c) == 0 for c in sample):  # one coordinate
+        cols = [sample]
+    else:
+        cols = list(sample)
+    if isinstance(bins, str) or not hasattr(bins, "__len__"):
         bins = [bins] * len(cols)
+    if len(bins) != len(cols):
+        raise ValueError("The dimension of bins must be equal to the dimension of the sample x.")
+    for i, b in enumerate(bins):
+        if not isinstance(b, str) and ndim(b) == 0 and b < 1:
+            raise ValueError(f"`bins[{i}]` must be positive, when an integer")
     range = None if range is None else list(range)
     return _n._histogramdd(cols, list(bins), range, bool(density), weights)
 

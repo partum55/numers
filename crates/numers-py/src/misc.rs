@@ -252,8 +252,8 @@ pub fn _common_type(dtypes: Vec<Obj<'_>>) -> PyResult<PyDType> {
 
 /// Whether two arrays have an element in common.
 #[pyfunction]
-#[pyo3(signature = (a, b, /, max_work=-1))]
-pub fn shares_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: isize) -> PyResult<bool> {
+#[pyo3(signature = (a, b, /, max_work=Some(-1)))]
+pub fn shares_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: Option<isize>) -> PyResult<bool> {
     let (x, y) = (to_array(a, None)?.0, to_array(b, None)?.0);
     let _ = max_work; // the exact answer never takes long enough to give up
     Ok(a.py().detach(|| x.shares_memory(&y)))
@@ -261,9 +261,9 @@ pub fn shares_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: isize) -> PyResult<bool
 
 /// Whether two arrays might have an element in common: whether the memory they span overlaps.
 #[pyfunction]
-#[pyo3(signature = (a, b, /, max_work=0))]
-pub fn may_share_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: isize) -> PyResult<bool> {
-    if max_work != 0 {
+#[pyo3(signature = (a, b, /, max_work=None))]
+pub fn may_share_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: Option<isize>) -> PyResult<bool> {
+    if max_work.is_some_and(|w| w != 0) {
         return shares_memory(a, b, max_work);
     }
     Ok(to_array(a, None)?.0.may_share_memory(&to_array(b, None)?.0))

@@ -91,7 +91,8 @@ def register_as_ndarray(on=True):
     """Makes ``isinstance(a, numpy.ndarray)`` true for numers arrays, or with ``on=False`` undoes that; off by default.
 
     It imports NumPy and makes ``a.__class__`` of every numers array (``numers.ma``, ``matrix`` and other
-    subclasses too) be ``numpy.ndarray``, for code that checks with ``isinstance``. Nothing else changes:
+    subclasses too) be ``numpy.ndarray``, for code that checks with ``isinstance``. NumPy code that then asks
+    for ``a.view(numpy.matrix)`` or another of its classes gets one on the same memory. Nothing else changes:
     ``type(a)`` stays the numers class, numers scalars are not affected, and an array does not become an
     ``ndarray`` in memory. C and Cython code that needs a real one refuses it with a ``TypeError`` as before;
     pass ``numpy.asarray(a)`` there, which shares the data. Code that reads ``a.__class__``
@@ -104,8 +105,11 @@ def register_as_ndarray(on=True):
     if on:
         import numpy
         namespace["__class__"] = property(lambda self: numpy.ndarray)
+        # ``numpy.ma`` notes the class of an ``ndarray`` to view its results as, which only NumPy's can be.
+        namespace["_baseclass"] = numpy.ndarray
     else:
         namespace.pop("__class__", None)
+        namespace.pop("_baseclass", None)
     Array._numers_registered = on  # setting an attribute drops CPython's cache of the lookups on the type
 
 

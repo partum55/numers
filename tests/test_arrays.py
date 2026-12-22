@@ -289,3 +289,85 @@ def test_importing_numers_does_not_import_numpy():
     code = ("import sys, numers; a = numers.zeros(2, like=numers.ones(1)); a.dumps(); a.getfield('i4'); "
             "numers.register_as_ndarray(False); assert 'numpy' not in sys.modules")
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize("file", [1, 1.5, None])
+def test_dump_takes_no_file_descriptor(file):
+    ours, theirs = both(lambda m: m.arange(3))
+    for a in (ours, theirs, *both(lambda m: m.float64(1))):
+        with pytest.raises(TypeError):
+            a.dump(file)
+
+
+def test_dump_and_dumps_protocol():
+    ours, theirs = both(lambda m: m.arange(2))
+    for protocol in (2, 4):
+        assert ours.dumps(protocol=protocol)[:2] == theirs.dumps(protocol=protocol)[:2]
+        assert ours.dumps(protocol)[:2] == theirs.dumps(protocol)[:2]
+        buffer = io.BytesIO()
+        ours.dump(buffer, protocol=protocol)
+        assert buffer.getvalue() == ours.dumps(protocol)
+    for scalar in both(lambda m: m.float64(1)):  # NumPy's scalars take no protocol
+        with pytest.raises(TypeError):
+            scalar.dumps(protocol=4)
+
+
+def test_setfield_of_a_huge_read_only_view():
+    a = numers.broadcast_to(numers.zeros(1, "i4"), (10**12,))  # would not fit in memory if copied
+    with pytest.raises(ValueError, match="read-only"):
+        a.setfield(1, "i2")
+
+
+@pytest.mark.parametrize("val", [
+    7, [1, 2, 3], [[[4, 5, 6]]], [[1], [2]], [1, 2], 2.9, "12", "abc", None,
+])
+def test_setfield_broadcasts_as_assignment_does(val):
+    ours, theirs = both(SOURCES["ints"])
+    got = outcome(lambda: ours.setfield(val, "i2", 2))
+    want = outcome(lambda: theirs.setfield(val, "i2", 2))
+    assert (got and got[0]) == (want and want[0])
+    same(ours, theirs)
+
+
+def test_setfield_of_an_array_of_another_dtype():
+    ours, theirs = both(SOURCES["ints"])
+    ours.setfield(numers.array([1.5, 2.5, 3.5]), "i2", 2)
+    theirs.setfield(numpy.array([1.5, 2.5, 3.5]), "i2", 2)
+    same(ours, theirs)
+
+
+@pytest.mark.parametrize("mask", [[0, 1, 0], None])
+def test_masked_getfield_shares_the_mask(mask):
+    def run(m):
+        x = m.ma.array([1, 2, 3], mask=m.ma.nomask if mask is None else mask, dtype="i4")
+        y = x.getfield("i2")
+        y[1] = 5
+        written = x.tolist()
+        y[0] = m.ma.masked
+        return written, x.tolist(), y.tolist()
+
+    assert run(numers) == run(numpy)
+
+
+@pytest.mark.parametrize("call", [
+    lambda m: numpy.matrix(m.arange(6.0).reshape(2, 3)),
+    lambda m: numpy.asmatrix(m.arange(6.0).reshape(2, 3)),
+    lambda m: numpy.bmat([[m.arange(2.0).reshape(1, 2)]]),
+    lambda m: numpy.matrix(m.matrix([[1.0, 2]])),
+    lambda m: numpy.matrix(m.ma.array([[1.0, 2]], mask=[[0, 1]])),
+    lambda m: numpy.ma.dot(m.arange(6.0).reshape(2, 3), m.arange(6.0).reshape(3, 2)),
+    lambda m: numpy.ma.power(m.arange(3.0), 2),
+    lambda m: numpy.rec.array(m.array([(1, 2.0)], dtype=[("x", "i4"), ("y", "f8")])),
+    lambda m: m.arange(3).view(numpy.ndarray),
+    lambda m: m.ma.array([1, 2], mask=[0, 1]).view(numpy.ndarray),
+])
+def test_registered_arrays_give_numpy_its_classes(registered, call):
+    got, want = call(numers), call(numpy)
+    assert type(got) is type(want)
+    assert got.tolist() == want.tolist()
+
+
+def test_view_as_a_numpy_class_shares_the_data(registered):
+    a = numers.arange(3)
+    numpy.asmatrix(a)[0, 1] = 9
+    assert a.tolist() == [0, 9, 2]

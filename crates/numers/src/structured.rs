@@ -24,6 +24,7 @@ use crate::datetime::NAT;
 use crate::dtype::{Casting, DType, promote_types};
 use crate::element::{self, Element};
 use crate::error::{Error, Result};
+use crate::index::broadcast_value;
 use crate::kernels::shape::copy_into;
 use crate::layout::{Order, broadcast_many, checked_count, contiguous_strides};
 use crate::math_fn::RankKey;
@@ -856,10 +857,13 @@ pub fn getfield(a: &Array, dtype: DType, offset: isize) -> Result<Array> {
     Ok(out)
 }
 
-/// Writes `values`, broadcast and cast to their own dtype, `offset` bytes into every element of
-/// `a` (`a.setfield(values, values.dtype(), offset)`).
-pub fn setfield(a: &Array, values: &Array, offset: isize) -> Result<()> {
-    put(a, &field_at(a, values.dtype(), offset)?, values)
+/// Writes `values`, broadcast and cast to `dtype`, `offset` bytes into every element of `a`
+/// (`a.setfield(values, dtype, offset)`).
+pub fn setfield(a: &Array, values: &Array, dtype: DType, offset: isize) -> Result<()> {
+    if !a.is_writeable() {
+        return Err(Error::ReadOnly); // before the field is looked at, as NumPy does
+    }
+    put(a, &field_at(a, dtype, offset)?, values)
 }
 
 /// A `dtype` at `offset` of the elements of `a` as a field without a name.
@@ -891,9 +895,16 @@ fn put(a: &Array, f: &Field, value: &Array) -> Result<()> {
     }
     let mut shape = a.shape().to_vec();
     shape.extend_from_slice(&f.shape);
-    let v = value.astype(f.dtype)?.broadcast_to(&shape)?;
+    // Cast at the value's own shape, then broadcast.
+    let v = broadcast_value(&value.astype(f.dtype)?, &shape)
+        .map_err(|_| Error::no_broadcast(value.shape(), &shape))?;
     let raw = raw_field(a, f)?;
-    let v = Array::from_bytes(raw.dtype(), a.shape(), &v.element_bytes().concat())?;
+    let v = if f.shape.is_empty() {
+        // A view: nothing as large as `a` is built for a value that is broadcast.
+        v.view_with_dtype(raw.dtype(), 0, a.shape(), v.strides())?
+    } else {
+        Array::from_bytes(raw.dtype(), a.shape(), &v.element_bytes().concat())?
+    };
     copy_into(&v, &raw)
 }
 

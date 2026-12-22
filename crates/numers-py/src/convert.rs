@@ -1159,16 +1159,30 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
     use numers::index::IndexValue;
     let held = masked_element(value, Some(a.dtype()))?;
     let value = held.as_ref().unwrap_or(value);
-    let record = a.dtype().fields().is_some();
     if a.dtype().is_numeric() && is_number(value)? {
         let s = coerce(value, a.dtype())?;
         return guard_sized(py, "setitem", a.len(), || a.set(key, IndexValue::Scalar(s)));
     }
+    let v = assigned(py, a, key, value, a.dtype())?;
+    guard(py, "setitem", || a.set(key, IndexValue::Array(&v)))
+}
+
+/// `value` as `a[key] = value` converts it to `dtype`, at its own shape.
+pub fn assigned(
+    py: Python<'_>,
+    a: &Array,
+    key: &[IndexItem],
+    value: &Bound<'_, PyAny>,
+    dtype: DType,
+) -> PyResult<Array> {
+    let held = masked_element(value, Some(dtype))?;
+    let value = held.as_ref().unwrap_or(value);
+    let record = dtype.fields().is_some();
     let element = key.len() == a.ndim() && key.iter().all(|k| matches!(k, IndexItem::Int(_)));
     let nested = !element
         && (value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() && !record);
     let check = |depth| guard(py, "setitem", || a.check_sequence_assignment(key, depth));
-    let v = match to_array(value, Some(a.dtype())) {
+    let v = match to_array(value, Some(dtype)) {
         Ok(v) => v.0,
         Err(e) => {
             if nested {
@@ -1185,7 +1199,7 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
     if nested {
         check(v.ndim())?;
     }
-    guard(py, "setitem", || a.set(key, IndexValue::Array(&v)))
+    Ok(v)
 }
 
 /// How many axes nested lists and tuples reach, counting those of arrays inside them: deeper

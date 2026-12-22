@@ -21,6 +21,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `getfield`, `setfield`, `dump` and `dumps` on arrays and scalars.
 - The `like=` argument of the array creation functions (`__array_function__`, NEP 35).
 - `numers.register_as_ndarray()`, off by default: `isinstance(a, numpy.ndarray)` is true for numers arrays.
+- `dump` and `dumps` of arrays take `protocol`.
+- `a.view(numpy.matrix)` and other NumPy array classes give NumPy's view of the same memory, so that NumPy code
+  works on registered arrays.
 
 ### Changed
 
@@ -28,6 +31,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Fixed
 
+- `a['x'] = value` drops leading axes of length 1 of `value`, and builds nothing as large as `a` for a value that
+  is broadcast.
 - `save` writes field names that are not ASCII as NumPy does: Latin-1 in `.npy` format 1.0, else format 3.0.
 - `numers.ma` works with records: masks with a `bool` for every field, `mvoid`, `make_mask_descr`, `recordmask`,
   `toflex`/`fromflex`, `flatten_structured_array`, fill values and comparisons field by field, and

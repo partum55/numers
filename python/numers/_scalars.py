@@ -6,8 +6,10 @@ Python's ``float`` and ``complex``, as in NumPy.
 """
 
 import builtins as _b
+import inspect as _inspect
 import numbers as _numbers
 import operator as _operator
+import os as _os
 import pickle as _pickle
 import types as _types
 
@@ -220,26 +222,43 @@ class generic:
         return _n._ufunc("invert", self)
 
 
-def dump(self, /, file):
+def dump(self, /, file, protocol=2):
     """Pickles to ``file``, a path or a binary file object.
 
     See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dump.html"""
     if hasattr(file, "write"):
-        _pickle.dump(self, file, protocol=2)
-    else:
-        with open(file, "wb") as f:
-            _pickle.dump(self, f, protocol=2)
+        _pickle.dump(self, file, protocol=protocol)
+    else:  # ``fspath``: ``open`` takes a number for a file descriptor
+        with open(_os.fspath(file), "wb") as f:
+            _pickle.dump(self, f, protocol=protocol)
 
 
-def dumps(self, /):
+def dumps(self, /, protocol=2):
     """The pickle of the array, as bytes.
 
     See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dumps.html"""
-    return _pickle.dumps(self, protocol=2)
+    return _pickle.dumps(self, protocol=protocol)
 
 
-_n.Array.dump = generic.dump = dump
-_n.Array.dumps = generic.dumps = dumps
+def _scalar_dump(self, /, file):
+    """Pickles to ``file``, a path or a binary file object.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.dump.html"""
+    dump(self, file)
+
+
+def _scalar_dumps(self, /):
+    """The pickle of the scalar, as bytes.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.dumps.html"""
+    return dumps(self)
+
+
+_scalar_dump.__name__, _scalar_dumps.__name__ = "dump", "dumps"
+# NumPy's signatures name no ``protocol``, though its arrays (not its scalars) take one.
+dump.__signature__, dumps.__signature__ = _inspect.signature(_scalar_dump), _inspect.signature(_scalar_dumps)
+_n.Array.dump, generic.dump = dump, _scalar_dump
+_n.Array.dumps, generic.dumps = dumps, _scalar_dumps
 
 
 def getfield(self, /, dtype, offset=0):

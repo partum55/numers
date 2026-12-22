@@ -997,14 +997,11 @@ impl PyArray {
         offset: isize,
     ) -> PyResult<()> {
         let (py, a, dtype) = (slf.py(), inner(slf), to_dtype(dtype)?);
-        // `val` is converted as `values[...] = val` converts it, then written through raw bytes,
-        // which need no alignment.
-        let values = guard_sized(py, "setfield", 0, || {
-            Array::zeros(dtype, a.shape(), Order::C)
-        })?;
-        crate::convert::set(py, &values, &[numers::index::IndexItem::Ellipsis], val)?;
+        // At its own shape: the core broadcasts it.
+        let key = [numers::index::IndexItem::Ellipsis];
+        let values = crate::convert::assigned(py, &a, &key, val, dtype)?;
         guard(py, "setfield", || {
-            numers::structured::setfield(&a, &values, offset)
+            numers::structured::setfield(&a, &values, dtype, offset)
         })?;
         slf.borrow().write_back(py)
     }

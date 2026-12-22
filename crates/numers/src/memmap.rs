@@ -140,8 +140,10 @@ pub unsafe fn map_file(
         return Err(Error::value("mmap length is greater than file size"));
     }
     let mut options = MmapOptions::new();
-    // A map holds at least a byte, which an empty array never touches.
-    options.offset(offset).len(bytes.max(1));
+    // A map holds at least a byte. An empty array never touches it, so it maps the first one of the
+    // file: Windows refuses a map past the end, where `offset` may be.
+    let (at, len) = if bytes == 0 { (0, 1) } else { (offset, bytes) };
+    options.offset(at).len(len);
     let (map, access) = match mode {
         MapMode::Read => (options.map_raw_read_only(file), MapAccess::ReadOnly),
         MapMode::ReadWrite | MapMode::Create => (options.map_raw(file), MapAccess::Shared),

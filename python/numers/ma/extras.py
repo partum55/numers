@@ -366,6 +366,8 @@ def apply_along_axis(func1d, axis, arr, *args, **kwargs):
     """``func1d`` of each 1-d slice of ``arr`` along ``axis``, the results stacked."""
     arr = asanyarray(arr)
     nd = arr.ndim
+    if not -nd <= axis < nd:
+        raise np.exceptions.AxisError(f"axis {axis} is out of bounds for array of dimension {nd}")
     axis = axis % nd
     moved = arr.transpose(tuple(i for i in range(nd) if i != axis) + (axis,))
     outer_shape = moved.shape[:-1]
@@ -386,7 +388,8 @@ def apply_over_axes(func, a, axes):
     """``func(a, axis)`` over each of ``axes`` in turn, keeping the dimensions."""
     val = asarray(a)
     for axis in np.atleast_1d(np.asarray(axes)).tolist():
-        axis = axis % val.ndim
+        if axis < 0:
+            axis += val.ndim
         res = func(val, axis)
         res = asanyarray(res)
         if res.ndim == val.ndim:

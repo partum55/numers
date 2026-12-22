@@ -614,19 +614,9 @@ class MaskedArray(np.Array):
         if out is not None:
             kwargs["out"] = tuple(o if o is None else _plain(o) for o in out) if isinstance(out, tuple) else _plain(out)
         r = getattr(np, name)(*ops, **kwargs)
-        m = nomask
-        for a in args:
-            am = getmask(a)
-            if am is not nomask:
-                m = am if m is nomask else np.logical_or(m, am)
-        outside = _n._ma_domain(name, *ops) if len(args) < 3 else None
-        if outside is not None and outside[0].any():
-            d, value = outside
-            r = np.asarray(r)
-            np.copyto(r, value, where=d, casting="unsafe")
-            m = d if m is nomask else np.logical_or(m, d)
-        if m is not nomask:
-            m = _shrink_mask(np.asarray(m))
+        r = r if isinstance(r, tuple) else np.asarray(r)
+        masks = [np.asarray(m) for m in map(getmask, args) if m is not nomask]
+        m = _wm(_n._ma_wrap_ufunc(name, None if isinstance(r, tuple) else r, tuple(ops), masks))
         full = lambda d: None if m is nomask else m if m.shape == d.shape else np.broadcast_to(m, d.shape).copy()
         if isinstance(r, tuple):
             return tuple(_out(np.asarray(d), full(np.asarray(d)), like) for d in r)
@@ -640,6 +630,21 @@ class MaskedArray(np.Array):
         return out
 
     # Attributes
+
+    def setflags(self, write=None, align=None, uic=None):
+        """Sets the flags of the array and of its data; the mask stays writeable.
+
+        See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.setflags.html
+        """
+        np.Array.setflags(self, None, align, uic)
+        if write is None:
+            return
+        data = self._data
+        if not isinstance(data, np.Array):  # a record
+            data = self.__dict__["_data"]
+        # Whichever of the two is a view of the other comes after it.
+        for a in (self, data) if data.base is self else (data, self):
+            np.Array.setflags(a, write)
 
     @property
     def data(self):
@@ -1057,18 +1062,15 @@ class MaskedArray(np.Array):
 
     def take(self, indices, axis=None, out=None, mode="raise"):
         """The elements at ``indices`` along ``axis``, masked where the index is too."""
-        mi = getmask(indices)
-        at = indices.filled(0) if mi is not nomask else getdata(indices)
-        d = np.take(self._data, at, axis=axis, mode=mode)
-        m = nomask if self._mask is nomask else np.take(self._mask, at, axis=axis, mode=mode)
-        if mi is not nomask:
-            m = mi if m is nomask else _n._ma_mask_or(m, mi, False)
+        at = indices._data if isinstance(indices, MaskedArray) else indices
+        d, m = _n._ma_take(self._data, _rm(self._mask), at, _rm(getmask(indices)), axis, mode)
+        m = _wm(m)
         if out is not None:
             np.copyto(getdata(out), d, casting="unsafe")
             if isinstance(out, MaskedArray):
                 out.__setmask__(m)
             return out
-        return self._scalar(np.asarray(d), m)
+        return self._scalar(d, m)
 
     def _scalar(self, d, m=nomask):
         """The array ``d``, ``m``; a scalar or ``masked`` if it has no axes."""
@@ -1128,6 +1130,13 @@ class MaskedArray(np.Array):
             if d.dtype.names is not None:
                 r._records()
         return r
+
+    def byteswap(self, inplace=False):
+        """The array with the bytes of every number of its data reversed, the mask kept."""
+        d = np.Array.byteswap(self._data, inplace)
+        if inplace:
+            return self
+        return _new(d, None if self._mask is nomask else self._mask.copy(), self)
 
     def resize(self, newshape, refcheck=True, order=False):
         """A masked array cannot be resized in place, as in NumPy."""
@@ -1211,6 +1220,10 @@ class MaskedArray(np.Array):
         if self is masked:
             return self
         self._mask = _wm(_n._ma_inplace(f.__name__, self._data, _rm(self._mask), _pair(o)))
+        return self
+
+    def __imatmul__(self, o):
+        np.matmul(self, o, out=self)
         return self
 
     def __iadd__(self, o): return self._inplace(add, o)
@@ -1336,10 +1349,13 @@ class MaskedArray(np.Array):
 
     def clip(self, min=None, max=None, out=None, **kwargs):
         """The elements limited to ``[min, max]``."""
-        lo, hi = (v if v is None else getdata(v) for v in (min, max))
-        d = np.clip(self._data, lo, hi, **kwargs)
+        # Python numbers stay numbers, which do not promote the dtype.
+        lo, hi = (v._data if isinstance(v, MaskedArray) else v for v in (min, max))
+        d = np.asarray(np.clip(self._data, lo, hi, **kwargs))
         m = None if self._mask is nomask else self._mask.copy()
-        return _new(d, m, self) if out is None else _into(out, d, m, "sum")
+        if out is not None:
+            return _into(out, d, m, "sum")
+        return masked if d.ndim == 0 and m is not None and m else _new(d, m, self)
 
     def round(self, decimals=0, out=None):
         """The elements rounded to ``decimals`` places."""
@@ -1466,6 +1482,93 @@ def _numers_array(a, data):
 
 
 MaskedArray._numers_methods, MaskedArray._numers_like, MaskedArray._numers_array = _Methods, _numers_like, _numers_array
+
+
+# NumPy's functions that keep or use the mask: ``numers.diff(a)`` and the like call these for a masked array.
+
+
+def _numers_split(f):
+    def split(ary, indices_or_sections, axis=0):
+        data = f(ary._data, indices_or_sections, axis)
+        masks = [None] * len(data) if ary._mask is nomask else f(ary._mask, indices_or_sections, axis)
+        return [_new(d, m, ary) for d, m in zip(data, masks)]
+    return split
+
+
+def _numers_diag(v, k=0):
+    # NumPy builds the matrix of a 1-d array anew, without the mask.
+    return v.diagonal(k) if v.ndim == 2 else np.diag(v._data, k)
+
+
+def _numers_fix(x, out=None):
+    d = np.asarray(np.fix(x._data, out=None if out is None else getdata(out)))
+    m = None if x._mask is nomask else x._mask.copy()
+    if out is None:
+        return _out(d, m, x)
+    if isinstance(out, MaskedArray):
+        out.__setmask__(_wm(m))
+    return out
+
+
+def _numers_unique(ar, return_index=False, return_inverse=False, return_counts=False, axis=None, *,
+                   equal_nan=True, sorted=True):
+    if axis is not None:  # NumPy drops the mask
+        return np.unique(ar._data, return_index, return_inverse, return_counts, axis, equal_nan=equal_nan)
+    values, first, inverse = _n._ma_unique(_pair(ar))
+    extra = [x for x, wanted in ((first, return_index), (inverse, return_inverse)) if wanted]
+    if return_counts:
+        extra.append(np.bincount(inverse.ravel()))
+    return (_new(*values), *extra) if extra else _new(*values)
+
+
+def _numers_average(a, axis=None, weights=None, returned=False, *, keepdims=False):
+    w = None if weights is None else _pair(asanyarray(weights))
+    (d, m), total = _n._ma_plain_average(a._data, _rm(a._mask), axis, w, _flag(keepdims))
+    avg = _out(d, m, a)
+    return (avg, total if total.ndim else total[()]) if returned else avg
+
+
+def _numers_nan(kind, a, axis, keepdims, ddof, dtype, out, initial=None, where=None):
+    if initial is not None or where is not None:
+        raise TypeError(f"{kind} of a masked array takes no initial= or where=")
+    d, m = _n._ma_nan(kind, a._data, _rm(a._mask), axis, keepdims, ddof, dtype)
+    return _out(d, m, a) if out is None else _into(out, d, m, kind[3:])
+
+
+def _numers_nanarg(a, axis, keepdims, largest, out):
+    r = _n._ma_nanarg(a._data, _rm(a._mask), axis, keepdims, largest)
+    if out is None:
+        return r
+    out[...] = r
+    return out
+
+
+def _numers_nancum(a, axis, multiply, dtype, out):
+    x = a if dtype is None else a.astype(dtype)
+    d, m = _n._ma_nancum(x._data, _rm(x._mask), axis, multiply)
+    return _new(d, m, None, _class_of(a)) if out is None else _into(out, d, m, "sum")
+
+
+def _numers_kron(a, b):
+    return _new(*_n._ma_kron(_pair(a), _pair(b)), a if isinstance(a, MaskedArray) else b)
+
+
+def _numers_gradient(f, *varargs, axis=None, edge_order=1):
+    parts = _n._ma_gradient(f._data, _rm(f._mask), *varargs, axis=axis, edge_order=edge_order)
+    r = [_new(d, m, f) for d, m in parts]
+    return r[0] if len(r) == 1 else tuple(r)
+
+
+def _numers_argwhere(a):
+    return _n._ma_argwhere(a._data, _rm(a._mask))
+
+
+MaskedArray._numers_functions = {
+    "split": _numers_split(np.split), "array_split": _numers_split(np.array_split), "diag": _numers_diag,
+    "fix": _numers_fix, "unique": _numers_unique, "average": _numers_average, "_nan": _numers_nan,
+    "_nanarg": _numers_nanarg, "_nancum": _numers_nancum, "kron": _numers_kron, "gradient": _numers_gradient,
+    "argwhere": _numers_argwhere, "diff": lambda a, *args, **kwargs: diff(a, *args, **kwargs),
+}
 
 # Python matches ``case [a, b]`` against sequences only.
 _abc.Sequence.register(MaskedArray)
@@ -2243,16 +2346,8 @@ def putmask(a, mask, values):
     """Sets ``a`` to ``values`` (repeated) where ``mask``, with the mask of ``values``."""
     if not isinstance(a, MaskedArray):
         a = masked_array(a)
-    m = getdata(filled(mask, False)) if isinstance(mask, MaskedArray) else np.asarray(mask, dtype=bool)
-    if a._hardmask and a._mask is not nomask:
-        m = np.logical_and(m, np.logical_not(a._mask))
-    np.putmask(a._data, m, getdata(values))
-    vm = getmask(values)
-    if vm is nomask and a._mask is nomask:
-        return
-    if a._mask is nomask:
-        a._mask = np.zeros(a.shape, dtype=bool)
-    np.putmask(a._mask, m, getmaskarray(values))
+    cond = _pair(mask) if isinstance(mask, MaskedArray) else (np.asarray(mask, dtype=bool), None)
+    a._mask = _wm(_n._ma_putmask(a._data, _rm(a._mask), a._hardmask, cond, _pair(values)))
 
 
 def expand_dims(a, axis):
@@ -2292,32 +2387,20 @@ def where(condition, x=None, y=None):
         return nonzero(condition)
     if x is None or y is None:
         raise ValueError("Must provide both 'x' and 'y' or neither.")
-    cf = filled(condition, False)
-    cm = getmaskarray(condition)
-    xd, yd = getdata(x), getdata(y)
-    xm, ym = getmaskarray(x), getmaskarray(y)
-    if x is masked and y is not masked:
-        xd, xm = np.zeros((), dtype=yd.dtype), np.ones((), dtype=ym.dtype)
-    elif y is masked and x is not masked:
-        yd, ym = np.zeros((), dtype=xd.dtype), np.ones((), dtype=xm.dtype)
-    mask = np.asarray(np.where(cf, xm, ym))
-    mask = np.asarray(np.where(cm, np.ones((), dtype=mask.dtype), mask))
-    return masked_array(np.where(cf, xd, yd), mask=_shrink_mask(mask))
+    x, y = (None if v is masked else _pair(v) for v in (x, y))
+    return _new(*_n._ma_where(_pair(condition), x, y))
 
 
 def choose(indices, choices, out=None, mode="raise"):
     """``numpy.choose``, masked where the chosen element or the index is."""
-    c = filled(indices, 0)
-    masks = [True if x is masked else getmaskarray(x) for x in choices]
-    data = [True if x is masked else filled(x) for x in choices]
-    m = make_mask(mask_or(np.asarray(np.choose(c, masks, mode=mode)), getmask(indices)), shrink=True)
-    d = np.asarray(np.choose(c, data, mode=mode))
+    pairs = [None if x is masked else (filled(x), _rm(getmask(x))) for x in choices]
+    d, m = _n._ma_choose(_pair(indices), pairs, mode)
     if out is not None:
         np.copyto(getdata(out), d, casting="unsafe")
         if isinstance(out, MaskedArray):
-            out.__setmask__(m)
+            out.__setmask__(_wm(m))
         return out
-    return _new(d, _rm(m))
+    return _new(d, m)
 
 
 def dot(a, b, strict=False, out=None):
@@ -2355,31 +2438,15 @@ def outer(a, b):
 outerproduct = outer
 
 
-def _conv(f, a, v, mode, propagate_mask):
-    am, vm = getmaskarray(a), getmaskarray(v)
-    ia, iv = am.astype(np.int64), vm.astype(np.int64)
-    if propagate_mask:
-        hit = f(ia, np.ones(np.shape(vm), dtype=np.int64), mode=mode) \
-            + f(np.ones(np.shape(am), dtype=np.int64), iv, mode=mode)
-        mask = hit > 0
-        data = f(getdata(a), getdata(v), mode=mode)
-    else:
-        kept = f(1 - ia, 1 - iv, mode=mode)
-        mask = kept == 0
-        data = f(filled(a, 0) if isinstance(a, MaskedArray) else getdata(a),
-                 filled(v, 0) if isinstance(v, MaskedArray) else getdata(v), mode=mode)
-    return masked_array(data, mask=mask)
-
-
 def convolve(a, v, mode="full", propagate_mask=True):
     """The discrete convolution; masked where a masked element went into it (or, without
     ``propagate_mask``, where only masked ones did)."""
-    return _conv(np.convolve, a, v, mode, propagate_mask)
+    return _new(*_n._ma_convolve(_pair(a), _pair(v), mode, False, propagate_mask))
 
 
 def correlate(a, v, mode="valid", propagate_mask=True):
     """The cross-correlation, masked like ``convolve``."""
-    return _conv(np.correlate, a, v, mode, propagate_mask)
+    return _new(*_n._ma_convolve(_pair(a), _pair(v), mode, True, propagate_mask))
 
 
 def diff(a, /, n=1, axis=-1, prepend=_NoValue, append=_NoValue):
@@ -2389,22 +2456,9 @@ def diff(a, /, n=1, axis=-1, prepend=_NoValue, append=_NoValue):
     if n < 0:
         raise ValueError(f"order must be non-negative but got {n!r}")
     a = asanyarray(a)
-    if a.ndim == 0:
-        raise ValueError("diff requires input that is at least one dimensional")
-    edge = list(a.shape)
-    edge[axis] = 1
-    ends = [None if x is _NoValue else asanyarray(x) for x in (prepend, append)]
-    ends = [x._map(lambda d: np.broadcast_to(d, tuple(edge))) if x is not None and x.ndim == 0 else x for x in ends]
-    parts = [x for x in (ends[0], a, ends[1]) if x is not None]
-    if len(parts) > 1:
-        a = concatenate(parts, axis)
-    nd = a.ndim
-    hi, lo = [slice(None)] * nd, [slice(None)] * nd
-    hi[axis], lo[axis] = slice(1, None), slice(None, -1)
-    step = not_equal if a.dtype == _BOOL else subtract
-    for _ in range(n):
-        a = step(a[tuple(hi)], a[tuple(lo)])
-    return a
+    first, last = (None if x is _NoValue else _pair(asanyarray(x)) for x in (prepend, append))
+    like = a if first is None and last is None else None
+    return _new(*_n._ma_diff(_pair(a), n, axis, first, last), like)
 
 
 def allequal(a, b, fill_value=True):
@@ -2419,14 +2473,4 @@ def allequal(a, b, fill_value=True):
 
 def allclose(a, b, masked_equal=True, rtol=1e-5, atol=1e-8):
     """Whether ``a`` and ``b`` are equal within a tolerance where neither is masked."""
-    x, y = masked_array(a), masked_array(b)
-    if y.dtype.kind != "m":
-        y = y.astype(np.result_type(y.dtype, 1.0), copy=False)
-    m = mask_or(getmask(x), getmask(y))
-    xinf = np.logical_and(np.isinf(getdata(x)), True if m is nomask else ~m)
-    if not np.all(xinf == filled(np.isinf(y), False)):
-        return False
-    near = less_equal(absolute(x - y), atol + rtol * absolute(y))
-    # Infinite elements are close to equal ones only.
-    d = np.where(xinf, filled(x == y, masked_equal), filled(near, masked_equal))
-    return np.all(d)
+    return _n._ma_allclose(_pair(masked_array(a)), _pair(masked_array(b)), masked_equal, rtol, atol)

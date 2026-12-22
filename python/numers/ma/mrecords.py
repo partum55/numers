@@ -3,6 +3,7 @@
 import warnings as _warnings
 
 import numers as np
+from numers import _numers as _n
 from numers import rec as _rec
 
 from . import core as ma
@@ -142,42 +143,19 @@ def fromrecords(reclist, dtype=None, shape=None, formats=None, names=None, title
     return r
 
 
-def _guess(row):
-    """A dtype for each of the texts in ``row``: ``int``, ``float``, ``complex`` or the text's own."""
-    def one(text):
-        for t in (int, float, complex):
-            try:
-                t(text)
-            except ValueError:
-                continue
-            return np.dtype(t)
-        return row.dtype
-    return [one(str(x)) for x in row]
-
-
 def fromtextfile(fname, delimiter=None, commentchar="#", missingchar="", varnames=None, vartypes=None):
     """Masked records of a text file whose first line names the fields; ``missingchar`` is masked."""
     file = fname if hasattr(fname, "readline") else open(fname)  # noqa: SIM115  (closed below)
     with file:
-        found = []
-        while len(found) < 2:
-            line = file.readline()
-            if not line:
-                raise ValueError(f"no line with the names of the fields in {fname!r}")
-            found = line[:line.find(commentchar)].strip().split(delimiter)
-        rows = np.array([line.strip().split(delimiter) for line in file if line[0] != commentchar and len(line) > 1])
-    if vartypes is not None and len(vartypes) != rows.shape[1]:
-        _warnings.warn(f"Attempting to {len(vartypes)} dtypes for {rows.shape[1]} fields! Reverting to default.",
+        text = file.read()
+    types = None if vartypes is None else [np.dtype(v) for v in vartypes]
+    names, columns, ignored = _n._ma_from_text(text, delimiter, commentchar, missingchar, types)
+    if ignored:
+        _warnings.warn(f"Attempting to {len(vartypes)} dtypes for {len(names)} fields! Reverting to default.",
                        stacklevel=2)
-        vartypes = None
-    types = _guess(rows[0]) if vartypes is None else [np.dtype(v) for v in vartypes]
-    columns = []
-    for text, t in zip(rows.T, types):
-        gone = text == missingchar
-        if t.kind not in "US":
-            text = np.where(gone, "0", text)
-        columns.append(ma.masked_array(text.astype(t), mask=gone))
-    return fromarrays(columns, dtype=list(zip(found if varnames is None else varnames, types)))
+    columns = [_new(d, m) for d, m in columns]
+    names = names if varnames is None else varnames
+    return fromarrays(columns, dtype=[(name, c.dtype) for name, c in zip(names, columns)])
 
 
 def addfield(mrecord, newfield, newfieldname=None):

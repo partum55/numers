@@ -2,6 +2,7 @@
 
 from . import _numers as _n
 from ._array_api import _check_device
+from ._methods import _masked_aware
 from ._numers import (diag_indices, diag_indices_from, eye, identity, indices, meshgrid, tri, tril_indices,
                       tril_indices_from, triu_indices, triu_indices_from, vander)
 
@@ -53,6 +54,7 @@ def triu(m, k=0):
     return _n._offset("triu", m, k)
 
 
+@_masked_aware
 def diag(v, k=0):
     return _n._offset("diag", v, k)
 

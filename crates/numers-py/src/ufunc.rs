@@ -1094,6 +1094,24 @@ impl PyUfunc {
         if args.len() != 2 {
             return Err(PyTypeError::new_err("exactly two arguments expected"));
         }
+        // Arrays with their own ufuncs, masked ones, keep their masks through the call below.
+        if args.iter().any(|a| hook(&a).is_some()) {
+            let asanyarray = py.import("numers")?.getattr("asanyarray")?;
+            let a = asanyarray.call1((args.get_item(0)?,))?;
+            let b = asanyarray.call1((args.get_item(1)?,))?;
+            let mut shape: Vec<usize> = a.getattr("shape")?.extract()?;
+            let ndim: usize = b.getattr("ndim")?.extract()?;
+            shape.resize(shape.len() + ndim, 1);
+            let a = a.call_method1("reshape", (PyTuple::new(py, shape)?,))?;
+            let kwargs = match kwargs {
+                Some(k) => k.copy()?,
+                None => PyDict::new(py),
+            };
+            if let OutArg::Given(o) = out {
+                kwargs.set_item("out", o)?;
+            }
+            return Ok(slf.call((a, b), Some(&kwargs))?.unbind());
+        }
         let name = this.__name__();
         let (x, y) = (
             operand(name, &args.get_item(0)?)?,

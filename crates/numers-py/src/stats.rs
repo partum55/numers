@@ -314,6 +314,27 @@ pub fn _quantile(
     into_out(py, r, Some(out))
 }
 
+/// The errors NumPy raises for weights that do not fit `shape`, or sum to zero.
+pub(crate) fn average_error(
+    py: Python<'_>,
+    e: PyErr,
+    shape: &[usize],
+    weights: Option<&numers::Array>,
+    with_axes: bool,
+) -> PyErr {
+    let Some(w) = weights else { return e };
+    match e.value(py).to_string().as_str() {
+        _ if w.shape() != shape && !with_axes => {
+            PyTypeError::new_err("Axis must be specified when shapes of a and weights differ.")
+        }
+        "operands could not be broadcast together" => PyValueError::new_err(
+            "Shape of weights must be consistent with shape of a along specified axis.",
+        ),
+        "invalid value" => PyZeroDivisionError::new_err("Weights sum to zero, can't be normalized"),
+        _ => e,
+    }
+}
+
 /// The weighted average along the given axes.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.average.html
@@ -348,21 +369,7 @@ pub fn average(
             keepdims,
         )
     })
-    .map_err(|e| {
-        let Some(w) = &w else { return e };
-        match e.value(py).to_string().as_str() {
-            _ if w.shape() != x.shape() && axes.is_none() => {
-                PyTypeError::new_err("Axis must be specified when shapes of a and weights differ.")
-            }
-            "operands could not be broadcast together" => PyValueError::new_err(
-                "Shape of weights must be consistent with shape of a along specified axis.",
-            ),
-            "invalid value" => {
-                PyZeroDivisionError::new_err("Weights sum to zero, can't be normalized")
-            }
-            _ => e,
-        }
-    })?;
+    .map_err(|e| average_error(py, e, x.shape(), w.as_ref(), axes.is_some()))?;
     let avg = result(py, avg, None)?;
     if returned {
         return Ok(PyTuple::new(py, [avg, result(py, sum, None)?])?

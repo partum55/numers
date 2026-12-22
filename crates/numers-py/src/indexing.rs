@@ -170,12 +170,7 @@ pub fn _setop(
 /// See https://numpy.org/doc/stable/reference/generated/numpy.argwhere.html
 #[pyfunction]
 pub fn argwhere(py: Python<'_>, a: &Obj<'_>) -> PyResult<Py<PyAny>> {
-    // The masked elements of a masked array count as zero.
-    let filled = match a.getattr_opt("filled")? {
-        Some(f) => Some(f.call1((0,))?),
-        None => None,
-    };
-    let x = arr(filled.as_ref().unwrap_or(a))?;
+    let x = arr(a)?;
     new(py, guard(py, "argwhere", || manip::argwhere(&x))?)
 }
 

@@ -21,6 +21,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `a[0, ...]` is an array without axes that shares memory with `a`, where it was a scalar.
 
 ### Fixed
+- A read-only masked array can no longer be written to; `clip` of a 0-d masked array works and keeps the dtype of the
+  data; `@=` works; `numers.copy` returns a plain array unless `subok`; `byteswap` keeps the mask; `asanyarray` checks
+  `device`; `ma.apply_along_axis` and `ma.apply_over_axes` raise `AxisError` for an axis that is not there.
+- `split`, `diff`, `unique`, `average`, `fix`, `kron`, `gradient`, `diag`, `argwhere`, `ufunc.outer` and the `nan*`
+  reductions, given a masked array, use its mask as NumPy does.
 - Many differences of `numers.ma` from NumPy that NumPy's own tests found: how masked arrays print, what becomes of the
   fill value, masks shared with the source, `argsort`, `median` with NaN, `allclose` with infinities, the masks of set
   operations, assigning `ma.masked` to a plain array, pickling and copying, and the warnings NumPy gives.

@@ -1,5 +1,7 @@
 """``numers.sum(a, ...)`` and the other functions that are methods of ``Array``."""
 
+import functools as _functools
+
 from . import _numers as _n
 
 
@@ -10,6 +12,22 @@ def _a(a):
     if methods is not None:
         return methods(a)
     return a if isinstance(a, _n.Array) else _n._asarray(a, None, None, None)
+
+
+def _masked_aware(f, name=None):
+    """``f``, unless its first argument is a masked array, which has its own function of that name."""
+    name = name or f.__name__
+
+    @_functools.wraps(f)
+    def g(*args, **kwargs):
+        a = args[0] if args else next(iter(kwargs.values()), None)
+        if type(a) is not _n.Array:
+            own = getattr(type(a), "_numers_functions", None)
+            if own is not None:
+                return own[name](*args, **kwargs)
+        return f(*args, **kwargs)
+    g.__module__ = "numers"  # where pickle finds it: a builtin's own module does not have the wrapper
+    return g
 
 
 def _kw(**kw):
@@ -192,5 +210,6 @@ def size(a, axis=None):
         raise exceptions.AxisError(f"axis {axis} is out of bounds for array of dimension {a.ndim}") from None
 
 
-def copy(a, order="K"):
-    return _a(a).copy(order)
+def copy(a, order="K", subok=False):
+    from . import array
+    return array(a, order=order, subok=subok)

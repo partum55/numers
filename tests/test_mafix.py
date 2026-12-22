@@ -3,6 +3,7 @@ masked records, the parts that NumPy's own tests found wrong in 1.1.0."""
 
 import copy
 import pickle
+import warnings
 
 import numers as nr
 import pytest
@@ -332,3 +333,128 @@ def test_mrecords_from_text(tmp_path):
 def test_records_with_shaped_fields_as_lists():
     n = ma.array(NESTED_ROWS, mask=NESTED_MASK, dtype=NESTED)
     assert n.tolist() == [(1, (None, [1, None])), (None, (1.5, [None, None]))]
+
+
+# Review findings of the 1.2 track: read-only arrays, clip, ``@=``, ``copy``, ``byteswap``, axes, ``device``, and
+# NumPy's own functions given masked arrays.
+
+A = "a = ma.array([[1, 2, 3], [4, 5, 6]], mask=[[0, 1, 0], [0, 0, 1]])"
+F = "f = ma.array([[1., np.nan, 3], [np.nan, np.nan, 6]], mask=[[0, 1, 0], [0, 0, 1]])"
+G = "g = ma.array([1., 4, 9, 16, 25], mask=[0, 0, 1, 0, 0])"
+
+
+@pytest.mark.parametrize("write", [
+    "x[0] = 99", "x += 1", "x.sort()", "x.put([0], [9])", "x[1:][0] = 9", "x.data[0] = 9", "x.reshape(3, 1)[0] = 9",
+    "x.byteswap(True)", "x @= x", "ma.putmask(x, [1, 0, 0], 9)",
+])
+def test_read_only(write):
+    for x in (ma.array([1, 2, 3]), ma.array(nr.arange(1, 4), mask=[0, 1, 0])):
+        for off in ("x.setflags(write=False)", "x.flags.writeable = False", "x.flags['W'] = False"):
+            y = x.copy()
+            scope = {"x": y, "ma": ma}
+            exec(off, scope)
+            assert not y.flags.writeable and not y.data.flags.writeable
+            with pytest.raises(ValueError, match="read-only|WRITEABLE"):
+                exec(write, scope)
+            assert y.data.tolist() == [1, 2, 3]
+            y.flags.writeable = True
+            y[0] = 9
+            assert y.data.tolist() == [9, 2, 3]
+
+
+def test_read_only_source():
+    source = nr.arange(3)
+    source.flags.writeable = False
+    x = ma.array(source)
+    with pytest.raises(ValueError):
+        x.flags.writeable = True
+
+
+@pytest.mark.parametrize("code", [
+    "ma.array(5).clip(0, 1)", "np.clip(ma.masked, 0, 1)", "ma.masked.clip(0, 1)", "ma.array(5, mask=True).clip(0, 1)",
+    "np.clip(ma.array([1, 5], dtype='int8'), 0, 2)", "np.clip(ma.array([1, 5], dtype='uint8'), 0, 2)",
+    "ma.clip(ma.array([1, 5], dtype='float32'), 0, 2)", "ma.array([1, 5], dtype='int8').clip(max=2)",
+    "a = ma.array([[1, 2], [3, 4]]); b = a.copy(); b @= b; b", "b = ma.array([[1, 2], [3, 4]]); c = b; b @= b; c",
+    "b = ma.array([[1, 2], [3, 4]]); b @= ma.array([[1, 2], [3, 4]], mask=[[1, 0], [0, 0]]); b",
+    "b = ma.array([[1, 2], [3, 4]], mask=[[1, 0], [0, 0]]); b @= np.array([[1, 2], [3, 4]]); b",
+    "np.copy(ma.array([1, 2], mask=[0, 1]))", "np.copy(ma.array([1, 2], mask=[0, 1]), subok=True)",
+    "ma.array([1, 2], mask=[0, 1], dtype='int16').byteswap()",
+    "a = ma.array([1, 2], mask=[0, 1], dtype='int16'); a.byteswap(True); a",
+    "ma.apply_over_axes(ma.sum, ma.array([[1., 2, 3], [4, 5, 6]]), [-3])",
+    A + "; np.average(a)", A + "; np.average(a, axis=0, returned=True)",
+    A + "; np.average(a, axis=1, weights=[1, 2, 3], returned=True)",
+    "np.average(ma.array([1., 2, 3], mask=[0, 1, 0]), weights=[1, 1, 1])",
+    A + "; np.nanmax(a)", A + "; np.nanmax(a, axis=0)", A + "; np.nanmean(a, axis=0)",
+    A + "; ma.unique(a, return_inverse=True)", "ma.isin(ma.array([[1, 2], [3, 1]], mask=[[0, 1], [0, 0]]), [1])",
+    F + "; np.nanmax(f)", F + "; np.nansum(f, axis=1)", F + "; np.nanprod(f, axis=1)", F + "; np.nanmean(f)",
+    F + "; np.nanvar(f)", F + "; np.nanargmin(f)", F + "; np.nancumsum(f)", F + "; np.nancumprod(f, axis=1)",
+    A + "; np.diff(a)", A + "; np.diff(a, axis=0)", A + "; np.diff(a, n=2)",
+    "np.diff(ma.array([True, False, True], mask=[0, 0, 1]))",
+    A + "; np.split(a, 2)", A + "; np.array_split(a, 2, axis=1)", A + "; np.hsplit(a, 3)", A + "; np.vsplit(a, 2)",
+    A + "; np.unique(a)", A + "; np.unique(a, return_index=True, return_inverse=True, return_counts=True)",
+    A + "; np.unique_values(a)",
+    A + "; np.fix(a * 1.5)", "np.fix(ma.array(-1.5, mask=True))", A + "; np.kron(a, a)",
+    "np.kron(ma.array([1, 2], mask=[0, 1]), [1, 2])", "np.kron([1, 2], ma.array([1, 2], mask=[0, 1]))",
+    G + "; np.gradient(g)", G + "; np.gradient(g, edge_order=2)", G + "; np.gradient(g, 2.0)",
+    G + "; np.gradient(g, [0., 1, 3, 6, 10])", A + "; np.gradient(a * 1.0)",
+    A + "; np.diag(a)", A + "; np.diag(a, 1)", "np.diag(ma.array([1, 2], mask=[0, 1]))",
+    G + "; np.add.outer(g, [1, 2])", G + "; np.multiply.outer([1, 2], g)", A + "; np.add.outer(a, a)",
+    "np.divide.outer(ma.array([1., 4], mask=[0, 1]), [0, 2])", A + "; np.argwhere(a)",
+    # The masked logic of the core.
+    "ma.where([1, 0, 1], ma.array([1, 2, 3], mask=[1, 0, 0]), 0)", "ma.where([1, 0], ma.masked, [3, 4])",
+    "ma.where(ma.array([1, 0], mask=[0, 1]), [1, 2], ma.masked)",
+    "ma.choose([0, 1, 1], [ma.array([1, 2, 3], mask=[1, 0, 0]), [4, 5, 6]])",
+    "ma.choose(ma.array([0, 1], mask=[0, 1]), [[1, 2], ma.masked])",
+    "ma.convolve(ma.array([1, 2, 3], mask=[0, 1, 0]), [1, 1])",
+    "ma.convolve(ma.array([1, 2, 3], mask=[0, 1, 0]), [1, 1], propagate_mask=False)",
+    "ma.correlate(ma.array([1., 2, 3], mask=[0, 0, 1]), [1., 1], mode='full')",
+    G + "; ma.diff(g, prepend=0)", G + "; ma.diff(g, append=ma.array([1.], mask=[1]))",
+    "x = ma.array([1, 2, 3], dtype='int8'); ma.putmask(x, [0, 1, 1], ma.array([7, 8, 9], mask=[0, 1, 0])); x",
+    "x = ma.array([1, 2, 3], mask=[0, 1, 0], hard_mask=True); ma.putmask(x, [1, 1, 0], 9); x",
+    "ma.allclose(ma.array([1., np.inf, 3], mask=[0, 0, 1]), [1., np.inf, 4])",
+    "ma.allclose(ma.array([1., 2], mask=[0, 1]), [1., 3], masked_equal=False)", "ma.allclose([1, 2], [1, 3])",
+    "t = np.array([1, 2], dtype='m8[ns]'); ma.allclose(t, t, atol=0)",
+    "t = np.array([1, 2], dtype='m8[ns]'); ma.allclose(t, t, atol=np.timedelta64(1, 'ns'))",
+    "i = ma.array([1, 2, 3], mask=[0, 1, 0]); ma.take(i, [[0, 1], [2, 0]])",
+    "ma.arange(4).take(ma.array([3, 9], mask=[0, 1]))", "ma.array([5, 6]).take(7, mode='clip')",
+    "np.sqrt(ma.array([4., -1, 9], mask=[0, 0, 1]))", "np.divide(ma.array([1., 2]), [0, 2])",
+])
+def test_review_findings(code):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        same(code)
+
+
+@pytest.mark.parametrize("code", [
+    F + "; np.nanmax(f, axis=0)", F + "; np.nanmax(f, axis=1)", F + "; np.nanmin(f, axis=1)",
+    F + "; np.nanmean(f, axis=1)", F + "; np.nanstd(f, axis=0)",
+])
+def test_nan_slices(code):
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        ours, theirs = run(code)
+    assert {str(w.message) for w in seen if issubclass(w.category, RuntimeWarning)}
+    assert plain(ours)[1:4] == plain(theirs)[1:4]
+    assert ma.getmaskarray(ours).tolist() == nma.getmaskarray(theirs).tolist()
+
+
+@pytest.mark.parametrize("code", [
+    "ma.apply_along_axis(np.sum, 5, ma.array([[1., 2, 3], [4, 5, 6]]))",
+    "ma.apply_over_axes(ma.sum, ma.array([[1., 2, 3], [4, 5, 6]]), [7])",
+    "np.asanyarray([1], device='bogus')",
+    F + "; np.nanargmax(f, axis=0)",
+])
+def test_review_errors(code):
+    kinds = []
+    for xp, m in ((nr, ma), (np, nma)):
+        with pytest.raises(ValueError) as e:
+            eval(code.split("; ")[-1], _scope(xp, m, code))
+        kinds.append(type(e.value).__name__)
+    assert kinds[0] == kinds[1]
+
+
+def _scope(xp, m, code):
+    scope = {"np": xp, "ma": m}
+    for line in code.split("; ")[:-1]:
+        exec(line, scope)
+    return scope

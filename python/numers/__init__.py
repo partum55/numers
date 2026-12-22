@@ -87,10 +87,13 @@ def asarray(a, dtype=None, order=None, *, device=None, copy=None):
 
 def asanyarray(a, dtype=None, order=None, *, device=None, copy=None):
     """``a`` as an array: like ``asarray``, but a masked array or a record array stays one."""
-    if dtype is None and order is None and not copy and device is None and isinstance(a, Array):
+    if device is not None:
+        _check_device(device)
+    if dtype is None and order is None and not copy and isinstance(a, Array):
         return a
-    return array(a, dtype, copy=copy, order=order, subok=True) if type(a) is not Array else asarray(
-        a, dtype, order, device=device, copy=copy)
+    if type(a) is Array:
+        return asarray(a, dtype, order, copy=copy)
+    return array(a, dtype, copy=copy, order=order, subok=True)
 
 
 def array(object, dtype=None, *, copy=True, order="K", subok=False, ndmin=0, ndmax=64):

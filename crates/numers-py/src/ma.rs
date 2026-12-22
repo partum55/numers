@@ -2,12 +2,12 @@
 //! `Array`) and its mask (an `Array` of `bool`, or `None` for `nomask`); `numers.ma` keeps them.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyRuntimeWarning, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
 
 use numers::ma::{self, MaskedArray, Operand as MaskedOperand, RecordFill};
-use numers::reduce::{ReduceOptions, Reduction};
+use numers::reduce::{NanOp, ReduceOptions, Reduction};
 use numers::shape::JoinMode;
 use numers::ufunc::Ufunc;
 use numers::{Array, DType, Element, Scalar};
@@ -16,7 +16,8 @@ use crate::array::{PyArray, axes_of, result};
 use crate::convert::{index_key, to_array};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::guard;
-use crate::methods::dtype_opt;
+use crate::math::conv_mode;
+use crate::methods::{dtype_opt, index_array, index_mode};
 use crate::scalar::{Operand, element_builtin, element_of, element_to_py, is_scalar};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -163,30 +164,35 @@ pub fn _ma_ufunc(py: Python<'_>, name: &str, ops: &Bound<'_, PyTuple>) -> PyResu
     pair(py, r)
 }
 
-/// Where the operands of the ufunc `name` are out of its domain, and the value NumPy puts there.
+/// The mask of a `numers` ufunc called on masked arrays, of the operands `ops` with `masks`;
+/// writes what NumPy puts in `result` where they are out of the domain of the ufunc.
 #[pyfunction]
-#[pyo3(signature = (name, *ops))]
-pub fn _ma_domain(
+pub fn _ma_wrap_ufunc(
     py: Python<'_>,
     name: &str,
+    result: Option<&Obj<'_>>,
     ops: &Bound<'_, PyTuple>,
-) -> PyResult<Option<(Py<PyAny>, f64)>> {
-    let Some(op) = Ufunc::ALL
+    masks: Vec<Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    let op = Ufunc::ALL
         .iter()
         .copied()
-        .find(|u| u.name().to_str() == Ok(name))
-    else {
-        return Ok(None);
+        .find(|u| u.name().to_str() == Ok(name) && u.inputs() == ops.len());
+    let result = result.map(array).transpose()?;
+    let masks = masks.iter().map(array).collect::<PyResult<Vec<_>>>()?;
+    let ops = match op {
+        Some(_) => ops
+            .iter()
+            .map(|o| Operand::of(&o))
+            .collect::<PyResult<Option<Vec<_>>>>()?
+            .ok_or_else(|| PyTypeError::new_err(format!("{name}: unsupported operand")))?,
+        None => Vec::new(),
     };
-    let ops = ops
-        .iter()
-        .map(|o| Operand::of(&o))
-        .collect::<PyResult<Option<Vec<_>>>>()?;
-    let ops = ops.ok_or_else(|| PyTypeError::new_err(format!("{name}: unsupported operand")))?;
     let inputs: Vec<_> = ops.iter().map(|o| o.input(None)).collect();
-    guard(py, name, || ma::domain(op, &inputs))?
-        .map(|(d, fill)| Ok((new(py, d)?, fill)))
-        .transpose()
+    let r = guard(py, name, || {
+        ma::wrap_ufunc(op, result.as_ref(), &inputs, &masks)
+    })?;
+    optional(py, r)
 }
 
 /// `data op= other` in place for a masked array; the mask afterwards (the same one if it had one).
@@ -872,6 +878,303 @@ pub fn _ma_cov(
     r.map(|r| pair(py, r)).transpose()
 }
 
+// The functions of NumPy and `numpy.ma` that take masked arrays. An operand is `(data, mask)`.
+
+type Operands<'py> = (Obj<'py>, Obj<'py>);
+
+fn operand_of(p: &Operands<'_>) -> PyResult<MaskedArray> {
+    masked(&p.0, Some(&p.1))
+}
+
+fn optional(py: Python<'_>, a: Option<Array>) -> PyResult<Py<PyAny>> {
+    match a {
+        Some(a) => new(py, a),
+        None => Ok(py.None()),
+    }
+}
+
+/// `numpy.ma.where(condition, x, y)`; `None` for `x` or `y` is `masked`.
+#[pyfunction]
+pub fn _ma_where(
+    py: Python<'_>,
+    condition: Operands<'_>,
+    x: Option<Operands<'_>>,
+    y: Option<Operands<'_>>,
+) -> PyResult<Pair> {
+    let cond = operand_of(&condition)?;
+    let x = x.as_ref().map(operand_of).transpose()?;
+    let y = y.as_ref().map(operand_of).transpose()?;
+    let r = guard(py, "where", || ma::select(&cond, x.as_ref(), y.as_ref()))?;
+    pair(py, r)
+}
+
+/// `numpy.ma.choose`; `None` in `choices` is `masked`.
+#[pyfunction]
+pub fn _ma_choose(
+    py: Python<'_>,
+    indices: Operands<'_>,
+    choices: Vec<Option<Operands<'_>>>,
+    mode: &str,
+) -> PyResult<Pair> {
+    let at = operand_of(&indices)?;
+    let choices = choices
+        .iter()
+        .map(|c| c.as_ref().map(operand_of).transpose())
+        .collect::<PyResult<Vec<_>>>()?;
+    let mode = index_mode(mode)?;
+    let r = guard(py, "choose", || ma::choose(&at, &choices, mode))?;
+    pair(py, r)
+}
+
+/// `numpy.ma.convolve` or, with `correlate`, `numpy.ma.correlate`.
+#[pyfunction]
+pub fn _ma_convolve(
+    py: Python<'_>,
+    a: Operands<'_>,
+    v: Operands<'_>,
+    mode: &Obj<'_>,
+    correlate: bool,
+    propagate: bool,
+) -> PyResult<Pair> {
+    let (a, v, mode) = (operand_of(&a)?, operand_of(&v)?, conv_mode(mode)?);
+    let r = guard(py, "convolve", || {
+        ma::convolve(&a, &v, mode, correlate, propagate)
+    })?;
+    pair(py, r)
+}
+
+/// The `n`-th differences of a masked array.
+#[pyfunction]
+pub fn _ma_diff(
+    py: Python<'_>,
+    a: Operands<'_>,
+    n: usize,
+    axis: isize,
+    prepend: Option<Operands<'_>>,
+    append: Option<Operands<'_>>,
+) -> PyResult<Pair> {
+    let a = operand_of(&a)?;
+    let prepend = prepend.as_ref().map(operand_of).transpose()?;
+    let append = append.as_ref().map(operand_of).transpose()?;
+    let r = guard(py, "diff", || {
+        ma::diff(&a, n, axis, prepend.as_ref(), append.as_ref())
+    })?;
+    pair(py, r)
+}
+
+/// `numpy.ma.allclose`.
+#[pyfunction]
+pub fn _ma_allclose(
+    py: Python<'_>,
+    a: Operands<'_>,
+    b: Operands<'_>,
+    masked_equal: bool,
+    rtol: &Obj<'_>,
+    atol: &Obj<'_>,
+) -> PyResult<Py<PyAny>> {
+    let (a, b) = (operand_of(&a)?, operand_of(&b)?);
+    let tolerance = |t: &Obj<'_>| {
+        Operand::of(t)?.ok_or_else(|| PyTypeError::new_err("allclose: unsupported tolerance"))
+    };
+    let (rtol, atol) = (tolerance(rtol)?, tolerance(atol)?);
+    let r = guard(py, "allclose", || {
+        ma::allclose(&a, &b, masked_equal, rtol.input(None), atol.input(None))
+    })?;
+    crate::scalar::to_py(py, Scalar::Bool(r))
+}
+
+/// `numpy.ma.putmask`; the mask afterwards.
+#[pyfunction]
+pub fn _ma_putmask(
+    py: Python<'_>,
+    data: &Obj<'_>,
+    mask: Option<&Obj<'_>>,
+    hard: bool,
+    condition: Operands<'_>,
+    values: Operands<'_>,
+) -> PyResult<Py<PyAny>> {
+    let mut x = masked(data, mask)?;
+    x.hard_mask = hard;
+    let (cond, values) = (operand_of(&condition)?, operand_of(&values)?);
+    guard(py, "putmask", || x.putmask(&cond, &values))?;
+    match (x.mask, mask) {
+        (Some(m), Some(old)) if !old.is_none() && array(old)?.shares_storage(&m) => {
+            Ok(old.clone().unbind())
+        }
+        (m, _) => optional(py, m),
+    }
+}
+
+/// `numpy.ma.take`.
+#[pyfunction]
+pub fn _ma_take(
+    py: Python<'_>,
+    data: &Obj<'_>,
+    mask: Option<&Obj<'_>>,
+    indices: &Obj<'_>,
+    indices_mask: Option<&Obj<'_>>,
+    axis: Option<isize>,
+    mode: &str,
+) -> PyResult<Pair> {
+    let x = masked(data, mask)?;
+    let at = masked_with(index_array(indices)?, self::mask(indices_mask)?, py)?;
+    let mode = index_mode(mode)?;
+    let r = guard(py, "take", || x.take(&at, axis, mode))?;
+    pair(py, r)
+}
+
+fn masked_with(data: Array, mask: Option<Array>, py: Python<'_>) -> PyResult<MaskedArray> {
+    guard(py, "masked_array", || MaskedArray::new(data, mask))
+}
+
+/// `numpy.argwhere` of a masked array.
+#[pyfunction]
+pub fn _ma_argwhere(py: Python<'_>, data: &Obj<'_>, mask: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
+    let x = masked(data, mask)?;
+    new(py, guard(py, "argwhere", || x.argwhere())?)
+}
+
+/// `numpy.nansum`, `nanmax`, `nanmean` and the like of a masked array.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn _ma_nan(
+    py: Python<'_>,
+    kind: &str,
+    data: &Obj<'_>,
+    mask: Option<&Obj<'_>>,
+    axis: Option<&Obj<'_>>,
+    keepdims: bool,
+    ddof: f64,
+    dtype: Option<&Obj<'_>>,
+) -> PyResult<Pair> {
+    let (what, warning) = match kind {
+        "nansum" => (NanOp::Sum, c""),
+        "nanprod" => (NanOp::Prod, c""),
+        "nanmin" => (NanOp::Min, c"All-NaN slice encountered"),
+        "nanmax" => (NanOp::Max, c"All-NaN slice encountered"),
+        "nanmean" => (NanOp::Mean, c"Mean of empty slice"),
+        "nanvar" => (NanOp::Var, c"Degrees of freedom <= 0 for slice."),
+        "nanstd" => (NanOp::Std, c"Degrees of freedom <= 0 for slice."),
+        _ => return Err(PyValueError::new_err(format!("no nan reduction {kind}"))),
+    };
+    let x = masked(data, mask)?;
+    let axes = axes_of(axis)?;
+    let opts = ReduceOptions {
+        keepdims,
+        ddof,
+        dtype: dtype_opt(dtype)?,
+        ..Default::default()
+    };
+    let (r, only_nans) = guard(py, kind, || x.nan_reduce(what, axes.as_deref(), opts))?;
+    if only_nans {
+        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), warning, 1)?;
+    }
+    pair(py, r)
+}
+
+/// `numpy.nanargmin` or, with `largest`, `nanargmax` of a masked array.
+#[pyfunction]
+pub fn _ma_nanarg(
+    py: Python<'_>,
+    data: &Obj<'_>,
+    mask: Option<&Obj<'_>>,
+    axis: Option<isize>,
+    keepdims: bool,
+    largest: bool,
+) -> PyResult<Py<PyAny>> {
+    let x = masked(data, mask)?;
+    let r = guard(py, "nanarg", || x.nan_arg(largest, axis, keepdims))?;
+    result(py, r, None)
+}
+
+/// `numpy.nancumsum` or `nancumprod` of a masked array.
+#[pyfunction]
+pub fn _ma_nancum(
+    py: Python<'_>,
+    data: &Obj<'_>,
+    mask: Option<&Obj<'_>>,
+    axis: Option<isize>,
+    multiply: bool,
+) -> PyResult<Pair> {
+    let x = masked(data, mask)?;
+    pair(
+        py,
+        guard(py, "nancumsum", || x.nan_cumulate(axis, multiply))?,
+    )
+}
+
+/// `numpy.average` of a masked array: `((data, mask), sum of the weights)`.
+#[pyfunction]
+pub fn _ma_plain_average(
+    py: Python<'_>,
+    data: &Obj<'_>,
+    mask: Option<&Obj<'_>>,
+    axis: Option<&Obj<'_>>,
+    weights: Option<Operands<'_>>,
+    keepdims: bool,
+) -> PyResult<(Pair, Py<PyAny>)> {
+    let x = masked(data, mask)?;
+    let w = weights.as_ref().map(operand_of).transpose()?;
+    let axes = axes_of(axis)?;
+    let (avg, sum) = guard(py, "average", || {
+        x.plain_average(w.as_ref(), axes.as_deref(), keepdims)
+    })
+    .map_err(|e| {
+        let w = w.as_ref().map(|w| &w.data);
+        crate::stats::average_error(py, e, x.shape(), w, axes.is_some())
+    })?;
+    Ok((pair(py, avg)?, new(py, sum)?))
+}
+
+/// `numpy.kron` of masked arrays.
+#[pyfunction]
+pub fn _ma_kron(py: Python<'_>, a: Operands<'_>, b: Operands<'_>) -> PyResult<Pair> {
+    let (a, b) = (operand_of(&a)?, operand_of(&b)?);
+    pair(py, guard(py, "kron", || MaskedArray::kron(&a, &b))?)
+}
+
+/// `numpy.gradient` of a masked array: a list of `(data, mask)`.
+#[pyfunction]
+#[pyo3(signature = (data, mask, *varargs, axis=None, edge_order=1))]
+pub fn _ma_gradient(
+    py: Python<'_>,
+    data: &Obj<'_>,
+    mask: &Obj<'_>,
+    varargs: &Bound<'_, PyTuple>,
+    axis: Option<&Obj<'_>>,
+    edge_order: usize,
+) -> PyResult<Vec<Pair>> {
+    let x = masked(data, Some(mask))?;
+    let (axes, spacing) = crate::math::gradient_args(&x.data, varargs, axis)?;
+    let parts = guard(py, "gradient", || x.gradient(&spacing, &axes, edge_order))?;
+    parts.into_iter().map(|p| pair(py, p)).collect()
+}
+
+/// The names and columns of a text file for `numpy.ma.mrecords.fromtextfile`, and whether
+/// `dtypes` did not fit them.
+#[pyfunction]
+pub fn _ma_from_text(
+    py: Python<'_>,
+    text: &str,
+    delimiter: Option<&str>,
+    comment: &str,
+    missing: &str,
+    dtypes: Option<Vec<Obj<'_>>>,
+) -> PyResult<(Vec<String>, Vec<Pair>, bool)> {
+    let dtypes = dtypes
+        .map(|t| t.iter().map(to_dtype).collect::<PyResult<Vec<_>>>())
+        .transpose()?;
+    let t = guard(py, "fromtextfile", || {
+        ma::from_text(text, delimiter, comment, missing, dtypes.as_deref())
+    })?;
+    let columns = t
+        .columns
+        .into_iter()
+        .map(|c| pair(py, c))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((t.names, columns, t.ignored_dtypes))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_ma_new, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_ufunc, m)?)?;
@@ -883,7 +1186,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_ma_getitem, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_setitem, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_inplace, m)?)?;
-    m.add_function(wrap_pyfunction!(_ma_domain, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_wrap_ufunc, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_argsort, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_sort, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_join, m)?)?;
@@ -910,5 +1213,20 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_ma_sets, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_ediff1d, m)?)?;
     m.add_function(wrap_pyfunction!(_ma_format, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_where, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_choose, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_convolve, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_diff, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_allclose, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_putmask, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_take, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_argwhere, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_nan, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_nanarg, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_nancum, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_plain_average, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_kron, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_gradient, m)?)?;
+    m.add_function(wrap_pyfunction!(_ma_from_text, m)?)?;
     Ok(())
 }

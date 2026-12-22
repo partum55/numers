@@ -3,6 +3,7 @@
 import functools as _functools
 
 from . import _numers as _n
+from ._methods import _masked_aware
 from ._numers import (append, block, broadcast_arrays, broadcast_shapes, broadcast_to, delete, insert, resize,
                       unstack)
 
@@ -51,25 +52,27 @@ def column_stack(tup):
     return _n._join(tup, "column_stack")
 
 
+@_masked_aware
 def split(ary, indices_or_sections, axis=0):
     return _n._split(ary, indices_or_sections, axis, False)
 
 
+@_masked_aware
 def array_split(ary, indices_or_sections, axis=0):
     return _n._split(ary, indices_or_sections, axis, True)
 
 
 def _nd_split(ary, sections, axis, need):
-    from . import asarray
-    a = asarray(ary)
+    from . import asanyarray
+    a = asanyarray(ary)
     if a.ndim < need:
         raise ValueError(f"{'hvd'[axis if need < 3 else 2]}split only works on arrays of {need} or more dimensions")
     return split(a, sections, axis)
 
 
 def hsplit(ary, indices_or_sections):
-    from . import asarray
-    a = asarray(ary)
+    from . import asanyarray
+    a = asanyarray(ary)
     if a.ndim == 0:
         raise ValueError("hsplit only works on arrays of 1 or more dimensions")
     return split(a, indices_or_sections, 1 if a.ndim > 1 else 0)

@@ -1714,8 +1714,14 @@ impl Flags {
     }
 
     #[setter]
+    /// As in NumPy, the flag is set through `setflags`, which a subclass may override.
     fn set_writeable(&self, py: Python<'_>, on: bool) -> PyResult<()> {
-        self.0.borrow_mut(py).set_writeable(py, on)
+        let a = self.0.bind(py);
+        if a.is_exact_instance_of::<PyArray>() {
+            return a.borrow_mut().set_writeable(py, on);
+        }
+        a.call_method1(pyo3::intern!(py, "setflags"), (on,))?;
+        Ok(())
     }
 
     #[getter]

@@ -21,6 +21,10 @@ def outer(a, b, out=None):
 
 
 def kron(a, b):
+    for x in (a, b):
+        own = getattr(type(x), "_numers_functions", None)
+        if own is not None:
+            return own["kron"](a, b)
     return _n._product("kron", a, b)
 
 

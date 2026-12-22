@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 
 use crate::array::Array;
+use crate::datetime::NAT;
 use crate::dtype::{DType, INTP, Item, promote_types};
 use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
@@ -898,9 +899,7 @@ pub fn median_with(
     let dtype = a.dtype();
     // NumPy takes the mean of the middle elements, which datetimes do not have.
     if matches!(dtype, DType::Timedelta(_)) {
-        return crate::datetime::order_statistic(a, true, |x| {
-            median_with(x, axes, keepdims, ignore_nan)
-        });
+        return median_times(a, axes, keepdims, ignore_nan);
     }
     let reduced = reduced_axes(axes, a.ndim())?;
     let out_shape = reduced_shape(a, &reduced, keepdims);
@@ -967,6 +966,101 @@ pub fn median_with(
         report(FpFlags::INVALID, "nanmedian")?;
     }
     out.astype(out_dtype)
+}
+
+/// [`median_with`] of timedeltas, on their `int64` counts: the sum of the two middle ones is checked
+/// and halved toward zero, as NumPy adds and divides timedeltas.
+fn median_times(
+    a: &Array,
+    axes: Option<&[isize]>,
+    keepdims: bool,
+    ignore_nan: bool,
+) -> Result<Array> {
+    let reduced = reduced_axes(axes, a.ndim())?;
+    let out_shape = reduced_shape(a, &reduced, keepdims);
+    let count: usize = out_shape.iter().product();
+    let src = lanes_last(&a.view_as(DType::I64)?, &reduced)?;
+    let mut vals = Vec::with_capacity(count);
+    let mut all_nat = false;
+    let mut overflow = false;
+    if src.shape()[src.ndim() - 1] == 0 {
+        if count > 0 {
+            report(FpFlags::INVALID, "divide")?;
+        }
+        vals.resize(count, NAT);
+    } else if count > 0 {
+        let mut work = Vec::new();
+        src.for_each_row::<i64>(-1, |_, row| {
+            work.clear();
+            work.extend(row.iter().copied().filter(|&v| v != NAT));
+            all_nat |= work.is_empty();
+            if work.is_empty() || !ignore_nan && work.len() < row.len() {
+                return vals.push(NAT);
+            }
+            let (x, y) = middle(&mut work, |x, y| x.cmp(&y));
+            if work.len() % 2 == 1 {
+                return vals.push(x);
+            }
+            let sum = x.checked_add(y);
+            overflow |= sum.is_none();
+            vals.push(sum.map_or(NAT, |s| s / 2));
+        })?;
+    }
+    if overflow {
+        return Err(Error::Overflow);
+    }
+    if all_nat && ignore_nan {
+        report(FpFlags::INVALID, "nanmedian")?;
+    }
+    Array::from_vec(vals, &out_shape)?.view_as(a.dtype())
+}
+
+/// NumPy's `lerp` of two times: `diff * t` is cut toward zero, and from the nearer end.
+fn interpolate_times(a: i64, b: i64, part: f64, precision: DType) -> i64 {
+    let diff = b.wrapping_sub(a) as f64;
+    if part >= 0.5 {
+        b.wrapping_sub((diff * round_to(precision, 1.0 - part)) as i64)
+    } else {
+        a.wrapping_add((diff * part) as i64)
+    }
+}
+
+/// [`quantile_with`] of the lanes of times, as `int64` counts: a time that lies on an element is
+/// that element, and NaT is the NaN.
+fn quantile_times(
+    src: &Array,
+    qs: &[f64],
+    out_shape: &[usize],
+    precision: DType,
+    opts: QuantileOptions<'_>,
+) -> Result<Array> {
+    let count: usize = out_shape.iter().product();
+    let outer = count / qs.len();
+    let mut picked = Vec::with_capacity(count);
+    let mut all_nat = false;
+    let mut work = Vec::new();
+    src.for_each_row::<i64>(-1, |_, row| {
+        work.clear();
+        work.extend(row.iter().copied().filter(|&v| v != NAT));
+        all_nat |= work.is_empty();
+        if work.is_empty() || !opts.ignore_nan && work.len() < row.len() {
+            picked.extend(qs.iter().map(|_| NAT));
+            return;
+        }
+        work.sort_unstable();
+        picked.extend(qs.iter().map(|&q| {
+            match quantile_at(work.len(), q, opts.method, precision) {
+                At::Element(i) => work[i],
+                At::Between(i, j, part) => interpolate_times(work[i], work[j], part, precision),
+            }
+        }));
+    })?;
+    if all_nat && opts.ignore_nan {
+        report(FpFlags::INVALID, "nanquantile")?;
+    }
+    // Rows of quantiles to quantiles of rows.
+    let source = |k: usize| (k % outer) * qs.len() + k / outer;
+    Array::from_vec((0..count).map(|k| picked[source(k)]).collect(), out_shape)
 }
 
 /// Where a quantile lies in a sorted row.
@@ -1079,14 +1173,12 @@ pub fn quantile_with(
     opts: QuantileOptions<'_>,
 ) -> Result<Array> {
     let dtype = a.dtype();
-    if dtype.is_time() && opts.weights.is_none() {
-        return crate::datetime::order_statistic(a, false, |x| quantile_with(x, q, axes, opts));
-    }
+    let time = dtype.is_time() && opts.weights.is_none();
     // Whole quantiles (the minimum and the maximum) need no interpolation either.
     let whole = (q.dtype().is_integer() || q.dtype().is_bool()) && !opts.percent;
     let discrete = opts.method.is_discrete() || (opts.method == QuantileMethod::Linear && whole);
     if dtype.is_complex()
-        || !dtype.is_numeric()
+        || !(dtype.is_numeric() || time)
         || q.dtype().is_complex()
         || !q.dtype().is_numeric()
         || q.ndim() > 2
@@ -1124,7 +1216,7 @@ pub fn quantile_with(
     let rest = reduced_shape(a, &reduced, opts.keepdims);
     let out_shape: Vec<usize> = q.shape().iter().copied().chain(rest).collect();
     let out_dtype = match dtype {
-        _ if discrete => dtype,
+        _ if discrete || time => dtype,
         d if !opts.weak_q => promote_types(d, precision)?,
         d if d.is_float() => d,
         _ => DType::F64,
@@ -1136,6 +1228,9 @@ pub fn quantile_with(
         return Array::zeros(out_dtype, &out_shape, Order::C);
     }
     if n == 0 {
+        if opts.ignore_nan && time {
+            return Array::from_vec(vec![NAT; count], &out_shape)?.view_as(dtype);
+        }
         if !opts.ignore_nan || !out_dtype.is_float() {
             return Err(Error::Empty);
         }
@@ -1147,6 +1242,11 @@ pub fn quantile_with(
         None => None,
         Some(w) => Some(lane_weights(w, a, axes.map(|_| &reduced[..]))?),
     };
+
+    if time {
+        let lanes = src.view_as(DType::I64)?;
+        return quantile_times(&lanes, &qs, &out_shape, precision, opts)?.view_as(dtype);
+    }
 
     let outer = count / qs.len();
     let mut all_nan = false;

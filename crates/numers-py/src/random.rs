@@ -833,7 +833,11 @@ fn fp(o: &Obj<'_>) -> PyResult<F> {
     {
         return Ok(F::S(v));
     }
-    Ok(F::A(to_array(o, None)?.0))
+    match to_array(o, None) {
+        // A list with `2**64` in it is one of floats here.
+        Err(e) if e.is_instance_of::<PyOverflowError>(o.py()) => Ok(F::A(floats(o)?)),
+        a => Ok(F::A(a?.0)),
+    }
 }
 
 /// `fp` of an optional argument, `default` when it is missing.
@@ -915,6 +919,29 @@ pub fn int_like(o: &Obj<'_>) -> Option<i64> {
 
 pub fn arr(o: &Obj<'_>) -> PyResult<Array> {
     Ok(to_array(o, None)?.0)
+}
+
+/// `p` of `choice`, cast to `float64` as NumPy casts it. `float16` and `float32` keep their dtype,
+/// which sets how close to 1 the sum has to be.
+pub fn weights(p: &Obj<'_>) -> PyResult<Array> {
+    match arr(p) {
+        Ok(a) if matches!(a.dtype(), DType::F16 | DType::F32) => Ok(a),
+        _ => floats(p),
+    }
+}
+
+/// `o` as `float64`. What no dtype holds (`None`, `Fraction`, `2**64`) is read number by number, as
+/// NumPy casts objects: `None` is NaN.
+fn floats(o: &Obj<'_>) -> PyResult<Array> {
+    match to_array(o, Some(DType::F64)) {
+        Ok(a) => Ok(a.0),
+        Err(e) => {
+            let each: Vec<Option<f64>> = o.extract().map_err(|_| e)?;
+            let values: Vec<f64> = each.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+            let shape = [values.len()];
+            guard(o.py(), "asarray", || Array::from_vec(values, &shape))
+        }
+    }
 }
 
 /// Shuffles the items of a mutable sequence with the permutation of `0..n` that `perm` draws:
@@ -1191,7 +1218,7 @@ impl PyGenerator {
         axis: isize,
         shuffle: bool,
     ) -> PyResult<Py<PyAny>> {
-        let p = p.map(arr).transpose()?;
+        let p = p.map(weights).transpose()?;
         let sz = shape(size)?;
         let s = sz.clone().unwrap_or_default();
         if let Some(n) = int_like(a) {

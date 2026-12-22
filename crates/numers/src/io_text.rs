@@ -125,6 +125,20 @@ fn ensure_ndmin(a: Array, ndmin: usize) -> Result<Array> {
 
 // Reading
 
+/// NumPy's checks of `ndmin`, `skiprows` and `max_rows` of `loadtxt`, which it makes before it
+/// opens the file.
+pub fn check_loadtxt_counts(ndmin: i64, skiprows: i64, max_rows: Option<i64>) -> Result<()> {
+    if !(0..=2).contains(&ndmin) {
+        return Err(Error::Value(format!(
+            "Illegal value of ndmin keyword: {ndmin}"
+        )));
+    }
+    if skiprows < 0 || max_rows.is_some_and(|n| n < 0) {
+        return Err(Error::value("argument must be nonnegative"));
+    }
+    Ok(())
+}
+
 /// How the bytes of a text file map to characters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Encoding {
@@ -498,11 +512,11 @@ fn check_controls(o: &LoadTxt) -> Result<()> {
             )));
         }
     }
-    if delimiter.is_some_and(str::is_empty) {
-        return Err(Error::Type(
-            "Text reading control character must be a single unicode character or None; but got: ''"
-                .into(),
-        ));
+    if let Some(d) = delimiter.filter(|d| one(d).is_none()) {
+        return Err(Error::Type(format!(
+            "Text reading control character must be a single unicode character or None; but got: \
+             '{d}'"
+        )));
     }
     if o.comments.iter().any(String::is_empty) {
         return Err(Error::value(
@@ -787,6 +801,11 @@ pub struct GenFromTxt {
     /// Entries of `usecols` given by field name, by their place in it: the number there is
     /// replaced by the column of the field of that name.
     pub usecol_names: Vec<(usize, String)>,
+    /// The result transposed; records stay as they are (their fields are the columns).
+    pub unpack: bool,
+    /// NumPy's `encoding="bytes"`: the text columns that `dtype: None` finds are byte strings,
+    /// unless one of them has text beyond ASCII.
+    pub text_as_bytes: bool,
 }
 
 impl Default for GenFromTxt {
@@ -805,6 +824,8 @@ impl Default for GenFromTxt {
             names: None,
             names_from_header: false,
             usecol_names: Vec::new(),
+            unpack: false,
+            text_as_bytes: false,
         }
     }
 }
@@ -824,6 +845,18 @@ pub fn genfromtxt(r: impl Read, o: &GenFromTxt) -> Result<Array> {
 /// [`genfromtxt`] with `converters`, as in [`loadtxt_with`]. They get missing fields too; where one
 /// fails with [`Error::InvalidValue`] or [`Error::Value`] the element is the filling value.
 pub fn genfromtxt_with(
+    r: impl Read,
+    o: &GenFromTxt,
+    converters: &mut [(Option<isize>, Converter<'_>)],
+) -> Result<Array> {
+    let out = genfromtxt_table(r, o, converters)?;
+    Ok(match o.unpack && out.dtype().fields().is_none() {
+        true => out.t(),
+        false => out,
+    })
+}
+
+fn genfromtxt_table(
     r: impl Read,
     o: &GenFromTxt,
     converters: &mut [(Option<isize>, Converter<'_>)],
@@ -1135,7 +1168,12 @@ fn infer_table(
     let dtype = match kinds[..] {
         [Some(d)] if names.is_none() => d,
         _ => {
-            // Records, a field for each column; text in the narrowest `U` that holds it.
+            // Records, a field for each column; text in the narrowest `U` or `S` that holds it.
+            let bytes = o.text_as_bytes
+                && columns
+                    .iter()
+                    .enumerate()
+                    .all(|(j, c)| c.0.is_some() || rows.iter().all(|r| r.1[j].is_ascii()));
             let mut fields = Vec::with_capacity(width);
             for (j, c) in columns.iter().enumerate() {
                 let d = match c.0 {
@@ -1146,7 +1184,11 @@ fn infer_table(
                             .map(|r| r.1[j].chars().count())
                             .max()
                             .unwrap_or(0);
-                        DType::Str(u32::try_from(n.max(1)).map_err(|_| Error::Overflow)?)
+                        let n = u32::try_from(n.max(1)).map_err(|_| Error::Overflow)?;
+                        match bytes {
+                            true => DType::Bytes(n),
+                            false => DType::Str(n),
+                        }
                     }
                 };
                 let name = names
@@ -1161,8 +1203,13 @@ fn infer_table(
             for (i, (_, texts)) in rows.iter().enumerate() {
                 let row = columns.iter().zip(texts).map(|(c, t)| match c.0 {
                     Some(_) => Element::Scalar(c.2[i]),
-                    None if missing(t.trim()) => Element::Str(String::new()),
-                    None => Element::Str((*t).to_string()),
+                    None => {
+                        let t = if missing(t.trim()) { "" } else { *t };
+                        match bytes {
+                            true => Element::Bytes(t.as_bytes().to_vec()),
+                            false => Element::Str(t.to_string()),
+                        }
+                    }
                 });
                 out.push(row.collect());
             }

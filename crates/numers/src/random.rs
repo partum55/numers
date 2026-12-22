@@ -3510,6 +3510,29 @@ pub(crate) fn resolve_f64_param(
     }
 }
 
+/// NumPy reads a count as an `int64` and raises `OverflowError` for a number that is none. Only the
+/// bounds of `integers` may lie past it.
+pub(crate) fn check_counts(params: &[&IntParam<'_>]) -> Result<()> {
+    let fits = |v: &i128| i64::try_from(*v).is_ok();
+    for p in params {
+        let ok = match p {
+            IntParam::Scalar(_) => true,
+            IntParam::Wide(v) => fits(v),
+            IntParam::WideArray(values, _) => values.iter().all(fits),
+            IntParam::Array(a) if a.dtype() == DType::U64 => {
+                extract_array_as_i128(a)?.iter().all(fits)
+            }
+            IntParam::Array(_) => true,
+        };
+        if !ok {
+            return Err(Error::Bounds(
+                "Python int too large to convert to C long".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_i128_param(
     p: IntParam<'_>,
     out_shape: &[usize],
@@ -3737,6 +3760,7 @@ pub(crate) fn urns(
     legacy: bool,
 ) -> Result<(Vec<usize>, Vec<[i64; 3]>)> {
     const MAX: i128 = 1_000_000_000;
+    check_counts(&[&ngood, &nbad, &nsample])?;
     let params = [ngood, nbad, nsample];
     // Checked over the parameters alone: an empty `size` does not hide a bad one.
     let own = resolve_sample_shape(&params.each_ref().map(int_param_shape), None)?;
@@ -4367,6 +4391,9 @@ impl Generator {
                 return Err(Error::ShapeMismatch);
             }
             let mut sum = 0.0f64;
+            if probs.iter().any(|w| w.is_nan()) {
+                return value_error("Probabilities contain NaN");
+            }
             for &w in probs {
                 if !w.is_finite() || w < 0.0 {
                     return Err(Error::InvalidValue);
@@ -4529,6 +4556,15 @@ impl Generator {
             None => Array::alloc_k_order(a.dtype(), a.shape(), &[a])?,
         };
         if a.is_empty() {
+            return Ok(target);
+        }
+        // Strings and the like move by index, with the same draws.
+        if !a.dtype().is_numeric() {
+            let n = a.len();
+            let at = Array::from_vec((0..n as i64).collect(), a.shape())?;
+            let at = self.permuted(&at, axis, None)?;
+            let flat = a.copy(Order::C).reshape(&[n]).ok_or(Error::ShapeMismatch)?;
+            crate::kernels::shape::copy_into(&flat.take(&at, Some(0))?, &target)?;
             return Ok(target);
         }
         dispatch_item!(a.dtype(), |T| {
@@ -6158,6 +6194,7 @@ impl Generator {
         p: Param<'_>,
         size: Option<&[usize]>,
     ) -> Result<Array> {
+        check_counts(&[&n])?;
         let out_shape = resolve_sample_shape(&[int_param_shape(&n), param_shape(&p)], size)?;
         let ns = resolve_i128_param(n, &out_shape, |v| v >= 0).map_err(named("n < 0"))?;
         let ps = checked(p, &out_shape, "p", Cons::Unit)?;
@@ -6271,6 +6308,7 @@ impl Generator {
         }
         let k = pvals.shape()[pvals.ndim() - 1];
         let p_batch = &pvals.shape()[..pvals.ndim() - 1];
+        check_counts(&[&n])?;
         let batch_shape = resolve_sample_shape(&[int_param_shape(&n), p_batch], size)?;
         if batch_shape.len() + 1 > MAX_NDIM {
             return Err(Error::TooManyDims(batch_shape.len() + 1));

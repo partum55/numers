@@ -14,7 +14,7 @@ use numers::sort::{QuantileMethod, QuantileOptions};
 
 use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::to_array;
-use crate::error::guard;
+use crate::error::{emit, guard};
 use crate::methods::{dtype_opt, into_out, no_numbers_in_text, write_out};
 use crate::scalar::infer;
 
@@ -66,11 +66,12 @@ pub fn _nan(
         initial,
         where_: mask.as_ref(),
     };
-    // What is invalid here is a slice of NaN alone, which NumPy warns about in words of its own,
-    // whatever `errstate` says.
+    // A slice of NaN alone is reported as invalid under the name of the nan function, which NumPy
+    // warns about in words of its own, whatever `errstate` says. Other events are as ever.
+    let user = numers::get_err();
     let warn = numers::ErrState {
         invalid: numers::ErrAction::Warn,
-        ..numers::get_err()
+        ..user
     };
     let (r, events) = py.detach(|| {
         numers::capture_events(|| {
@@ -79,7 +80,20 @@ pub fn _nan(
             })
         })
     });
-    if r.is_ok() && !events.is_empty() {
+    let mut empty = false;
+    for e in events.into_iter().filter(|_| r.is_ok()) {
+        let invalid = e.flags == numers::FpFlags::INVALID;
+        if invalid && e.op.starts_with("nan") {
+            empty = true;
+        } else {
+            let action = match invalid {
+                true => user.invalid,
+                false => e.action,
+            };
+            emit(py, kind, action, e.flags)?;
+        }
+    }
+    if empty {
         let msg = match what {
             NanOp::Min | NanOp::Max => c"All-NaN slice encountered",
             NanOp::Mean => c"Mean of empty slice",
@@ -94,6 +108,48 @@ pub fn _nan(
         }
         e => crate::error::to_py(py, e, kind),
     })?;
+    result(py, r, out)
+}
+
+/// `var`, `std`, `nanvar` and `nanstd` (`kind`) with `mean=`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn _var_about(
+    py: Python<'_>,
+    kind: &str,
+    a: &Obj<'_>,
+    mean: &Obj<'_>,
+    axis: Option<&Obj<'_>>,
+    keepdims: bool,
+    ddof: f64,
+    dtype: Option<&Obj<'_>>,
+    out: Option<Obj<'_>>,
+    r#where: Option<&Obj<'_>>,
+) -> PyResult<Py<PyAny>> {
+    let (x, mean) = (to_array(a, None)?.0, to_array(mean, None)?.0);
+    let axes = reduction_axes(py, axis, x.ndim(), false)?;
+    let mask = crate::ufunc::mask_of(r#where)?;
+    let out = crate::ufunc::out_of(out)?;
+    let o = out.as_ref().map(|o| o.borrow().inner.clone());
+    let opts = ReduceOptions {
+        keepdims,
+        ddof,
+        dtype: dtype_opt(dtype)?,
+        out: o.as_ref(),
+        initial: None,
+        where_: mask.as_ref(),
+    };
+    let (root, skip_nan) = (kind.ends_with("std"), kind.starts_with("nan"));
+    let (r, bad) = guard(py, kind, || {
+        numers::reduce::var_about(&x, &mean, axes.as_deref(), opts, root, skip_nan)
+    })?;
+    if bad {
+        let msg = match skip_nan {
+            true => c"Degrees of freedom <= 0 for slice.",
+            false => c"Degrees of freedom <= 0 for slice",
+        };
+        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), msg, 1)?;
+    }
     result(py, r, out)
 }
 

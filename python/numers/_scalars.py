@@ -100,6 +100,16 @@ class _NumpyDType:
         raise AttributeError("__numpy_dtype__ is read-only")
 
 
+def _many(value):
+    """Whether ``np.float32(value)`` is an array: of an array with axes or a sequence."""
+    return isinstance(value, (list, tuple)) or (isinstance(value, _n.Array) and value.ndim > 0)
+
+
+def _array_of(value, dtype):
+    """That array: an array is cast, the numbers of a sequence have to fit (``np.int8([300])``)."""
+    return value.astype(dtype) if isinstance(value, _n.Array) else _n._asarray(value, dtype)
+
+
 class generic:
     """Base of the numers scalar types."""
 
@@ -112,8 +122,8 @@ class generic:
     def __new__(cls, value=0):
         if "dtype" not in cls.__dict__:
             raise TypeError(f"cannot create 'numers.{cls.__name__}' instances")
-        if isinstance(value, _n.Array) and value.ndim:  # ``np.float32(a)`` is the array in that dtype
-            return value.astype(cls.dtype)
+        if _many(value):
+            return _array_of(value, cls.dtype)
         self = object.__new__(cls)
         self._v = _n._scalar_value(cls.dtype, value)
         return self
@@ -302,7 +312,8 @@ def _concrete(name, base, builtin=None):
     ns = {"__slots__": () if builtin else ("_v",), "dtype": _n.dtype(name), "__module__": "numers",
           "__doc__": f"The scalar type of dtype ``{name}``.\n\nSee https://numpy.org/doc/stable/reference/arrays.scalars.html"}
     if builtin is not None:
-        ns["__new__"] = lambda cls, value=0: builtin.__new__(cls, _n._scalar_value(cls.dtype, value))
+        ns["__new__"] = lambda cls, value=0: (_array_of(value, cls.dtype) if _many(value)
+                                              else builtin.__new__(cls, _n._scalar_value(cls.dtype, value)))
         ns["_v"] = property(getattr(builtin, f"__{builtin.__name__}__"))  # the plain float or complex
     return type(name, (base, builtin) if builtin else (base,), ns)
 
@@ -546,4 +557,5 @@ _n._register_scalars(generic, {c.__name__: c for c in (bool, int8, int16, int32,
 
 # One object each, so that ``x is numers.True_`` works, as in NumPy.
 _TRUE, _FALSE = generic.__new__(bool, True), generic.__new__(bool, False)
-bool.__new__ = staticmethod(lambda cls, value=False: _TRUE if _n._scalar_value(cls.dtype, value) else _FALSE)
+bool.__new__ = staticmethod(lambda cls, value=False: _array_of(value, cls.dtype) if _many(value)
+                            else _TRUE if _n._scalar_value(cls.dtype, value) else _FALSE)

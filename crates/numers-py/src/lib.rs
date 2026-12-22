@@ -108,6 +108,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(create::_window, m)?)?;
     m.add_function(wrap_pyfunction!(stats::_nan, m)?)?;
     m.add_function(wrap_pyfunction!(stats::_nanarg, m)?)?;
+    m.add_function(wrap_pyfunction!(stats::_var_about, m)?)?;
     m.add_function(wrap_pyfunction!(stats::_nancum, m)?)?;
     m.add_function(wrap_pyfunction!(stats::_cumulative, m)?)?;
     m.add_function(wrap_pyfunction!(stats::_median, m)?)?;
@@ -133,6 +134,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(math::histogram, m)?)?;
     m.add_function(wrap_pyfunction!(math::histogram_bin_edges, m)?)?;
     m.add_function(wrap_pyfunction!(math::_histogramdd, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_loadtxt_counts, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::_unique, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::lexsort, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::isin, m)?)?;

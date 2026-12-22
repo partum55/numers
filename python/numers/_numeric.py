@@ -73,23 +73,8 @@ def imag(val):
 
 
 def histogramdd(sample, bins=10, range=None, density=None, weights=None):
-    from . import asarray, ndim
-    if hasattr(sample, "shape") and len(sample.shape) == 2:  # (N, D): a column for each coordinate
-        s = asarray(sample)
-        cols = [s[:, k] for k in builtins_range(s.shape[1])]
-    elif len(sample) and all(ndim(c) == 0 for c in sample):  # one coordinate
-        cols = [sample]
-    else:
-        cols = list(sample)
-    if isinstance(bins, str) or not hasattr(bins, "__len__"):
-        bins = [bins] * len(cols)
-    if len(bins) != len(cols):
-        raise ValueError("The dimension of bins must be equal to the dimension of the sample x.")
-    for i, b in enumerate(bins):
-        if not isinstance(b, str) and ndim(b) == 0 and b < 1:
-            raise ValueError(f"`bins[{i}]` must be positive, when an integer")
     range = None if range is None else list(range)
-    return _n._histogramdd(cols, list(bins), range, bool(density), weights)
+    return _n._histogramdd(sample, bins, range, bool(density), weights)
 
 
 def histogram2d(x, y, bins=10, range=None, density=None, weights=None):

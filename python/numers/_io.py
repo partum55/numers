@@ -20,11 +20,10 @@ def _text(file, encoding):
     import codecs
     if encoding in (None, "bytes"):
         return _read(file, "utf-8", True), encoding
-    name = codecs.lookup(encoding).name
-    if name in ("utf-8", "iso8859-1"):
-        return _read(file, encoding, True), encoding
-    data = _read(file, "utf-8", True, decode=encoding)
-    return data, "utf-8"
+    core = {"utf-8": "utf-8", "iso8859-1": "latin1"}.get(codecs.lookup(encoding).name)
+    if core:
+        return _read(file, core, True), core
+    return _read(file, "utf-8", True, decode=encoding), "utf-8"
 
 
 def _read(file, encoding="utf-8", unpack=False, decode=None):
@@ -32,7 +31,7 @@ def _read(file, encoding="utf-8", unpack=False, decode=None):
         data = file.read()
     elif isinstance(file, (list, tuple)) or (hasattr(file, "__iter__") and not isinstance(file, (str, bytes)) and
                                              not hasattr(file, "__fspath__")):
-        data = "\n".join(line.rstrip("\n") if isinstance(line, str) else line.decode(encoding).rstrip("\n")
+        data = "\n".join(line.rstrip("\n") if isinstance(line, str) else line.decode(decode or encoding).rstrip("\n")
                          for line in file)
     else:
         path = _os.fspath(file)
@@ -174,14 +173,7 @@ def loadtxt(fname, dtype=float, comments="#", delimiter=None, converters=None, s
     comments = [c.decode("latin1") if isinstance(c, bytes) else c for c in comments]
     if isinstance(delimiter, bytes):
         delimiter = delimiter.decode("latin1")
-    if ndmin not in (0, 1, 2):
-        raise ValueError(f"Illegal value of ndmin keyword: {ndmin}")
-    for count in (skiprows, max_rows):  # before the file is opened
-        if count is not None:
-            if not hasattr(count, "__index__"):
-                raise TypeError("argument must be an integer")
-            if count < 0:
-                raise ValueError("argument must be nonnegative")
+    _n._loadtxt_counts(ndmin, skiprows, max_rows)  # before the file is opened
     data, encoding = _text(fname, encoding)
     out = _n._loadtxt(data, dtype, comments, delimiter, skiprows, _cols(usecols),
                        unpack, ndmin, encoding, max_rows, quotechar, converters)
@@ -216,23 +208,6 @@ class ConverterError(Exception):
     """A converter of ``genfromtxt(dtype=None)`` failed on a field (NumPy's ``lib._iotools.ConverterError``)."""
 
 
-def _as_bytes(out):
-    """NumPy's ``genfromtxt(encoding="bytes")``: the text columns it finds are byte strings, and it warns."""
-    import warnings
-
-    from .exceptions import VisibleDeprecationWarning
-    warnings.warn("Reading unicode strings without specifying the encoding argument is deprecated. "
-                  "Set the encoding, use None for the system default.", VisibleDeprecationWarning, stacklevel=3)
-    def narrow(t):
-        return f"S{t.itemsize // 4}" if t.kind == "U" else t.str
-    try:
-        if out.dtype.names:
-            return out.astype([(n, narrow(out.dtype[n])) for n in out.dtype.names])
-        return out.astype(narrow(out.dtype)) if out.dtype.kind == "U" else out
-    except UnicodeEncodeError:  # text beyond ASCII stays text
-        return out
-
-
 def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, skip_footer=0, converters=None,
                missing_values=None, filling_values=None, usecols=None, names=None, ndmin=0, encoding=None,
                unpack=None, **kw):
@@ -252,12 +227,10 @@ def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, 
     data, encoding = _text(fname, encoding)
     try:
         out = _n._genfromtxt(data, dtype, comments or "", delimiter, skip_header, skip_footer, _cols(usecols),
-                             missing, filling_values, ndmin, encoding, converters, names)
-        if encoding == "bytes" and dtype is None:
-            out = _as_bytes(out)
-        if not unpack:
-            return out
-        return [out[n] for n in out.dtype.names] if out.dtype.names else out.T
+                             missing, filling_values, ndmin, encoding, converters, names, bool(unpack))
+        if unpack and out.dtype.names is not None:
+            return [out[n] for n in out.dtype.names]
+        return out
     except ValueError as e:
         if dtype is None and str(e).startswith("Converter #"):
             raise ConverterError(str(e)) from None

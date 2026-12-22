@@ -3267,7 +3267,7 @@ suite.ma.tests.test_core::test_string_dtype_fill_value_persists_through_slice
 # NumPy's C helper takes any object for an ndarray: 1
 suite._core.tests.test_multiarray.TestTemporaryElide::test_extension_incref_elide
 
-# object dtype (no object arrays): the tests of lib, random and nditer make some: 87
+# object dtype (no object arrays): the tests of lib, random and nditer make some: 82
 suite._core.tests.test_nditer::test_object_iter_cleanup_large_reduce[arr0]
 suite._core.tests.test_nditer::test_object_iter_cleanup_large_reduce[arr1]
 suite._core.tests.test_nditer::test_object_iter_cleanup_large_reduce[arr2]
@@ -3341,13 +3341,8 @@ suite.lib.tests.test_function_base.TestTrimZeros::test_trailing_skip
 suite.lib.tests.test_histograms.TestHistogram::test_exotic_weights
 suite.lib.tests.test_polynomial.TestPolynomial::test_objects
 suite.lib.tests.test_stride_tricks::test_as_strided
-suite.lib.tests.test_type_check.TestIscomplexobj::test_duck
-suite.lib.tests.test_type_check.TestIscomplexobj::test_pandas_duck
-suite.random.tests.test_generator_mt19937.TestRandomDist::test_choice_nan_probabilities
 suite.random.tests.test_generator_mt19937.TestRandomDist::test_choice_return_shape
-suite.random.tests.test_random.TestRandomDist::test_choice_nan_probabilities
 suite.random.tests.test_random.TestRandomDist::test_choice_return_shape
-suite.random.tests.test_randomstate.TestRandomDist::test_choice_nan_probabilities
 suite.random.tests.test_randomstate.TestRandomDist::test_choice_return_shape
 suite.random.tests.test_smoke.TestDefaultRNG::test_integers_broadcast[uint64]
 suite.random.tests.test_smoke.TestMT19937::test_integers_broadcast[uint64]
@@ -3416,12 +3411,8 @@ suite._core.tests.test_mem_overlap::test_shares_memory_api
 suite.lib.tests.test_function_base.TestCorrCoef::test_corrcoef_dtype[longdouble]
 suite.lib.tests.test_function_base.TestCov::test_cov_dtype[longdouble]
 
-# nanvar and nanstd take no mean=: 3
-suite.lib.tests.test_nanfunctions.TestNanFunctions_MeanVarStd::test_nanstd_with_mean_keyword
-suite.lib.tests.test_nanfunctions.TestSignatureMatch::test_signature_match[nanstd]
-suite.lib.tests.test_nanfunctions.TestSignatureMatch::test_signature_match[nanvar]
-
-# memmap has no Python mmap object (_mmap), and computed results of its subclasses are plain arrays: 2
+# numers maps a file in Rust: there is no Python mmap object (NumPy's private _mmap), and computed results
+# of memmap subclasses are plain arrays: 2
 suite._core.tests.test_memmap.TestMemmap::test_memmap_subclass
 suite._core.tests.test_memmap.TestMemmap::test_slicing_keeps_references
 

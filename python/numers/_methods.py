@@ -57,12 +57,25 @@ def mean(a, axis=None, dtype=None, out=None, keepdims=False, *, where=None):
     return _a(a).mean(axis, dtype, out, keepdims, where=where)
 
 
-def var(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, correction=None):
-    return _a(a).var(axis, dtype, out, ddof if correction is None else correction, keepdims, where=where)
+def _about(kind, a, mean, axis, keepdims, ddof, dtype, out, where):
+    """``var``, ``std``, ``nanvar`` or ``nanstd`` (``kind``) with ``mean=``."""
+    if getattr(type(a), "_numers_functions", None) is not None:
+        raise NotImplementedError(f"numers: {kind} of a masked array takes no mean=")
+    return _n._var_about(kind, a, mean, axis, keepdims, ddof, dtype, out, where)
 
 
-def std(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, correction=None):
-    return _a(a).std(axis, dtype, out, ddof if correction is None else correction, keepdims, where=where)
+def var(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
+    ddof = ddof if correction is None else correction
+    if mean is not None:
+        return _about("var", a, mean, axis, keepdims, ddof, dtype, out, where)
+    return _a(a).var(axis, dtype, out, ddof, keepdims, where=where)
+
+
+def std(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
+    ddof = ddof if correction is None else correction
+    if mean is not None:
+        return _about("std", a, mean, axis, keepdims, ddof, dtype, out, where)
+    return _a(a).std(axis, dtype, out, ddof, keepdims, where=where)
 
 
 def any(a, axis=None, out=None, keepdims=False, *, where=None):

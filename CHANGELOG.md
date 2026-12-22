@@ -46,6 +46,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - Smaller ones: `ediff1d` messages and casts, `interp` of nothing, `diff(n=0)`, `ones` of `V0`, `unpackbits` with too negative a `count`, `view` of an empty
   array, `astype(subok=)`, `__array_wrap__`, `match` on arrays, `NpzFile.f`, `np.float32(array)`, unbroadcast
   results of `broadcast_arrays` stay writeable.
+- `var`, `std`, `nanvar` and `nanstd` take `mean=`; `np.float64(a)`, `np.bool_(a)` and `np.complex128(a)` of an array are
+  arrays; `permuted` takes strings, times and records; `nancumsum` and `diff(prepend=, append=)` work with times;
+  `iscomplexobj` reads the `dtype` of an object that has one.
+- Percentiles, medians and `nanargmin`/`nanargmax` of times are exact and round as NumPy's; `random` raises
+  `OverflowError` for a count past `int64`; `histogram(density=True)` with complex weights divides by their complex sum;
+  `loadtxt` reads lines of bytes in any `encoding` and refuses a delimiter of more than one character.
 
 ### Changed
 - `numers.ma.MaskedArray` is a subclass of `numers.Array` (as in NumPy), and `ma.masked_array` is the class itself.

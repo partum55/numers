@@ -2619,7 +2619,8 @@ pub fn cumulative(
 /// `numpy.nancumsum` / `numpy.nancumprod` along `axis` (or flattened array when `None`),
 /// replacing NaNs with `0` (sum) or `1` (prod).
 pub fn nan_cumulate(a: &Array, axis: Option<isize>, multiply: bool) -> Result<Array> {
-    cumulate_impl(a, axis, multiply, false, None, None, true)
+    // NumPy does not skip NaT here.
+    cumulate_impl(a, axis, multiply, false, None, None, !a.dtype().is_time())
 }
 
 /// [`nan_cumulate`] in `dtype`, into `out` if given.
@@ -2630,8 +2631,11 @@ pub fn nan_cumulate_with(
     dtype: Option<DType>,
     out: Option<&Array>,
 ) -> Result<Array> {
-    // NaN is replaced before the cast: integers have none.
-    let a = nan_replaced(a, Scalar::I64(i64::from(multiply)))?;
+    // NaN is replaced before the cast: integers have none. NaT stays, as in NumPy.
+    let a = match a.dtype().is_time() {
+        true => a.clone(),
+        false => nan_replaced(a, Scalar::I64(i64::from(multiply)))?,
+    };
     cumulate_impl(&a, axis, multiply, false, dtype, out, false)
 }
 
@@ -3270,6 +3274,112 @@ pub fn nan_reduce_with(
     Ok(out.clone())
 }
 
+/// `var`, or with `root` its square root `std`, about a `mean` that is given (NumPy's `mean=`): the
+/// squared distances to it, summed and divided by the count less `ddof`. With `skip_nan` (`nanvar`)
+/// the NaNs of `a` add nothing and are not counted, the distances are rounded to the dtype of `a`,
+/// and a result without degrees of freedom is NaN. Also says whether there is such a result.
+///
+/// ```
+/// use numers::reduce::{ReduceOptions, var_about};
+/// use numers::Array;
+///
+/// let a = Array::from_vec(vec![1.0, f64::NAN, 3.0], &[3])?;
+/// let mean = Array::from_vec(vec![1.0], &[])?;
+/// let (var, bad) = var_about(&a, &mean, None, ReduceOptions::default(), false, true)?;
+/// assert_eq!((var.to_vec::<f64>(), bad), (Some(vec![2.0]), false));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn var_about(
+    a: &Array,
+    mean: &Array,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+    root: bool,
+    skip_nan: bool,
+) -> Result<(Array, bool)> {
+    use crate::ufunc::{Arg, Ufunc, call};
+    a.dtype().numeric("var")?;
+    mean.dtype().numeric("var")?;
+    let inexact = |d: DType| d.is_float() || d.is_complex();
+    let skip_nan = skip_nan && inexact(a.dtype());
+    if skip_nan && opts.dtype.is_some_and(|d| !inexact(d)) {
+        return Err(Error::Type(
+            "If a is inexact, then dtype must be inexact".into(),
+        ));
+    }
+    if skip_nan && opts.out.is_some_and(|o| !inexact(o.dtype())) {
+        return Err(Error::Type(
+            "If a is inexact, then out must be inexact".into(),
+        ));
+    }
+    let binary = |op, x: &Array, y: Arg| Ok::<_, Error>(call(op, &[Arg::Array(x), y], None)?.array);
+    let mut x = binary(Ufunc::Subtract, a, Arg::Array(mean))?;
+    if x.shape() != a.shape() {
+        return Err(Error::ShapeMismatch);
+    }
+    if skip_nan {
+        x = x.astype(a.dtype())?;
+    }
+    let squares = if x.dtype().is_complex() {
+        let conjugate = call(Ufunc::Conjugate, &[Arg::Array(&x)], None)?.array;
+        binary(Ufunc::Multiply, &x, Arg::Array(&conjugate))?.astype(real_of(x.dtype()))?
+    } else {
+        binary(Ufunc::Multiply, &x, Arg::Array(&x))?
+    };
+    let mut keep = opts
+        .where_
+        .map(|m| prepare_where_mask(m, a.shape()))
+        .transpose()?;
+    if skip_nan {
+        // NaN is what does not equal itself.
+        let numbers = binary(Ufunc::Equal, a, Arg::Array(a))?;
+        keep = Some(match keep {
+            Some(m) => binary(Ufunc::LogicalAnd, &m, Arg::Array(&numbers))?,
+            None => numbers,
+        });
+    }
+    let kept = ReduceOptions {
+        keepdims: opts.keepdims,
+        where_: keep.as_ref(),
+        ..Default::default()
+    };
+    // NumPy adds up integers and booleans in float64.
+    let total = reduce_with(
+        &squares,
+        Sum,
+        axes,
+        ReduceOptions {
+            dtype: opts.dtype.or((!inexact(a.dtype())).then_some(DType::F64)),
+            ..kept
+        },
+    )?;
+    let count = count_included(a, axes, kept)?;
+    let dof = binary(Ufunc::Subtract, &count, Arg::Float(opts.ddof))?;
+    let none_left = binary(Ufunc::LessEqual, &dof, Arg::Int(0))?;
+    let bad = none_left
+        .to_vec::<RawBool>()
+        .is_some_and(|b| b.contains(&RawBool::from(true)));
+    let dof = none_left.where_select(Scalar::F64(0.0), &dof)?;
+    let quiet = crate::ErrState {
+        divide: crate::ErrAction::Ignore,
+        invalid: crate::ErrAction::Ignore,
+        ..crate::get_err()
+    };
+    let mut r = crate::with_errstate(quiet, || binary(Ufunc::Divide, &total, Arg::Array(&dof)))?
+        .astype(total.dtype())?;
+    if bad && skip_nan {
+        r = none_left.where_select(Scalar::from_nan_of(r.dtype())?, &r)?;
+    }
+    if root {
+        r = call(Ufunc::Sqrt, &[Arg::Array(&r)], None)?.array;
+    }
+    let Some(out) = opts.out else {
+        return Ok((r, bad));
+    };
+    assign(out, &r)?;
+    Ok((out.clone(), bad))
+}
+
 /// `nanmean`, `nanvar` and `nanstd` of float16, rounding after the same steps as NumPy.
 fn nan_moment_f16(
     a: &Array,
@@ -3662,19 +3772,9 @@ where
 /// or over the flattened array when `axis` is `None`. Returns [`Error::Empty`] on empty axes or
 /// all-NaN slices.
 pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) -> Result<Array> {
-    // NumPy does not skip NaT here.
-    if a.dtype().is_time() {
-        let what = if largest { Argmax } else { Argmin };
-        let axes = axis.map(|x| [x]);
-        return reduce(
-            a,
-            what,
-            axes.as_ref().map(<[isize; 1]>::as_slice),
-            keepdims,
-            0,
-        );
+    if !a.dtype().is_time() {
+        a.dtype().numeric("nanargmax and nanargmin")?;
     }
-    a.dtype().numeric("nanargmax and nanargmin")?;
     let orig_ndim = a.ndim();
     let (src, ax) = match axis {
         None => {
@@ -3713,6 +3813,13 @@ pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) ->
             })
             .collect()
     };
+
+    // NumPy does not skip NaT here.
+    if a.dtype().is_time() {
+        let what = if largest { Argmax } else { Argmin };
+        let r = reduce(&src, what, Some(&[ax as isize]), false, 0)?;
+        return r.reshape(&out_shape).ok_or(Error::ShapeMismatch);
+    }
 
     let mut positions = Vec::new();
     let mut all_valid = true;

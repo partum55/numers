@@ -670,8 +670,7 @@ pub fn diff(
         ));
     }
     let ax = resolve_axis(axis, nd)?;
-    let time = a.dtype().is_time() && prepend.is_none() && append.is_none();
-    if !time {
+    if !a.dtype().is_time() {
         a.dtype().numeric("diff")?;
     }
     if prepend.is_none() && append.is_none() {
@@ -2106,7 +2105,7 @@ pub fn histogram(
             w.astype(DType::C128)?.to_vec().ok_or(Error::InvalidValue)?;
         let part = |f: fn(&Complex<f64>) -> f64| -> Result<(Vec<f64>, Array)> {
             let w = Array::from_vec(parts.iter().map(f).collect(), w.shape())?;
-            let (h, edges) = histogram_f64(a, bins, range, density, Some(&w))?;
+            let (h, edges) = histogram_f64(a, bins, range, false, Some(&w))?;
             Ok((h.to_vec().ok_or(Error::InvalidValue)?, edges))
         };
         let ((re, edges), (im, _)) = (part(|z| z.re)?, part(|z| z.im)?);
@@ -2115,8 +2114,23 @@ pub fn histogram(
             .zip(im)
             .map(|(re, im)| Complex::new(re, im))
             .collect();
-        let hist = Array::from_vec(both, &[edges.len() - 1])?;
-        return Ok((hist.astype(w.dtype())?, edges));
+        let hist = Array::from_vec(both, &[edges.len() - 1])?.astype(w.dtype())?;
+        if !density {
+            return Ok((hist, edges));
+        }
+        // NumPy's `n / diff(edges) / n.sum()`, where the sum is complex.
+        let at: Vec<f64> = edges
+            .astype(DType::F64)?
+            .to_vec()
+            .ok_or(Error::InvalidValue)?;
+        let widths = Array::from_vec(at.windows(2).map(|e| e[1] - e[0]).collect(), hist.shape())?;
+        let divide = |a: &Array, b: &Array| -> Result<Array> {
+            use crate::ufunc::{Arg, Ufunc, call};
+            Ok(call(Ufunc::Divide, &[Arg::Array(a), Arg::Array(b)], None)?.array)
+        };
+        let total = crate::reduce::reduce(&hist, crate::reduce::Reduction::Sum, None, false, 0)?;
+        let shares = divide(&divide(&hist, &widths)?, &total)?.astype(DType::C128)?;
+        return Ok((shares, edges));
     }
     let (hist, edges) = histogram_f64(a, bins, range, density, weights)?;
     let hist = if density {
@@ -2224,6 +2238,43 @@ fn histogram_f64(
         }
     }
     Ok((Array::from_vec(hist, &[nb])?, edges))
+}
+
+/// The coordinates of the sample of `histogramdd` as NumPy reads it: the columns of an array of
+/// shape `(N, D)` (`table`); anything else is `atleast_2d(sample).T`, so that a sequence holds one
+/// coordinate in each element.
+pub fn histogramdd_coordinates(sample: &Array, table: bool) -> Result<Vec<Array>> {
+    let two = match sample.ndim() {
+        0 | 1 => crate::shape::reshape(sample, &[1, sample.len()], Order::C, None)?,
+        2 if table => sample.t(),
+        2 => sample.clone(),
+        _ => return Err(Error::value("too many values to unpack (expected 2)")),
+    };
+    let (d, n) = (two.shape()[0], two.shape()[1]);
+    let values = two.copy(Order::C);
+    let values = crate::shape::reshape(&values, &[d * n], Order::C, None)?;
+    (0..d)
+        .map(|i| {
+            let at: Vec<i64> = (i * n..(i + 1) * n).map(|k| k as i64).collect();
+            values.take(&Array::from_vec(at, &[n])?, Some(0))
+        })
+        .collect()
+}
+
+/// NumPy's checks of `bins` for the `d` coordinates of `histogramdd`: one entry for each, and a
+/// number of bins (`Some`) is at least 1.
+pub fn check_histogramdd_bins(d: usize, counts: &[Option<f64>]) -> Result<()> {
+    if counts.len() != d {
+        return Err(Error::value(
+            "The dimension of bins must be equal to the dimension of the sample x.",
+        ));
+    }
+    match counts.iter().position(|c| c.is_some_and(|c| c < 1.0)) {
+        Some(i) => Err(Error::Value(format!(
+            "`bins[{i}]` must be positive, when an integer"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Computes a multi-dimensional histogram `(hist, edges)` (`numpy.histogramdd`).

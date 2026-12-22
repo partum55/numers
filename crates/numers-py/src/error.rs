@@ -8,7 +8,7 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 
-use numers::{ErrAction, Error, capture_events};
+use numers::{ErrAction, Error, FpFlags, capture_events};
 
 /// Runs a core call for the operation `op` (`"divide"`, `"scalar divide"`, `"sum"`) without the
 /// GIL, then reports its floating-point events per the thread's `ErrState` and maps its error.
@@ -57,24 +57,32 @@ pub fn run_sized<T: Send>(
     };
     // A failed call raises its error alone, as NumPy stops at the first problem.
     for e in events.into_iter().filter(|_| out.is_ok()) {
-        let msg = format!("{} encountered in {op}", e.flags.label());
-        match e.action {
-            ErrAction::Print => {
-                let print = py.import("builtins")?.getattr("print")?;
-                print.call1((format!("Warning: {msg}"),))?;
-            }
-            ErrAction::Call => {
-                // `numers.seterrcall` keeps its function here; NumPy calls it like this.
-                let call = py.import("numers")?.getattr("_errcall").ok();
-                match call.filter(|c| !c.is_none()) {
-                    Some(c) => drop(c.call1((e.flags.label(), e.flags.bits()))?),
-                    None => warn(py, &msg)?,
-                }
-            }
-            _ => warn(py, &msg)?,
-        }
+        emit(py, op, e.action, e.flags)?;
     }
     Ok(out)
+}
+
+/// One floating-point event of the operation `op`, as `action` of the `ErrState` has it.
+pub fn emit(py: Python<'_>, op: &str, action: ErrAction, flags: FpFlags) -> PyResult<()> {
+    let msg = format!("{} encountered in {op}", flags.label());
+    match action {
+        ErrAction::Ignore => {}
+        ErrAction::Raise => return Err(to_py(py, Error::FloatingPointError(flags), op)),
+        ErrAction::Print => {
+            let print = py.import("builtins")?.getattr("print")?;
+            print.call1((format!("Warning: {msg}"),))?;
+        }
+        ErrAction::Call => {
+            // `numers.seterrcall` keeps its function here; NumPy calls it like this.
+            let call = py.import("numers")?.getattr("_errcall").ok();
+            match call.filter(|c| !c.is_none()) {
+                Some(c) => drop(c.call1((flags.label(), flags.bits()))?),
+                None => warn(py, &msg)?,
+            }
+        }
+        ErrAction::Warn => warn(py, &msg)?,
+    }
+    Ok(())
 }
 
 fn warn(py: Python<'_>, msg: &str) -> PyResult<()> {

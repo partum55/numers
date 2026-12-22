@@ -51,6 +51,7 @@ def same(code, **names):
     "np.loadtxt(['1 2'], delimiter='\\n')",
     "np.loadtxt(['1 2', '3'])",
     "np.loadtxt('no.such.file', ndmin=3)",
+    "np.loadtxt('no.such.file', ndmin=None)",
     "np.loadtxt('no.such.file', skiprows=-1)",
     "np.loadtxt('no.such.file', max_rows=1.0)",
     "np.loadtxt(io.BytesIO('1 2'.encode('utf-16')), encoding='utf-16')",
@@ -232,3 +233,130 @@ def test_the_harness_swaps_submodules():
     assert suite.swap("import numpy.polynomial.chebyshev as cheb\n") == \
         "import _numers_shim.polynomial.chebyshev as cheb\n"
     assert suite.swap("import numpy._core.umath as um\n") == "import numpy._core.umath as um\n"
+
+
+@pytest.mark.parametrize("code", [
+    "np.percentile(np.array([0, 10], 'm8[s]'), 55)",
+    "np.percentile(np.array([-3, 4, 11, 100], 'M8[D]'), 50)",
+    "np.median(np.array([0, 10**16 + 1, 10**16 + 3], 'm8[ns]'))",
+    "np.percentile(np.array([0, 10**16 + 1, 10**16 + 3], 'm8[ns]'), 100)",
+    ("np.percentile(np.array(['1700-01-01T00:00:00.000000001', '2000-01-01T00:00:00.000000001', '2200-01-01'],"
+     " 'M8[ns]'), 50)"),
+    "np.median(np.array([-3, -2], 'm8[s]'))",
+    "np.median(np.array([2**62, 2**62 + 2], 'm8[s]'))",
+    "np.nanpercentile(np.array([[1, 'NaT', 4], ['NaT', 'NaT', 'NaT']], 'M8[s]'), [30, 70], axis=1)",
+    "np.percentile(np.array([1, 'NaT'], 'm8[s]'), 50)",
+    "np.nanargmin(np.array([5, 'NaT', 1], 'm8[s]'))",
+    "np.nanargmax(np.array([[5, 'NaT', 1]], 'M8[s]'))",
+    "np.nanargmax(np.array([[5, 'NaT', 1]], 'M8[s]'), keepdims=True)",
+    "np.nancumsum(np.array([5, 'NaT', 1], 'm8[s]'))",
+    "np.diff(np.array([1, 2, 4], 'm8[s]'), prepend=np.array(0, 'm8[s]'))",
+    "np.diff(np.array([1, 2, 4], 'm8[s]'), append=9)",
+    "np.diff(np.array([1, 2, 4], 'M8[s]'), prepend=np.array(0, 'M8[s]'), append=np.array([9], 'M8[s]'))",
+])
+def test_times_exactly(code):
+    same(code)
+
+
+@pytest.mark.parametrize("method", [
+    "linear", "midpoint", "weibull", "hazen", "median_unbiased", "normal_unbiased", "interpolated_inverted_cdf",
+    "lower", "higher", "nearest", "inverted_cdf", "averaged_inverted_cdf", "closest_observation",
+])
+def test_percentiles_of_times_as_numpy_rounds_them(method):
+    rng = np.random.default_rng(0)
+    for size, span in [(2, 30), (5, 1000), (8, 10**17)]:
+        values = rng.integers(-span, span, size).tolist()
+        for unit in ("m8[s]", "M8[ns]"):
+            same(f"np.percentile(np.array({values}, {unit!r}), np.arange(0, 101, 3), method={method!r}).astype('i8')")
+
+
+@pytest.mark.parametrize("code", [
+    "np.random.default_rng(0).binomial([2**64 + 5, 1], 1.0)",
+    "np.random.default_rng(0).binomial(2**64, .5)",
+    "np.random.default_rng(0).multinomial([2**64 + 3, 1], [.5, .5])",
+    "np.random.default_rng(0).hypergeometric([2**64, 1], 1, 1)",
+    "np.random.RandomState(0).binomial([2**64 + 5, 1], 1.0)",
+    "np.random.default_rng(0).uniform([0, 1], [2**64, 5])",
+    "np.random.default_rng(0).normal([2**64, 0], 1)",
+    "np.random.default_rng(0).choice(2, p=['0.5', '0.5'])",
+    "np.random.default_rng(0).choice(3, p=[__import__('fractions').Fraction(1, 3)] * 3)",
+    "np.random.default_rng(0).choice(3, p=[None] * 3)",
+    "np.random.RandomState(0).choice(3, p=[None] * 3)",
+    "np.random.RandomState(0).choice(2, p=['0.5', '0.5'])",
+    "np.random.default_rng(3).permuted(np.array(['a', 'bb', 'c', 'd']))",
+    "np.random.default_rng(3).permuted(np.array([['a', 'b', 'c'], ['d', 'e', 'f']]), axis=1)",
+    "np.random.default_rng(3).permuted(np.array([[1, 2, 3], [4, 5, 6]], 'm8[s]'), axis=0)",
+    "np.random.default_rng(3).permuted(np.array([(1, 'a'), (2, 'b'), (3, 'c')], 'i4,U1'))",
+])
+def test_random_arguments(code):
+    same(code)
+
+
+def test_nan_probabilities_message():
+    with pytest.raises(ValueError, match="Probabilities contain NaN"):
+        nm.random.default_rng(0).choice(3, p=[None] * 3)
+
+
+@pytest.mark.parametrize("code", [
+    "np.histogram([1, 2, 2, 3], bins=3, weights=np.array([1 + 1j, 1, 3, 1 + 2j]), density=True)",
+    "np.histogram([1, 2, 2, 3], bins=3, weights=np.ones(4, 'c16'), density=True)",
+    "np.histogram2d([1, 2], [1, 2, 3])",
+    "np.loadtxt(['1::2'], delimiter='::')",
+    "np.loadtxt(['é'.encode('cp1252')], dtype=str, encoding='cp1252')",
+    "np.genfromtxt(['1 2', '3 4'], dtype=None, unpack=True)",
+    "np.float64(np.array([1, 2, 3]))",
+    "np.complex128(np.array([1, 2]))",
+    "np.bool_(np.array([1, 0]))",
+    "np.float64([1, 2])",
+    "np.int32([[1], [2]])",
+    "np.int8([300])",
+    "np.int8(np.array([300]))",
+    "np.iscomplexobj(type('Duck', (), {'dtype': np.dtype(complex)})())",
+    "np.isrealobj(type('Duck', (), {'dtype': np.dtype(complex)})())",
+])
+def test_review_findings(code):
+    same(code)
+
+
+@pytest.mark.parametrize("name, values, message", [
+    ("nanmean", [60000, 60000], "overflow encountered in nanmean"),
+    ("nanvar", [60000, 60000], "overflow encountered in nanvar"),
+    ("nanmean", [float("inf"), float("-inf")], "invalid value encountered in nanmean"),
+])
+def test_nan_functions_keep_the_words_of_other_events(name, values, message):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        getattr(nm, name)(nm.array(values, "f2"))
+    assert [str(w.message) for w in caught] == [message]
+    with nm.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("error")
+        getattr(nm, name)(nm.array(values, "f2"))
+
+
+def test_variance_about_a_mean_without_degrees_of_freedom():
+    with pytest.warns(RuntimeWarning, match="Degrees of freedom"):
+        assert nm.var(nm.arange(3.0), mean=1.0, ddof=9) == nm.inf
+
+
+@pytest.mark.parametrize("encoding", ["UTF_8", "L1", "cp1252"])
+def test_encoding_aliases(tmp_path, encoding):
+    (tmp_path / "t.txt").write_bytes("é x".encode(encoding))
+    same("np.loadtxt(path, dtype=str, encoding=encoding)", path=tmp_path / "t.txt", encoding=encoding)
+
+
+@pytest.mark.parametrize("code", [
+    "np.var(a, mean=np.array(2.0))",
+    "np.std(a, axis=1, mean=np.zeros((2, 1)), ddof=1)",
+    "np.var(a.astype(int), mean=2, keepdims=True)",
+    "np.var(a * 1j, mean=1j)",
+    "np.nanvar(b, axis=1, mean=np.nanmean(b, axis=1, keepdims=True))",
+    "np.nanstd(b, mean=1.5, correction=1)",
+    "np.nanvar(b.astype('f4'), axis=0, mean=0.1, where=b > 0)",
+    "np.nanstd(b, axis=1, mean=0.0, ddof=2)",
+    "np.nanvar(a.astype(int), mean=1)",
+    "np.nanstd(b, dtype=int, mean=0.0)",
+])
+def test_spread_about_a_given_mean(code):
+    a = "np.arange(6.0).reshape(2, 3)"
+    b = "np.array([[1, np.nan, 2], [np.nan, np.nan, 5.5]])"
+    same(f"(lambda a, b: {code})({a}, {b})")

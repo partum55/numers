@@ -201,6 +201,29 @@ fn converters<'a>(
     Ok(vec![(None, converter(obj.clone()))])
 }
 
+/// NumPy's checks of the counts of `loadtxt`, before the file is opened.
+#[pyfunction]
+pub fn _loadtxt_counts(
+    py: Python<'_>,
+    ndmin: &Obj<'_>,
+    skiprows: &Obj<'_>,
+    max_rows: Option<&Obj<'_>>,
+) -> PyResult<()> {
+    let count = |n: &Obj<'_>| {
+        n.extract::<i64>()
+            .map_err(|_| PyTypeError::new_err("argument must be an integer"))
+    };
+    // What is no number is as wrong for `ndmin` as a number out of range.
+    let ndmin = ndmin
+        .extract::<i64>()
+        .map_err(|_| PyValueError::new_err(format!("Illegal value of ndmin keyword: {ndmin}")))?;
+    let skiprows = count(skiprows)?;
+    let max_rows = max_rows.filter(|n| !n.is_none()).map(count).transpose()?;
+    guard(py, "loadtxt", || {
+        io_text::check_loadtxt_counts(ndmin, skiprows, max_rows)
+    })
+}
+
 #[pyfunction]
 #[pyo3(signature = (data, dtype, comments, delimiter, skiprows, usecols, unpack, ndmin, encoding_name, max_rows, quotechar, convert))]
 #[allow(clippy::too_many_arguments)]
@@ -273,7 +296,7 @@ fn as_value_error(e: PyErr) -> PyErr {
 }
 
 #[pyfunction]
-#[pyo3(signature = (data, dtype, comments, delimiter, skip_header, skip_footer, usecols, missing_values, filling_values, ndmin, encoding_name, convert, names=None))]
+#[pyo3(signature = (data, dtype, comments, delimiter, skip_header, skip_footer, usecols, missing_values, filling_values, ndmin, encoding_name, convert, names=None, unpack=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn _genfromtxt(
     py: Python<'_>,
@@ -290,6 +313,7 @@ pub fn _genfromtxt(
     encoding_name: Option<&str>,
     convert: Option<&Obj<'_>>,
     names: Option<&Obj<'_>>,
+    unpack: bool,
 ) -> PyResult<Py<PyAny>> {
     // `True` reads them from the file; a string has them between commas.
     let flag = names.filter(|n| n.is_instance_of::<pyo3::types::PyBool>());
@@ -338,9 +362,11 @@ pub fn _genfromtxt(
         names,
         names_from_header: from_header,
         usecol_names,
+        unpack,
+        text_as_bytes: encoding_name == Some("bytes"),
     };
     let raised = Raised::default();
-    let bytes = encoding_name == Some("bytes");
+    let bytes = o.text_as_bytes;
     // `genfromtxt` converts to numbers only.
     let mut with: Vec<(Option<isize>, Converter<'_>)> =
         converters(convert, o.dtype, bytes, true, &raised)?
@@ -359,7 +385,18 @@ pub fn _genfromtxt(
     drop(with);
     match raised.into_inner().expect("no panic with it") {
         Some(e) => Err(e),
-        None => new(py, r.map_err(as_value_error)?),
+        None => {
+            let r = r.map_err(as_value_error)?;
+            if bytes && o.dtype.is_none() {
+                let category = py
+                    .import("numers.exceptions")?
+                    .getattr("VisibleDeprecationWarning")?;
+                let msg = c"Reading unicode strings without specifying the encoding argument is \
+                            deprecated. Set the encoding, use None for the system default.";
+                PyErr::warn(py, &category, msg, 2)?;
+            }
+            new(py, r)
+        }
     }
 }
 

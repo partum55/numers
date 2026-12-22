@@ -137,7 +137,7 @@ def apply_along_axis(func1d, axis, arr, *args, **kwargs):
 
 def apply_over_axes(func, a, axes):
     from . import expand_dims
-    val = _asarray(a)
+    val = _n.Array.view(_asarray(a))  # not a matrix, whose sums stay 2-D
     for axis in [axes] if isinstance(axes, int) else axes:
         axis = axis % val.ndim
         res = _asarray(func(val, axis))

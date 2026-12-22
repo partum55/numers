@@ -87,7 +87,8 @@ def dsplit(ary, indices_or_sections):
 
 
 def _atleast(arys, n):
-    out = tuple(_one_atleast(a, n) for a in arys)
+    # An array with the dimensions already is given back as it is, so a matrix stays one.
+    out = tuple(a if isinstance(a, _n.Array) and a.ndim >= n else _one_atleast(a, n) for a in arys)
     return out[0] if len(out) == 1 else out
 
 

@@ -86,7 +86,7 @@ euler_gamma = 0.5772156649015329
 
 
 def asarray(a, dtype=None, order=None, *, device=None, copy=None):
-    """``a`` as an array: ``a`` itself if it is one already, no copy of buffer-protocol data."""
+    """``a`` as an array: ``a`` itself if it is a plain one already, no copy of buffer-protocol data."""
     if device is not None:
         _check_device(device)
     return _numers._asarray(a, dtype, copy, order, subok=False)
@@ -136,9 +136,14 @@ def _reconstruct(shape, typestr, data):
 
 
 def __getattr__(name):
+    if name == "matlib":  # loaded on first use: importing it warns
+        from importlib import import_module
+        return import_module(".matlib", __name__)
     raise _missing.missing(__name__, name)
 
 
 from . import char, ma, strings
+from .matrixlib import asmatrix, bmat, matrix
 
 _docs.fill(globals())
+matrixlib._keep_matrices(globals())

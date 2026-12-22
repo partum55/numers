@@ -14,12 +14,13 @@ import textwrap
 import types
 
 import numers
+import numers.matlib  # loaded on first use, but a name of numers
 import numpy
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent / "python"
 MODULES = ["numers", "numers.exceptions", "numers.fft", "numers.linalg", "numers.random", "numers.testing",
            "numers.polynomial", "numers.polynomial.polyutils", "numers.strings", "numers.char", "numers.rec",
-           "numers.lib", "numers.lib.recfunctions", "numers.lib._format_impl", "numers.ma", "numers.ma.mrecords",
+           "numers.lib", "numers.lib.recfunctions", "numers.lib._format_impl", "numers.ma", "numers.ma.mrecords", "numers.matlib", "numers.matrixlib",
            "numers.typing", "numers.dtypes", "numers.emath", "numers.ctypeslib", "numers.random.bit_generator",
            "numers.random.mtrand",
            *(f"numers.lib.{m}" for m in ("array_utils", "format", "introspect", "mixins", "npyio", "scimath",
@@ -206,6 +207,8 @@ def module_stub(modname):
             parent, _, leaf = o.__name__.rpartition(".")
             if parent == modname:
                 imports.add(f"from . import {leaf} as {n}")
+            elif parent == "numers" and leaf == n:
+                imports.add(f"from numers import {leaf} as {n}")
             else:
                 imports.add(f"import {o.__name__} as {n}")
         elif isinstance(o, numers.ufunc):

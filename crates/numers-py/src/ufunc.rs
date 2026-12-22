@@ -112,6 +112,24 @@ pub fn hook<'py>(o: &Obj<'py>) -> Option<Obj<'py>> {
         .ok()
 }
 
+/// The `__numers_wrap__` of the type of `o`, an array of a subclass that has one (`numers.matrix`),
+/// which makes the results of a call with `o`, as NumPy's `__array_wrap__`.
+fn wrapper<'py>(o: &Obj<'py>) -> Option<Obj<'py>> {
+    if o.is_exact_instance_of::<PyArray>() || !o.is_instance_of::<PyArray>() {
+        return None;
+    }
+    o.get_type()
+        .getattr(pyo3::intern!(o.py(), "__numers_wrap__"))
+        .ok()
+}
+
+fn wrapped(py: Python<'_>, wrap: Option<Obj<'_>>, r: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    match wrap {
+        Some(w) => Ok(w.call1((r.bind(py),))?.unbind()),
+        None => Ok(r),
+    }
+}
+
 /// A function that works element by element on arrays, with broadcasting, like `numpy.ufunc`.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.ufunc.html
@@ -688,6 +706,164 @@ impl PyUfunc {
         keep_array(py, result(py, r, out)?, keep)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn call<'py>(
+        &self,
+        py: Python<'py>,
+        args: &Bound<'py, PyTuple>,
+        out: OutArg<'py>,
+        r#where: Option<Obj<'py>>,
+        casting: &str,
+        dtype: Option<Obj<'py>>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let mut args: Vec<Obj<'py>> = args.iter().collect();
+        // The usual call, with operands only.
+        if let (Kind::Plain(op), OutArg::Missing, None, None, None) =
+            (self.0, &out, &r#where, &dtype, kwargs)
+            && args.len() == op.inputs()
+        {
+            let refs: Vec<&Obj<'py>> = args.iter().collect();
+            let done = ufunc_with(py, op, &refs, None, None, casting_of(casting)?, None)?;
+            if let Some(r) = done {
+                return Ok(r);
+            }
+            let kw = PyDict::new(py);
+            return match overridden(self.__name__(), py, &args, None, &kw)? {
+                Some(r) => Ok(r),
+                None => Err(no_loop(op, &[])),
+            };
+        }
+        let name = self.__name__();
+        let (nin, nargs) = (self.nin(), self.nargs());
+        let mut out = out;
+        if args.len() < nin || args.len() > nargs {
+            let were = if args.len() == 1 { "was" } else { "were" };
+            return Err(PyTypeError::new_err(format!(
+                "{name}() takes from {nin} to {nargs} positional arguments but {} {were} given",
+                args.len()
+            )));
+        }
+        if args.len() > nin {
+            if matches!(&out, OutArg::Given(o) if !o.is_none()) {
+                return Err(PyTypeError::new_err(
+                    "cannot specify 'out' as both a positional and keyword argument",
+                ));
+            }
+            let mut given = args.split_off(nin);
+            if given.iter().any(|o| o.is_instance_of::<PyEllipsis>()) {
+                return Err(PyTypeError::new_err(
+                    "out=... is only allowed as a keyword argument.",
+                ));
+            }
+            out = OutArg::Given(if nargs - nin == 1 {
+                given.remove(0)
+            } else {
+                given.resize(nargs - nin, py.None().into_bound(py));
+                PyTuple::new(py, given)?.into_any()
+            });
+        }
+        if args
+            .iter()
+            .chain(&outputs(out.given()))
+            .any(|a| hook(a).is_some())
+        {
+            let kw = match kwargs {
+                Some(k) => k.copy()?,
+                None => PyDict::new(py),
+            };
+            if let Some(w) = &r#where {
+                kw.set_item("where", w)?;
+            }
+            if casting != "same_kind" {
+                kw.set_item("casting", casting)?;
+            }
+            if let Some(d) = &dtype {
+                kw.set_item("dtype", d)?;
+            }
+            if let Some(r) = overridden(self.__name__(), py, &args, out.given(), &kw)? {
+                return Ok(r);
+            }
+            return Err(no_types(name));
+        }
+        if kwargs.is_none()
+            && dtype.is_none()
+            && r#where.is_none()
+            && let (Kind::Product(Gufunc::Matmul), OutArg::Missing) = (self.0, &out)
+        {
+            let r = _matmul(&args[0], &args[1])?;
+            return match r.is(py.NotImplemented()) {
+                true => Err(no_types(name)),
+                false => Ok(r),
+            };
+        }
+
+        let casting = casting_of(casting)?;
+        let mut dtype = dtype_of(dtype.as_ref())?;
+        let extra = match kwargs {
+            None => None,
+            Some(_) => {
+                let x = Extra::of(name, matches!(self.0, Kind::Product(_)), kwargs)?;
+                if let Some(sig) = &x.signature {
+                    if dtype.is_some() {
+                        return Err(PyTypeError::new_err(
+                            "cannot specify both 'signature' and 'dtype'",
+                        ));
+                    }
+                    dtype = Some(self.signature_dtype(sig)?);
+                }
+                Some(x)
+            }
+        };
+        let is_out =
+            matches!(&out, OutArg::Given(o) if !o.is_none() && !o.is_instance_of::<PyEllipsis>());
+        let r = match self.0 {
+            Kind::Plain(op) => {
+                let mask = call_mask(r#where.as_ref(), &out)?;
+                let ([out], keep) = out.one()?;
+                let dtype = match dtype {
+                    None => None,
+                    Some(d) => op.loop_of_result(d).map_err(|_| no_matching_loop(name))?,
+                };
+                let refs: Vec<&Obj<'py>> = args.iter().collect();
+                let done = ufunc_with(py, op, &refs, out, mask.as_ref(), casting, dtype)?;
+                keep_array(py, done.ok_or_else(|| no_loop(op, &[]))?, keep)?
+            }
+            Kind::Mixed(op) => {
+                let mask = call_mask(r#where.as_ref(), &out)?;
+                let outs = out.many(op.outputs())?;
+                let ops = args
+                    .iter()
+                    .map(|a| operand(name, a))
+                    .collect::<PyResult<Vec<_>>>()?;
+                let mut r = Self::call_mixed(py, op, &ops, outs, mask.as_ref(), casting, dtype)?;
+                if let Some(x) = &extra {
+                    r = r
+                        .into_iter()
+                        .map(|r| x.ordered(py, r, is_out))
+                        .collect::<PyResult<_>>()?;
+                }
+                return match r.len() {
+                    1 => Ok(r.remove(0)),
+                    _ => Ok(PyTuple::new(py, r)?.into_any().unbind()),
+                };
+            }
+            Kind::Product(op) => {
+                if r#where.is_some() {
+                    return Err(unexpected(name, "where"));
+                }
+                let x = extra.as_ref();
+                let none = Extra::default();
+                let x = x.unwrap_or(&none);
+                Self::call_product(py, op, &args, out.one()?, casting, dtype, x)?
+            }
+        };
+        match &extra {
+            Some(x) => x.ordered(py, r, is_out),
+            None => Ok(r),
+        }
+    }
+
     /// The core ufunc for a method that reduces or scans, or NumPy's error for the others.
     fn reducible(&self, method: &str) -> PyResult<Ufunc> {
         Err(match self.0 {
@@ -847,151 +1023,11 @@ impl PyUfunc {
         dtype: Option<Obj<'py>>,
         kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        let mut args: Vec<Obj<'py>> = args.iter().collect();
-        // The usual call, with operands only.
-        if let (Kind::Plain(op), OutArg::Missing, None, None, None) =
-            (self.0, &out, &r#where, &dtype, kwargs)
-            && args.len() == op.inputs()
-        {
-            let refs: Vec<&Obj<'py>> = args.iter().collect();
-            let done = ufunc_with(py, op, &refs, None, None, casting_of(casting)?, None)?;
-            if let Some(r) = done {
-                return Ok(r);
-            }
-            let kw = PyDict::new(py);
-            return match overridden(self.__name__(), py, &args, None, &kw)? {
-                Some(r) => Ok(r),
-                None => Err(no_loop(op, &[])),
-            };
-        }
-        let name = self.__name__();
-        let (nin, nargs) = (self.nin(), self.nargs());
-        let mut out = out;
-        if args.len() < nin || args.len() > nargs {
-            let were = if args.len() == 1 { "was" } else { "were" };
-            return Err(PyTypeError::new_err(format!(
-                "{name}() takes from {nin} to {nargs} positional arguments but {} {were} given",
-                args.len()
-            )));
-        }
-        if args.len() > nin {
-            if matches!(&out, OutArg::Given(o) if !o.is_none()) {
-                return Err(PyTypeError::new_err(
-                    "cannot specify 'out' as both a positional and keyword argument",
-                ));
-            }
-            let mut given = args.split_off(nin);
-            if given.iter().any(|o| o.is_instance_of::<PyEllipsis>()) {
-                return Err(PyTypeError::new_err(
-                    "out=... is only allowed as a keyword argument.",
-                ));
-            }
-            out = OutArg::Given(if nargs - nin == 1 {
-                given.remove(0)
-            } else {
-                given.resize(nargs - nin, py.None().into_bound(py));
-                PyTuple::new(py, given)?.into_any()
-            });
-        }
-        if args
-            .iter()
-            .chain(&outputs(out.given()))
-            .any(|a| hook(a).is_some())
-        {
-            let kw = match kwargs {
-                Some(k) => k.copy()?,
-                None => PyDict::new(py),
-            };
-            if let Some(w) = &r#where {
-                kw.set_item("where", w)?;
-            }
-            if casting != "same_kind" {
-                kw.set_item("casting", casting)?;
-            }
-            if let Some(d) = &dtype {
-                kw.set_item("dtype", d)?;
-            }
-            if let Some(r) = overridden(self.__name__(), py, &args, out.given(), &kw)? {
-                return Ok(r);
-            }
-            return Err(no_types(name));
-        }
-        if kwargs.is_none()
-            && dtype.is_none()
-            && r#where.is_none()
-            && let (Kind::Product(Gufunc::Matmul), OutArg::Missing) = (self.0, &out)
-        {
-            let r = _matmul(&args[0], &args[1])?;
-            return match r.is(py.NotImplemented()) {
-                true => Err(no_types(name)),
-                false => Ok(r),
-            };
-        }
-
-        let casting = casting_of(casting)?;
-        let mut dtype = dtype_of(dtype.as_ref())?;
-        let extra = match kwargs {
-            None => None,
-            Some(_) => {
-                let x = Extra::of(name, matches!(self.0, Kind::Product(_)), kwargs)?;
-                if let Some(sig) = &x.signature {
-                    if dtype.is_some() {
-                        return Err(PyTypeError::new_err(
-                            "cannot specify both 'signature' and 'dtype'",
-                        ));
-                    }
-                    dtype = Some(self.signature_dtype(sig)?);
-                }
-                Some(x)
-            }
-        };
-        let is_out =
-            matches!(&out, OutArg::Given(o) if !o.is_none() && !o.is_instance_of::<PyEllipsis>());
-        let r = match self.0 {
-            Kind::Plain(op) => {
-                let mask = call_mask(r#where.as_ref(), &out)?;
-                let ([out], keep) = out.one()?;
-                let dtype = match dtype {
-                    None => None,
-                    Some(d) => op.loop_of_result(d).map_err(|_| no_matching_loop(name))?,
-                };
-                let refs: Vec<&Obj<'py>> = args.iter().collect();
-                let done = ufunc_with(py, op, &refs, out, mask.as_ref(), casting, dtype)?;
-                keep_array(py, done.ok_or_else(|| no_loop(op, &[]))?, keep)?
-            }
-            Kind::Mixed(op) => {
-                let mask = call_mask(r#where.as_ref(), &out)?;
-                let outs = out.many(op.outputs())?;
-                let ops = args
-                    .iter()
-                    .map(|a| operand(name, a))
-                    .collect::<PyResult<Vec<_>>>()?;
-                let mut r = Self::call_mixed(py, op, &ops, outs, mask.as_ref(), casting, dtype)?;
-                if let Some(x) = &extra {
-                    r = r
-                        .into_iter()
-                        .map(|r| x.ordered(py, r, is_out))
-                        .collect::<PyResult<_>>()?;
-                }
-                return match r.len() {
-                    1 => Ok(r.remove(0)),
-                    _ => Ok(PyTuple::new(py, r)?.into_any().unbind()),
-                };
-            }
-            Kind::Product(op) => {
-                if r#where.is_some() {
-                    return Err(unexpected(name, "where"));
-                }
-                let x = extra.as_ref();
-                let none = Extra::default();
-                let x = x.unwrap_or(&none);
-                Self::call_product(py, op, &args, out.one()?, casting, dtype, x)?
-            }
-        };
-        match &extra {
-            Some(x) => x.ordered(py, r, is_out),
-            None => Ok(r),
-        }
+        // An `out` given by the caller is returned as it is.
+        let given = args.len() > self.nin() || out.given().is_some_and(|o| !o.is_none());
+        let wrap = args.iter().find_map(|a| wrapper(&a)).filter(|_| !given);
+        let r = self.call(py, args, out, r#where, casting, dtype, kwargs)?;
+        wrapped(py, wrap, r)
     }
 
     /// The ufunc applied along `axis` from the first element to the last.
@@ -1021,6 +1057,7 @@ impl PyUfunc {
         };
         let dtype = dtype_of(dtype.as_ref())?;
         let ([out], keep) = out.one()?;
+        let wrap = wrapper(array).filter(|_| out.is_none());
         let mask = mask_of(r#where.as_ref())?;
         if matches!(initial, Initial::None) && (mask.is_some() || a.is_empty()) {
             return Err(PyValueError::new_err(match mask {
@@ -1049,7 +1086,7 @@ impl PyUfunc {
         };
         let r = run(py, "reduce", || op.reduce(&a, axes.as_deref(), opts))?
             .map_err(|e| reduction_error(py, op, e, "reduce", dtype.is_some()))?;
-        keep_array(py, result(py, r, out)?, keep)
+        wrapped(py, wrap, keep_array(py, result(py, r, out)?, keep)?)
     }
 
     /// Every partial result of `reduce`.
@@ -1070,12 +1107,13 @@ impl PyUfunc {
         let axis = one_axis(axis, "accumulate")?;
         let dtype = dtype_of(dtype.as_ref())?;
         let ([out], _) = out.one()?;
+        let wrap = wrapper(array).filter(|_| out.is_none());
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
         let r = run(py, "accumulate", || {
             op.accumulate(&a, axis, dtype, o.as_ref())
         })?
         .map_err(|e| reduction_error(py, op, e, "accumulate", dtype.is_some()))?;
-        result(py, r, out)
+        wrapped(py, wrap, result(py, r, out)?)
     }
 
     /// Reductions over the slices that `indices` start.
@@ -1097,12 +1135,13 @@ impl PyUfunc {
         let axis = one_axis(axis, "reduceat")?;
         let dtype = dtype_of(dtype.as_ref())?;
         let ([out], _) = out.one()?;
+        let wrap = wrapper(array).filter(|_| out.is_none());
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
         let r = run(py, "reduceat", || {
             op.reduceat(&a, &at, axis, dtype, o.as_ref())
         })?
         .map_err(|e| reduction_error(py, op, e, "reduceat", dtype.is_some()))?;
-        result(py, r, out)
+        wrapped(py, wrap, result(py, r, out)?)
     }
 
     /// The ufunc for every pair of an element of `a` and one of `b`.

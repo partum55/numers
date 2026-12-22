@@ -55,7 +55,10 @@ and `expm1` of complex infinities is not NaN throughout.
 
 ### Architecture
 - **A single `int64`.** NumPy's `long` and `long long` distinction is gone.
-- **No `numpy.matrix`.** Use 2-d arrays.
+- **`numers.matrix` is deprecated, as in NumPy.** Ufuncs, linear algebra, joins, reductions and shape functions keep a
+  matrix a matrix, but `vectorize` and `frompyfunc` give a plain array. Where NumPy's result for a matrix is an accident
+  of its methods, numers does not copy it: `ptp`, `median` and `percentile` of all elements give a scalar, `roll`
+  without an axis does roll, and `append`, `concatenate` with `axis=None` give a row.
 - **No `legacy='1.13'` print options.**
 - **Up to 64 dimensions.** `Layout` keeps up to 8 axes inline and handles up to 64 in total.
 - **Rust-native state.** `ErrState` and `PrintOptions` are thread-local Rust state. Python's `with errstate(...)` and `with printoptions(...)` wrap them.
@@ -77,7 +80,6 @@ and `expm1` of complex infinities is not NaN throughout.
 - **`memmap`** needs an `offset` aligned for the dtype, and maps only native byte order. Only slices and views stay `memmap` instances: copies are plain arrays.
 - **`nditer`** refuses writes to a chunk that repeats one element (the stride-0 chunk of a reduction with `external_loop`), as numers does for every self-overlapping view.
 - **`Array.flat`** works for more than 32 dimensions.
-- **`r_`/`c_` make no matrices:** the `'r'`/`'c'` directives and matrix strings raise `NotImplementedError`.
 - **`shares_memory` is always exact:** `max_work` never makes it give up with `TooHardError`.
 - **`typecodes`, `sctypeDict` and `ScalarType` list only the dtypes numers has.** `setbufsize` is accepted and changes nothing but `getbufsize()`.
 - **`longdouble` (`float128`) is `float64` and `clongdouble` (`complex256`) is `complex128`**: numers has no extended precision. Data of 16-byte floats (`'<f16'`) is refused, not misread.
@@ -138,7 +140,7 @@ files, and `numers.ma`. What is still missing raises `NotImplementedError` (or `
   date strings; `savetxt` of times. `"today"` is the date in UTC, where NumPy takes the local one;
 - `numers.char.split`, `rsplit` and `splitlines` (they need object arrays), and `encode`/`decode` with encodings other
   than UTF-8, ASCII and Latin-1;
-- subclasses of `numers.Array` other than `ma.MaskedArray`: indexing and ufuncs give plain arrays (there is no
+- subclasses of `numers.Array` other than `ma.MaskedArray` and `matrix`: indexing and ufuncs give plain arrays (there is no
   `__array_wrap__`), so a masked array of such a subclass has plain data after them.
 
 The object dtype, `StringDType` and non-native byte order are not planned. `numpy.object_`, `f2py`, `core`,

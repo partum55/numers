@@ -124,8 +124,15 @@ def round(a, decimals=0, out=None):
 around = round
 
 
+def _of_plain_matrix(a, name, *args):
+    """``a.name(*args)``, but of a matrix the plain array's: NumPy's function gives it 1-D (or a scalar)."""
+    from . import matrix
+    a = _a(a)
+    return getattr(_n.Array, name)(a, *args) if isinstance(a, matrix) else getattr(a, name)(*args)
+
+
 def ravel(a, order="C"):
-    return _a(a).ravel(order)
+    return _of_plain_matrix(a, "ravel", order)
 
 
 def squeeze(a, axis=None):
@@ -153,11 +160,11 @@ def reshape(a, shape=None, order="C", *, newshape=None, copy=None):
 
 
 def diagonal(a, offset=0, axis1=0, axis2=1):
-    return _a(a).diagonal(offset, axis1, axis2)
+    return _of_plain_matrix(a, "diagonal", offset, axis1, axis2)
 
 
 def trace(a, offset=0, axis1=0, axis2=1, dtype=None, out=None):
-    return _a(a).trace(offset, axis1, axis2, dtype, out)
+    return _of_plain_matrix(a, "trace", offset, axis1, axis2, dtype, out)
 
 
 def take(a, indices, axis=None, out=None, mode="raise"):

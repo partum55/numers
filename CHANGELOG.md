@@ -56,6 +56,16 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `numers.nditer` and `numers.nested_iters`, with buffering, external loops, reductions and allocated operands.
 - `numers.asanyarray` keeps a `memmap`; `asarray`, `array`, `ascontiguousarray`, `broadcast_to` and the like give a
   plain `Array` of it, and `resize` refuses it, as NumPy does.
+- `numers.matrix`, `numers.asmatrix`, `numers.bmat`, `numers.matlib` and `r_['r', ...]`, `r_['c', ...]` and matrix
+  strings in `r_` and `c_`, deprecated as in NumPy (`PendingDeprecationWarning`). Operators, methods, indexing,
+  ufuncs and the functions for which NumPy does (`concatenate`, `dot`, `linalg.inv`, `median`, ...) keep a matrix a
+  matrix.
+
+### Changed
+
+- `numers.asarray` of an array subclass (`matrix`, `recarray`) returns a plain `Array` on the same memory, as
+  NumPy does; `numers.asanyarray` keeps the subclass. `array`, `copy`, `ascontiguousarray`, `require` with `'E'`,
+  `asarray_chkfinite`, `ravel`, `diagonal`, `trace` and `apply_over_axes` give plain results for a matrix.
 
 ## [1.1.0] - 2026-12-21
 

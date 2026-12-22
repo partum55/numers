@@ -144,12 +144,12 @@ def matrix_transpose(x, /):
 
 def trace(x, /, *, offset=0, dtype=None):
     """The sum along the diagonal of the last two axes."""
-    return _n._asarray(x, None, None, None).trace(offset, -2, -1, dtype)
+    return _n.Array.trace(_n._asarray(x, None, None, None), offset, -2, -1, dtype)
 
 
 def diagonal(x, /, *, offset=0):
     """The diagonal of the last two axes."""
-    return _n._asarray(x, None, None, None).diagonal(offset, -2, -1)
+    return _n.Array.diagonal(_n._asarray(x, None, None, None), offset, -2, -1)
 
 
 def __getattr__(name):

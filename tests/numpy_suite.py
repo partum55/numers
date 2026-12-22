@@ -189,6 +189,7 @@ sys.meta_path.insert(0, _Finder())
 def swap(text):
     text = re.sub(r"^(\s*)import numpy as np\s*$", r"\1import _numers_shim as np", text, flags=re.MULTILINE)
     text = re.sub(r"^(\s*)import numpy\.ma as ma\s*$", r"\1import _numers_shim.ma as ma", text, flags=re.MULTILINE)
+    text = re.sub(r"^(\s*)import numpy((?:\.(?!_)\w+)+) as ", r"\1import _numers_shim\2 as ", text, flags=re.MULTILINE)
     text = text.replace("from numpy._core.records import", "from _numers_shim.rec import")
     text = re.sub(r"^(\s*)from numpy import", r"\1from _numers_shim.top import", text, flags=re.MULTILINE)
     return re.sub(r"^(\s*)from numpy((?:\.(?!_)\w+)+) import", r"\1from _numers_shim\2 import", text, flags=re.MULTILINE)
@@ -237,7 +238,15 @@ def main():
                     shutil.copytree(f.parent, target / "tests")
                 path = target / "tests" / f.name
                 if name == "numers":
-                    path.write_text(swap(f.read_text()))
+                    text = swap(f.read_text())
+                    # Tests that another test module lends (matrixlib takes linalg's) run on numers too.
+                    for package, module in re.findall(r"from _numers_shim\.(\w+)\.tests\.(test_\w+) import", text):
+                        lender = source / package / "tests"
+                        copy = root / "suite" / package / "tests"
+                        if not copy.exists():
+                            shutil.copytree(lender, copy)
+                        (copy / f"{module}.py").write_text(swap((lender / f"{module}.py").read_text()))
+                    path.write_text(re.sub(r"from _numers_shim(\.\w+\.tests\.test_\w+ import)", r"from suite\1", text))
                 outcome[name] = run(root, path, ["-p", "_numers_shim"] if name == "numers" else [])
             base, ours = outcome["numpy"], outcome["numers"]
             lenient = any(v.startswith("collection failure") for v in ours.values())

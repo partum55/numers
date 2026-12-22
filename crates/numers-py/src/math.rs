@@ -4,7 +4,7 @@
 
 use pyo3::exceptions::{PyRuntimeError, PyRuntimeWarning, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 use numers::math_fn::{self, Bins, ConvolveMode, Spacing};
 use numers::{Array, DType};
@@ -168,12 +168,24 @@ pub fn _unary(
     new(py, r)
 }
 
+/// Whether the `dtype.type` of `x` is complex, as NumPy reads an object that has a dtype of its own;
+/// else whether the array made of `x` is.
+fn complex_obj(x: &Obj<'_>) -> PyResult<bool> {
+    if !x.is_instance_of::<PyArray>()
+        && let Ok(scalar) = x.getattr("dtype").and_then(|d| d.getattr("type"))
+    {
+        let complex = x.py().import("numers")?.getattr("complexfloating")?;
+        return scalar.cast::<PyType>()?.is_subclass(&complex);
+    }
+    Ok(numers::complex::iscomplexobj(&arr(x)?))
+}
+
 /// Whether the input has a complex dtype.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.iscomplexobj.html
 #[pyfunction]
 pub fn iscomplexobj(x: &Obj<'_>) -> PyResult<bool> {
-    Ok(numers::complex::iscomplexobj(&arr(x)?))
+    complex_obj(x)
 }
 
 /// Whether the input does not have a complex dtype.
@@ -181,7 +193,7 @@ pub fn iscomplexobj(x: &Obj<'_>) -> PyResult<bool> {
 /// See https://numpy.org/doc/stable/reference/generated/numpy.isrealobj.html
 #[pyfunction]
 pub fn isrealobj(x: &Obj<'_>) -> PyResult<bool> {
-    Ok(numers::complex::isrealobj(&arr(x)?))
+    Ok(!complex_obj(x)?)
 }
 
 /// The real part if all imaginary parts are close to zero, else the input.
@@ -269,6 +281,9 @@ pub fn diff(
     prepend: Option<&Obj<'_>>,
     append: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    if n == 0 {
+        return Ok(a.clone().unbind()); // NumPy gives the argument itself back
+    }
     let n = usize::try_from(n)
         .map_err(|_| PyValueError::new_err(format!("order must be non-negative but got {n}")))?;
     let (x, pre, app) = (arr(a)?, opt(prepend)?, opt(append)?);
@@ -655,6 +670,16 @@ fn bins_of<'a>(b: &Obj<'_>, edges: &'a mut Option<Array>) -> PyResult<Bins<'a>> 
     Ok(Bins::Array(edges.as_ref().expect("just set")))
 }
 
+fn estimator_takes_no_weights(bins: Option<&Obj<'_>>, weights: Option<&Obj<'_>>) -> PyResult<()> {
+    if weights.is_some_and(|w| !w.is_none()) && bins.is_some_and(|b| b.is_instance_of::<PyString>())
+    {
+        return Err(PyTypeError::new_err(
+            "Automated estimation of the number of bins is not supported for weighted data",
+        ));
+    }
+    Ok(())
+}
+
 fn range_of(r: Option<&Obj<'_>>) -> PyResult<Option<(f64, f64)>> {
     let Some(r) = r.filter(|r| !r.is_none()) else {
         return Ok(None);
@@ -688,6 +713,7 @@ pub fn histogram(
     density: Option<bool>,
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    estimator_takes_no_weights(bins, weights)?;
     let x = bool_input(py, arr(a)?)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {
@@ -714,11 +740,7 @@ pub fn histogram_bin_edges(
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     // Weights do not move the edges; only the estimators cannot take them.
-    if weights.is_some() && bins.is_some_and(|b| b.is_instance_of::<PyString>()) {
-        return Err(PyTypeError::new_err(
-            "Automated estimation of the number of bins is not supported for weighted data",
-        ));
-    }
+    estimator_takes_no_weights(bins, weights)?;
     let x = bool_input(py, arr(a)?)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {
@@ -734,18 +756,44 @@ pub fn histogram_bin_edges(
     )
 }
 
-/// `histogramdd(sample, bins)` with `sample` a sequence of D 1-d arrays (`histogram2d` in Python).
+/// `histogramdd(sample, bins)`, and `histogram2d` in Python.
 #[pyfunction]
-#[pyo3(signature = (samples, bins, range=None, density=false, weights=None))]
+#[pyo3(signature = (sample, bins, range=None, density=false, weights=None))]
 pub fn _histogramdd(
     py: Python<'_>,
-    samples: Vec<Bound<'_, PyAny>>,
-    bins: Vec<Bound<'_, PyAny>>,
+    sample: &Obj<'_>,
+    bins: &Obj<'_>,
     range: Option<Vec<Option<Bound<'_, PyAny>>>>,
     density: bool,
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let xs = samples.iter().map(arr).collect::<PyResult<Vec<_>>>()?;
+    let table = sample.hasattr("shape")? && sample.getattr("shape")?.len()? == 2;
+    let x = arr(sample)?;
+    let xs = guard(py, "histogramdd", || {
+        math_fn::histogramdd_coordinates(&x, table)
+    })?;
+    // One number of bins or estimator is for every coordinate.
+    let bins: Vec<Bound<'_, PyAny>> =
+        match bins.is_instance_of::<PyString>() || !bins.hasattr("__len__")? {
+            true => vec![bins.clone(); xs.len()],
+            false => bins.try_iter()?.collect::<PyResult<_>>()?,
+        };
+    let counts = bins
+        .iter()
+        .map(|b| {
+            if b.is_instance_of::<PyString>() {
+                return Ok(None);
+            }
+            let b = arr(b)?;
+            Ok(match b.ndim() {
+                0 => b.get_scalar(&[]).ok().and_then(|s| s.to_f64()),
+                _ => None,
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    guard(py, "histogramdd", || {
+        math_fn::check_histogramdd_bins(xs.len(), &counts)
+    })?;
     // `None` for one axis: the range of its samples.
     let range = match range {
         None => None,

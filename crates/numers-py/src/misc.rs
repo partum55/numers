@@ -286,10 +286,10 @@ pub fn shares_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: Option<isize>) -> PyRes
 
 /// Whether two arrays might have an element in common: whether the memory they span overlaps.
 #[pyfunction]
-#[pyo3(signature = (a, b, /, max_work=0))]
-pub fn may_share_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: isize) -> PyResult<bool> {
-    if max_work != 0 {
-        return shares_memory(a, b, Some(max_work));
+#[pyo3(signature = (a, b, /, max_work=None))]
+pub fn may_share_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: Option<isize>) -> PyResult<bool> {
+    if max_work.is_some_and(|w| w != 0) {
+        return shares_memory(a, b, max_work);
     }
     Ok(to_array_kept(a, None)?
         .0

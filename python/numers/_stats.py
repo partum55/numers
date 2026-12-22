@@ -1,7 +1,7 @@
 """Statistics and the ``nan*`` functions."""
 
 from . import _numers as _n
-from ._methods import _masked_aware
+from ._methods import _about, _masked_aware
 
 average = _masked_aware(_n.average)
 
@@ -41,12 +41,12 @@ def nanmax(a, axis=None, out=None, keepdims=False, initial=None, where=None):
 
 def _spread(name):
     def f(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
-        if mean is not None:
-            raise NotImplementedError(f"numers: {name} takes no mean=")
         if correction is not None:
             if ddof != 0:
                 raise ValueError("ddof and correction can't be provided simultaneously.")
             ddof = correction
+        if mean is not None:
+            return _about(name, a, mean, axis, keepdims, ddof, dtype, out, where)
         return _nan(name, a, axis, keepdims, ddof, dtype, out, None, where)
     f.__name__ = f.__qualname__ = name
     return f

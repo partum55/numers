@@ -60,6 +60,25 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `array(subok=True)`; `asanyarray` keeps masked and record arrays, and `asarray` makes plain arrays of them;
   `Array.view(cls)` calls `__array_finalize__`; `Array.choose` takes the choices one by one; `Array.flags` has `fnc`,
   `forc`, `behaved`, `carray` and `farray`.
+- `loadtxt`, `genfromtxt` and `savetxt` work with strings and times, read `.gz`, `.bz2` and `.xz` files and other
+  encodings, and raise NumPy's errors for bad control characters, row widths and arguments; `loadtxt` converters may
+  give text and work with structured dtypes. `genfromtxt` takes `unpack` and `encoding="bytes"`.
+- Times: `full` turns NaN into NaT; `median`, `percentile`, the `nan*` functions and `diff` work with them.
+- The `nan*` functions warn about slices of NaN alone in NumPy's words.
+- `histogram` keeps the dtype of its weights; `histogramdd` reads a list as coordinates and checks `bins`.
+- `random`: bounds past 64 bits, `shuffle` of strings, `__getstate__` of the bit generators, `out=` that is not
+  contiguous raises, and a Python `int` or `bool` from `integers` only for those two as `dtype`.
+- A ufunc whose `where` mask or input holds the memory of `out` by way of an exchange protocol copies it first.
+- `accumulate` and `reduceat` take `axis=None` for one axis; `may_share_memory` takes `max_work=None`.
+- Smaller ones: `ediff1d` messages and casts, `interp` of nothing, `diff(n=0)`, `ones` of `V0`, `unpackbits` with too negative a `count`, `view` of an empty
+  array, `astype(subok=)`, `__array_wrap__`, `match` on arrays, `NpzFile.f`, `np.float32(array)`, unbroadcast
+  results of `broadcast_arrays` stay writeable.
+- `var`, `std`, `nanvar` and `nanstd` take `mean=`; `np.float64(a)`, `np.bool_(a)` and `np.complex128(a)` of an array are
+  arrays; `permuted` takes strings, times and records; `nancumsum` and `diff(prepend=, append=)` work with times;
+  `iscomplexobj` reads the `dtype` of an object that has one.
+- Percentiles, medians and `nanargmin`/`nanargmax` of times are exact and round as NumPy's; `random` raises
+  `OverflowError` for a count past `int64`; `histogram(density=True)` with complex weights divides by their complex sum;
+  `loadtxt` reads lines of bytes in any `encoding` and refuses a delimiter of more than one character.
 
 ### Changed
 - `numers.ma.MaskedArray` is a subclass of `numers.Array` (as in NumPy), and `ma.masked_array` is the class itself.

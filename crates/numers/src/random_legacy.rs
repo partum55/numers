@@ -10,9 +10,10 @@
 use std::f64::consts::PI;
 
 use crate::random::{
-    BitGenerator, Cons, Generator, IntParam, Mt19937, Param, SeedSequence, any_of, check_mean_cov,
-    check_pvals, check_triangle, int_param_shape, kahan_sum, loggam, named, param_shape,
-    resolve_all, resolve_f64_param, resolve_i128_param, resolve_sample_shape, urns, value_error,
+    BitGenerator, Cons, Generator, IntParam, Mt19937, Param, SeedSequence, any_of, check_counts,
+    check_mean_cov, check_pvals, check_triangle, int_param_shape, kahan_sum, loggam, named,
+    param_shape, resolve_all, resolve_f64_param, resolve_i128_param, resolve_sample_shape, urns,
+    value_error,
 };
 use crate::{Array, DType, Error, Item, Result};
 
@@ -858,6 +859,7 @@ impl RandomState {
         p: Param<'_>,
         size: Option<&[usize]>,
     ) -> Result<Array> {
+        check_counts(&[&n])?;
         Cons::Unit.check(&p, "p")?;
         let shape = resolve_sample_shape(&[param_shape(&p), int_param_shape(&n)], size)?;
         let ps = resolve_f64_param(p, &shape, |_| true)?;

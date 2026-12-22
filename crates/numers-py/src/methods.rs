@@ -478,7 +478,7 @@ macro_rules! moment {
                     return reduce(slf, $what, "divide", axis, dtype, out, keepdims, ddof, None, r#where);
                 };
                 let py = slf.py();
-                let a = inner(slf);
+                let a = values(slf)?;
                 // `a - mean` as the ufunc takes it: a Python number keeps the precision of `a`.
                 let args = [&plain(slf.as_any())?, &plain(mean)?];
                 let dev = crate::array::ufunc(py, Ufunc::Subtract, &args, None)?
@@ -498,9 +498,17 @@ macro_rules! moment {
                     where_: mask.as_ref(),
                     ..Default::default()
                 };
-                let r = guard_sized(py, "divide", a.len(), || {
+                let (r, bad) = guard_sized(py, "divide", a.len(), || {
                     numers::reduce::moment_about(&a, &dev, $what, axes.as_deref(), opts)
                 })?;
+                if bad {
+                    PyErr::warn(
+                        py,
+                        &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(),
+                        c"Degrees of freedom <= 0 for slice",
+                        1,
+                    )?;
+                }
                 result(py, r, out)
             }
         }

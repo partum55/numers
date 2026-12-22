@@ -368,8 +368,9 @@ pub enum AxisArg {
 }
 
 /// `axis=` of a method that works along one axis only.
-fn one_axis(axis: Option<AxisArg>, method: &str) -> PyResult<isize> {
+fn one_axis(axis: Option<AxisArg>, method: &str, ndim: usize) -> PyResult<isize> {
     match axis {
+        None if ndim == 1 => Ok(0), // every axis of one is its only one
         Some(AxisArg::One(i)) => Ok(i),
         Some(AxisArg::Many(v)) if v.len() == 1 => Ok(v[0]),
         _ => Err(PyValueError::new_err(format!(
@@ -1130,7 +1131,7 @@ impl PyUfunc {
         if a.ndim() == 0 {
             return Err(PyTypeError::new_err("cannot accumulate on a scalar"));
         }
-        let axis = one_axis(axis, "accumulate")?;
+        let axis = one_axis(axis, "accumulate", a.ndim())?;
         let dtype = dtype_of(dtype.as_ref())?;
         let ([out], _) = out.one()?;
         let wrap = wrapper(array).filter(|_| out.is_none());
@@ -1161,7 +1162,7 @@ impl PyUfunc {
         if a.ndim() == 0 {
             return Err(PyTypeError::new_err("cannot reduceat on a scalar"));
         }
-        let axis = one_axis(axis, "reduceat")?;
+        let axis = one_axis(axis, "reduceat", a.ndim())?;
         let dtype = dtype_of(dtype.as_ref())?;
         let ([out], _) = out.one()?;
         let wrap = wrapper(array).filter(|_| out.is_none());

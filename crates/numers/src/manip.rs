@@ -1946,7 +1946,9 @@ pub fn unpackbits(
     let out_len = match count {
         None => bits,
         Some(c) if c >= 0 => c as usize,
-        Some(c) => bits.saturating_sub(c.unsigned_abs()),
+        Some(c) => bits
+            .checked_sub(c.unsigned_abs())
+            .ok_or_else(|| Error::value("-count larger than number of elements"))?,
     };
     let mut out_shape = src.shape().to_vec();
     out_shape[ax] = out_len;

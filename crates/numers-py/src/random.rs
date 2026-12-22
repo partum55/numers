@@ -6,8 +6,8 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pyo3::exceptions::{
-    PyAttributeError, PyNotImplementedError, PyRuntimeWarning, PyTypeError, PyUserWarning,
-    PyValueError,
+    PyAttributeError, PyNotImplementedError, PyOverflowError, PyRuntimeWarning, PyTypeError,
+    PyUserWarning, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyFloat, PyString, PyTuple, PyType};
@@ -471,6 +471,13 @@ impl PyBitGenerator {
         lock(&self.seed_seq).as_ref().map(|s| s.clone_ref(py))
     }
 
+    fn __getstate__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyDict>, Option<Py<PySeedSequence>>)> {
+        Ok((self.state(py)?, self.seed_seq(py)))
+    }
+
     #[getter]
     fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         state_dict(py, &self.rng(py))
@@ -826,7 +833,11 @@ fn fp(o: &Obj<'_>) -> PyResult<F> {
     {
         return Ok(F::S(v));
     }
-    Ok(F::A(to_array(o, None)?.0))
+    match to_array(o, None) {
+        // A list with `2**64` in it is one of floats here.
+        Err(e) if e.is_instance_of::<PyOverflowError>(o.py()) => Ok(F::A(floats(o)?)),
+        a => Ok(F::A(a?.0)),
+    }
 }
 
 /// `fp` of an optional argument, `default` when it is missing.
@@ -838,6 +849,8 @@ fn fpd(o: Option<&Obj<'_>>, default: f64) -> PyResult<F> {
 pub enum I {
     S(i128),
     A(Array),
+    /// A sequence with numbers that no integer dtype holds.
+    Wide(Vec<i128>, [usize; 1]),
 }
 
 impl<'py> FromPyObject<'_, 'py> for I {
@@ -853,6 +866,7 @@ impl I {
         match self {
             I::S(v) => IntParam::Wide(*v),
             I::A(a) => IntParam::Array(a),
+            I::Wide(v, shape) => IntParam::WideArray(v, shape),
         }
     }
 }
@@ -878,7 +892,16 @@ fn ints(o: &Obj<'_>, truncate: bool) -> PyResult<I> {
     {
         return Ok(I::S(v));
     }
-    let a = to_array(o, None)?.0;
+    let a = match to_array(o, None) {
+        Ok(a) => a.0,
+        // `-2**63 - 1` or `2**64` in a list is out of bounds or an open end, not a bad array.
+        Err(e) if e.is_instance_of::<PyOverflowError>(o.py()) => {
+            let v: Vec<i128> = o.extract().map_err(|_| e)?;
+            let shape = [v.len()];
+            return Ok(I::Wide(v, shape));
+        }
+        Err(e) => return Err(e),
+    };
     Ok(I::A(if truncate && a.dtype().kind_char() == 'f' {
         guard(o.py(), "astype", || a.astype(DType::I64))?
     } else {
@@ -896,6 +919,29 @@ pub fn int_like(o: &Obj<'_>) -> Option<i64> {
 
 pub fn arr(o: &Obj<'_>) -> PyResult<Array> {
     Ok(to_array(o, None)?.0)
+}
+
+/// `p` of `choice`, cast to `float64` as NumPy casts it. `float16` and `float32` keep their dtype,
+/// which sets how close to 1 the sum has to be.
+pub fn weights(p: &Obj<'_>) -> PyResult<Array> {
+    match arr(p) {
+        Ok(a) if matches!(a.dtype(), DType::F16 | DType::F32) => Ok(a),
+        _ => floats(p),
+    }
+}
+
+/// `o` as `float64`. What no dtype holds (`None`, `Fraction`, `2**64`) is read number by number, as
+/// NumPy casts objects: `None` is NaN.
+fn floats(o: &Obj<'_>) -> PyResult<Array> {
+    match to_array(o, Some(DType::F64)) {
+        Ok(a) => Ok(a.0),
+        Err(e) => {
+            let each: Vec<Option<f64>> = o.extract().map_err(|_| e)?;
+            let values: Vec<f64> = each.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+            let shape = [values.len()];
+            guard(o.py(), "asarray", || Array::from_vec(values, &shape))
+        }
+    }
 }
 
 /// Shuffles the items of a mutable sequence with the permutation of `0..n` that `perm` draws:
@@ -934,6 +980,11 @@ pub fn in_place(x: &Obj<'_>) -> PyResult<Option<Array>> {
 /// The array of an `out=` argument, checked against `size=` and `dtype=`.
 fn out_array(o: &Bound<'_, PyArray>, size: Option<&Obj<'_>>, dt: DType) -> PyResult<Array> {
     let a = o.borrow().inner.clone();
+    if !(a.is_c_contiguous() || a.is_f_contiguous()) {
+        return Err(PyValueError::new_err(
+            "Supplied output array is not contiguous, writable or aligned.",
+        ));
+    }
     if shape(size)?.is_some_and(|s| s != a.shape()) {
         return Err(PyValueError::new_err(
             "size must match out.shape when used together",
@@ -1038,8 +1089,11 @@ impl PyGenerator {
         ))
     }
 
-    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> (Bound<'py, PyType>, (Py<PyBitGenerator>,)) {
-        (slf.get_type(), (slf.get().bit_generator(slf.py()),))
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> (Bound<'py, PyType>, (Py<PyBitGenerator>,), Option<()>) {
+        // NumPy's third part, the state, which lives in the bit generator.
+        (slf.get_type(), (slf.get().bit_generator(slf.py()),), None)
     }
 
     /// New independent generators.
@@ -1136,7 +1190,11 @@ impl PyGenerator {
         let a = self.run(py, "integers", |g| {
             g.integers(lo.p(), hi.as_ref().map(I::p), sz.as_deref(), dt, endpoint)
         })?;
-        match sz.is_none() && a.ndim() == 0 && dt != DType::Bool {
+        // A Python number for `dtype=int` and `bool`, a numers scalar for the others.
+        let builtin = dtype.is_some_and(|d| {
+            d.is(py.get_type::<pyo3::types::PyInt>()) || d.is(py.get_type::<pyo3::types::PyBool>())
+        });
+        match sz.is_none() && a.ndim() == 0 && !builtin {
             true => result(py, a, None),
             false => sample(py, a, sz.is_none()),
         }
@@ -1165,10 +1223,7 @@ impl PyGenerator {
         axis: isize,
         shuffle: bool,
     ) -> PyResult<Py<PyAny>> {
-        let p = p
-            .map(|p| to_array(p, Some(DType::F64)))
-            .transpose()?
-            .map(|t| t.0);
+        let p = p.map(weights).transpose()?;
         let sz = shape(size)?;
         let s = sz.clone().unwrap_or_default();
         if let Some(n) = int_like(a) {
@@ -1797,7 +1852,15 @@ impl PyGenerator {
                 ));
             }
         };
-        let c = arr(colors)?;
+        let mut c = arr(colors)?;
+        if c.ndim() != 1 || !(c.is_empty() || c.dtype().is_integer()) {
+            return Err(PyValueError::new_err(
+                "colors must be a one-dimensional sequence of nonnegative integers",
+            ));
+        }
+        if c.is_empty() {
+            c = guard(py, "multivariate_hypergeometric", || c.astype(DType::I64))?;
+        }
         self.draw(py, "multivariate_hypergeometric", size, move |g, s| {
             draw(g, &c, nsample, s)
         })

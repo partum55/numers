@@ -59,27 +59,22 @@ def angle(z, deg=False):
 
 
 def real(val):
-    if isinstance(val, _n.Array):  # no conversion to make: skip the import
+    if isinstance(val, (_n.Array, int, float, complex)):  # a number stays a number, as in NumPy
         return val.real
     from . import asarray
     return asarray(val).real
 
 
 def imag(val):
-    if isinstance(val, _n.Array):
+    if isinstance(val, (_n.Array, int, float, complex)):
         return val.imag
     from . import asarray
     return asarray(val).imag
 
 
 def histogramdd(sample, bins=10, range=None, density=None, weights=None):
-    from . import asarray
-    s = asarray(sample)
-    cols = [s[:, k] for k in builtins_range(s.shape[1])] if s.ndim == 2 else list(sample)
-    if isinstance(bins, (int, str)):
-        bins = [bins] * len(cols)
     range = None if range is None else list(range)
-    return _n._histogramdd(cols, list(bins), range, bool(density), weights)
+    return _n._histogramdd(sample, bins, range, bool(density), weights)
 
 
 def histogram2d(x, y, bins=10, range=None, density=None, weights=None):

@@ -80,6 +80,10 @@ impl Array {
 
     /// One-initialized array of `dtype` and `shape` laid out in `order`.
     pub fn ones(dtype: DType, shape: &[usize], order: Order) -> Result<Self> {
+        // There is nothing to set in elements without bytes.
+        if matches!(dtype, DType::Opaque { size: 0, .. }) {
+            return Self::zeros(dtype, shape, order);
+        }
         if matches!(dtype, DType::Opaque { .. }) {
             return Err(Error::UnsupportedDType { op: "ones", dtype });
         }
@@ -369,11 +373,16 @@ impl Array {
 
     /// Conservative check for whether writing `self` could affect reads from `other`.
     pub fn may_overlap(&self, other: &Array) -> bool {
-        if !self.shares_storage(other) || self.is_empty() || other.is_empty() {
+        if self.is_empty() || other.is_empty() {
             return false;
         }
-        let (a_low, a_high) = self.byte_bounds();
-        let (b_low, b_high) = other.byte_bounds();
+        // By address: two arrays may hold the same memory by way of an exchange protocol.
+        let span = |a: &Array| {
+            let base = a.storage.as_ptr() as usize;
+            let (low, high) = a.byte_bounds();
+            (base.wrapping_add(low), base.wrapping_add(high))
+        };
+        let ((a_low, a_high), (b_low, b_high)) = (span(self), span(other));
         a_low < b_high && b_low < a_high
     }
 
@@ -516,7 +525,9 @@ impl Array {
         let n = self.ndim();
         let last = n.checked_sub(1).ok_or(Error::InvalidValue)?;
         let bytes = self.shape()[last] * old;
-        if (self.shape()[last] > 1 && self.strides()[last] != old as isize) || old == 0 {
+        // The strides of an empty array say nothing about where its elements are.
+        let apart = !self.is_empty() && self.strides()[last] != old as isize;
+        if (self.shape()[last] > 1 && apart) || old == 0 {
             return Err(Error::InvalidValue);
         }
         if new < old && (new == 0 || !old.is_multiple_of(new)) {
@@ -613,6 +624,11 @@ impl Array {
 
     /// Broadcast view onto `shape` without copying.
     pub fn broadcast_to(&self, shape: &[usize]) -> Result<Self> {
+        if self.ndim() > shape.len() {
+            return Err(Error::value(
+                "input operand has more dimensions than allowed by the axis remapping",
+            ));
+        }
         let strides = crate::layout::broadcast_strides(self.shape(), self.strides(), shape)?;
         self.view(0, shape, &strides)
     }

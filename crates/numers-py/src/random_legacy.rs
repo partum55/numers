@@ -17,7 +17,7 @@ use crate::convert::to_array_kept;
 use crate::dtype::to_dtype;
 use crate::random::{
     F, I, PyBitGenerator, PyMt19937, Size, arr, bit_generator_of, bound, in_place, int_like,
-    legacy_state, lock, restore, rng_name, sample, shuffle_items, state_dict,
+    legacy_state, lock, restore, rng_name, sample, shuffle_items, state_dict, weights,
 };
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -292,7 +292,7 @@ impl PyRandomState {
         replace: bool,
         p: Option<&Obj<'_>>,
     ) -> Draw {
-        let p = p.map(arr).transpose()?;
+        let p = p.map(weights).transpose()?;
         let (one, shape) = (size.is_none(), size.map(|s| s.0).unwrap_or_default());
         if let Some(n) = int_like(a) {
             let r = self.run(py, "choice", |r| {
@@ -348,6 +348,10 @@ impl PyRandomState {
     ) -> Draw {
         let n: i64 = py.get_type::<PyInt>().call1((n,))?.extract()?;
         let p = arr(pvals)?;
+        if p.ndim() == 0 {
+            // `RandomState` says so with another error than `Generator`.
+            return Err(PyTypeError::new_err("pvals must be a 1-d sequence"));
+        }
         self.draw(py, "multinomial", size, |r, s| r.multinomial(n, &p, s))
     }
 

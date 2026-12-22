@@ -65,14 +65,23 @@ def _ddof(ddof, correction):
     return correction
 
 
+def _about(kind, a, mean, axis, keepdims, ddof, dtype, out, where):
+    """``nanvar`` or ``nanstd`` (``kind``) with ``mean=``."""
+    if getattr(type(a), "_numers_functions", None) is not None:
+        raise NotImplementedError(f"numers: {kind} of a masked array takes no mean=")
+    return _n._var_about(kind, a, mean, axis, keepdims, ddof, dtype, out, where)
+
+
 def var(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
+    ddof = _ddof(ddof, correction)
     given = {} if mean is None else {"mean": mean}  # subclasses such as `matrix` take no `mean=`
-    return _a(a).var(axis, dtype, out, _ddof(ddof, correction), keepdims, where=where, **given)
+    return _a(a).var(axis, dtype, out, ddof, keepdims, where=where, **given)
 
 
 def std(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
+    ddof = _ddof(ddof, correction)
     given = {} if mean is None else {"mean": mean}  # subclasses such as `matrix` take no `mean=`
-    return _a(a).std(axis, dtype, out, _ddof(ddof, correction), keepdims, where=where, **given)
+    return _a(a).std(axis, dtype, out, ddof, keepdims, where=where, **given)
 
 
 def any(a, axis=None, out=None, keepdims=False, *, where=None):

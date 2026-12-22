@@ -11,14 +11,16 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
 use numers::io::FileKind;
-use numers::io_text::{self, Converter, Encoding, Fmt, GenFromTxt, LoadTxt, SaveTxt};
-use numers::{Array, DType, Error, Scalar, io_binary, io_npz};
+use numers::io_text::{
+    self, Converter, ElementConverter, Encoding, Fmt, GenFromTxt, LoadTxt, SaveTxt,
+};
+use numers::{Array, DType, Element, Error, Scalar, io_binary, io_npz};
 
 use crate::array::PyArray;
 use crate::convert::{like_call, other_like, to_array, to_array_kept};
 use crate::dtype::to_dtype;
 use crate::error::guard;
-use crate::scalar::{coerce, infer};
+use crate::scalar::{coerce, element_of, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -111,28 +113,34 @@ type Raised = Mutex<Option<PyErr>>;
 
 /// `converters=`: a dict of callables by column, or one for every column. They get the field as `str`,
 /// or as `bytes` with `encoding='bytes'`. With `same_type` their results must have the dtype of the
-/// array (NumPy makes a structured array of other ones).
+/// array (NumPy makes a structured array of other ones). For a dtype that is not numeric they give
+/// any element.
 fn converters<'a>(
     obj: Option<&Obj<'_>>,
     dtype: Option<DType>,
     bytes: bool,
     same_type: bool,
     raised: &'a Raised,
-) -> PyResult<Vec<(Option<isize>, Converter<'a>)>> {
+) -> PyResult<Vec<(Option<isize>, ElementConverter<'a>)>> {
     let Some(obj) = obj.filter(|o| !o.is_none()) else {
         return Ok(Vec::new());
     };
-    let converter = |f: Bound<'_, PyAny>| -> Converter<'a> {
+    let converter = |f: Bound<'_, PyAny>| -> ElementConverter<'a> {
         let f = f.unbind();
-        let call = move |py: Python<'_>, s: &str| -> PyResult<Scalar> {
+        let call = move |py: Python<'_>, s: &str| -> PyResult<Element> {
             let r = if bytes {
                 let latin1: Vec<u8> = s.chars().map(|c| c as u8).collect();
                 f.bind(py).call1((PyBytes::new(py, &latin1),))?
             } else {
                 f.bind(py).call1((s,))?
             };
+            if dtype.is_some_and(|d| !d.is_numeric()) {
+                return element_of(&r)?.ok_or_else(|| {
+                    PyTypeError::new_err("a converter gave a value that no element can hold")
+                });
+            }
             let Some(dtype) = dtype else {
-                return infer(&r)?.ok_or_else(|| {
+                return infer(&r)?.map(Element::Scalar).ok_or_else(|| {
                     PyNotImplementedError::new_err(
                         "numers: with dtype=None the converters must return numbers or booleans \
                          (NumPy makes a structured array of other values, which numers does not have)",
@@ -146,9 +154,9 @@ fn converters<'a>(
                 )));
             }
             if r.is_none() && (dtype.is_float() || dtype.is_complex()) {
-                return coerce(&f64::NAN.into_pyobject(py)?.into_any(), dtype);
+                return coerce(&f64::NAN.into_pyobject(py)?.into_any(), dtype).map(Element::Scalar);
             }
-            coerce(&r, dtype)
+            coerce(&r, dtype).map(Element::Scalar)
         };
         Box::new(move |s| {
             Python::attach(|py| call(py, s)).map_err(|e| {
@@ -191,6 +199,29 @@ fn converters<'a>(
         ));
     }
     Ok(vec![(None, converter(obj.clone()))])
+}
+
+/// NumPy's checks of the counts of `loadtxt`, before the file is opened.
+#[pyfunction]
+pub fn _loadtxt_counts(
+    py: Python<'_>,
+    ndmin: &Obj<'_>,
+    skiprows: &Obj<'_>,
+    max_rows: Option<&Obj<'_>>,
+) -> PyResult<()> {
+    let count = |n: &Obj<'_>| {
+        n.extract::<i64>()
+            .map_err(|_| PyTypeError::new_err("argument must be an integer"))
+    };
+    // What is no number is as wrong for `ndmin` as a number out of range.
+    let ndmin = ndmin
+        .extract::<i64>()
+        .map_err(|_| PyValueError::new_err(format!("Illegal value of ndmin keyword: {ndmin}")))?;
+    let skiprows = count(skiprows)?;
+    let max_rows = max_rows.filter(|n| !n.is_none()).map(count).transpose()?;
+    guard(py, "loadtxt", || {
+        io_text::check_loadtxt_counts(ndmin, skiprows, max_rows)
+    })
 }
 
 #[pyfunction]
@@ -241,7 +272,9 @@ pub fn _loadtxt(
         false,
         &raised,
     )?;
-    let r = guard(py, "loadtxt", || io_text::loadtxt_with(data, &o, &mut with));
+    let r = guard(py, "loadtxt", || {
+        io_text::loadtxt_elements(data, &o, &mut with)
+    });
     drop(with);
     let r = r.map_err(|e| {
         let e = as_value_error(e);
@@ -263,7 +296,7 @@ fn as_value_error(e: PyErr) -> PyErr {
 }
 
 #[pyfunction]
-#[pyo3(signature = (data, dtype, comments, delimiter, skip_header, skip_footer, usecols, missing_values, filling_values, ndmin, encoding_name, convert, names=None))]
+#[pyo3(signature = (data, dtype, comments, delimiter, skip_header, skip_footer, usecols, missing_values, filling_values, ndmin, encoding_name, convert, names=None, unpack=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn _genfromtxt(
     py: Python<'_>,
@@ -280,6 +313,7 @@ pub fn _genfromtxt(
     encoding_name: Option<&str>,
     convert: Option<&Obj<'_>>,
     names: Option<&Obj<'_>>,
+    unpack: bool,
 ) -> PyResult<Py<PyAny>> {
     // `True` reads them from the file; a string has them between commas.
     let flag = names.filter(|n| n.is_instance_of::<pyo3::types::PyBool>());
@@ -328,17 +362,41 @@ pub fn _genfromtxt(
         names,
         names_from_header: from_header,
         usecol_names,
+        unpack,
+        text_as_bytes: encoding_name == Some("bytes"),
     };
     let raised = Raised::default();
-    let bytes = encoding_name == Some("bytes");
-    let mut with = converters(convert, o.dtype, bytes, true, &raised)?;
+    let bytes = o.text_as_bytes;
+    // `genfromtxt` converts to numbers only.
+    let mut with: Vec<(Option<isize>, Converter<'_>)> =
+        converters(convert, o.dtype, bytes, true, &raised)?
+            .into_iter()
+            .map(|(column, mut f)| {
+                let f: Converter<'_> = Box::new(move |s| match f(s)? {
+                    Element::Scalar(v) => Ok(v),
+                    _ => Err(Error::Type("a converter gave no number".into())),
+                });
+                (column, f)
+            })
+            .collect();
     let r = guard(py, "genfromtxt", || {
         io_text::genfromtxt_with(data, &o, &mut with)
     });
     drop(with);
     match raised.into_inner().expect("no panic with it") {
         Some(e) => Err(e),
-        None => new(py, r.map_err(as_value_error)?),
+        None => {
+            let r = r.map_err(as_value_error)?;
+            if bytes && o.dtype.is_none() {
+                let category = py
+                    .import("numers.exceptions")?
+                    .getattr("VisibleDeprecationWarning")?;
+                let msg = c"Reading unicode strings without specifying the encoding argument is \
+                            deprecated. Set the encoding, use None for the system default.";
+                PyErr::warn(py, &category, msg, 2)?;
+            }
+            new(py, r)
+        }
     }
 }
 

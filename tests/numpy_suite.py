@@ -70,6 +70,53 @@ _collecting = True
 _lenient = os.environ.get("NUMERS_SHIM_LENIENT") == "1"
 
 
+# Data a test module holds that is numpy's scalar types, scalars, dtypes and ufuncs (from a private
+# import like numpy._core's `sctypes`, or a lenient collection) becomes numers': `type(x) is np.bool`
+# must not compare numpy with numers. Parametrize values, module globals and class attributes change
+# together, so that one still finds the other. Ids are already made, so they stay NumPy's.
+def _ported(value):
+    if isinstance(value, type):
+        if issubclass(value, numpy.generic) and value.__module__ == "numpy":
+            return getattr(numers, value.__name__, value)
+    elif isinstance(value, numpy.ufunc):
+        return getattr(numers, value.__name__, value)
+    elif isinstance(value, numpy.dtype):
+        if value.isnative and value.fields is None and value.kind in "?biufcSUmM" and value.char not in "gG":
+            return numers.dtype(value.str)
+    elif isinstance(value, numpy.generic) and value.dtype.kind in "?biufc" and value.dtype.char not in "gG":
+        return getattr(numers, value.dtype.name)(value.item())
+    elif type(value) in (list, tuple):
+        ported = [_ported(v) for v in value]
+        if any(a is not b for a, b in zip(ported, value)):
+            return type(value)(ported)
+    elif type(value) is dict:
+        ported = [(_ported(k), _ported(v)) for k, v in value.items()]
+        if any(a is not c or b is not d for (a, b), (c, d) in zip(ported, value.items())):
+            return dict(ported)
+    return value
+
+
+def _port_names(owner):
+    for name, value in list(vars(owner).items()):
+        if not name.startswith("__"):
+            ported = _ported(value)
+            if ported is not value:
+                setattr(owner, name, ported)
+
+
+def pytest_collection_modifyitems(items):
+    owners = {}
+    for item in items:
+        for owner in (getattr(item, "module", None), getattr(item, "cls", None)):
+            if owner is not None:
+                owners[owner] = None
+        params = getattr(getattr(item, "callspec", None), "params", {})
+        for name, value in params.items():
+            params[name] = _ported(value)
+    for owner in owners:
+        _port_names(owner)
+
+
 def pytest_collection_finish(session):
     global _collecting
     _collecting = False
@@ -147,7 +194,8 @@ def swap(text):
 
 def run(root, path, plugin, lenient=False):
     report = root / f"{path.stem}-{path.parent.parent.name}.xml"
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")]),
+    # A fixed hash seed: NumPy parametrizes some tests from a set, so ids would name other cases each run.
+    env = dict(os.environ, PYTHONHASHSEED="0", PYTHONPATH=os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")]),
                NUMERS_SHIM_LOG=str(root / "borrowed.txt"), NUMERS_SHIM_LENIENT=str(int(lenient)))
     done = subprocess.run([sys.executable, "-m", "pytest", *plugin, "-q", "-n", os.environ.get("NUMERS_SUITE_JOBS", "8"), "--timeout=60", "--tb=native", "--continue-on-collection-errors",
                            "-p", "no:cacheprovider", "-p", "no:randomly", f"--junitxml={report}", "-o", "junit_family=xunit1",

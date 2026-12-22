@@ -134,7 +134,7 @@ def _lookup(real, path, fallback=None, lenient=False):
     def __getattr__(name):
         if lenient and _collecting and _lenient and not name.startswith("pytest"):
             return getattr(numpy, name)
-        if name.startswith(("__", "pytest")):
+        if name.startswith(("__", "pytest")) and name != "__all__":
             raise AttributeError(name)
         for module in (real, fallback):
             if module is not None and hasattr(module, name):

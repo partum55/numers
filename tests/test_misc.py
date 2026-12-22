@@ -241,9 +241,11 @@ def test_typing():
     def f(a: npt.ArrayLike, d: npt.DTypeLike) -> npt.NDArray[nr.float64]: ...
 
     hint = typing.get_type_hints(f)["return"]
-    assert typing.get_origin(hint) is nr.Array
-    assert typing.get_args(hint)[1] == nr.dtype[nr.float64] and nr.dtype[nr.float64].__origin__ is nr.dtype
-    assert dir(npt) == [n for n in dir(np.typing) if n[0] != "_"] and npt.NDArray[typing.Any].__args__[1].__args__ == (typing.Any,)
+    # As in NumPy, these are `type` aliases.
+    assert typing.get_origin(hint) is npt.NDArray and typing.get_args(hint) == (nr.float64,)
+    array = npt.NDArray.__value__
+    assert array.__origin__ is nr.Array and array.__args__[1].__origin__ is nr.dtype
+    assert dir(npt) == [n for n in dir(np.typing) if n[0] != "_"] and npt.NDArray[typing.Any].__args__ == (typing.Any,)
     with pytest.warns(DeprecationWarning, match="NBitBase"):
         base = npt.NBitBase
     assert issubclass(npt._8Bit, npt._64Bit) and issubclass(npt._64Bit, base)

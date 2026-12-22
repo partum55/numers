@@ -4,7 +4,6 @@ from collections.abc import Buffer as _Buffer
 from collections.abc import Sequence as _Sequence
 from typing import Any as _Any
 from typing import Protocol as _Protocol
-from typing import TypeVar as _TypeVar
 from typing import runtime_checkable as _runtime_checkable
 
 from ._numers import Array as _Array
@@ -12,8 +11,6 @@ from ._numers import dtype as _dtype
 from ._scalars import generic as _generic
 
 __all__ = ["ArrayLike", "DTypeLike", "NBitBase", "NDArray"]  # noqa: F822  (NBitBase warns, below)
-
-_ScalarT = _TypeVar("_ScalarT", bound=_generic)
 
 
 @_runtime_checkable
@@ -31,10 +28,10 @@ class _SupportsDType(_Protocol):
     def dtype(self): ...
 
 
-NDArray = _Array[tuple[_Any, ...], _dtype[_ScalarT]]
-ArrayLike = (_Array | _generic | _Buffer | _SupportsArray | _Sequence[_Any] | bool | int | float | complex | str
+type NDArray[ScalarT: _generic] = _Array[tuple[_Any, ...], _dtype[ScalarT]]
+type ArrayLike = (_Array | _generic | _Buffer | _SupportsArray | _Sequence[_Any] | bool | int | float | complex | str
              | bytes)
-DTypeLike = type[_Any] | _dtype[_Any] | _SupportsDType | tuple[_Any, _Any] | list[_Any] | dict[str, _Any] | str | None
+type DTypeLike = type[_Any] | _dtype[_Any] | _SupportsDType | tuple[_Any, _Any] | list[_Any] | dict[str, _Any] | str | None
 
 
 class _NBitBase:

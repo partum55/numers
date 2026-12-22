@@ -278,3 +278,161 @@ def test_scalar_defers_to_array_ufunc_none(op):
         setattr(Own, name, lambda self, other: "own")
     for m in (np, nu):
         assert op(m.float64(1), Own(2)) == "own"
+
+
+@pytest.mark.parametrize("name", ["var", "std"])
+@pytest.mark.parametrize("shape, axis", [((3,), 0), ((), None)])
+def test_moment_about_a_mean_writes_out(name, shape, axis):
+    def run(m):
+        out = m.zeros(shape)
+        got = getattr(m, name)(m.arange(6.0).reshape(2, 3), axis=axis, mean=1.0, out=out)
+        assert got is out
+        return out
+
+    same(run)
+
+
+def test_moment_about_a_mean_writes_an_int_out():
+    out = nu.zeros(3, int)
+    assert nu.arange(6.0).reshape(2, 3).var(axis=0, mean=1.0, out=out) is out
+    assert out.tolist() == [2, 4, 8]
+    raises_both(lambda m: m.var(m.arange(6.0).reshape(2, 3), axis=0, mean=1.0, out=m.zeros((2, 3))), ValueError)
+
+
+@pytest.mark.parametrize("dtype, mean", [("f4", 1.5), ("f2", 1.5), ("F", 1j), ("D", 1j), ("f8", 1j), ("i4", 1),
+                                         ("i4", 1.5), ("?", 0.5), ("u1", 1)])
+def test_moment_about_a_scalar_keeps_numpy_dtype(dtype, mean):
+    same(lambda m: m.var(m.arange(4).astype(dtype), mean=mean))
+    same(lambda m: m.std(m.arange(4).astype(dtype), mean=mean))
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"axis": 0}, {"axis": -1}, {"where": [True, False, True]}])
+def test_moment_about_a_larger_mean_counts_the_array(kwargs):
+    same(lambda m: m.var(m.arange(3.0), mean=m.zeros((2, 3)), **kwargs))
+
+
+@pytest.mark.parametrize("dtype, mean", [("u1", 2), ("i1", 100)])
+def test_moment_about_a_mean_in_integers(dtype, mean):
+    same(lambda m: m.var(m.array([1, 3, 100], dtype), mean=getattr(m, m.dtype(dtype).name)(mean)))
+
+
+def test_moment_about_a_mean_refuses():
+    raises_both(lambda m: m.var(m.arange(4).astype("m8[s]"), mean=m.timedelta64(1, "s")), TypeError)
+    raises_both(lambda m: m.var(m.array([True, False]), mean=True), TypeError)
+
+
+@pytest.mark.parametrize("values, out", [([0.0, 1, 2], (2, 3)), ([1j, 2j], (2, 2))])
+def test_conj_broadcasts_into_out(values, out):
+    def run(m):
+        a = m.array(values)
+        o = m.zeros(out, a.dtype)
+        assert a.conjugate(o) is o
+        return o
+
+    same(run)
+
+
+def test_conj_refuses_an_unsafe_out():
+    raises_both(lambda m: m.array([1j]).conj(m.zeros(1)), TypeError)
+    raises_both(lambda m: m.arange(3.0).conj(m.zeros(3, int)), TypeError)
+    raises_both(lambda m: m.arange(3).conj(m.zeros(2)), ValueError)
+
+
+@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
+def test_astype_without_subok_leaves_the_subclass():
+    for m in (np, nu):
+        a = m.matrix([[1, 2]])
+        assert type(a.astype("f4", subok=False)) is m.ndarray
+        assert type(m.arange(3).view(type=m.matrix).astype("f8", subok=False)) is m.ndarray
+        same_dtype = a.astype(a.dtype, subok=False, copy=False)
+        assert type(same_dtype) is m.ndarray and not m.shares_memory(a, same_dtype)
+        assert type(a.astype("f4")) is m.matrix and a.astype(a.dtype, copy=False) is a
+
+
+@pytest.mark.parametrize("op", ["equal", "not_equal", "less", "less_equal", "greater", "greater_equal"])
+@pytest.mark.parametrize("a, b", [(2**200, -(2**200)), (2**64, 2**64), (2**64, 2**64 + 1), (2**63, 1)])
+def test_huge_python_ints_compare_exactly(op, a, b):
+    same(lambda m: getattr(m, op)(a, b))
+
+
+@pytest.mark.parametrize("op, a, b", [("add", 2**63, 2**63), ("add", 2**63, 0), ("add", -1, 2**63),
+                                      ("multiply", 2**64, 1), ("maximum", 2**63, 0), ("logical_and", 2**64, 1)])
+def test_python_ints_past_int64_overflow(op, a, b):
+    raises_both(lambda m: getattr(m, op)(a, b), OverflowError)
+
+
+def test_python_ints_past_int64_in_float_loops():
+    same(lambda m: m.divide(2**63, 1))
+    same(lambda m: m.add(2**63, 1.5))
+
+
+def test_array_method_errors_reach_the_caller():
+    class Failing:
+        def __array__(self, *args, **kwargs):
+            raise NotImplementedError
+
+    raises_both(lambda m: m.asarray(Failing()), NotImplementedError)
+    raises_both(lambda m: m.dot(Failing(), Failing()), NotImplementedError)
+
+
+def test_len_and_getitem_make_a_sequence():
+    class Seq:
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, i):
+            return [1, 2][i]
+
+    same(lambda m: m.array(Seq()))
+
+
+@pytest.mark.parametrize("shape", [lambda m: [2, 3], lambda m: m.array([2, 3]), lambda m: range(2, 4)])
+def test_subarray_shape_from_a_sequence(shape):
+    for m in (np, nu):
+        assert m.dtype(("i4", shape(m))).shape == (2, 3)
+        assert m.zeros(2, ("i4", shape(m))).shape == (2, 2, 3)
+
+
+@pytest.mark.parametrize("name, value", [("bool", [1, 0]), ("bool", []), ("bytes_", [b"a", b"bc"]),
+                                         ("bytes_", ["a"]), ("void", [b"a"]),
+                                         ("int8", range(3)), ("float32", range(3)), ("bool", range(2))])
+def test_more_scalar_types_of_a_sequence_are_arrays(name, value):
+    same(lambda m: getattr(m, name)(value))
+
+
+@pytest.mark.parametrize("left", [lambda m: m.arange(3), lambda m: m.float64(5)])
+def test_operators_defer_to_a_higher_array_priority(left):
+    class Ranked:
+        __array_priority__ = 1000
+
+        def __array__(self, *args, **kwargs):
+            raise RuntimeError
+
+        def __rmul__(self, other):
+            return "rmul"
+
+        def __rmatmul__(self, other):
+            return "rmatmul"
+
+        def __rdivmod__(self, other):
+            return "rdivmod"
+
+    for m in (np, nu):
+        assert left(m) * Ranked() == "rmul"
+        assert divmod(left(m), Ranked()) == "rdivmod"
+        if m.ndim(left(m)):
+            assert left(m) @ Ranked() == "rmatmul"
+        with pytest.raises(TypeError):
+            left(m) < Ranked()  # noqa: B015
+        with pytest.raises(RuntimeError):
+            m.multiply(left(m), Ranked())
+
+
+def test_moment_about_a_masked_mean_takes_its_data():
+    same(lambda m: float(m.var(m.arange(3.0), mean=m.ma.array(1.0))))
+
+
+@pytest.mark.parametrize("name", ["str_", "bytes_"])
+def test_text_scalar_types_have_a_signature(name):
+    assert inspect.signature(getattr(nu, name)).parameters
+    assert getattr(nu, name)("a" if name == "str_" else b"a") == getattr(np, name)("a" if name == "str_" else b"a")

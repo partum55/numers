@@ -47,10 +47,14 @@ __all__ = [
 
 def _defers(b):
     """Whether ``b`` has a say in the result, so that its own operator runs: ``__array_ufunc__ = None``,
-    or an array subclass of higher priority (``matrix``)."""
-    if getattr(type(b), "__array_ufunc__", False) is None:
+    an array subclass of higher priority (``matrix``), or another object with an ``__array_priority__``
+    above a scalar's and no ``__array_ufunc__``."""
+    ufunc = getattr(type(b), "__array_ufunc__", False)
+    if ufunc is None:
         return True
-    return type(b) is not _n.Array and isinstance(b, _n.Array) and b.__array_priority__ > _n.Array.__array_priority__
+    if isinstance(b, _n.Array):
+        return type(b) is not _n.Array and b.__array_priority__ > _n.Array.__array_priority__
+    return ufunc is False and getattr(b, "__array_priority__", generic.__array_priority__) > generic.__array_priority__
 
 
 def _binary(name):
@@ -76,7 +80,7 @@ def _equality(name):
 
 def _is_sequence(value):
     """Whether a scalar type called with ``value`` makes an array, as NumPy's do."""
-    return isinstance(value, (list, _b.tuple)) or isinstance(value, _n.Array) and value.ndim > 0
+    return isinstance(value, (list, _b.tuple, _b.range)) or isinstance(value, _n.Array) and value.ndim > 0
 
 
 def _scalar(r):
@@ -390,6 +394,9 @@ class str_(str, character):
     _v = property(str.__str__)
     dtype = property(lambda self: _n.dtype(f"U{len(self)}"))
 
+    def __new__(cls, *args, **kwargs):  # `str` has no signature for `inspect`; NumPy's `str_` has one
+        return str.__new__(cls, *args, **kwargs)
+
     def __repr__(self):
         return f"numers.str_({str.__repr__(self)})"
 
@@ -401,6 +408,15 @@ class bytes_(bytes, character):
     """A byte string; its dtype is as wide as it is long."""
 
     __slots__ = ()
+
+    def __new__(cls, *args, **kwargs):
+        try:
+            return bytes.__new__(cls, *args, **kwargs)
+        except (TypeError, ValueError):  # not what `bytes` takes: an array of a sequence, as in NumPy
+            if len(args) != 1 or not _is_sequence(args[0]):
+                raise
+            return _n._asarray(args[0], cls._dtype, True)
+
     _dtype = _n.dtype("S")
     _v = property(lambda self: bytes(memoryview(self)))
     dtype = property(lambda self: _n.dtype(f"S{len(self)}"))
@@ -502,7 +518,8 @@ class void(flexible):
     def __new__(cls, length_or_data, /, dtype=None):
         if dtype is None and isinstance(length_or_data, int):
             return cls._of(_n.zeros((), f"V{int(length_or_data)}"))
-        return cls._of(_n._asarray(length_or_data, "V" if dtype is None else dtype, True))
+        a = _n._asarray(length_or_data, "V" if dtype is None else dtype, True)
+        return a if a.ndim else cls._of(a)  # an array of a sequence, as in NumPy
 
     @classmethod
     def _of(cls, array):
@@ -597,4 +614,5 @@ _n._register_scalars(generic, {c.__name__: c for c in (bool, int8, int16, int32,
 
 # One object each, so that ``x is numers.True_`` works, as in NumPy.
 _TRUE, _FALSE = generic.__new__(bool, True), generic.__new__(bool, False)
-bool.__new__ = staticmethod(lambda cls, value=False: _TRUE if _n._scalar_value(cls.dtype, value) else _FALSE)
+bool.__new__ = staticmethod(lambda cls, value=False: _n._asarray(value, cls.dtype, True) if _is_sequence(value)
+                            else _TRUE if _n._scalar_value(cls.dtype, value) else _FALSE)

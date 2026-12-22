@@ -269,15 +269,21 @@ fn from_pair(
     align: bool,
 ) -> PyResult<(DType, Vec<usize>)> {
     let (d, mut inner) = shaped_dtype(base, align)?;
+    // An int, or any sequence of ints: a tuple, a list, an array.
+    let bad = || PyValueError::new_err("invalid shape in fixed-type tuple.");
     let dims = match n.extract::<isize>() {
         Ok(n) => vec![n],
-        Err(_) if n.is_instance_of::<PyTuple>() => n
-            .extract()
-            .map_err(|_| PyValueError::new_err("invalid shape in fixed-type tuple."))?,
-        Err(_) => {
-            return Err(PyValueError::new_err("invalid shape in fixed-type tuple."));
-        }
+        Err(_) if n.is_instance_of::<PyDict>() => return Err(bad()),
+        Err(_) => n
+            .try_iter()
+            .and_then(|items| items.map(|i| i?.extract()).collect())
+            .map_err(|_| bad())?,
     };
+    if dims.iter().any(|&n| i32::try_from(n).is_err()) {
+        return Err(PyValueError::new_err(
+            "invalid shape in fixed-type tuple: dimension does not fit into a C int.",
+        ));
+    }
     let shape = dims
         .into_iter()
         .map(usize::try_from)

@@ -35,6 +35,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   `ufunc.types` lists the `long long` loops; scalars are never equal to text, defer to `__array_ufunc__ = None`, can
   be subclassed, make an array of a sequence, and only take the type arguments NumPy's take; `ddof=` with
   `correction=` is an error.
+- `var(mean=)` and `std(mean=)` write `out=`, keep the input precision for Python scalar means, divide by the count of
+  the input, square integers as NumPy does and refuse `timedelta64`; `conj(out)` broadcasts and refuses unsafe casts;
+  `astype(subok=False)` gives an `Array`; huge Python ints compare exactly and overflow as in NumPy; errors from
+  `__array__` reach the caller; `__len__`/`__getitem__` objects are sequences; subarray shapes may be lists; `bool`,
+  `bytes_` and `void` make arrays of sequences; operators defer to a higher `__array_priority__`; `str_` has a signature.
 - `save` writes field names that are not ASCII as NumPy does: Latin-1 in `.npy` format 1.0, else format 3.0.
 - `numers.ma` works with records: masks with a `bool` for every field, `mvoid`, `make_mask_descr`, `recordmask`,
   `toflex`/`fromflex`, `flatten_structured_array`, fill values and comparisons field by field, and

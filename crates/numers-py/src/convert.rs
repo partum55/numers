@@ -10,6 +10,7 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::types::{
     PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySequence, PySlice, PyString, PyTuple,
+    PyType,
 };
 
 use numers::index::IndexItem;
@@ -73,11 +74,20 @@ pub fn to_array(
     if let Some(a) = foreign(obj)? {
         return Ok((a, Some(obj.clone().unbind())));
     }
-    if let Ok(made) = obj.call_method0("__array__") {
+    // What `__array__` raises is the caller's to see; a class only has it for its instances.
+    if !obj.is_instance_of::<PyType>()
+        && let Some(method) = obj.getattr_opt("__array__")?
+    {
+        let made = method.call0()?;
         let a = foreign(&made)?.ok_or_else(|| unsupported(crate::error::repr(&made)))?;
         return Ok((a, Some(made.unbind())));
     }
-    if obj.cast::<PySequence>().is_ok() && !obj.is_instance_of::<PyDict>() {
+    // A sequence, as NumPy sees one: registered as such, or with `__len__` and `__getitem__`.
+    let kind = obj.get_type();
+    if !obj.is_instance_of::<PyDict>()
+        && (obj.cast::<PySequence>().is_ok()
+            || kind.hasattr("__len__")? && kind.hasattr("__getitem__")?)
+    {
         return Ok((from_sequence(obj, dtype, MAX_NDIM)?, None));
     }
     Err(PyTypeError::new_err(format!(

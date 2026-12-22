@@ -30,7 +30,8 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBytes, PyDict, PyGenericAlias, PyInt, PyList, PyMemoryView, PyString, PyTuple, PyType,
+    PyBytes, PyDict, PyFloat, PyGenericAlias, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+    PyType,
 };
 
 use numers::index::{IndexItem, IndexOutput};
@@ -238,7 +239,32 @@ pub fn ufunc_with(
         .iter()
         .all(|o| !matches!(o, Operand::Array(_) | Operand::Scalar(_)))
     {
-        ops = ops.into_iter().map(Operand::strong).collect();
+        let ints = ops.len() == 2
+            && dtype.is_none()
+            && ops
+                .iter()
+                .all(|o| matches!(o, Operand::Int(_) | Operand::BigInt(_)));
+        let long = ints
+            && ops
+                .iter()
+                .any(|o| !matches!(o, Operand::Int(v) if i64::try_from(*v).is_ok()));
+        if long && op.compares() {
+            // Python ints compare exactly however large: as their order compares with 0.
+            let order = args[0].compare(args[1])? as i64;
+            ops = [order, 0].map(|v| Operand::Scalar(Scalar::I64(v))).into();
+        } else {
+            // NumPy takes the Python ints of a binary ufunc as `int64`, unless its loop is a
+            // float one.
+            let int64 = [Input::Scalar(Scalar::I64(0)); 2];
+            if long
+                && op
+                    .types_inputs(&int64)
+                    .is_some_and(|(run, _)| run.is_integer() || run == DType::Bool)
+            {
+                return Err(crate::scalar::too_big());
+            }
+            ops = ops.into_iter().map(Operand::strong).collect();
+        }
     }
     let name = ufunc_name(op);
     let foreign = {
@@ -436,7 +462,23 @@ pub fn no_loop(op: Ufunc, ops: &[Operand]) -> PyErr {
 
 fn binary(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
     let py = a.py();
+    if outranks(b, a)? {
+        return Ok(py.NotImplemented());
+    }
     Ok(ufunc(py, op, &[a, b], None)?.unwrap_or_else(|| py.NotImplemented()))
+}
+
+/// NumPy's operators leave an object that is no array to its own reflected operator where its
+/// `__array_priority__` is higher than the array's and it has no `__array_ufunc__`.
+fn outranks(b: &Bound<'_, PyAny>, a: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let number = b.is_exact_instance_of::<PyInt>() || b.is_exact_instance_of::<PyFloat>();
+    if number || b.is_instance_of::<PyArray>() || b.get_type().hasattr("__array_ufunc__")? {
+        return Ok(false);
+    }
+    let Some(theirs) = b.getattr_opt("__array_priority__")? else {
+        return Ok(false);
+    };
+    Ok(theirs.extract::<f64>()? > a.getattr("__array_priority__")?.extract::<f64>()?)
 }
 
 /// `a == b` and `a != b`: where the ufunc has no loop for the two (a string and a number, say),
@@ -941,6 +983,9 @@ impl PyArray {
     }
 
     fn __matmul__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
+        if outranks(other, slf.as_any())? {
+            return Ok(slf.py().NotImplemented());
+        }
         _matmul(slf.as_any(), other)
     }
 
@@ -949,6 +994,9 @@ impl PyArray {
     }
 
     fn __divmod__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
+        if outranks(other, slf.as_any())? {
+            return Ok(slf.py().NotImplemented());
+        }
         _divmod(slf.as_any(), other)
     }
 
@@ -1342,7 +1390,8 @@ impl PyArray {
         copy: bool,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        let _ = subok; // numers has one array type
+        // Without `subok` a subclass (`matrix`, `memmap`) comes back as an `Array`.
+        let keep = subok || slf.is_exact_instance_of::<PyArray>();
         let (to, order) = (to_dtype(dtype)?, parse_order(Some(order))?);
         let rule = Casting::parse(casting).map_err(|_| {
             PyValueError::new_err(
@@ -1358,7 +1407,7 @@ impl PyArray {
             CopyOrder::F => a.is_f_contiguous(),
             _ => true,
         };
-        if !copy && to == a.dtype() && fits {
+        if !copy && keep && to == a.dtype() && fits {
             return Ok(slf.clone().into_any().unbind());
         }
         let out = guard(py, "astype", || {

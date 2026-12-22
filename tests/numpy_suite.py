@@ -89,6 +89,8 @@ def _ported(value):
         ported = [_ported(v) for v in value]
         if any(a is not b for a, b in zip(ported, value)):
             return type(value)(ported)
+    elif type(value).__name__ == "__array_namespace_info__":
+        return numers.__array_namespace_info__()
     elif type(value) is dict:
         ported = [(_ported(k), _ported(v)) for k, v in value.items()]
         if any(a is not c or b is not d for (a, b), (c, d) in zip(ported, value.items())):

@@ -8,6 +8,7 @@ use pyo3::types::{PyInt, PyTuple};
 
 use numers::reduce::{ReduceOptions, Reduction};
 use numers::sort::{SearchSide, SortKind};
+use numers::ufunc::Ufunc;
 use numers::{Array, DType, IndexMode, Order};
 
 use crate::array::{PyArray, axes_of, reduction_axes, result};
@@ -434,6 +435,14 @@ logical!(
     "logical_and"
 );
 
+/// `x`, or its data where it is an array: a masked array takes ufuncs itself.
+fn plain<'py>(x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    Ok(match x.cast::<PyArray>() {
+        Ok(a) => Bound::new(x.py(), PyArray::new(a.borrow().inner.clone()))?.into_any(),
+        Err(_) => x.clone(),
+    })
+}
+
 macro_rules! moment {
     ($name:ident, $doc:literal, $what:expr) => {
         #[pymethods]
@@ -457,21 +466,28 @@ macro_rules! moment {
                     return reduce(slf, $what, "divide", axis, dtype, out, keepdims, ddof, None, r#where);
                 };
                 let py = slf.py();
-                let (a, mean) = (inner(slf), to_array(mean, None)?.0);
+                let a = inner(slf);
+                // `a - mean` as the ufunc takes it: a Python number keeps the precision of `a`.
+                let args = [&plain(slf.as_any())?, &plain(mean)?];
+                let dev = crate::array::ufunc(py, Ufunc::Subtract, &args, None)?
+                    .ok_or_else(|| crate::error::unsupported(crate::error::repr(mean)))?;
+                let dev = to_array(dev.bind(py), None)?.0;
                 let axes = reduction_axes(py, axis, a.ndim(), true)?;
                 let mask = match r#where.filter(|w| !w.is_none()) {
                     Some(w) => Some(to_array(w, Some(DType::Bool))?.0),
                     None => None,
                 };
+                let o = out_inner(&out);
                 let opts = ReduceOptions {
                     keepdims,
                     ddof,
                     dtype: dtype_opt(dtype)?,
+                    out: o.as_ref(),
                     where_: mask.as_ref(),
                     ..Default::default()
                 };
                 let r = guard_sized(py, "divide", a.len(), || {
-                    numers::reduce::moment_about(&a, &mean, $what, axes.as_deref(), opts)
+                    numers::reduce::moment_about(&a, &dev, $what, axes.as_deref(), opts)
                 })?;
                 result(py, r, out)
             }
@@ -893,7 +909,11 @@ impl PyArray {
             return Ok(slf.clone().into_any().unbind());
         }
         let r = guard(slf.py(), "conjugate", || numers::complex::conj(&a, None))?;
-        into_out(slf.py(), r, out)
+        // As the ufunc writes it: broadcast to `out`, and a `same_kind` cast only.
+        if let Some(o) = &out {
+            write_out(slf.py(), &r, o, "conjugate", "")?;
+        }
+        result(slf.py(), r, out)
     }
 
     /// The complex conjugate, element-wise.

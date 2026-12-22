@@ -523,7 +523,8 @@ fn pep3118_fields<'a>(mut s: &'a str, order: &mut char) -> Option<(Vec<Field>, u
         } else {
             ['<', '<']
         };
-        let dtype = if swapped.contains(order) {
+        // The fields of a nested record are read, each in its own order, already.
+        let dtype = if code != 'T' && swapped.contains(order) {
             dtype.swapped()
         } else {
             dtype

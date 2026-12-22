@@ -229,12 +229,10 @@ pub fn ufunc_with(
 ) -> PyResult<Option<Py<PyAny>>> {
     let mut ops = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
-        // Operands are converted to native order, which `casting="no"` forbids.
-        if casting == Casting::No
-            && let Ok(x) = a.cast::<PyArray>()
-        {
+        // `Operand::of` converts to native order, so what forbids that is checked first.
+        if let Ok(x) = a.cast::<PyArray>() {
             let d = x.borrow().inner.dtype();
-            if !d.is_native() {
+            if !numers::can_cast(d, d.native(), casting) {
                 let which = format!("input {i}");
                 let name = ufunc_name(op);
                 return Err(crate::ufunc::cast_error(
@@ -1267,23 +1265,18 @@ impl PyArray {
     }
 
     fn __bool__(&self) -> PyResult<bool> {
-        if self.inner.len() == 1 && !self.inner.dtype().is_native() {
-            let native = Python::attach(|py| guard(py, "bool", || self.inner.to_native()))?;
-            return PyArray::new(native).__bool__();
-        }
+        let dtype = self.inner.dtype().native();
         match self.inner.len() {
-            1 if !self.inner.dtype().is_numeric() && !self.inner.dtype().is_time() => {
-                match self.first()? {
-                    Element::Str(s) => Ok(!s.is_empty()),
-                    Element::Bytes(b) => Ok(!b.is_empty()),
-                    Element::Record(r) if r.dtype().fields().is_none() => {
-                        Ok(r.element_bytes().concat().iter().any(|&b| b != 0))
-                    }
-                    _ => Err(PyNotImplementedError::new_err(
-                        "numers does not support the truth value of records yet",
-                    )),
+            1 if !dtype.is_numeric() && !dtype.is_time() => match self.first()? {
+                Element::Str(s) => Ok(!s.is_empty()),
+                Element::Bytes(b) => Ok(!b.is_empty()),
+                Element::Record(r) if r.dtype().fields().is_none() => {
+                    Ok(r.element_bytes().concat().iter().any(|&b| b != 0))
                 }
-            }
+                _ => Err(PyNotImplementedError::new_err(
+                    "numers does not support the truth value of records yet",
+                )),
+            },
             1 => Ok(self
                 .inner
                 .item_flat(0)

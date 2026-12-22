@@ -3248,7 +3248,13 @@ pub fn call_with(
 }
 
 /// `run` on a native copy of `out`, written back to `out` in its byte order.
-fn through_native(out: &Array, run: impl FnOnce(&Array) -> Result<Array>) -> Result<Array> {
+pub(crate) fn through_native(
+    out: &Array,
+    run: impl FnOnce(&Array) -> Result<Array>,
+) -> Result<Array> {
+    if !out.is_writeable() {
+        return Err(Error::ReadOnly);
+    }
     let native = out.to_native()?;
     run(&native)?;
     assign(out, &native)?;
@@ -3267,7 +3273,7 @@ fn call_converted(
     let held = args
         .iter()
         .map(|a| match a {
-            Input::Array(a) if casting == Casting::No && !a.dtype().is_native() => {
+            Input::Array(a) if !can_cast(a.dtype(), a.dtype().native(), casting) => {
                 Err(Error::CastError {
                     from: a.dtype(),
                     to: a.dtype().native(),
@@ -4138,6 +4144,24 @@ impl MixedUfunc {
         if args.len() != self.inputs() || out.len() != self.outputs() {
             return Err(Error::InvalidValue);
         }
+        if out.iter().flatten().any(|o| !o.dtype().is_native()) {
+            if out.iter().flatten().any(|o| !o.is_writeable()) {
+                return Err(Error::ReadOnly);
+            }
+            let held = out
+                .iter()
+                .map(|o| o.map(Array::to_native).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            let native: Vec<Option<&Array>> = held.iter().map(Option::as_ref).collect();
+            let mut made = self.call(args, dtype, &native, where_mask, casting)?;
+            for ((o, n), m) in out.iter().zip(&held).zip(&mut made) {
+                if let (Some(o), Some(n)) = (o, n) {
+                    assign(o, n)?;
+                    *m = (*o).clone();
+                }
+            }
+            return Ok(made);
+        }
         crate::element::numbers_only("out=", out.iter().map(|o| o.map(Array::dtype)))?;
         let mut held: Vec<Option<Array>> = vec![None; args.len()];
         if let Some(d) = dtype {
@@ -4366,6 +4390,12 @@ impl Gufunc {
     /// ```
     pub fn call(self, a: &Array, b: &Array, opts: GufuncOptions<'_>) -> Result<Array> {
         use crate::linalg;
+        if let Some(out) = opts.out.filter(|o| !o.dtype().is_native()) {
+            return through_native(out, |out| {
+                let out = Some(out);
+                self.call(a, b, GufuncOptions { out, ..opts })
+            });
+        }
         let (name, signature) = (self.name(), self.signature());
         let others = [opts.dtype, opts.out.map(Array::dtype)];
         for d in [a.dtype(), b.dtype()] {

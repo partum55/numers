@@ -922,6 +922,7 @@ pub fn min_scalar_type_of(value: crate::Scalar) -> DType {
 pub fn common_type(dtypes: &[DType]) -> Result<DType> {
     let mut out: Option<DType> = None;
     for &d in dtypes {
+        let d = d.native();
         let d = match kind(d)? {
             Kind::Bool => return Err(Error::InvalidValue),
             Kind::Unsigned | Kind::Signed => DType::F64,

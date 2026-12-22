@@ -1,6 +1,7 @@
 """Reading and converting elements in the other byte order, compared with NumPy."""
 
 import io
+import subprocess
 import sys
 
 import numers as nm
@@ -243,3 +244,217 @@ def test_flags_compare():
     a = nm.arange(6).reshape(2, 3)
     assert a.copy().flags == a.copy().flags
     assert a.flags != a.T.flags
+
+
+B = SWAPPED
+
+
+def outcome(a):
+    """Byte order, shape and values of an array, or of each of several."""
+    if isinstance(a, (list, tuple)):
+        return [outcome(x) for x in a]
+    return a.dtype.str, a.shape, a.tolist()
+
+
+def both(f):
+    assert f(nm) == f(np)
+
+
+def test_nested_records_through_buffers():
+    dtype = [("p", [("q", B + "i2"), ("r", B + "c8")]), ("v", B + "f4", (3,))]
+    a = np.array([((258, 1 + 2j), [1, 2, 3])], dtype=dtype)
+    mine = nm.array([((258, 1 + 2j), [1, 2, 3])], dtype=dtype)
+    for source in (a, mine):
+        got = nm.asarray(memoryview(source))
+        assert got.dtype.descr == a.dtype.descr
+        assert got.tobytes() == a.tobytes()
+
+
+def test_masked_arrays_write_to_the_same_memory():
+    def write(m):
+        a = m.arange(4, dtype=B + "f8")
+        x = m.ma.array(a)
+        x[0] = 9
+        x += 1
+        x[1:][0] = 7
+        return a.tolist(), x.tolist(), x.dtype.str
+
+    def shared(m):
+        a = m.arange(4, dtype=B + "f8")
+        x = m.ma.masked_less(a, 2, copy=False)
+        x[3] = 9
+        a.view(m.ma.MaskedArray)[0] = 5
+        m.ma.putmask(x, [False, False, True, False], 6)
+        return a.tolist(), x.tolist(), x.data.tolist()
+
+    def filled(m):
+        return outcome(m.ma.filled(m.ma.array(m.arange(3, dtype=B + "f8"), mask=[1, 0, 0]), 2))
+
+    for f in (write, shared, filled):
+        both(f)
+
+
+@pytest.mark.parametrize("name", ["sum", "prod", "max", "min", "mean", "std", "var", "any", "all"])
+def test_reductions_write_a_swapped_out(name):
+    def f(m):
+        a = m.arange(6, dtype=B + "f8").reshape(2, 3)
+        results = []
+        for axis, shape in ((0, 3), (None, ())):
+            out = m.zeros(shape, B + "f8")
+            assert getattr(a, name)(axis=axis, out=out) is out
+            results.append(outcome(out))
+            out = m.zeros(shape, B + "f8")
+            getattr(m, name)(a.astype("f8"), axis=axis, out=out)
+            results.append(outcome(out))
+        return results
+
+    both(f)
+
+
+def test_other_calls_write_a_swapped_out():
+    def f(m):
+        a = m.arange(6, dtype=B + "f8").reshape(2, 3)
+        results = []
+
+        def into(call, *shapes, dtype=B + "f8"):
+            outs = [m.zeros(shape, dtype) for shape in shapes]
+            call(*outs)
+            results.extend(outcome(o) for o in outs)
+
+        into(lambda o: m.cumsum(a, out=o), 6)
+        into(lambda o: a.cumprod(axis=1, out=o), (2, 3))
+        into(lambda o: m.nancumsum(a, axis=1, out=o), (2, 3))
+        into(lambda o: a.argmax(axis=1, out=o), 2, dtype=B + "i8")
+        into(lambda o: m.argmin(a, axis=1, out=o), 2, dtype=B + "i8")
+        into(lambda o: m.matmul(a, a.T, out=o), (2, 2))
+        into(lambda o: m.vecdot(a, a, out=o), 2)
+        into(lambda o, p: m.modf(a, o, p), (2, 3), (2, 3))
+        into(lambda o, p: m.divmod(a, a + 1, out=(o, p)), (2, 3), (2, 3))
+        into(lambda o: m.random.default_rng(0).permuted(a, out=o), (2, 3))
+        into(lambda o: m.random.default_rng(0).permuted(a.astype("f8"), axis=1, out=o), (2, 3))
+        return results
+
+    both(f)
+
+
+def test_nditer_allocates_in_native_order_for_several_operands():
+    def f(m):
+        a = m.array([3], dtype=B + "u4")
+        one = m.nditer([a, None], [], [["readonly"], ["writeonly", "allocate"]])
+        two = m.nditer([a, a, None], [], [["readonly"], ["readonly"], ["writeonly", "allocate"]])
+        return [d.str for d in one.dtypes], [d.str for d in two.dtypes]
+
+    both(f)
+
+
+def test_printing_a_huge_array_copies_only_what_is_shown():
+    code = f"""
+import numers as nm
+a = nm.broadcast_to(nm.zeros(1, "{B}f8"), 10**12)
+print(repr(a)); print(str(a))
+print(repr(nm.broadcast_to(nm.array(["x"], "{B}U1"), 3)))
+"""
+    done = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith("array([0., 0., 0., ..., 0., 0., 0.]")
+
+
+def test_summarized_and_scalar_text():
+    for f in (repr, str):
+        for shape in ((2000,), (40, 50)):
+            assert f(nm.arange(2000.0).astype(B + "f8").reshape(shape)) == f(np.arange(2000.0, dtype=B + "f8").reshape(shape))
+        assert f(nm.array(1.5, B + "f8")) == f(np.array(1.5, B + "f8"))
+
+
+def test_strict_comparison_sees_the_byte_order():
+    a, b = pair("f8")
+    nm.testing.assert_array_equal(a, a, strict=True)
+    nm.testing.assert_array_equal(a, a.astype("f8"))
+    nm.testing.assert_allclose(a, a.astype("f8"))
+    for m, x in ((nm, a), (np, b)):
+        with pytest.raises(AssertionError, match=f"dtypes {B}f8, float64 mismatch"):
+            m.testing.assert_array_equal(x, x.astype("f8"), strict=True)
+
+
+@pytest.mark.parametrize("version", [(1, 0), (2, 0)])
+def test_read_array_header(version):
+    file = io.BytesIO()
+    np.lib.format.write_array(file, np.arange(2, dtype=B + "f8"), version=version)
+    name = f"read_array_header_{version[0]}_0"
+    for m in (nm, np):
+        file.seek(0)
+        m.lib.format.read_magic(file)
+        shape, fortran, dtype = getattr(m.lib.format, name)(file)
+        assert (shape, fortran, dtype.str) == ((2,), False, B + "f8")
+
+
+def test_functions_that_took_native_order_only():
+    for f in (
+        lambda m: outcome(m.trim_zeros(m.array([0, 1, 2, 0], dtype=B + "f8"))),
+        lambda m: m.common_type(m.array([1, 2], dtype=B + "f8")).__name__,
+        lambda m: outcome(m.indices((2, 3), dtype=B + "i4")),
+        lambda m: outcome(m.indices((2, 3), dtype=B + "i4", sparse=True)),
+        lambda m: outcome(m.fromfunction(lambda i: i, (3,), dtype=B + "f8")),
+    ):
+        both(f)
+
+
+KEEPING = {
+    "tile": lambda m, a: m.tile(a, 2),
+    "roll": lambda m, a: m.roll(a, 1),
+    "pad": lambda m, a: m.pad(a, 1),
+    "pad_wrap": lambda m, a: m.pad(a, 2, mode="wrap"),
+    "diag": lambda m, a: m.diag(a),
+    "diagonal_of": lambda m, a: m.diag(a.reshape(2, 3)),
+    "diagflat": lambda m, a: m.diagflat(a),
+    "meshgrid": lambda m, a: m.meshgrid(a, a),
+    "ix_": lambda m, a: m.ix_(a, a),
+    "insert": lambda m, a: m.insert(a, 1, 2),
+    "delete": lambda m, a: m.delete(a, 1),
+    "extract": lambda m, a: m.extract(a > 1, a),
+    "setdiff1d": lambda m, a: m.setdiff1d(a, [1]),
+    "gradient": lambda m, a: m.gradient(a),
+    "nan_to_num": lambda m, a: m.nan_to_num(a),
+    "real_if_close": lambda m, a: m.real_if_close(a),
+    "take_along_axis": lambda m, a: m.take_along_axis(a, m.array([1, 0]), 0),
+    "permutation": lambda m, a: m.random.default_rng(0).permutation(a),
+    "permuted": lambda m, a: m.random.default_rng(0).permuted(a),
+    "choice": lambda m, a: m.random.default_rng(0).choice(a, 3),
+    "choice_of_rows": lambda m, a: m.random.default_rng(0).choice(a.reshape(2, 3), 3),
+    "legacy_permutation": lambda m, a: m.random.RandomState(0).permutation(a),
+    "legacy_choice": lambda m, a: m.random.RandomState(0).choice(a, 3),
+    "filled": lambda m, a: m.ma.filled(m.ma.array(a, mask=a > 4)),
+}
+
+
+@pytest.mark.parametrize("name", KEEPING)
+def test_rearrangements_keep_the_byte_order(name):
+    for code in ("f8", "i4", "c16"):
+        if code == "i4" and name in ("real_if_close", "gradient"):
+            continue
+        both(lambda m: outcome(KEEPING[name](m, m.arange(6).astype(B + code))))
+
+
+def test_nan_to_num_in_place():
+    def f(m):
+        a = m.array([1.0, np.nan], dtype=B + "f8")
+        m.nan_to_num(a, copy=False)
+        return outcome(a)
+
+    both(f)
+
+
+def test_triangles_of_a_swapped_array():
+    for name in ("tril", "triu"):
+        both(lambda m: outcome(getattr(m, name)(m.arange(4).astype(B + "f8").reshape(2, 2))))
+
+
+def test_nditer_nbo_iterates_in_native_order():
+    def f(m):
+        a = m.arange(3).astype(B + "f4")
+        with m.nditer(a, [], [["readwrite", "updateifcopy", "nbo"]], casting="equiv") as it:
+            dtypes = [d.str for d in it.dtypes]
+            it.operands[0][:] = 2
+        return dtypes, outcome(a)
+
+    both(f)

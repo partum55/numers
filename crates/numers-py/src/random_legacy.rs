@@ -13,6 +13,7 @@ use numers::random::{BitGenerator, LAM_MAX, RandomState};
 use numers::{Array, DType};
 
 use crate::array::{PyArray, result};
+use crate::convert::to_array_kept;
 use crate::dtype::to_dtype;
 use crate::random::{
     F, I, PyBitGenerator, PyMt19937, Size, arr, bit_generator_of, bound, in_place, int_like,
@@ -299,7 +300,7 @@ impl PyRandomState {
             })?;
             return sample(py, r, one);
         }
-        let a = arr(a)?;
+        let a = to_array_kept(a, None)?.0;
         let r = self.run(py, "choice", |r| r.choice(&a, &shape, replace, p.as_ref()))?;
         if one {
             return result(py, r, None);
@@ -327,7 +328,7 @@ impl PyRandomState {
                 self.run(py, "permutation", |r| r.permutation_range(n))?
             }
             None => {
-                let a = arr(x)?;
+                let a = to_array_kept(x, None)?.0;
                 self.run(py, "permutation", |r| r.permutation(&a))?
             }
         };

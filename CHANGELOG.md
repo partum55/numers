@@ -19,7 +19,7 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   `format`, `array_utils`, `introspect`, `npyio`, `scimath`, `NumpyVersion`, `Arrayterator`.
 - `numers.dtypes`, `numers.ctypeslib`, `flatiter`, `info`, the rest of `numers.testing` and `numers.exceptions`.
 - The other byte order (`dtype(">f8")`, `newbyteorder`, `DType::Swapped` in Rust): buffers, `.npy` files and memory
-  maps keep it, `astype` converts both ways, and computations give native results.
+  maps keep it, `astype` converts both ways, rearrangements keep it too, and computations give native results.
 
 ### Changed
 

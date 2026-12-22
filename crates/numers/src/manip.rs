@@ -416,6 +416,9 @@ pub fn pad_with(
     opts: PadOptions<'_>,
 ) -> Result<Array> {
     let (ndim, dt) = (a.ndim(), a.dtype());
+    if !dt.is_native() {
+        return pad_with(&a.to_native()?, pad_width, mode, opts)?.in_order_of(dt);
+    }
     dt.numeric("pad")?;
     let fits = |len: usize| len == ndim || len == 0;
     if pad_width.len() != ndim || !fits(opts.values.len()) || !fits(opts.stat_length.len()) {
@@ -1036,6 +1039,7 @@ fn any_truthy(a: &Array) -> Result<bool> {
     if a.is_empty() {
         return Ok(false);
     }
+    let a = &a.to_native()?;
     let mut found = false;
     match a.dtype() {
         DType::Bool => a.for_each_strided::<RawBool>(|v| found |= bool::from(v))?,
@@ -1073,7 +1077,7 @@ pub fn trim_zeros(a: &Array, axes: &[usize], front: bool, back: bool) -> Result<
     if ndim == 0 || axes.iter().any(|&ax| ax >= ndim) {
         return Err(Error::InvalidValue);
     }
-    a.dtype().numeric("trim_zeros")?;
+    a.dtype().native().numeric("trim_zeros")?;
     let mut cur = a.view(0, a.shape(), a.strides())?;
     if cur.is_empty() {
         return Ok(cur);

@@ -192,15 +192,15 @@ fn _npy_header<'py>(
     Ok(PyBytes::new(dtype.py(), &header))
 }
 
-/// `(shape, fortran_order, dtype, native)` of the text of a `.npy` header.
+/// `(shape, fortran_order, dtype)` of the text of a `.npy` header.
 #[pyfunction]
 fn _parse_npy_header<'py>(
     py: Python<'py>,
     text: &str,
-) -> PyResult<(Bound<'py, PyTuple>, bool, PyDType, bool)> {
+) -> PyResult<(Bound<'py, PyTuple>, bool, PyDType)> {
     let h = io::parse_npy_header(text).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let shape = PyTuple::new(py, &h.shape)?;
-    Ok((shape, h.fortran, h.dtype.into(), h.is_native()))
+    Ok((shape, h.fortran, h.dtype.into()))
 }
 
 /// The dtype of the text of a `descr`.

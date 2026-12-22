@@ -1507,6 +1507,9 @@ pub fn meshgrid(xs: &[&Array], indexing: Indexing, sparse: bool) -> Result<Vec<A
 
 /// Dense coordinate grid of shape `[dims.len(), dims...]` (`numpy.indices(..., sparse=False)`).
 pub fn indices(dims: &[usize], dtype: DType) -> Result<Array> {
+    if !dtype.is_native() {
+        return indices(dims, dtype.native())?.in_order_of(dtype);
+    }
     let ndim = dims.len();
     if ndim + 1 > MAX_NDIM {
         return Err(Error::TooManyDims(ndim + 1));
@@ -1538,6 +1541,10 @@ pub fn indices(dims: &[usize], dtype: DType) -> Result<Array> {
 
 /// Sparse coordinate grid (`numpy.indices(..., sparse=True)`), up to `MAX_NDIM = 64`.
 pub fn indices_sparse(dims: &[usize], dtype: DType) -> Result<Vec<Array>> {
+    if !dtype.is_native() {
+        let native = indices_sparse(dims, dtype.native())?;
+        return native.into_iter().map(|a| a.in_order_of(dtype)).collect();
+    }
     let ndim = dims.len();
     if ndim > MAX_NDIM {
         return Err(Error::TooManyDims(ndim));

@@ -939,6 +939,11 @@ fn out_array(o: &Bound<'_, PyArray>, size: Option<&Obj<'_>>, dt: DType) -> PyRes
             "size must match out.shape when used together",
         ));
     }
+    if !a.dtype().is_native() {
+        return Err(PyValueError::new_err(
+            "Supplied output array must be contiguous, writable, aligned, and in machine byte-order.",
+        ));
+    }
     if a.dtype() != dt {
         return Err(PyTypeError::new_err(format!(
             "Supplied output array has the wrong type. Expected {}, got {}",
@@ -1175,7 +1180,7 @@ impl PyGenerator {
             })?;
             return sample(py, r, sz.is_none());
         }
-        let a = arr(a)?;
+        let a = to_array_kept(a, None)?.0;
         let r = self.run(py, "choice", |g| {
             g.choice(&a, &s, replace, p.as_ref(), axis, shuffle)
         })?;
@@ -1197,7 +1202,7 @@ impl PyGenerator {
                 self.run(py, "permutation", |g| g.permutation_range(n))?
             }
             None => {
-                let a = arr(x)?;
+                let a = to_array_kept(x, None)?.0;
                 self.run(py, "permutation", |g| g.permutation(&a, axis))?
             }
         };
@@ -1229,7 +1234,7 @@ impl PyGenerator {
         axis: Option<isize>,
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
-        let a = arr(x)?;
+        let a = to_array_kept(x, None)?.0;
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
         let r = self.run(py, "permuted", |g| g.permuted(&a, axis, o.as_ref()))?;
         result(py, r, out)

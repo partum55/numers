@@ -457,7 +457,9 @@ pub(crate) fn words(a: &Array, o: &PrintOptions) -> Result<Vec<String>> {
 /// Whether [`crate::array_repr`] and the like can print `a`: an error for strings that are no
 /// Unicode, and for datetimes without a unit, which NumPy cannot print either.
 pub fn printable(a: &Array) -> Result<()> {
-    if a.dtype().is_numeric() {
+    // Numbers and times with a unit always print, so no copy of a huge array is made for them.
+    let d = a.dtype().native();
+    if d.is_numeric() || d.is_time() && !matches!(d, DType::Datetime(u) if u.is_generic()) {
         return Ok(());
     }
     let a = &a.to_native()?;

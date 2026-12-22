@@ -562,7 +562,9 @@ impl PyUfunc {
             Error::InvalidValue => no_types(name),
             Error::UnsupportedDType { .. } => no_matching_loop(name),
             Error::CastError { from, to } => {
-                let out = refs.iter().position(|o| o.is_some_and(|o| o.dtype() == to));
+                let out = refs
+                    .iter()
+                    .position(|o| o.is_some_and(|o| o.dtype().native() == to));
                 let which = match out {
                     Some(i) if op.outputs() > 1 => format!("output {}", i + op.inputs()),
                     Some(_) => "output".to_string(),

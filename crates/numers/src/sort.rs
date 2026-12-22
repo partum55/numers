@@ -14,6 +14,7 @@ use crate::kernels::radix;
 use crate::layout::{CopyOrder, Order, normalize_axes, resolve_axis};
 use crate::scalar::Scalar;
 use crate::shape::cast_array;
+use crate::ufunc::through_native;
 
 /// Sorting algorithm selection, matching NumPy's `kind=`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -544,8 +545,16 @@ pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
     Ok(src)
 }
 
+/// `sort` on a native copy of `a`, written back to `a` in its byte order.
+fn sorted_native(a: &Array, sort: impl FnOnce(&Array) -> Result<()>) -> Result<()> {
+    through_native(a, |native| sort(native).map(|()| native.clone())).map(drop)
+}
+
 /// Sorts `a` in place along `axis`.
 pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
+    if !a.dtype().is_native() {
+        return sorted_native(a, |a| sort_in_place(a, axis, kind));
+    }
     if !a.dtype().is_numeric() {
         return crate::element::sort_in_place(a, axis, kind, false);
     }
@@ -567,6 +576,9 @@ pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
 /// # Ok::<(), numers::Error>(())
 /// ```
 pub fn sort_descending_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
+    if !a.dtype().is_native() {
+        return sorted_native(a, |a| sort_descending_in_place(a, axis, kind));
+    }
     if !a.dtype().is_numeric() {
         return crate::element::sort_in_place(a, axis, kind, true);
     }
@@ -678,6 +690,9 @@ pub fn partition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array>
 
 /// Partitions `a` in place at `kth` along `axis`.
 pub fn partition_in_place(a: &Array, kth: &[isize], axis: isize) -> Result<()> {
+    if !a.dtype().is_native() {
+        return sorted_native(a, |a| partition_in_place(a, kth, axis));
+    }
     let ax = resolve_axis(axis, a.ndim())?;
     let positions = resolve_kth(kth, a.shape()[ax], a.is_empty())?;
     // Other dtypes (records, strings) are sorted whole, which partitions them too.

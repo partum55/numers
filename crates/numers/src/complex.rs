@@ -134,6 +134,10 @@ pub fn imag(a: &Array) -> Result<Array> {
 /// within `tol` (in units of machine epsilon when `tol > 1`), or `None` otherwise.
 pub fn real_if_close(a: &Array, tol: f64) -> Result<Option<Array>> {
     let d = a.dtype();
+    if !d.is_native() {
+        let real = real_if_close(&a.to_native()?, tol)?;
+        return real.map(|r| r.in_order_of(d)).transpose();
+    }
     d.numeric("real_if_close")?;
     if real_dtype(d).is_none() {
         return Ok(None);

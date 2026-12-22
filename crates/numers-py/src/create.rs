@@ -224,7 +224,13 @@ pub fn tri(
 /// `tril`, `triu`, `diag`, `diagflat`: an array and an offset `k`.
 #[pyfunction]
 pub fn _offset(py: Python<'_>, kind: &str, m: &Obj<'_>, k: isize) -> PyResult<Py<PyAny>> {
-    let a = to_array(m, None)?.0;
+    // `diag` and `diagflat` keep the byte order; `tril` and `triu` compute, as in NumPy.
+    let read = if kind.starts_with("diag") {
+        to_array_kept
+    } else {
+        to_array
+    };
+    let a = read(m, None)?.0;
     let r = guard(py, kind, || match kind {
         "tril" => create::tril(&a, k),
         "triu" => create::triu(&a, k),
@@ -277,7 +283,7 @@ pub fn meshgrid(
     };
     let all = xi
         .iter()
-        .map(|x| to_array(&x, None).map(|a| a.0))
+        .map(|x| to_array_kept(&x, None).map(|a| a.0))
         .collect::<PyResult<Vec<_>>>()?;
     let refs: Vec<&Array> = all.iter().collect();
     tuple(

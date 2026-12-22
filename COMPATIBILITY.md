@@ -86,10 +86,11 @@ and `expm1` of complex infinities is not NaN throughout.
 - **`numers.dtypes` classes** take part in `isinstance` and `issubclass`, but `type(dtype)` is always `numers.dtype`. The C types are other names of the sized ones: `LongLongDType` is `Int64DType`.
 - **`lib.stride_tricks.as_strided` never leaves the memory of its array**: shapes and strides that would raise `ValueError`, whatever `check_bounds` is.
 - **`__array_ufunc__`** of other classes gets the call of a numers ufunc only if they inherit `numers.lib.mixins.NDArrayOperatorsMixin`, and not from methods such as `reduce`.
-- **Non-native byte order** (`>f8`) is kept by buffers, files, views and copies, but elements are converted to native
-  order to compute, so `round`, `unique`, `numers.char` and similar give native results where NumPy keeps the order, a
-  reduction refuses a non-native `dtype=` or `out=`, pickles keep the order (NumPy unpickles native), `nditer` does
-  not buffer through it, and there are no unaligned arrays.
+- **Non-native byte order** (`>f8`) is kept by buffers, files, views, copies and rearrangements (`roll`, `tile`,
+  `pad`, `delete`, `permutation`, ...), but elements are converted to native order to compute, so `round`, `unique`,
+  `numers.char` and similar give native results where NumPy keeps the order, a reduction refuses a non-native
+  `dtype=`, pickles keep the order (NumPy unpickles native), and there are no unaligned arrays. `einsum` always returns a copy
+  (in native order), also where NumPy returns a view.
 - **`trim_zeros` of nested lists returns an array**; a 1-d list or tuple gives a list or tuple.
 - **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `frompyfunc` returns a plain function over broadcast arrays (no object dtype).
 - **`linalg`:** `svd(hermitian=True)` is the plain SVD.

@@ -19,7 +19,7 @@ use crate::kernels::extra::{bins_monotonicity, correlate_len, prepare_periodic_i
 use crate::layout::{CopyOrder, Order, broadcast_shapes, normalize_axes, resolve_axis};
 use crate::manip::ravel_c;
 use crate::scalar::Scalar;
-use crate::ufunc::{Arg, Input, Ufunc, call};
+use crate::ufunc::{Arg, Input, Ufunc, call, through_native};
 
 pub use crate::kernels::extra::ConvolveMode;
 
@@ -195,7 +195,7 @@ fn replace_float<T: Float>(v: T, nan_v: T, pinf_v: T, ninf_v: T) -> T {
 /// Replaces NaNs and infinities with finite numbers (`numpy.nan_to_num(..., copy=True)`),
 /// supporting `C64`/`C128`.
 pub fn nan_to_num(a: &Array, nan: f64, posinf: Option<f64>, neginf: Option<f64>) -> Result<Array> {
-    a.dtype().numeric("nan_to_num")?;
+    a.dtype().native().numeric("nan_to_num")?;
     let out = a.copy_with(CopyOrder::K);
     nan_to_num_in_place(&out, nan, posinf, neginf)?;
     Ok(out)
@@ -213,6 +213,12 @@ pub fn nan_to_num_in_place(
     }
     if a.has_internal_overlap() {
         return Err(Error::InvalidValue);
+    }
+    if !a.dtype().is_native() {
+        return through_native(a, |a| {
+            nan_to_num_in_place(a, nan, posinf, neginf).map(|()| a.clone())
+        })
+        .map(drop);
     }
     match a.dtype() {
         d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
@@ -938,6 +944,16 @@ pub fn gradient(
 ) -> Result<Vec<Array>> {
     if !matches!(edge_order, 1 | 2) {
         return Err(Error::value("'edge_order' greater than 2 not supported"));
+    }
+    if !f.dtype().is_native() {
+        let order = f.dtype();
+        let parts = gradient(&f.to_native()?, spacing, axes, edge_order)?;
+        // Integers give float64 in native order, as in NumPy.
+        let kept = order.native().is_float() || order.native().is_complex();
+        return parts
+            .into_iter()
+            .map(|p| if kept { p.in_order_of(order) } else { Ok(p) })
+            .collect();
     }
     if f.dtype() == DType::F16 {
         let wide = gradient(&widen(f)?, spacing, axes, edge_order)?;
@@ -2753,6 +2769,10 @@ pub fn union1d(a: &Array, b: &Array) -> Result<Array> {
 
 /// Unique elements in `a` that are not in `b` (`numpy.setdiff1d`).
 pub fn setdiff1d(a: &Array, b: &Array, assume_unique: bool) -> Result<Array> {
+    // The elements are those of `a`, in its byte order.
+    if !a.dtype().is_native() {
+        return setdiff1d(&a.to_native()?, b, assume_unique)?.in_order_of(a.dtype());
+    }
     if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
         // NumPy's order: `unique(a)`, in the dtype of `a`, without what is in `b`.
         let u = match assume_unique {

@@ -79,7 +79,7 @@ impl fmt::Display for Reason {
         };
         match self {
             Reason::Shapes(a, b) => write!(f, "(shapes {}, {} mismatch)", tuple(a), tuple(b)),
-            Reason::DTypes(a, b) => write!(f, "(dtypes {}, {} mismatch)", a.name(), b.name()),
+            Reason::DTypes(a, b) => write!(f, "(dtypes {a}, {b} mismatch)"),
             Reason::Location(what) => write!(f, "{what} location mismatch:"),
             Reason::Invalid(e) => write!(f, "{e}"),
             Reason::Mismatch(m) => {
@@ -310,8 +310,8 @@ pub fn same_locations(
 ) -> Result<Array, Reason> {
     comparable(x, y, strict)?;
     let shape = if x.ndim() == 0 { y.shape() } else { x.shape() };
-    let flagged = if x.dtype().is_numeric() && y.dtype().is_numeric() {
-        let complex = x.dtype().is_complex() || y.dtype().is_complex();
+    let flagged = if x.dtype().native().is_numeric() && y.dtype().native().is_numeric() {
+        let complex = x.dtype().native().is_complex() || y.dtype().native().is_complex();
         let mode = if complex { Mode::Complex } else { Mode::Float };
         let (_, pairs) = pairs(x, y, mode).map_err(Reason::Invalid)?;
         same_places(&pairs, equal_nan, equal_inf).map_err(Reason::Location)?
@@ -376,11 +376,11 @@ impl Check<'_> {
         };
         let mut held: Vec<RawBool> = held.to_vec().ok_or_else(|| invalid(Error::InvalidValue))?;
         // As NumPy does, NaT equals NaT.
-        let times =
-            self.x.dtype().is_time() && self.x.dtype().kind_char() == self.y.dtype().kind_char();
+        let times = self.x.dtype().native().is_time()
+            && self.x.dtype().kind_char() == self.y.dtype().kind_char();
         if op == Ufunc::Equal && self.equal_nan && times {
             let nat = |a: &Array| -> Result<Vec<RawBool>, Error> {
-                let n = crate::datetime::isnat(&a.broadcast_to(self.shape())?)?;
+                let n = crate::datetime::isnat(&a.to_native()?.broadcast_to(self.shape())?)?;
                 n.copy(Order::C).to_vec().ok_or(Error::InvalidValue)
             };
             let (x, y) = (nat(self.x).map_err(invalid)?, nat(self.y).map_err(invalid)?);
@@ -412,14 +412,15 @@ impl Check<'_> {
     fn run(&self) -> Result<(), AssertionDiff> {
         let (x, y) = (self.x, self.y);
         comparable(x, y, self.strict).map_err(|r| self.fail(r))?;
-        if !x.dtype().is_numeric() || !y.dtype().is_numeric() {
+        let (xd, yd) = (x.dtype().native(), y.dtype().native());
+        if !xd.is_numeric() || !yd.is_numeric() {
             return self.run_elements();
         }
-        let complex = x.dtype().is_complex() || y.dtype().is_complex();
+        let complex = xd.is_complex() || yd.is_complex();
         let float = |d: DType| matches!(d, DType::F32 | DType::F64);
         let mode = match self.test {
             _ if complex => Mode::Complex,
-            Test::Equal | Test::Less if !float(x.dtype()) && !float(y.dtype()) => Mode::Int,
+            Test::Equal | Test::Less if !float(xd) && !float(yd) => Mode::Int,
             _ => Mode::Float,
         };
         if complex && matches!(self.test, Test::Less) {

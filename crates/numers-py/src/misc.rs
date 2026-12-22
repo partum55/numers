@@ -21,6 +21,11 @@ fn arr(o: &Obj<'_>) -> PyResult<Array> {
     Ok(to_array(o, None)?.0)
 }
 
+/// `o` as an array, in the byte order it has.
+fn kept(o: &Obj<'_>) -> PyResult<Array> {
+    Ok(to_array_kept(o, None)?.0)
+}
+
 /// Runs a `numpy.testing` assertion; NumPy's message if it fails, `None` if it holds.
 #[pyfunction]
 #[pyo3(signature = (kind, actual, desired, rtol=1e-7, atol=0.0, equal_nan=true, strict=false, decimal=6, dtype=None))]
@@ -39,7 +44,13 @@ pub fn _assert(
     let r = if kind == "approx_equal" {
         testing::assert_approx_equal(actual.extract()?, desired.extract()?, decimal)
     } else {
-        let (x, y) = (arr(actual)?, arr(desired)?);
+        // The comparisons take the arrays as they are: a strict one checks the byte order.
+        let read = if matches!(kind, "nulp" | "max_ulp") {
+            arr
+        } else {
+            kept
+        };
+        let (x, y) = (read(actual)?, read(desired)?);
         match kind {
             "array_equal" => testing::assert_array_equal(&x, &y, strict),
             "allclose" => testing::assert_allclose(&x, &y, rtol, atol, equal_nan, strict),
@@ -66,7 +77,7 @@ pub fn _same_locations(
     strict: bool,
 ) -> PyResult<Py<PyAny>> {
     let py = x.py();
-    let (a, b) = (arr(x)?, arr(y)?);
+    let (a, b) = (kept(x)?, kept(y)?);
     Ok(
         match testing::same_locations(&a, &b, equal_nan, equal_inf, strict) {
             Ok(places) => Py::new(py, PyArray::new(places))?.into_any(),

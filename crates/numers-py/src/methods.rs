@@ -27,23 +27,6 @@ fn values(slf: &Bound<'_, PyArray>) -> PyResult<Array> {
     native(slf.py(), inner(slf))
 }
 
-/// Runs `sort` on the array in place; on a native copy, written back, if it is not native.
-fn in_place(
-    slf: &Bound<'_, PyArray>,
-    op: &str,
-    a: Array,
-    sort: impl FnOnce(&Array) -> numers::Result<()> + Send,
-) -> PyResult<()> {
-    guard(slf.py(), op, || {
-        let native = a.to_native()?;
-        sort(&native)?;
-        if !a.dtype().is_native() {
-            numers::ufunc::assign(&a, &native)?;
-        }
-        Ok(())
-    })
-}
-
 fn view(slf: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
     Ok(PyArray::wrap_view(slf, a)?.into_any())
 }
@@ -504,7 +487,7 @@ macro_rules! arg_extreme {
                 let a = values(slf)?;
                 let o = out_inner(&out);
                 if let Some(o) = o.as_ref()
-                    && o.dtype() != numers::INTP
+                    && o.dtype().native() != numers::INTP
                 {
                     return Err(crate::error::cast_error(o.dtype(), numers::INTP, "safe"));
                 }
@@ -640,8 +623,8 @@ impl PyArray {
     ) -> PyResult<()> {
         let a = ordered(inner(slf), order)?;
         let (kind, descending) = sort_args(kind, order, stable, descending)?;
-        in_place(slf, "sort", a, |a| match descending {
-            true => numers::sort::sort_descending_in_place(a, axis, kind),
+        guard(slf.py(), "sort", || match descending {
+            true => numers::sort::sort_descending_in_place(&a, axis, kind),
             false => a.sort_in_place(axis, kind),
         })
     }
@@ -679,7 +662,7 @@ impl PyArray {
         order: Option<&Obj<'_>>,
     ) -> PyResult<()> {
         let (a, kth) = (ordered(inner(slf), order)?, kth_of(kth, kind)?);
-        in_place(slf, "partition", a, |a| a.partition_in_place(&kth, axis))
+        guard(slf.py(), "partition", || a.partition_in_place(&kth, axis))
     }
 
     /// The indices that partition the array around the kth element.

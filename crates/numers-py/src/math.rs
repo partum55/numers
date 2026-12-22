@@ -10,7 +10,7 @@ use numers::math_fn::{self, Bins, ConvolveMode, Spacing};
 use numers::{Array, DType};
 
 use crate::array::{PyArray, result};
-use crate::convert::to_array;
+use crate::convert::{to_array, to_array_kept};
 use crate::error::guard;
 use crate::methods::{dtype_opt, write_out};
 use crate::scalar::infer;
@@ -19,6 +19,11 @@ type Obj<'py> = Bound<'py, PyAny>;
 
 fn arr(o: &Obj<'_>) -> PyResult<Array> {
     Ok(to_array(o, None)?.0)
+}
+
+/// `o` as an array in the byte order it has, for what keeps it.
+fn kept(o: &Obj<'_>) -> PyResult<Array> {
+    Ok(to_array_kept(o, None)?.0)
 }
 
 fn opt(o: Option<&Obj<'_>>) -> PyResult<Option<Array>> {
@@ -178,7 +183,7 @@ pub fn isrealobj(x: &Obj<'_>) -> PyResult<bool> {
 #[pyfunction]
 #[pyo3(signature = (a, tol=100.0))]
 pub fn real_if_close(py: Python<'_>, a: &Obj<'_>, tol: f64) -> PyResult<Py<PyAny>> {
-    let x = arr(a)?;
+    let x = kept(a)?;
     let r = guard(py, "real_if_close", || math_or_self(&x, tol))?;
     new(py, r)
 }
@@ -200,7 +205,7 @@ pub fn nan_to_num(
     posinf: Option<f64>,
     neginf: Option<f64>,
 ) -> PyResult<Py<PyAny>> {
-    let a = arr(x)?;
+    let a = kept(x)?;
     if !copy {
         guard(py, "nan_to_num", || {
             math_fn::nan_to_num_in_place(&a, nan, posinf, neginf)
@@ -334,7 +339,7 @@ pub fn gradient(
     axis: Option<&Obj<'_>>,
     edge_order: usize,
 ) -> PyResult<Py<PyAny>> {
-    let a = arr(f)?;
+    let a = kept(f)?;
     let (axes, spacing) = gradient_args(&a, varargs, axis)?;
     let parts = guard(py, "gradient", || {
         math_fn::gradient(&a, &spacing, &axes, edge_order)

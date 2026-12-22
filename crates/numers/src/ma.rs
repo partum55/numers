@@ -1486,7 +1486,8 @@ pub fn masked_invalid(a: &MaskedArray) -> Result<MaskedArray> {
 /// `a` masked where its data is about `value` (equal for integers), with `value` as its fill
 /// value (`numpy.ma.masked_values`).
 pub fn masked_values(a: &MaskedArray, value: Scalar, rtol: f64, atol: f64) -> Result<MaskedArray> {
-    let cond = if a.data.dtype().is_float() || a.data.dtype().is_complex() {
+    let held = a.data.dtype().native();
+    let cond = if held.is_float() || held.is_complex() {
         let v = Array::from_scalar(value)?;
         crate::math_fn::isclose(&a.data, &v, rtol, atol, false)?
     } else {

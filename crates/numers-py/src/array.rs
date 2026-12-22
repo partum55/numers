@@ -41,6 +41,7 @@ use numers::{Array, Casting, CopyOrder, DType, Element, Order, Scalar};
 use crate::convert::{index_key, parse_order, tolist};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::{guard, guard_sized};
+use crate::memmap::Memmap;
 use crate::scalar::{self, Operand};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -127,8 +128,15 @@ impl PyArray {
         Self::wrap_view(slf, guard_sized(slf.py(), "view", 0, || a.view_as(to))?)
     }
 
-    fn wrap_view(slf: &Bound<'_, Self>, inner: Array) -> PyResult<Py<PyArray>> {
-        Py::new(slf.py(), PyArray::derived(slf, inner))
+    /// [`PyArray::derived`] as an object: a `memmap` if `slf` is one and shares its file.
+    pub fn wrap_view(slf: &Bound<'_, Self>, inner: Array) -> PyResult<Py<PyArray>> {
+        let view = PyArray::derived(slf, inner);
+        if view.inner.storage().is_mapped()
+            && let Ok(m) = slf.cast::<Memmap>()
+        {
+            return Memmap::of(m, view);
+        }
+        Py::new(slf.py(), view)
     }
 
     pub fn set_writeable(&mut self, py: Python<'_>, on: bool) -> PyResult<()> {
@@ -140,7 +148,7 @@ impl PyArray {
             return Ok(());
         }
         let allowed = match &self.base {
-            None => true,
+            None => !self.inner.storage().is_read_only(),
             Some(b) => match b.bind(py).cast::<PyArray>() {
                 Ok(arr) => arr.borrow().inner.is_writeable(),
                 Err(_) => crate::ffi::buffer_writable(b.bind(py)) || interface_writable(b.bind(py)),
@@ -1425,9 +1433,17 @@ impl PyArray {
             d => (d, r#type),
         };
         let view = Self::view_dtype(slf, dtype)?;
-        let Some(kind) = kind.filter(|k| !k.is(py.get_type::<PyArray>())) else {
+        let Some(kind) = kind.filter(|k| !k.is(view.bind(py).get_type())) else {
             return Ok(view.into_any());
         };
+        if kind.is(py.get_type::<PyArray>()) {
+            let v = view.borrow(py);
+            let plain = PyArray {
+                base: v.base.as_ref().map(|b| b.clone_ref(py)),
+                ..PyArray::new(v.inner.clone())
+            };
+            return Ok(Py::new(py, plain)?.into_any());
+        }
         if !is_type(kind) {
             return Err(PyTypeError::new_err("Cannot specify output type."));
         }
@@ -1745,7 +1761,8 @@ impl Flags {
 
     #[getter]
     fn owndata(&self, py: Python<'_>) -> bool {
-        self.0.borrow(py).base.is_none()
+        let a = self.0.borrow(py);
+        a.base.is_none() && !a.inner.storage().is_mapped()
     }
 
     #[getter]

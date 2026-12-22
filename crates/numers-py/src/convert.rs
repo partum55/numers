@@ -763,8 +763,10 @@ pub fn parse_order(order: Option<&str>) -> PyResult<CopyOrder> {
 }
 
 /// `numers.array` and `numers.asarray`: `copy=None` copies only when needed, `False` never.
+/// Without `subok` a subclass of `Array` (a `memmap`, a masked array) comes back as a plain view.
 #[pyfunction]
-#[pyo3(signature = (obj, dtype=None, copy=None, order=None, ndmin=0, ndmax=MAX_NDIM as isize))]
+#[pyo3(signature = (obj, dtype=None, copy=None, order=None, ndmin=0, ndmax=MAX_NDIM as isize, subok=false))]
+#[allow(clippy::too_many_arguments)]
 pub fn _asarray<'py>(
     obj: &Bound<'py, PyAny>,
     dtype: Option<&Bound<'py, PyAny>>,
@@ -772,6 +774,7 @@ pub fn _asarray<'py>(
     order: Option<&str>,
     ndmin: usize,
     ndmax: isize,
+    subok: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = obj.py();
     let want = dtype.map(to_dtype).transpose()?;
@@ -835,8 +838,7 @@ pub fn _asarray<'py>(
         out = guard(py, "array", || out.view(0, &shape, &strides))?;
     }
     match obj.cast::<PyArray>() {
-        // `asarray` of a subclass (a record array, a masked array) is a plain array.
-        Ok(_) if !changed && obj.is_exact_instance_of::<PyArray>() => Ok(obj.clone()),
+        Ok(_) if !changed && (subok || obj.is_exact_instance_of::<PyArray>()) => Ok(obj.clone()),
         Ok(arr) => Ok(Bound::new(py, PyArray::derived(arr, out))?.into_any()),
         Err(_) => {
             let base = base.filter(|_| out.shares_storage(&a));

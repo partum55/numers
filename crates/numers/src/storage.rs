@@ -11,6 +11,10 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use memmap2::MmapRaw;
+
+use crate::error::Result;
+
 /// Alignment of the storage that numers allocates: a cache line, enough for every SIMD load.
 pub const ALIGN: usize = 64;
 
@@ -34,6 +38,19 @@ enum Owner {
     Calloc(NonNull<u8>),
     /// Someone else's memory, kept alive by whatever is in the box: a NumPy array, a `Vec`.
     Foreign(#[allow(dead_code)] Box<dyn Any + Send + Sync>),
+    /// A memory-mapped file.
+    Mapped(MmapRaw, MapAccess),
+}
+
+/// What a memory map allows, and whether writes reach the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapAccess {
+    /// Writing to the pages is an access violation.
+    ReadOnly,
+    /// Writes go to the file.
+    Shared,
+    /// Writes stay in this process.
+    Private,
 }
 
 // SAFETY: the storage owns its bytes or keeps their owner alive, and `Owner::Foreign` is
@@ -141,6 +158,37 @@ impl Storage {
         }
     }
 
+    /// The bytes of a memory-mapped file.
+    ///
+    /// # Safety
+    /// `access` must be how `map` was made, and nothing may shrink the file while the storage lives.
+    pub(crate) unsafe fn mapped(map: MmapRaw, access: MapAccess) -> Self {
+        Storage {
+            ptr: NonNull::new(map.as_mut_ptr()).expect("a map is never null"),
+            len: map.len(),
+            owner: Owner::Mapped(map, access),
+            exports: AtomicUsize::new(0),
+        }
+    }
+
+    /// Whether the bytes are those of a memory-mapped file.
+    pub fn is_mapped(&self) -> bool {
+        matches!(self.owner, Owner::Mapped(..))
+    }
+
+    /// Whether the memory itself refuses writes: a file mapped read-only.
+    pub fn is_read_only(&self) -> bool {
+        matches!(self.owner, Owner::Mapped(_, MapAccess::ReadOnly))
+    }
+
+    /// Writes the changes in a file mapped for writing to the disk; nothing for other storage.
+    pub fn flush(&self) -> Result<()> {
+        match &self.owner {
+            Owner::Mapped(map, MapAccess::Shared) => map.flush().map_err(crate::io_binary::io_err),
+            _ => Ok(()),
+        }
+    }
+
     /// The first byte.
     pub fn as_ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
@@ -206,6 +254,7 @@ impl fmt::Debug for Storage {
             #[cfg(all(unix, not(miri)))]
             Owner::Calloc(_) => "own",
             Owner::Foreign(_) => "foreign",
+            Owner::Mapped(..) => "mapped",
         };
         write!(
             f,

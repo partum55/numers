@@ -52,11 +52,19 @@ class NpzFile(dict):
 
 def load(file, mmap_mode=None, allow_pickle=False, fix_imports=True, encoding="ASCII", *, max_header_size=10000):
     if mmap_mode is not None:
-        raise NotImplementedError("numers: load takes no mmap_mode=")
+        if hasattr(file, "read"):
+            start = file.read(6)
+            file.seek(-len(start), 1)
+        else:
+            with open(_os.fspath(file), "rb") as f:
+                start = f.read(6)
+        if _n._file_kind(start) == "npy":  # as NumPy, other files are read as usual
+            return _n._open_memmap(file, mmap_mode, None, None, False, None)
     data = _read(file)
-    if data.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+    kind = _n._file_kind(data[:6])
+    if kind == "npz":
         return NpzFile(_n._load_npz(data))
-    if data.startswith(b"\x93NUMPY"):
+    if kind == "npy":
         return _n._load_npy(data)
     if not allow_pickle:
         raise ValueError("This file contains pickled (object) data. Use allow_pickle=True to load it.")

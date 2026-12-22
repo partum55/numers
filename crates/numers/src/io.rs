@@ -79,6 +79,33 @@ pub fn check_npy(dtype: DType) -> crate::Result<()> {
     }
 }
 
+/// What a file holds, as `numpy.load` tells by its first bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Npy,
+    /// A zip archive of `.npy` files.
+    Npz,
+    /// For NumPy, a pickle.
+    Other,
+}
+
+/// The kind of the file that starts with `start`; 6 bytes are enough.
+///
+/// ```
+/// use numers::io::{FileKind, file_kind};
+///
+/// assert_eq!(file_kind(b"PK\x03\x04"), FileKind::Npz);
+/// ```
+pub fn file_kind(start: &[u8]) -> FileKind {
+    if start.starts_with(MAGIC) {
+        FileKind::Npy
+    } else if start.starts_with(b"PK\x03\x04") || start.starts_with(b"PK\x05\x06") {
+        FileKind::Npz
+    } else {
+        FileKind::Other
+    }
+}
+
 /// The start of a `.npy` file, up to the data, for elements of `dtype` in Fortran order or not. With
 /// `version` in that version of the format, else in the oldest that can hold it.
 ///
@@ -196,9 +223,8 @@ pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads a `.npy` file of format 1.0, 2.0 or 3.0. Big-endian data is swapped to native order;
-/// a Fortran-ordered file gives an F-ordered array. Reads exactly the file's bytes, no further.
-pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
+/// Reads a `.npy` file up to the elements.
+pub(crate) fn read_header(r: &mut impl Read) -> Result<NpyHeader, NpyError> {
     let mut magic = [0; 8];
     r.read_exact(&mut magic)?;
     if &magic[..6] != MAGIC {
@@ -228,12 +254,18 @@ pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
         Err(e) if magic[6] < 3 => e.as_bytes().iter().map(|&b| char::from(b)).collect(),
         Err(_) => return Err(NpyError::BadHeader("not UTF-8".into())),
     };
+    parse_npy_header(&header)
+}
+
+/// Reads a `.npy` file of format 1.0, 2.0 or 3.0. Big-endian data is swapped to native order;
+/// a Fortran-ordered file gives an F-ordered array. Reads exactly the file's bytes, no further.
+pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
     let NpyHeader {
         dtype,
         swap,
         fortran,
         shape,
-    } = parse_npy_header(&header)?;
+    } = read_header(r)?;
 
     if shape.len() > MAX_NDIM {
         return Err(NpyError::Array(crate::Error::TooManyDims(shape.len())));

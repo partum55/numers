@@ -30,7 +30,7 @@ def test_no_numpy_needed():
         assert type(a[0, 0]) is nr.int8 and repr(nr.float64(2.5)) == "numers.float64(2.5)"
         assert a.sum() == 21 and pickle_ok(a)
         try:
-            nr.memmap
+            nr.lib.tracemalloc_domain
         except AttributeError as e:
             assert "not implemented yet" in str(e)
         else:
@@ -381,8 +381,8 @@ def test_creation():
     assert nr.asanyarray(a) is a
     a = nr.Array((2, 3), dtype="int16")
     assert a.shape == (2, 3) and a.dtype == "int16"
-    with pytest.raises(AttributeError, match="numers.memmap is not implemented yet"):
-        nr.memmap
+    with pytest.raises(AttributeError, match="numers.lib.tracemalloc_domain is not implemented yet"):
+        nr.lib.tracemalloc_domain
     with pytest.raises(AttributeError, match="^module 'numers' has no attribute 'not_a_numpy_function'$"):
         nr.not_a_numpy_function
     with pytest.raises(AttributeError, match="^module 'numers.linalg' has no attribute 'nrom'$"):

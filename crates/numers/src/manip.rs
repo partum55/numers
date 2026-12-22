@@ -1010,6 +1010,12 @@ pub fn resize_in_place(a: &mut Array, shape: &[usize], refcheck: bool) -> Result
         *a = reshape(a, shape, order, Some(false))?;
         return Ok(());
     }
+    if a.storage().is_mapped() {
+        // The new memory would no longer be the file's.
+        return Err(Error::value(
+            "cannot resize this array: it does not own its data",
+        ));
+    }
     if refcheck && (std::sync::Arc::strong_count(a.storage()) > 1 || a.storage().exports() > 0) {
         return Err(Error::Shared);
     }

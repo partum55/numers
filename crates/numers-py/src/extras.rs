@@ -58,7 +58,7 @@ fn _scimath(py: Python<'_>, name: &str, x: &Obj<'_>, y: Option<&Obj<'_>>) -> PyR
 
 /// `x` as an array: itself if it is one.
 fn array<'py>(x: &Obj<'py>) -> PyResult<Bound<'py, PyArray>> {
-    Ok(_asarray(x, None, None, None, 0, numers::MAX_NDIM as isize)?.cast_into()?)
+    Ok(_asarray(x, None, None, None, 0, numers::MAX_NDIM as isize, false)?.cast_into()?)
 }
 
 fn view(

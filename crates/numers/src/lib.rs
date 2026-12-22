@@ -26,7 +26,9 @@ pub mod limits;
 pub mod ma;
 pub mod manip;
 pub mod math_fn;
+pub mod memmap;
 pub mod misc;
+pub mod nditer;
 pub mod poly;
 pub mod print;
 pub mod reduce;
@@ -77,10 +79,12 @@ pub use layout::{
     normalize_axes, resolve_axis,
 };
 pub use limits::{FloatInfo, IntInfo};
+pub use memmap::MapMode;
+pub use nditer::NdIter;
 pub use print::{
     FloatMode, Formatter, PrintOptions, Sign, array_repr, array_str, array2string,
     get_printoptions, set_printoptions, with_printoptions,
 };
 pub use random::{Generator, MvNormMethod, Pcg64, RandomState, SeedSequence};
 pub use scalar::Scalar;
-pub use storage::{ALIGN, Export, Storage};
+pub use storage::{ALIGN, Export, MapAccess, Storage};

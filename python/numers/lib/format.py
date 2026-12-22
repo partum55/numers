@@ -5,6 +5,7 @@ import math as _math
 import warnings as _warnings
 
 from .. import _numers as _n
+from ._format_impl import open_memmap
 
 __all__ = [
     "ARRAY_ALIGN",
@@ -19,6 +20,7 @@ __all__ = [
     "header_data_from_array_1_0",
     "isfileobj",
     "magic",
+    "open_memmap",
     "read_array",
     "read_array_header_1_0",
     "read_array_header_2_0",

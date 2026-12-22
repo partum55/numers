@@ -46,7 +46,10 @@ __all__ = [
 
 
 def _defers(b):
-    """Whether ``b`` is an array subclass with a say in the result (``matrix``), whose own operator then runs."""
+    """Whether ``b`` has a say in the result, so that its own operator runs: ``__array_ufunc__ = None``,
+    or an array subclass of higher priority (``matrix``)."""
+    if getattr(type(b), "__array_ufunc__", False) is None:
+        return True
     return type(b) is not _n.Array and isinstance(b, _n.Array) and b.__array_priority__ > _n.Array.__array_priority__
 
 
@@ -58,6 +61,22 @@ def _binary(name):
         return _n._ufunc(name, b, a)
 
     return op, rop
+
+
+def _equality(name):
+    ufunc = _binary(name)[0]
+
+    def op(a, b):
+        if isinstance(b, (str, _b.bytes)) and not isinstance(a, (str, _b.bytes)):
+            return bool(name == "not_equal")  # text never equals a number, as in NumPy
+        return ufunc(a, b)
+
+    return op
+
+
+def _is_sequence(value):
+    """Whether a scalar type called with ``value`` makes an array, as NumPy's do."""
+    return isinstance(value, (list, _b.tuple)) or isinstance(value, _n.Array) and value.ndim > 0
 
 
 def _scalar(r):
@@ -82,6 +101,7 @@ def _delegate(name):
         return _scalar(getattr(_n._asarray(self), name)(*args, **kwargs))
 
     method.__name__, method.__qualname__, method.__doc__ = name, f"generic.{name}", of_array.__doc__
+    method.__wrapped__ = of_array  # `inspect.signature` gives the array method's, as in NumPy
     return method
 
 
@@ -110,8 +130,10 @@ class generic:
     size = 1
 
     def __new__(cls, value=0):
-        if "dtype" not in cls.__dict__:
+        if not isinstance(getattr(cls, "dtype", None), _n.dtype):  # an abstract class
             raise TypeError(f"cannot create 'numers.{cls.__name__}' instances")
+        if _is_sequence(value):
+            return _n._asarray(value, cls.dtype, True)
         self = object.__new__(cls)
         self._v = _n._scalar_value(cls.dtype, value)
         return self
@@ -136,7 +158,23 @@ class generic:
         except (IndexError, TypeError):
             raise IndexError("invalid index to scalar variable.") from None
 
+    def to_device(self, device, /, *, stream=None):
+        """The scalar itself: ``'cpu'`` is the only device (array API).
+
+        See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.to_device.html
+        """
+        _n._asarray(self).to_device(device, stream=stream)
+        return self
+
+    def __copy__(self, /):
+        return self  # scalars do not change
+
+    def __deepcopy__(self, memo, /):
+        return self
+
     def __buffer__(self, flags):
+        if flags & 1:  # PyBUF_WRITABLE
+            raise BufferError("scalar buffer is readonly")
         return memoryview(_frozen(self))
 
     @property
@@ -193,8 +231,8 @@ class generic:
     __and__, __rand__ = _binary("bitwise_and")
     __or__, __ror__ = _binary("bitwise_or")
     __xor__, __rxor__ = _binary("bitwise_xor")
-    __eq__ = _binary("equal")[0]
-    __ne__ = _binary("not_equal")[0]
+    __eq__ = _equality("equal")
+    __ne__ = _equality("not_equal")
     __lt__ = _binary("less")[0]
     __le__ = _binary("less_equal")[0]
     __gt__ = _binary("greater")[0]
@@ -224,15 +262,26 @@ _ARRAY_ONLY = {"argpartition", "dot", "mT", "partition", "to_numpy"}
 for _name in dir(_n.Array):
     if not (_name.startswith("_") or _name in _ARRAY_ONLY or _name in vars(generic)):
         setattr(generic, _name, _delegate(_name))
-for _name in ("__array__", "__array_namespace__", "__copy__", "__deepcopy__"):
+for _name in ("__array__", "__array_namespace__"):
     setattr(generic, _name, _delegate(_name))
+
+
+for _name in ("item", "to_device", "__copy__", "__deepcopy__"):
+    getattr(generic, _name).__wrapped__ = getattr(_n.Array, _name)
 
 
 class number(generic):
     """Base of the numeric scalar types."""
 
     __slots__ = ()
-    __class_getitem__ = classmethod(_types.GenericAlias)
+
+    @classmethod
+    def __class_getitem__(cls, item):
+        if "dtype" in cls.__dict__:  # NumPy's concrete types have no type variables
+            raise TypeError(f"There are no type variables left in numers.{cls.__name__}")
+        if isinstance(item, tuple) and len(item) not in ((1, 2) if cls is complexfloating else (1,)):
+            raise TypeError(f"Too {'many' if item else 'few'} arguments for numers.{cls.__name__}")
+        return _types.GenericAlias(cls, item)
 
 
 def _round(self, ndigits=None):
@@ -251,11 +300,11 @@ class integer(number):
     def __index__(self):
         return self._v
 
-    def bit_count(self):
+    def bit_count(self, /):
         """The number of ones in the binary representation of the absolute value."""
         return self._v.bit_count()
 
-    def is_integer(self):
+    def is_integer(self, /):
         return True
 
 
@@ -283,10 +332,10 @@ class floating(inexact):
     __slots__ = ()
     __round__ = _round
 
-    def is_integer(self):
+    def is_integer(self, /):
         return self._v.is_integer()
 
-    def as_integer_ratio(self):
+    def as_integer_ratio(self, /):
         return self._v.as_integer_ratio()
 
 
@@ -300,7 +349,8 @@ def _concrete(name, base, builtin=None):
     ns = {"__slots__": () if builtin else ("_v",), "dtype": _n.dtype(name), "__module__": "numers",
           "__doc__": f"The scalar type of dtype ``{name}``.\n\nSee https://numpy.org/doc/stable/reference/arrays.scalars.html"}
     if builtin is not None:
-        ns["__new__"] = lambda cls, value=0: builtin.__new__(cls, _n._scalar_value(cls.dtype, value))
+        ns["__new__"] = lambda cls, value=0: (_n._asarray(value, cls.dtype, True) if _is_sequence(value)
+                                              else builtin.__new__(cls, _n._scalar_value(cls.dtype, value)))
         ns["_v"] = property(getattr(builtin, f"__{builtin.__name__}__"))  # the plain float or complex
     return type(name, (base, builtin) if builtin else (base,), ns)
 
@@ -365,7 +415,7 @@ class bytes_(bytes, character):
 def _unit(unit):
     """The text between the brackets of ``M8[...]`` for a unit given as ``'s'`` or ``('s', 25)``."""
     if unit is None or isinstance(unit, str):
-        return unit
+        return unit[1:-1] if unit and unit[0] == "[" and unit[-1] == "]" else unit
     name, count = unit[:2]
     return f"{count}{name}"
 
@@ -524,6 +574,9 @@ class void(flexible):
     def __reduce__(self):
         return type(self)._of, (self._a,)
 
+
+# The two concrete types NumPy lets take an argument.
+bool.__class_getitem__ = datetime64.__class_getitem__ = classmethod(_types.GenericAlias)
 
 for _cls in (flexible, character, str_, bytes_, void, datetime64, timedelta64):
     _cls.__module__ = "numers"

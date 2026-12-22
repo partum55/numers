@@ -1132,6 +1132,10 @@ impl PyArray {
     #[getter]
     fn real(slf: &Bound<'_, Self>) -> PyResult<Py<PyArray>> {
         let a = slf.borrow().inner.clone();
+        // As in NumPy, an array that is not complex is its own real part.
+        if !a.dtype().is_complex() {
+            return Ok(slf.clone().unbind());
+        }
         Self::wrap_view(slf, guard(slf.py(), "real", || numers::complex::real(&a))?)
     }
 
@@ -1328,15 +1332,17 @@ impl PyArray {
     /// A copy of the array cast to the given dtype.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.astype.html
-    #[pyo3(signature = (dtype, order="K", casting="unsafe", copy=true))]
+    #[pyo3(signature = (dtype, order="K", casting="unsafe", subok=true, copy=true))]
     fn astype(
         slf: &Bound<'_, Self>,
         dtype: &Bound<'_, PyAny>,
         order: &str,
         casting: &str,
+        subok: bool,
         copy: bool,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
+        let _ = subok; // numers has one array type
         let (to, order) = (to_dtype(dtype)?, parse_order(Some(order))?);
         let rule = Casting::parse(casting).map_err(|_| {
             PyValueError::new_err(
@@ -1728,6 +1734,13 @@ pub struct Flags(Py<PyArray>);
 
 #[pymethods]
 impl Flags {
+    /// Two sets of flags are equal if every flag is.
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .cast::<Flags>()
+            .is_ok_and(|o| o.borrow().num(py) == self.num(py))
+    }
+
     #[getter]
     fn c_contiguous(&self, py: Python<'_>) -> bool {
         self.0.borrow(py).inner.is_c_contiguous()

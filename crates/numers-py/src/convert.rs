@@ -16,7 +16,7 @@ use numers::index::IndexItem;
 use numers::{Array, CopyOrder, DType, Element, INTP, MAX_NDIM, Order, Scalar, TimeUnit};
 
 use crate::array::PyArray;
-use crate::dtype::to_dtype;
+use crate::dtype::{array_dtype, to_dtype};
 use crate::error::{guard, guard_sized, unsupported};
 use crate::scalar::{builtin, coerce, element_builtin, element_of, infer, is_number, is_scalar};
 
@@ -1005,7 +1005,8 @@ pub fn zeros(
     device: Option<Cpu>,
 ) -> PyResult<Py<PyArray>> {
     let _ = device;
-    let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
+    let (mut shape, order) = (shape_of(shape)?, layout(order)?);
+    let dtype = array_dtype(dtype, &mut shape)?;
     new_array(
         py,
         guard_sized(py, "zeros", size_of(&shape), || {
@@ -1027,7 +1028,8 @@ pub fn ones(
     device: Option<Cpu>,
 ) -> PyResult<Py<PyArray>> {
     let _ = device;
-    let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
+    let (mut shape, order) = (shape_of(shape)?, layout(order)?);
+    let dtype = array_dtype(dtype, &mut shape)?;
     new_array(
         py,
         guard_sized(py, "ones", size_of(&shape), || {
@@ -1049,17 +1051,14 @@ pub fn empty(
     device: Option<Cpu>,
 ) -> PyResult<Py<PyArray>> {
     let _ = device;
-    let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
+    let (mut shape, order) = (shape_of(shape)?, layout(order)?);
+    let dtype = array_dtype(dtype, &mut shape)?;
     new_array(
         py,
         guard_sized(py, "empty", size_of(&shape), || {
             Array::empty(dtype, &shape, order)
         })?,
     )
-}
-
-fn dtype_or_float(dtype: Option<&Bound<'_, PyAny>>) -> PyResult<DType> {
-    dtype.map_or(Ok(DType::F64), to_dtype)
 }
 
 /// A new array of the given shape and dtype, filled with a value.
@@ -1076,9 +1075,9 @@ pub fn full(
     device: Option<Cpu>,
 ) -> PyResult<Py<PyArray>> {
     let _ = device;
-    let (shape, order) = (shape_of(shape)?, layout(order)?);
+    let (mut shape, order) = (shape_of(shape)?, layout(order)?);
     let dtype = match dtype {
-        Some(d) => to_dtype(d)?,
+        Some(d) => array_dtype(Some(d), &mut shape)?,
         None => to_array(fill_value, None)?.0.dtype(),
     };
     if dtype.is_numeric() && is_number(fill_value)? {

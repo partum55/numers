@@ -4429,6 +4429,15 @@ impl Generator {
         let front = a.permute(&perm)?;
         let n = front.shape()[0];
         let row_elems = a.len() / n;
+        if !a.dtype().is_numeric() {
+            // Strings, times and records: the same swaps on the row numbers, then the rows move.
+            let mut order: Vec<i64> = (0..n as i64).collect();
+            for i in (1..n).rev() {
+                order.swap(i, self.rng.random_interval(i as u64) as usize);
+            }
+            let moved = front.take(&Array::from_vec(order, &[n])?, Some(0))?;
+            return crate::manip::copyto(&front, &moved, crate::Casting::No, None);
+        }
         dispatch_item!(a.dtype(), |T| {
             let mut buf = to_vec_req::<T>(&front)?;
             for i in (1..n).rev() {

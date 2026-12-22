@@ -441,7 +441,7 @@ macro_rules! moment {
             #[doc = $doc]
             #[doc = ""]
             #[doc = concat!("See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.", stringify!($name), ".html")]
-            #[pyo3(signature = (axis=None, dtype=None, out=None, ddof=0.0, keepdims=false, *, r#where=None))]
+            #[pyo3(signature = (axis=None, dtype=None, out=None, ddof=0.0, keepdims=false, *, r#where=None, mean=None))]
             #[allow(clippy::too_many_arguments)]
             fn $name(
                 slf: &Bound<'_, Self>,
@@ -451,8 +451,29 @@ macro_rules! moment {
                 ddof: f64,
                 keepdims: bool,
                 r#where: Option<&Obj<'_>>,
+                mean: Option<&Obj<'_>>,
             ) -> PyResult<Py<PyAny>> {
-                reduce(slf, $what, "divide", axis, dtype, out, keepdims, ddof, None, r#where)
+                let Some(mean) = mean.filter(|m| !m.is_none()) else {
+                    return reduce(slf, $what, "divide", axis, dtype, out, keepdims, ddof, None, r#where);
+                };
+                let py = slf.py();
+                let (a, mean) = (inner(slf), to_array(mean, None)?.0);
+                let axes = reduction_axes(py, axis, a.ndim(), true)?;
+                let mask = match r#where.filter(|w| !w.is_none()) {
+                    Some(w) => Some(to_array(w, Some(DType::Bool))?.0),
+                    None => None,
+                };
+                let opts = ReduceOptions {
+                    keepdims,
+                    ddof,
+                    dtype: dtype_opt(dtype)?,
+                    where_: mask.as_ref(),
+                    ..Default::default()
+                };
+                let r = guard_sized(py, "divide", a.len(), || {
+                    numers::reduce::moment_about(&a, &mean, $what, axes.as_deref(), opts)
+                })?;
+                result(py, r, out)
             }
         }
     };
@@ -864,17 +885,23 @@ impl PyArray {
     /// The complex conjugate, element-wise.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.conj.html
-    fn conj(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (out=None, /))]
+    fn conj(slf: &Bound<'_, Self>, out: Option<Bound<'_, PyArray>>) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
+        // As in NumPy, an array of real numbers is its own conjugate.
+        if out.is_none() && a.dtype().is_numeric() && !a.dtype().is_complex() {
+            return Ok(slf.clone().into_any().unbind());
+        }
         let r = guard(slf.py(), "conjugate", || numers::complex::conj(&a, None))?;
-        result(slf.py(), r, None)
+        into_out(slf.py(), r, out)
     }
 
     /// The complex conjugate, element-wise.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.conjugate.html
-    fn conjugate(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
-        Self::conj(slf)
+    #[pyo3(signature = (out=None, /))]
+    fn conjugate(slf: &Bound<'_, Self>, out: Option<Bound<'_, PyArray>>) -> PyResult<Py<PyAny>> {
+        Self::conj(slf, out)
     }
 
     /// The elements at the given indices.
@@ -1097,7 +1124,12 @@ impl PyArray {
             guard(py, "tofile", || {
                 numers::io_binary::tofile(&mut buf, &a, sep, format)
             })?;
-            fid.call_method1("write", (pyo3::types::PyBytes::new(py, &buf),))?;
+            let text = py.import("io")?.getattr("TextIOBase")?;
+            if !sep.is_empty() && fid.is_instance(&text)? {
+                fid.call_method1("write", (String::from_utf8_lossy(&buf),))?;
+            } else {
+                fid.call_method1("write", (pyo3::types::PyBytes::new(py, &buf),))?;
+            }
             return Ok(());
         }
         let path: std::path::PathBuf = fid.extract()?;

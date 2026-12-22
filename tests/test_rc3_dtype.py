@@ -24,9 +24,8 @@ def test_attributes_are_numpys(code):
 def test_as_a_container():
     for code in ("xp.dtype('f8')[0]", "xp.dtype('f8')['a']", "list(xp.dtype('f8'))[0]", "xp.dtype('f8') * -1", "xp.dtype('f8') * 1.5"):
         check(code, text="list" not in code and "1.5" not in code)
-    for product in (lambda d: d * 3, lambda d: 3 * d):
-        with pytest.raises(NotImplementedError, match="subarray"):
-            product(nr.dtype("f8"))
+    for product in ("xp.dtype('f8') * 3", "3 * xp.dtype('f8')"):
+        check(product)
 
 
 ORDERS = ["=", "<", ">", "|", "S", "s", "native", "little", "big", "swap", "ignore", "N", "L", "B", "I", "", "x"]

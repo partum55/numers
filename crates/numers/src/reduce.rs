@@ -492,6 +492,52 @@ fn count_included(a: &Array, axes: Option<&[isize]>, opts: ReduceOptions<'_>) ->
     reduce_with(&ones, Sum, axes, opts)
 }
 
+/// `numpy.var(a, mean=mean)`: the mean of `|a - mean|^2` over `axes`, with `mean` broadcast against
+/// `a`; `std` with `what` [`Reduction::Std`].
+pub fn moment_about(
+    a: &Array,
+    mean: &Array,
+    what: Reduction,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+) -> Result<Array> {
+    use crate::ufunc::{Input, Ufunc, call_inputs};
+    let ufunc =
+        |op, x: &[Input]| call_inputs(op, x, None, None, Casting::SameKind).map(|d| d.array);
+    let mut dev = ufunc(Ufunc::Subtract, &[Input::Array(a), Input::Array(mean)])?;
+    if !dev.dtype().is_float() && !dev.dtype().is_complex() {
+        dev = dev.astype(DType::F64)?;
+    }
+    let abs = ufunc(Ufunc::Absolute, &[Input::Array(&dev)])?;
+    let sq = ufunc(Ufunc::Multiply, &[Input::Array(&abs), Input::Array(&abs)])?;
+    let keep = ReduceOptions {
+        keepdims: opts.keepdims,
+        where_: opts.where_,
+        ..Default::default()
+    };
+    let total = reduce_with(
+        &sq,
+        Sum,
+        axes,
+        ReduceOptions {
+            dtype: opts.dtype,
+            ..keep
+        },
+    )?;
+    let count = count_included(&dev, axes, keep)?;
+    let free = ufunc(
+        Ufunc::Subtract,
+        &[Input::Array(&count), Input::Float(opts.ddof)],
+    )?;
+    let free = ufunc(Ufunc::Maximum, &[Input::Array(&free), Input::Float(0.0)])?;
+    let var = ufunc(Ufunc::Divide, &[Input::Array(&total), Input::Array(&free)])?
+        .astype(total.dtype())?;
+    match what {
+        Std => ufunc(Ufunc::Sqrt, &[Input::Array(&var)]),
+        _ => Ok(var),
+    }
+}
+
 /// float16 `sums` divided by int64 `counts`: in float64, as NumPy promotes the two.
 fn divide_f16(sums: &Array, counts: &Array) -> Result<Array> {
     use crate::ufunc::{Arg, Ufunc, call};

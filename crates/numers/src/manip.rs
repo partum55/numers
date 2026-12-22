@@ -931,14 +931,8 @@ pub fn resize(a: &Array, shape: &[usize]) -> Result<Array> {
 /// The bytes of `a` with two new last axes: the numbers in an element (2 for complex) and the
 /// bytes of each.
 fn number_bytes(a: &Array) -> Result<Array> {
-    let parts = match a.dtype() {
+    let parts = match a.dtype().native() {
         DType::Str(n) => n as usize,
-        d @ DType::Struct(_) => {
-            return Err(Error::NotYet {
-                op: "byteswap",
-                dtype: d,
-            });
-        }
         d if d.is_complex() => 2,
         _ => 1,
     };
@@ -966,6 +960,12 @@ fn number_bytes(a: &Array) -> Result<Array> {
 pub fn byteswap(a: &Array) -> Result<Array> {
     if matches!(a.dtype(), DType::Bytes(_) | DType::Opaque { .. }) {
         return Ok(a.copy_with(CopyOrder::K)); // single bytes have no order
+    }
+    if a.dtype().fields().is_some() {
+        // Every field, whatever its byte order.
+        let mut bytes = a.element_bytes().concat();
+        crate::byteorder::swap_bytes(a.dtype().native().swapped(), &mut bytes);
+        return Array::from_bytes(a.dtype(), a.shape(), &bytes);
     }
     let out = Array::alloc_k_order(a.dtype(), a.shape(), &[a])?;
     let size = number_bytes(a)?.shape().last().copied().unwrap_or(1);

@@ -4171,6 +4171,12 @@ impl Generator {
         endpoint: bool,
         masked: bool,
     ) -> Result<Array> {
+        if !dtype.is_native() {
+            return value_error(
+                "Providing a dtype with a non-native byteorder is not supported. If you require \
+                 platform-independent byteorder, call byteswap when required.",
+            );
+        }
         let (lo_param, hi_param) = match high {
             Some(hi) => (low, hi),
             None => (IntParam::Scalar(0), low),
@@ -4429,6 +4435,15 @@ impl Generator {
         let front = a.permute(&perm)?;
         let n = front.shape()[0];
         let row_elems = a.len() / n;
+        // Strings, records and the other byte order: move whole rows by their shuffled numbers.
+        if !a.dtype().is_numeric() {
+            let mut order: Vec<i64> = (0..n as i64).collect();
+            for i in (1..n).rev() {
+                order.swap(i, self.rng.random_interval(i as u64) as usize);
+            }
+            let rows = front.take(&Array::from_vec(order, &[n])?, Some(0))?;
+            return crate::ufunc::assign(&front, &rows);
+        }
         dispatch_item!(a.dtype(), |T| {
             let mut buf = to_vec_req::<T>(&front)?;
             for i in (1..n).rev() {

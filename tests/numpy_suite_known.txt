@@ -3266,3 +3266,30 @@ suite.ma.tests.test_core::test_string_dtype_fill_value_persists_through_slice
 
 # NumPy's C helper takes any object for an ndarray: 1
 suite._core.tests.test_multiarray.TestTemporaryElide::test_extension_incref_elide
+
+# numers has no unaligned arrays: 10
+suite._core.tests.test_casting_unittests.TestCasting::test_unicode_byteswapped_cast[<->]
+suite._core.tests.test_casting_unittests.TestCasting::test_unicode_byteswapped_cast[>-<]
+suite._core.tests.test_casting_unittests.TestCasting::test_unicode_byteswapped_cast[>->]
+suite._core.tests.test_nditer::test_iter_buffering
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-eq-equal-==]
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-ge-greater_equal->=]
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-gt-greater->]
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-le-less_equal-<=]
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-lt-less-<]
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-ne-not_equal-!=]
+
+# NumPy's private casting implementations (_get_castingimpl): 4
+suite._core.tests.test_casting_unittests.TestCasting::test_string_to_string_cancast[S->U8]
+suite._core.tests.test_casting_unittests.TestCasting::test_string_to_string_cancast[U->U8]
+suite._core.tests.test_casting_unittests.TestCasting::test_time_to_time[>M8[ns]-None-1-None-1-1]
+suite._core.tests.test_casting_unittests.TestCasting::test_time_to_time[>m8[ns]-None-1-None-1-1]
+
+# a native dtype is always "=", never an explicit "<" or ">": 2
+suite._core.tests.test_dtype.TestBuiltin::test_dtype[float]
+suite._core.tests.test_dtype.TestBuiltin::test_dtype[int]
+
+# byte order through nditer buffers: numers converts other-order elements to native to compute: 3
+suite._core.tests.test_nditer::test_iter_allocate_output_types_byte_order
+suite._core.tests.test_nditer::test_iter_buffering_reduction
+suite._core.tests.test_nditer::test_iter_nbo_align_contig

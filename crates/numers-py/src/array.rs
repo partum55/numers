@@ -228,7 +228,24 @@ pub fn ufunc_with(
     dtype: Option<DType>,
 ) -> PyResult<Option<Py<PyAny>>> {
     let mut ops = Vec::with_capacity(args.len());
-    for a in args {
+    for (i, a) in args.iter().enumerate() {
+        // Operands are converted to native order, which `casting="no"` forbids.
+        if casting == Casting::No
+            && let Ok(x) = a.cast::<PyArray>()
+        {
+            let d = x.borrow().inner.dtype();
+            if !d.is_native() {
+                let which = format!("input {i}");
+                let name = ufunc_name(op);
+                return Err(crate::ufunc::cast_error(
+                    name,
+                    &which,
+                    d,
+                    d.native(),
+                    casting,
+                ));
+            }
+        }
         match Operand::of(a)? {
             Some(o) => ops.push(o),
             None => return Ok(None),
@@ -1250,6 +1267,10 @@ impl PyArray {
     }
 
     fn __bool__(&self) -> PyResult<bool> {
+        if self.inner.len() == 1 && !self.inner.dtype().is_native() {
+            let native = Python::attach(|py| guard(py, "bool", || self.inner.to_native()))?;
+            return PyArray::new(native).__bool__();
+        }
         match self.inner.len() {
             1 if !self.inner.dtype().is_numeric() && !self.inner.dtype().is_time() => {
                 match self.first()? {
@@ -1292,7 +1313,7 @@ impl PyArray {
     }
 
     fn __index__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        if self.inner.ndim() != 0 || !self.inner.dtype().is_integer() {
+        if self.inner.ndim() != 0 || !self.inner.dtype().native().is_integer() {
             return Err(PyTypeError::new_err(
                 "only integer scalar arrays can be converted to a scalar index",
             ));
@@ -1817,6 +1838,10 @@ impl Flags {
             | i32::from(self.owndata(py)) << 2
             | i32::from(self.aligned(py)) << 8
             | i32::from(self.writeable(py)) << 10
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: PyRef<'_, Flags>) -> bool {
+        self.num(py) == other.num(py)
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<bool> {

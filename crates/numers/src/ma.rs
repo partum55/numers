@@ -258,6 +258,7 @@ pub fn make_mask(m: &Array, shrink: bool) -> Result<Option<Array>> {
 /// (`numpy.ma.default_fill_value`): `True`, `999999`, `1e20`, `'N/A'`, `NaT`, and a record of these.
 pub fn default_fill_value(dtype: DType) -> Result<Element> {
     Ok(match dtype {
+        DType::Swapped(&d) => default_fill_value(d)?,
         DType::Bool => Element::Scalar(Scalar::Bool(true)),
         DType::Str(_) => Element::Str("N/A".into()),
         DType::Bytes(_) => Element::Bytes(b"N/A".to_vec()),
@@ -351,6 +352,7 @@ fn extreme_fill(dtype: DType, largest: bool) -> Result<Scalar> {
         f64::NEG_INFINITY
     };
     match dtype {
+        DType::Swapped(&d) => extreme_fill(d, largest),
         DType::Bool => Ok(Scalar::Bool(largest)),
         d if d.is_integer() => {
             let i = d.iinfo()?;

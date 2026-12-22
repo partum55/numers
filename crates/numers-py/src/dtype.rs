@@ -37,6 +37,16 @@ pub fn shared(py: Python<'_>, dtype: DType) -> PyResult<Py<PyDType>> {
     Ok(d)
 }
 
+impl PyDType {
+    /// The same dtype, metadata included, in native byte order.
+    pub fn native(&self) -> Self {
+        Python::attach(|py| {
+            let metadata = self.1.as_ref().map(|m| m.clone_ref(py));
+            PyDType(self.0.native(), metadata, self.2.clone())
+        })
+    }
+}
+
 impl From<DType> for PyDType {
     fn from(dtype: DType) -> Self {
         PyDType(dtype, None, Vec::new())
@@ -440,9 +450,6 @@ pub fn from_buffer_format(format: &str, itemsize: usize) -> Option<DType> {
         return Some(d);
     }
     let code = format.trim_start_matches(['@', '=', '<', '>', '!']);
-    if format.starts_with(['>', '!']) && itemsize > 1 && cfg!(target_endian = "little") {
-        return None;
-    }
     let kind = match code {
         "?" => 'b',
         "b" | "h" | "i" | "l" | "q" | "n" => 'i',
@@ -451,7 +458,12 @@ pub fn from_buffer_format(format: &str, itemsize: usize) -> Option<DType> {
         "Zf" | "Zd" | "Zg" => 'c',
         _ => return None,
     };
-    DType::parse(&format!("{kind}{itemsize}")).ok()
+    let order = match format.as_bytes().first() {
+        Some(b'>' | b'!') => ">",
+        Some(b'<') => "<",
+        _ => "",
+    };
+    DType::parse(&format!("{order}{kind}{itemsize}")).ok()
 }
 
 /// The dtype of the elements of a ctypes object (or array of them) that are structures or unions,
@@ -629,10 +641,11 @@ impl PyDType {
 
     #[getter]
     fn byteorder(&self) -> &'static str {
-        if self.str().starts_with('|') {
-            "|"
-        } else {
-            "="
+        match self.str().as_bytes()[0] {
+            b'|' => "|",
+            _ if self.0.is_native() => "=",
+            b'<' => "<",
+            _ => ">",
         }
     }
 
@@ -643,7 +656,7 @@ impl PyDType {
 
     #[getter]
     fn isnative(&self) -> bool {
-        true
+        self.0.is_native()
     }
 
     #[getter]
@@ -675,7 +688,7 @@ impl PyDType {
                 _ => 0,
             }
         }
-        of(self.0)
+        of(self.0.native())
     }
 
     #[getter]
@@ -733,12 +746,12 @@ impl PyDType {
         PyTuple::new(py, &self.2)
     }
 
-    /// This dtype in another byte order; numers has the native one only.
+    /// This dtype in another byte order: `'S'`wapped (the default), `'<'`, `'>'`, `'='` native or
+    /// `'|'` as it is.
+    ///
+    /// See https://numpy.org/doc/stable/reference/generated/numpy.dtype.newbyteorder.html
     #[pyo3(signature = (new_order=None, /))]
-    fn newbyteorder<'py>(
-        slf: Bound<'py, Self>,
-        new_order: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, Self>> {
+    fn newbyteorder(&self, py: Python<'_>, new_order: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let order = match new_order {
             None => "S".to_string(),
             Some(o) => o
@@ -749,11 +762,12 @@ impl PyDType {
                 })?
                 .to_string(),
         };
-        slf.get()
+        let d = self
             .0
             .newbyteorder(&order)
-            .map_err(|e| crate::error::to_py(slf.py(), e, "newbyteorder"))?;
-        Ok(slf)
+            .map_err(|e| crate::error::to_py(py, e, "newbyteorder"))?;
+        let metadata = self.1.as_ref().map(|m| m.clone_ref(py));
+        Ok(PyDType(d, metadata, self.2.clone()))
     }
 
     // True even without fields, unlike other empty containers.

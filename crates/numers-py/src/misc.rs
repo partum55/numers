@@ -10,7 +10,7 @@ use numers::misc::{self, FloatPos, FloatSci, Kind, Trim};
 use numers::{Array, Casting, DType, testing};
 
 use crate::array::PyArray;
-use crate::convert::to_array;
+use crate::convert::{to_array, to_array_kept};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::guard;
 use crate::scalar::{infer, to_py};
@@ -221,7 +221,13 @@ pub fn promote_types<'py>(type1: &Obj<'py>, type2: &Obj<'py>) -> PyResult<Bound<
     if type1.is(type2)
         && let Ok(d) = type1.cast::<PyDType>()
     {
-        return Ok(d.clone());
+        if d.get().0.is_native() {
+            return Ok(d.clone());
+        }
+        // NumPy keeps the metadata of byte-swapped strings only.
+        if d.get().0.kind_char() == 'U' {
+            return Bound::new(type1.py(), d.get().native());
+        }
     }
     let (a, b) = (to_dtype(type1)?, to_dtype(type2)?);
     let out = numers::promote_types(a, b)
@@ -254,7 +260,7 @@ pub fn _common_type(dtypes: Vec<Obj<'_>>) -> PyResult<PyDType> {
 #[pyfunction]
 #[pyo3(signature = (a, b, /, max_work=-1))]
 pub fn shares_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: isize) -> PyResult<bool> {
-    let (x, y) = (to_array(a, None)?.0, to_array(b, None)?.0);
+    let (x, y) = (to_array_kept(a, None)?.0, to_array_kept(b, None)?.0);
     let _ = max_work; // the exact answer never takes long enough to give up
     Ok(a.py().detach(|| x.shares_memory(&y)))
 }
@@ -266,7 +272,9 @@ pub fn may_share_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: isize) -> PyResult<b
     if max_work != 0 {
         return shares_memory(a, b, max_work);
     }
-    Ok(to_array(a, None)?.0.may_share_memory(&to_array(b, None)?.0))
+    Ok(to_array_kept(a, None)?
+        .0
+        .may_share_memory(&to_array_kept(b, None)?.0))
 }
 
 /// An array on the memory of any object with `__dlpack__`.
@@ -406,6 +414,7 @@ pub fn result_type<'py>(py: Python<'py>, args: Vec<Obj<'py>>) -> PyResult<Bound<
     use numers::dtype::Operand;
     if let [only] = &args[..]
         && let Ok(d) = only.cast::<PyDType>()
+        && d.get().0.is_native()
     {
         return Ok(d.clone());
     }

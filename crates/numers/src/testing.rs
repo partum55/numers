@@ -21,6 +21,7 @@ use crate::error::Error;
 use crate::io_text::{format_printf, scalar_str};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
+use crate::layout::Order;
 use crate::print::{array_repr, array2string, get_printoptions};
 use crate::scalar::Scalar;
 use crate::ufunc::{Arg, Ufunc};
@@ -345,6 +346,15 @@ impl Check<'_> {
         }
     }
 
+    /// The shape of the comparison: that of the operand that is no scalar.
+    fn shape(&self) -> &[usize] {
+        if self.x.ndim() == 0 {
+            self.y.shape()
+        } else {
+            self.x.shape()
+        }
+    }
+
     /// `run` for elements that are not numbers (strings, say): compared with `==` or `<`.
     fn run_elements(&self) -> Result<(), AssertionDiff> {
         let op = match self.test {
@@ -364,16 +374,25 @@ impl Check<'_> {
         } else {
             crate::ufunc::call(op, &args, None).map_err(invalid)?.array
         };
-        let held: Vec<RawBool> = held.to_vec().ok_or_else(|| invalid(Error::InvalidValue))?;
+        let mut held: Vec<RawBool> = held.to_vec().ok_or_else(|| invalid(Error::InvalidValue))?;
+        // As NumPy does, NaT equals NaT.
+        let times =
+            self.x.dtype().is_time() && self.x.dtype().kind_char() == self.y.dtype().kind_char();
+        if op == Ufunc::Equal && self.equal_nan && times {
+            let nat = |a: &Array| -> Result<Vec<RawBool>, Error> {
+                let n = crate::datetime::isnat(&a.broadcast_to(self.shape())?)?;
+                n.copy(Order::C).to_vec().ok_or(Error::InvalidValue)
+            };
+            let (x, y) = (nat(self.x).map_err(invalid)?, nat(self.y).map_err(invalid)?);
+            for (h, (x, y)) in held.iter_mut().zip(x.into_iter().zip(y)) {
+                h.0 |= x.0 & y.0;
+            }
+        }
         let failing: Vec<usize> = (0..held.len()).filter(|&i| !bool::from(held[i])).collect();
         let Some(&first) = failing.first() else {
             return Ok(());
         };
-        let shape = if self.x.ndim() == 0 {
-            self.y.shape()
-        } else {
-            self.x.shape()
-        };
+        let shape = self.shape();
         let mut first_index = vec![0; shape.len()];
         let mut rem = first;
         for (k, &d) in shape.iter().enumerate().rev() {

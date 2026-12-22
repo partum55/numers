@@ -420,6 +420,14 @@ pub fn from_pep3118(format: &str, size: usize) -> Option<DType> {
         '>'
     };
     let format = format.strip_prefix(['@', '=', native]).unwrap_or(format);
+    // Strings in the other byte order: `>3w`.
+    if let Some(n) = format.strip_prefix(if native == '<' { '>' } else { '<' })
+        && let Some(n) = n.strip_suffix('w')
+        && n.bytes().all(|b| b.is_ascii_digit())
+    {
+        let d = DType::Str(u32::try_from(size / 4).ok()?);
+        return (d.size() == size).then(|| d.swapped());
+    }
     let digits = format.bytes().take_while(u8::is_ascii_digit).count();
     let d = match &format[digits..] {
         "w" => DType::Str(u32::try_from(size / 4).ok()?),
@@ -515,9 +523,11 @@ fn pep3118_fields<'a>(mut s: &'a str, order: &mut char) -> Option<(Vec<Field>, u
         } else {
             ['<', '<']
         };
-        if swapped.contains(order) && dtype.align() > 1 {
-            return None;
-        }
+        let dtype = if swapped.contains(order) {
+            dtype.swapped()
+        } else {
+            dtype
+        };
         if !matches!(code, 's' | 'w' | 'x')
             && let Some(n) = count
         {
@@ -1463,7 +1473,7 @@ mod tests {
             .collect();
         assert_eq!(offsets, [0, 8, 16]);
         assert_eq!(from_pep3118("5w", 20), Some(DType::Str(5)));
-        for bad in ["T{i:a:", "T{i:a:}x", "T{g:a:}", "T{", "d", "T{>i:a:}"] {
+        for bad in ["T{i:a:", "T{i:a:}x", "T{g:a:}", "T{", "d"] {
             assert_eq!(from_pep3118(bad, 4), None, "{bad}");
         }
     }

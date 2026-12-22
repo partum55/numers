@@ -10,6 +10,7 @@
 //! ```
 
 pub mod array;
+pub mod byteorder;
 pub mod create;
 pub mod datetime;
 pub mod dtype;

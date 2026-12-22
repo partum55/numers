@@ -18,6 +18,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `numers.lib`: `stride_tricks` (`as_strided`, `sliding_window_view`; `numers::stride_tricks` in Rust), `mixins`,
   `format`, `array_utils`, `introspect`, `npyio`, `scimath`, `NumpyVersion`, `Arrayterator`.
 - `numers.dtypes`, `numers.ctypeslib`, `flatiter`, `info`, the rest of `numers.testing` and `numers.exceptions`.
+- The other byte order (`dtype(">f8")`, `newbyteorder`, `DType::Swapped` in Rust): buffers, `.npy` files and memory
+  maps keep it, `astype` converts both ways, and computations give native results.
 
 ### Changed
 
@@ -25,6 +27,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Fixed
 
+- `numers.testing.assert_array_equal` takes NaT as equal to NaT, `shuffle` works on strings and records, `byteswap`
+  on records, and `a.flags` compare by value.
 - `save` writes field names that are not ASCII as NumPy does: Latin-1 in `.npy` format 1.0, else format 3.0.
 - `numers.ma` works with records: masks with a `bool` for every field, `mvoid`, `make_mask_descr`, `recordmask`,
   `toflex`/`fromflex`, `flatten_structured_array`, fill values and comparisons field by field, and

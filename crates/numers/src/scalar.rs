@@ -127,6 +127,17 @@ impl Scalar {
                 DType::C128 => Scalar::C128(ptr.cast::<Complex<f64>>().read()),
                 DType::Datetime(unit) => Scalar::Datetime(ptr.cast::<i64>().read(), unit),
                 DType::Timedelta(unit) => Scalar::Timedelta(ptr.cast::<i64>().read(), unit),
+                DType::Swapped(&d) if !d.is_text() => {
+                    // At most a complex128, aligned in `word`.
+                    let mut word = [0u128; 1];
+                    let copy = word.as_mut_ptr().cast::<u8>();
+                    ptr.copy_to_nonoverlapping(copy, d.size());
+                    crate::byteorder::swap_bytes(
+                        dtype,
+                        std::slice::from_raw_parts_mut(copy, d.size()),
+                    );
+                    Scalar::read_from(d, copy)?
+                }
                 d => return Err(no_scalar(d)),
             })
         }

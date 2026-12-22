@@ -77,7 +77,7 @@ and `expm1` of complex infinities is not NaN throughout.
   would not.
 - **`nanvar` and `nanstd` take no `mean=`.** A quantile between two equal infinities is that infinity, not NaN.
 - **`Array.resize` never invalidates another array's memory.** With `refcheck=False`, views and buffers of the array keep the old memory, where NumPy leaves them pointing at freed memory. Weak references are not checked (arrays do not support them). As in NumPy, `refcheck` can refuse a lone array from Python 3.14 on, and cannot always tell a second name for it.
-- **`memmap`** needs an `offset` aligned for the dtype, and maps only native byte order. Only slices and views stay `memmap` instances: copies are plain arrays.
+- **`memmap`** needs an `offset` aligned for the dtype. Only slices and views stay `memmap` instances: copies are plain arrays.
 - **`nditer`** refuses writes to a chunk that repeats one element (the stride-0 chunk of a reduction with `external_loop`), as numers does for every self-overlapping view.
 - **`Array.flat`** works for more than 32 dimensions.
 - **`shares_memory` is always exact:** `max_work` never makes it give up with `TooHardError`.
@@ -86,14 +86,17 @@ and `expm1` of complex infinities is not NaN throughout.
 - **`numers.dtypes` classes** take part in `isinstance` and `issubclass`, but `type(dtype)` is always `numers.dtype`. The C types are other names of the sized ones: `LongLongDType` is `Int64DType`.
 - **`lib.stride_tricks.as_strided` never leaves the memory of its array**: shapes and strides that would raise `ValueError`, whatever `check_bounds` is.
 - **`__array_ufunc__`** of other classes gets the call of a numers ufunc only if they inherit `numers.lib.mixins.NDArrayOperatorsMixin`, and not from methods such as `reduce`.
-- **`numers.lib.format`** reads headers of non-native byte order only as part of the whole file (`read_array`).
+- **Non-native byte order** (`>f8`) is kept by buffers, files, views and copies, but elements are converted to native
+  order to compute, so `round`, `unique`, `numers.char` and similar give native results where NumPy keeps the order, a
+  reduction refuses a non-native `dtype=` or `out=`, pickles keep the order (NumPy unpickles native), `nditer` does
+  not buffer through it, and there are no unaligned arrays.
 - **`trim_zeros` of nested lists returns an array**; a 1-d list or tuple gives a list or tuple.
 - **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `frompyfunc` returns a plain function over broadcast arrays (no object dtype).
 - **`linalg`:** `svd(hermitian=True)` is the plain SVD.
 - **I/O:** `load` without `mmap_mode=` reads whole files and `NpzFile` loads every entry at once; text encodings are UTF-8 and Latin-1.
 - **NumPy interop:** NumPy functions and ufuncs called on numers arrays run in numers, under NumPy's `errstate`, and return numers arrays. What numers lacks runs in NumPy on converted arguments. A NumPy ufunc called with `out=...` on 0-d numers arrays returns a scalar, because NumPy does not pass `out=...` on. `__array_namespace__` returns `numers`. DLPack export is versioned (1.0, with the read-only flag) when the consumer asks for it, else legacy.
 - **NumPy takes numers types as dtypes.** `numpy.dtype(numers.float64)` and `numpy.zeros(3, dtype=numers.dtype('f4'))` work through `__numpy_dtype__`, which looks NumPy up in `sys.modules` and never imports it. `metadata` is not passed on.
-- **`dtype.newbyteorder` raises `NotImplementedError` for a non-native order** of dtypes of several bytes, and `dtype * n` raises too (no subarray dtypes outside structured dtypes).
+- **`dtype * n` raises** (no subarray dtypes outside structured dtypes).
 - **Scalars** have no `getfield`, `setfield`, `dump`, `dumps`, `__array_struct__`, `__array_wrap__` or `__setstate__`. Their `__array_interface__["data"]` is a `memoryview`, not a `(pointer, readonly)` tuple. `round` of booleans keeps bool; NumPy gives float16.
 - **`dtype(..., metadata=)` lives on the Python dtype object only.** It survives `dtype(d)`, pickling, copying, `promote_types(d, d)`, `result_type(d)` and `iinfo(d).dtype`. Arrays do not keep it: `zeros(3, dtype=d).dtype.metadata` is `None` (NumPy keeps it on the array, its views, copies and some results), and so `asarray(a, dtype=d)` is `a` itself when only the metadata differs. `copy=` is accepted and has no effect.
 - **Known gaps:** Python-int scalar arithmetic does not warn on overflow beyond what the core reports. `arange` takes no complex endpoints.
@@ -143,7 +146,7 @@ files, and `numers.ma`. What is still missing raises `NotImplementedError` (or `
 - subclasses of `numers.Array` other than `ma.MaskedArray` and `matrix`: indexing and ufuncs give plain arrays (there is no
   `__array_wrap__`), so a masked array of such a subclass has plain data after them.
 
-The object dtype, `StringDType` and non-native byte order are not planned. `numpy.object_`, `f2py`, `core`,
+The object dtype and `StringDType` are not planned. `numpy.object_`, `f2py`, `core`,
 `get_include` (numers has no C API) and `test` are left out by design; the `AttributeError` for them says why.
 
 Differences in what works:

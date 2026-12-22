@@ -10,7 +10,7 @@ use numers::create::{self, Indexing, Space};
 use numers::{Array, DType, Order, Scalar};
 
 use crate::array::{PyArray, result};
-use crate::convert::{parse_order, to_array};
+use crate::convert::{parse_order, to_array, to_array_kept};
 use crate::dtype::to_dtype;
 use crate::error::guard;
 use crate::scalar::{coerce, infer};
@@ -62,7 +62,7 @@ pub fn _like(
     shape: Option<&Obj<'_>>,
     fill_value: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let x = to_array(a, None)?.0;
+    let x = to_array_kept(a, None)?.0;
     let (dtype, order, shape) = (dt(dtype)?, parse_order(Some(order))?, dims(shape)?);
     if !dtype.unwrap_or(x.dtype()).is_numeric()
         && let Some(v) = fill_value

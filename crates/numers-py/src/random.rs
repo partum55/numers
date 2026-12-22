@@ -19,7 +19,7 @@ use numers::random::{
 use numers::{Array, DType, Generator, Pcg64, SeedSequence};
 
 use crate::array::{PyArray, result};
-use crate::convert::{shape_of, to_array};
+use crate::convert::{shape_of, to_array, to_array_kept};
 use crate::dtype::to_dtype;
 use crate::error::{guard, repr, to_py};
 use crate::scalar::builtin;
@@ -926,7 +926,7 @@ pub fn shuffle_items(x: &Obj<'_>, perm: impl FnOnce(usize) -> PyResult<Array>) -
 /// The array that `x` is or shares memory with, for shuffling in place.
 pub fn in_place(x: &Obj<'_>) -> PyResult<Option<Array>> {
     if x.is_instance_of::<PyArray>() || x.hasattr("__array_interface__")? {
-        return arr(x).map(Some);
+        return Ok(Some(to_array_kept(x, None)?.0));
     }
     Ok(None)
 }

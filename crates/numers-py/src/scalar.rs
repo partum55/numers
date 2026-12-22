@@ -13,7 +13,7 @@ use numers::datetime::NAT;
 use numers::{Array, Complex, DType, Element, Error, Scalar, TimeBase, TimeUnit};
 
 use crate::array::PyArray;
-use crate::convert::{to_array, write_value};
+use crate::convert::{native, to_array, write_value};
 use crate::dtype::PyDType;
 
 /// `numers.generic` and the concrete scalar types by dtype name, given by `_scalars.py`.
@@ -455,7 +455,8 @@ impl Operand {
             if crate::ufunc::hook(obj).is_some() {
                 return Ok(None);
             }
-            return Ok(Some(Operand::Array(a.borrow().inner.clone())));
+            let a = native(obj.py(), a.borrow().inner.clone())?;
+            return Ok(Some(Operand::Array(a)));
         }
         if is_scalar(obj)? || obj.is_instance_of::<PyBool>() {
             if let Some(s) = infer(obj)? {

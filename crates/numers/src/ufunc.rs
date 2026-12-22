@@ -1512,6 +1512,15 @@ impl Ufunc {
         opts: ReduceOptions<'_>,
     ) -> Result<Array> {
         self.check_binary("reduce")?;
+        if let Some(out) = opts.out.filter(|o| !o.dtype().is_native()) {
+            return through_native(out, |out| {
+                let out = Some(out);
+                self.reduce(a, axes, ReduceOptions { out, ..opts })
+            });
+        }
+        if !a.dtype().is_native() {
+            return self.reduce(&a.to_native()?, axes, opts);
+        }
         crate::element::numbers_only("out=", [opts.out.map(Array::dtype)])?;
         if !a.dtype().is_numeric() {
             return match self.reduction() {
@@ -1676,6 +1685,12 @@ impl Ufunc {
         out: Option<&Array>,
     ) -> Result<Array> {
         self.check_binary("reduceat")?;
+        if let Some(out) = out.filter(|o| !o.dtype().is_native()) {
+            return through_native(out, |out| self.reduceat(a, indices, axis, dtype, Some(out)));
+        }
+        if !a.dtype().is_native() {
+            return self.reduceat(&a.to_native()?, indices, axis, dtype, out);
+        }
         let out_dtype = out.map(Array::dtype);
         crate::element::numbers_only("reduceat", [Some(a.dtype()), dtype, out_dtype])?;
         let ax = resolve_axis(axis, a.ndim())?;
@@ -1990,6 +2005,12 @@ impl Ufunc {
         out: Option<&Array>,
     ) -> Result<Array> {
         self.check_binary("accumulate")?;
+        if let Some(out) = out.filter(|o| !o.dtype().is_native()) {
+            return through_native(out, |out| self.accumulate(a, axis, dtype, Some(out)));
+        }
+        if !a.dtype().is_native() {
+            return self.accumulate(&a.to_native()?, axis, dtype, out);
+        }
         if self == Ufunc::Add && matches!(a.dtype(), DType::Timedelta(_)) {
             return crate::reduce::cumsum(a, Some(axis), dtype, out);
         }
@@ -2064,6 +2085,16 @@ impl Ufunc {
     pub fn at_index(self, a: &Array, key: &[IndexItem], b: Option<Input<'_>>) -> Result<()> {
         if !a.is_writeable() {
             return Err(Error::ReadOnly);
+        }
+        if !a.dtype().is_native() {
+            let native = a.to_native()?;
+            self.at_index(&native, key, b)?;
+            return assign(a, &native);
+        }
+        if let Some(Input::Array(x)) = b
+            && !x.dtype().is_native()
+        {
+            return self.at_index(a, key, Some(Input::Array(&x.to_native()?)));
         }
         match (self.inputs(), b.is_some()) {
             (1, true) => {
@@ -2883,6 +2914,12 @@ fn clip_impl(
     high: Option<Input<'_>>,
     out: Option<&Array>,
 ) -> Result<Array> {
+    if let Some(o) = out.filter(|o| !o.dtype().is_native()) {
+        let native = o.to_native()?;
+        clip_impl(a, low, high, Some(&native))?;
+        assign(o, &native)?;
+        return Ok(o.clone());
+    }
     let bounds = [low, high].map(crate::element::dtype_of);
     crate::element::numbers_only("clip", [Some(a.dtype()), out.map(Array::dtype)])?;
     crate::element::numbers_only("clip", bounds)?;
@@ -3210,6 +3247,52 @@ pub fn call_with(
     call_inputs(op, &inputs, out, where_mask, casting)
 }
 
+/// `run` on a native copy of `out`, written back to `out` in its byte order.
+fn through_native(out: &Array, run: impl FnOnce(&Array) -> Result<Array>) -> Result<Array> {
+    let native = out.to_native()?;
+    run(&native)?;
+    assign(out, &native)?;
+    Ok(out.clone())
+}
+
+/// [`call_inputs`] with operands or an `out=` in the other byte order: converted, and the result
+/// written back in the order of `out`.
+fn call_converted(
+    op: Ufunc,
+    args: &[Input],
+    out: Option<&Array>,
+    where_mask: Option<&Array>,
+    casting: Casting,
+) -> Result<Done> {
+    let held = args
+        .iter()
+        .map(|a| match a {
+            Input::Array(a) if casting == Casting::No && !a.dtype().is_native() => {
+                Err(Error::CastError {
+                    from: a.dtype(),
+                    to: a.dtype().native(),
+                })
+            }
+            Input::Array(a) => a.to_native().map(Some),
+            _ => Ok(None),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let args: Vec<Input<'_>> = args
+        .iter()
+        .zip(&held)
+        .map(|(a, h)| h.as_ref().map_or(*a, Input::Array))
+        .collect();
+    let Some(out) = out.filter(|o| !o.dtype().is_native()) else {
+        return call_inputs(op, &args, out, where_mask, casting);
+    };
+    // A copy of `out`, so that what `where_mask` leaves alone stays.
+    let into = out.to_native()?;
+    let mut done = call_inputs(op, &args, Some(&into), where_mask, casting)?;
+    assign(out, &into)?;
+    done.array = out.clone();
+    Ok(done)
+}
+
 /// Like [`call_with`], accepting extended [`Input`] operands (`Scalar`, `Complex`, `Array`, etc.).
 pub fn call_inputs(
     op: Ufunc,
@@ -3220,6 +3303,14 @@ pub fn call_inputs(
 ) -> Result<Done> {
     if args.len() != op.inputs() {
         return Err(Error::InvalidValue);
+    }
+    let swapped = |d: DType| !d.is_native();
+    if out.is_some_and(|o| swapped(o.dtype()))
+        || args
+            .iter()
+            .any(|a| matches!(a, Input::Array(a) if swapped(a.dtype())))
+    {
+        return call_converted(op, args, out, where_mask, casting);
     }
     let Some((run, result)) = op.types_inputs(args) else {
         if crate::element::is_foreign(args, None) {

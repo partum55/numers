@@ -226,7 +226,20 @@ pub fn array_str(a: &Array, o: &PrintOptions) -> String {
     }
 }
 
-fn format_array(a: &Array, o: &PrintOptions, sep: &str, prefix: &str, width: isize) -> String {
+/// [`format_native`] of the values, whatever their byte order.
+fn format_array(
+    a: &Array,
+    o: &PrintOptions,
+    separator: &str,
+    prefix: &str,
+    linewidth: isize,
+) -> String {
+    let native = a.to_native();
+    let a = native.as_ref().unwrap_or(a);
+    format_native(a, o, separator, prefix, linewidth)
+}
+
+fn format_native(a: &Array, o: &PrintOptions, sep: &str, prefix: &str, width: isize) -> String {
     assert!(!o.legacy, "NumPy's legacy printing modes are not ported");
     laid_out(a.shape(), o, sep, prefix, width, |shown| {
         Ok(words(a, shown, o))

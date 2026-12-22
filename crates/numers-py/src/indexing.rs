@@ -4,15 +4,15 @@
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyFloat, PyInt, PyString, PyTuple};
 
 use numers::manip::PadOptions;
 use numers::sort::UniqueOptions;
-use numers::{Array, BitOrder, Casting, IndexMode, PadMode, manip, math_fn};
+use numers::{Array, BitOrder, Casting, DType, IndexMode, PadMode, manip, math_fn};
 
 use crate::array::{PyArray, result};
 use crate::convert::to_array;
-use crate::error::{cast_error, guard};
+use crate::error::{cast_error, check_imaginary, guard, guard_casts};
 use crate::methods::{common_arrays, index_mode};
 use crate::scalar::{coerce, is_number};
 
@@ -461,16 +461,29 @@ pub fn copyto(
 ) -> PyResult<()> {
     let d = target(dst);
     let rule = Casting::parse(casting).map_err(|_| {
-        PyValueError::new_err(
-            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', or 'unsafe'",
-        )
+        PyValueError::new_err(format!(
+            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', 'unsafe' (got '{casting}')"
+        ))
     })?;
     let w = match r#where.filter(|w| !w.is_none()) {
         Some(w) => Some(to_array(w, Some(numers::DType::Bool))?.0),
         None => None,
     };
-    let s = arr(src)?;
-    guard(py, "copyto", || manip::copyto(&d, &s, rule, w.as_ref()))
+    // A Python number takes the dtype it is copied to, as in a ufunc.
+    let weak = src.is_exact_instance_of::<PyFloat>() || src.is_exact_instance_of::<PyInt>();
+    let s = match d.dtype() {
+        DType::F16 | DType::F32 | DType::C64 if weak => {
+            let v = crate::scalar::coerce(src, d.dtype())?;
+            guard(py, "copyto", || numers::Array::from_scalar(v))?
+        }
+        _ => arr(src)?,
+    };
+    if numers::can_cast(s.dtype(), d.dtype(), rule) {
+        check_imaginary(py, s.dtype(), d.dtype())?;
+    }
+    guard_casts(py, "copyto", d.len(), || {
+        manip::copyto(&d, &s, rule, w.as_ref())
+    })
 }
 
 fn bit_order(o: &str) -> PyResult<BitOrder> {

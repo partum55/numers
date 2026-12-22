@@ -76,6 +76,8 @@ acos, acosh, asin, asinh, atan, atanh, atan2, pow = arccos, arccosh, arcsin, arc
 bitwise_invert, bitwise_left_shift, bitwise_right_shift = invert, left_shift, right_shift
 true_divide = divide
 _errcall = None
+# NumPy's marker for an argument that was not given.
+_NoValue = type("_NoValueType", (), {"__repr__": lambda self: "<no value>"})()
 
 newaxis = None
 little_endian = _sys.byteorder == "little"

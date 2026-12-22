@@ -560,6 +560,16 @@ pub(crate) fn is_field_list(s: &str) -> bool {
         })
 }
 
+/// Whether the field list `s` has a repeat count in parentheses without a comma, as `(2)i4,`,
+/// which NumPy still reads as a count but deprecates.
+pub fn parenthesized_count(s: &str) -> bool {
+    is_field_list(s)
+        && s.split('(').skip(1).any(|part| {
+            part.split_once(')')
+                .is_some_and(|(dims, _)| dims.trim().parse::<usize>().is_ok())
+        })
+}
+
 /// `i4, (2,3)f8, 3U5`: fields `f0`, `f1`, ...
 pub(crate) fn parse_fields(s: &str) -> Result<DType> {
     let bad = |at: usize| {
@@ -603,12 +613,12 @@ pub(crate) fn parse_fields(s: &str) -> Result<DType> {
             Some(rest) => (&part[..1], rest.trim_start()),
             None => ("", part),
         };
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        // A bare string code takes the number before it as its size: `3S` is `S3`.
+        let sized = |s: &str| matches!(&s[digits(s)..], "S" | "U" | "V" | "a");
         let (shape, rest) = if let Some(inner) = rest.strip_prefix('(') {
             let (dims, rest) = inner.split_once(')').ok_or_else(|| bad(i))?;
             let dims = dims.trim();
-            if !dims.is_empty() && !dims.contains(',') {
-                return Err(bad(i));
-            }
             let dims = dims.strip_suffix(',').unwrap_or(dims);
             let shape: std::result::Result<Vec<usize>, _> = match dims {
                 "" => Ok(Vec::new()),
@@ -616,13 +626,22 @@ pub(crate) fn parse_fields(s: &str) -> Result<DType> {
             };
             (shape.map_err(|_| bad(i))?, rest)
         } else {
-            let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let n = digits(rest);
             match n {
-                0 => (Vec::new(), rest),
+                n if n == 0 || sized(rest) => (Vec::new(), rest),
                 _ => (vec![rest[..n].parse().map_err(|_| bad(i))?], &rest[n..]),
             }
         };
         let rest = rest.trim_start();
+        let swapped;
+        let rest = match sized(rest) {
+            true => {
+                let (n, code) = rest.split_at(digits(rest));
+                swapped = format!("{code}{n}");
+                &swapped
+            }
+            false => rest,
+        };
         let two = !before.is_empty() && rest.starts_with(order);
         if rest.is_empty() || two && !rest.starts_with(before) || is_field_list(rest) {
             return Err(bad(i));

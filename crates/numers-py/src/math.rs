@@ -11,7 +11,7 @@ use numers::{Array, DType};
 
 use crate::array::{PyArray, result};
 use crate::convert::to_array;
-use crate::error::guard;
+use crate::error::{capture, deprecated, guard, signal};
 use crate::methods::{dtype_opt, write_out};
 use crate::scalar::infer;
 
@@ -138,6 +138,13 @@ pub fn _unary(
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
     let a = arr(x)?;
+    if kind == "fix" {
+        deprecated(
+            py,
+            "numpy.fix is deprecated. Use numpy.trunc instead, which is faster and follows the \
+             Array API standard.",
+        )?;
+    }
     let r = guard(py, kind, || match kind {
         "isposinf" => math_fn::isposinf(&a),
         "isneginf" => math_fn::isneginf(&a),
@@ -364,9 +371,7 @@ pub fn trapezoid(
     let (ya, xa) = (arr(y)?, opt(x)?);
     new(
         py,
-        guard(py, "trapezoid", || {
-            math_fn::trapezoid(&ya, xa.as_ref(), dx, axis)
-        })?,
+        guard(py, "add", || math_fn::trapezoid(&ya, xa.as_ref(), dx, axis))?,
     )
 }
 
@@ -482,16 +487,16 @@ pub fn interp(
 
 /// Runs `f`, with NumPy's warning if there were no degrees of freedom to divide by.
 fn covariance(py: Python<'_>, f: impl FnOnce() -> numers::Result<Array> + Send) -> PyResult<Array> {
-    let (r, events) = py.detach(|| numers::capture_events(f));
-    let category = py.get_type::<PyRuntimeWarning>();
-    let flags = events.iter().map(|e| e.flags);
-    if flags.clone().any(|f| f.contains(numers::FpFlags::DIVIDE)) {
-        for msg in [
-            c"Degrees of freedom <= 0 for slice",
-            c"divide by zero encountered in divide",
-        ] {
-            PyErr::warn(py, &category, msg, 1)?;
-        }
+    let (r, events) = capture(py, usize::MAX, f);
+    if events
+        .iter()
+        .any(|e| e.flags.contains(numers::FpFlags::DIVIDE))
+    {
+        let msg = c"Degrees of freedom <= 0 for slice";
+        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), msg, 1)?;
+    }
+    if r.is_ok() {
+        signal(py, "divide", events)?;
     }
     r.map_err(|e| crate::error::to_py(py, e, "divide"))
 }
@@ -656,6 +661,15 @@ fn range_of(r: Option<&Obj<'_>>) -> PyResult<Option<(f64, f64)>> {
     }
 }
 
+/// The warning for booleans, which the core bins as `uint8`.
+fn bool_input(py: Python<'_>, a: Array) -> PyResult<Array> {
+    if a.dtype() == numers::DType::Bool {
+        let msg = c"Converting input from bool to <class 'numpy.uint8'> for compatibility.";
+        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), msg, 1)?;
+    }
+    Ok(a)
+}
+
 /// The histogram of some data.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.histogram.html
@@ -669,7 +683,7 @@ pub fn histogram(
     density: Option<bool>,
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let x = arr(a)?;
+    let x = bool_input(py, arr(a)?)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {
         Some(b) => bins_of(b, &mut held)?,
@@ -700,7 +714,7 @@ pub fn histogram_bin_edges(
             "Automated estimation of the number of bins is not supported for weighted data",
         ));
     }
-    let x = arr(a)?;
+    let x = bool_input(py, arr(a)?)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {
         Some(b) => bins_of(b, &mut held)?,

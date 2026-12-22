@@ -11,7 +11,9 @@ use numers::{Array, Casting, Error};
 
 use crate::array::{PyArray, axes_of, result};
 use crate::convert::to_array;
-use crate::error::{broadcast_error, cast_error, guard, guard_sized, run};
+use crate::error::{
+    broadcast_error, cast_error, check_imaginary, deprecated, guard, guard_sized, run,
+};
 use crate::methods::dtype_opt;
 use crate::scalar::Operand;
 
@@ -155,8 +157,17 @@ pub fn _join(
     {
         return Err(cast_error(a.dtype(), to, casting));
     }
+    if let Some(to) = dtype.or(o.as_ref().map(Array::dtype))
+        && let Some(a) = all
+            .iter()
+            .find(|a| numers::discards_imaginary(a.dtype(), to))
+    {
+        check_imaginary(py, a.dtype(), to)?;
+    }
     let joined = run(py, "concatenate", || {
-        numers::shape::join_with(&refs, mode, dtype, o.as_ref(), rule)
+        numers::reporting_casts("cast", || {
+            numers::shape::join_with(&refs, mode, dtype, o.as_ref(), rule)
+        })
     })?;
     let r = joined.map_err(|e| {
         let shapes = |least: usize| -> Vec<Vec<usize>> {
@@ -304,12 +315,46 @@ pub fn flip(m: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
     view(&p, guard(m.py(), "flip", || x.flip(axes.as_deref()))?)
 }
 
+/// The `k` of `rot90`: NumPy still takes a float, with a warning.
+pub struct Turns(isize);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Turns {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let py = obj.py();
+        let index = py.import("operator")?.call_method1("index", (&*obj,));
+        let k = match index {
+            Ok(k) => k,
+            Err(_) => {
+                deprecated(
+                    py,
+                    &format!(
+                        "Passing a value for k ({}) that is not an integer type has been \
+                         deprecated in NumPy 2.5. The value will be cast to an integer.  In the \
+                         future this will be an error.",
+                        crate::error::repr(&obj)
+                    ),
+                )?;
+                // Python's `int` refuses NaN and infinity.
+                py.import("builtins")?.getattr("int")?.call1((&*obj,))?
+            }
+        };
+        // `k` may be any size: only what is left of whole turns matters.
+        Ok(Turns(k.call_method1("__mod__", (4,))?.extract()?))
+    }
+}
+
 /// The array rotated by 90 degrees in a plane.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.rot90.html
 #[pyfunction]
-#[pyo3(signature = (m, k=1, axes=vec![0, 1]))]
-pub fn rot90(m: &Obj<'_>, k: isize, axes: Vec<isize>) -> PyResult<Py<PyAny>> {
+#[pyo3(
+    signature = (m, k=Turns(1), axes=vec![0, 1]),
+    text_signature = "(m, k=1, axes=(0, 1))"
+)]
+pub fn rot90(m: &Obj<'_>, k: Turns, axes: Vec<isize>) -> PyResult<Py<PyAny>> {
+    let k = k.0;
     let p = arr(m)?;
     let x = p.borrow().inner.clone();
     let [a0, a1] = axes[..] else {

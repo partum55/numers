@@ -1,11 +1,13 @@
 //! The thread's floating-point error policy (`seterr`/`geterr`) and print options
-//! (`set_printoptions`/`get_printoptions`, `array2string`), on the core's thread-local state.
+//! (`set_printoptions`/`get_printoptions`, `array2string`): the first in a context variable, as NumPy
+//! keeps it, the second in the core's thread-local state.
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyString};
 
 use numers::{DType, ErrAction, ErrState, FloatMode, Formatter, PrintOptions, Scalar, Sign};
@@ -23,22 +25,62 @@ fn policy(s: ErrState) -> Policy {
     )
 }
 
-/// `(divide, over, under, invalid)` of the thread's `ErrState`.
-#[pyfunction]
-pub fn _geterr() -> Policy {
-    policy(numers::get_err())
+/// The context variable that holds the error state, as NumPy keeps it: each thread and each
+/// `asyncio` task has its own.
+fn state_var(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+    static VAR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let var = VAR.get_or_try_init(py, || {
+        let default = PyDict::new(py);
+        default.set_item("default", policy(ErrState::default()))?;
+        py.import("contextvars")?
+            .call_method("ContextVar", ("numers.errstate",), Some(&default))
+            .map(Bound::unbind)
+    })?;
+    Ok(var.bind(py))
 }
 
-/// Sets the given parts of the thread's `ErrState`; returns the previous one as `_geterr`.
+/// The error state of the running context.
+pub fn err_state(py: Python<'_>) -> PyResult<ErrState> {
+    let (divide, over, under, invalid): (String, String, String, String) =
+        state_var(py)?.call_method0("get")?.extract()?;
+    let parse = |s: &str| ErrAction::parse(s).map_err(|e| crate::error::to_py(py, e, "errstate"));
+    Ok(ErrState {
+        divide: parse(&divide)?,
+        over: parse(&over)?,
+        under: parse(&under)?,
+        invalid: parse(&invalid)?,
+    })
+}
+
+/// Whether the context ignores every error, without making its `ErrState`.
+pub fn all_ignored(py: Python<'_>) -> PyResult<bool> {
+    let state = state_var(py)?.call_method0("get")?;
+    for action in state.try_iter()? {
+        if action?.cast::<PyString>()?.to_str()? != "ignore" {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `(divide, over, under, invalid)` of the context's `ErrState`.
+#[pyfunction]
+pub fn _geterr(py: Python<'_>) -> PyResult<Policy> {
+    Ok(policy(err_state(py)?))
+}
+
+/// Sets the given parts of the context's `ErrState`; returns the previous one as `_geterr`.
 #[pyfunction]
 #[pyo3(signature = (divide=None, over=None, under=None, invalid=None))]
 pub fn _seterr(
+    py: Python<'_>,
     divide: Option<&str>,
     over: Option<&str>,
     under: Option<&str>,
     invalid: Option<&str>,
 ) -> PyResult<Policy> {
-    let mut s = numers::get_err();
+    let old = err_state(py)?;
+    let mut s = old;
     for (slot, v) in [
         (&mut s.divide, divide),
         (&mut s.over, over),
@@ -49,12 +91,13 @@ pub fn _seterr(
             *slot = ErrAction::parse(v).map_err(|_| {
                 PyValueError::new_err(format!(
                     "{v:?} is not a valid error handling mode; use one of \
-                     'ignore', 'warn', 'raise', 'print' or 'call'"
+                     'ignore', 'warn', 'raise', 'print', 'log' or 'call'"
                 ))
             })?;
         }
     }
-    Ok(policy(numers::set_err(s)))
+    state_var(py)?.call_method1("set", (policy(s),))?;
+    Ok(policy(old))
 }
 
 fn sign_str(s: Sign) -> &'static str {

@@ -17,7 +17,7 @@ use numers::{Array, Casting, DType, Error, Scalar};
 use crate::array::{_matmul, PyArray, casting_name, no_loop, result, ufunc_with};
 use crate::convert::{foreign, index_key, parse_order, to_array};
 use crate::dtype::{PyDType, to_dtype};
-use crate::error::{guard, run, shape_text, to_py};
+use crate::error::{check_imaginary, deprecated, guard, run, shape_text, to_py};
 use crate::scalar::{Operand, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -286,9 +286,9 @@ pub fn mask_of(w: Option<&Obj<'_>>) -> PyResult<Option<Array>> {
 
 fn casting_of(s: &str) -> PyResult<Casting> {
     Casting::parse(s).map_err(|_| {
-        PyValueError::new_err(
-            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', or 'unsafe'",
-        )
+        PyValueError::new_err(format!(
+            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', 'unsafe' (got '{s}')"
+        ))
     })
 }
 
@@ -745,6 +745,15 @@ impl PyUfunc {
             )));
         }
         if args.len() > nin {
+            if let Kind::Plain(Ufunc::Maximum | Ufunc::Minimum) = self.0 {
+                deprecated(
+                    py,
+                    "Passing more than 2 positional arguments to np.maximum and np.minimum is \
+                     deprecated. If you meant to use the third argument as an output, use the \
+                     `out` keyword argument instead. If you hoped to work with more than 2 inputs, \
+                     combine them into a single array and get the extrema for the relevant axis.",
+                )?;
+            }
             if matches!(&out, OutArg::Given(o) if !o.is_none()) {
                 return Err(PyTypeError::new_err(
                     "cannot specify 'out' as both a positional and keyword argument",
@@ -1084,8 +1093,13 @@ impl PyUfunc {
             where_: mask.as_ref(),
             ..Default::default()
         };
-        let r = run(py, "reduce", || op.reduce(&a, axes.as_deref(), opts))?
-            .map_err(|e| reduction_error(py, op, e, "reduce", dtype.is_some()))?;
+        if let Some(d) = dtype {
+            check_imaginary(py, a.dtype(), d)?;
+        }
+        let r = run(py, "reduce", || {
+            numers::reporting_casts("reduce", || op.reduce(&a, axes.as_deref(), opts))
+        })?
+        .map_err(|e| reduction_error(py, op, e, "reduce", dtype.is_some()))?;
         wrapped(py, wrap, keep_array(py, result(py, r, out)?, keep)?)
     }
 
@@ -1109,8 +1123,11 @@ impl PyUfunc {
         let ([out], _) = out.one()?;
         let wrap = wrapper(array).filter(|_| out.is_none());
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
+        if let Some(d) = dtype {
+            check_imaginary(py, a.dtype(), d)?;
+        }
         let r = run(py, "accumulate", || {
-            op.accumulate(&a, axis, dtype, o.as_ref())
+            numers::reporting_casts("accumulate", || op.accumulate(&a, axis, dtype, o.as_ref()))
         })?
         .map_err(|e| reduction_error(py, op, e, "accumulate", dtype.is_some()))?;
         wrapped(py, wrap, result(py, r, out)?)
@@ -1137,8 +1154,11 @@ impl PyUfunc {
         let ([out], _) = out.one()?;
         let wrap = wrapper(array).filter(|_| out.is_none());
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
+        if let Some(d) = dtype {
+            check_imaginary(py, a.dtype(), d)?;
+        }
         let r = run(py, "reduceat", || {
-            op.reduceat(&a, &at, axis, dtype, o.as_ref())
+            numers::reporting_casts("reduceat", || op.reduceat(&a, &at, axis, dtype, o.as_ref()))
         })?
         .map_err(|e| reduction_error(py, op, e, "reduceat", dtype.is_some()))?;
         wrapped(py, wrap, result(py, r, out)?)

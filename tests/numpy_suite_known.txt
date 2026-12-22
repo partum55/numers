@@ -3266,3 +3266,11 @@ suite.ma.tests.test_core::test_string_dtype_fill_value_persists_through_slice
 
 # NumPy's C helper takes any object for an ndarray: 1
 suite._core.tests.test_multiarray.TestTemporaryElide::test_extension_incref_elide
+
+# datetime time zones (numers has none; strings with a zone raise): 6
+suite._core.tests.test_datetime.TestDateTime::test_string
+suite._core.tests.test_datetime.TestDateTime::test_datetime
+suite._core.tests.test_datetime.TestDateTime::test_datetime_scalar_construction_timezone
+suite._core.tests.test_datetime.TestDateTime::test_string_parser_variants
+suite._core.tests.test_datetime.TestDateTime::test_string_parser_error_check
+suite._core.tests.test_datetime.TestDateTime::test_datetime_y2038

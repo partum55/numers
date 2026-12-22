@@ -356,6 +356,14 @@ class complexfloating(inexact):
 
     __slots__ = ()
 
+    def __float__(self):
+        _n._complex_warning()
+        return float(self._v.real)
+
+    def __int__(self):
+        _n._complex_warning()
+        return int(self._v.real)
+
 
 def _concrete(name, base, builtin=None):
     ns = {"__slots__": () if builtin else ("_v",), "dtype": _n.dtype(name), "__module__": "numers",

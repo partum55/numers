@@ -10,6 +10,7 @@ use std::fmt;
 
 use crate::dtype::{Casting, DType};
 use crate::element::Element;
+use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
 use crate::kernels::element::RawBool;
 use crate::print::PrintOptions;
@@ -556,7 +557,15 @@ fn unit_safety(from: TimeUnit, to: TimeUnit, timedelta: bool) -> Casting {
     }
 }
 
+/// `text` as NumPy's messages show it: 100 characters of it at most.
+fn shown(text: &str) -> &str {
+    text.char_indices()
+        .nth(100)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
 fn bad_text(text: &str, at: usize) -> Error {
+    let text = shown(text);
     Error::Value(format!(
         "Error parsing datetime string \"{text}\" at position {at}"
     ))
@@ -625,7 +634,8 @@ pub fn parse_iso(text: &str, unit: Option<TimeUnit>) -> Result<(i64, TimeUnit)> 
         month = number(&mut at, 2)?;
         if !(1..=12).contains(&month) {
             return Err(Error::Value(format!(
-                "Month out of range in datetime string \"{text}\" at position {start}"
+                "Month out of range in datetime string \"{text}\" at position {start}",
+                text = shown(text)
             )));
         }
         base = Month;
@@ -645,7 +655,8 @@ pub fn parse_iso(text: &str, unit: Option<TimeUnit>) -> Result<(i64, TimeUnit)> 
         let days = days_from_civil(next.0, next.1, 1) - days_from_civil(year, month, 1);
         if day == 0 || i128::from(day) > days {
             return Err(Error::Value(format!(
-                "Day out of range in datetime string \"{text}\" at position {start}"
+                "Day out of range in datetime string \"{text}\" at position {start}",
+                text = shown(text)
             )));
         }
         base = Day;
@@ -675,7 +686,8 @@ pub fn parse_iso(text: &str, unit: Option<TimeUnit>) -> Result<(i64, TimeUnit)> 
             let v = number(&mut at, 2)?;
             if v >= limit {
                 return Err(Error::Value(format!(
-                    "{name} out of range in datetime string \"{text}\" at position {start}"
+                    "{name} out of range in datetime string \"{text}\" at position {start}",
+                    text = shown(text)
                 )));
             }
             seconds += i128::from(v) * i128::from(factor(part, Second).expect("small"));
@@ -953,6 +965,10 @@ pub(crate) fn cast_text(src: &Array, to: DType) -> Result<Array> {
         .into_iter()
         .map(|b| match from {
             DType::Str(_) => crate::strings::decode(b),
+            // NumPy parses the bytes: one that is no ASCII is a parsing error where it stands.
+            _ if matches!(to, DType::Datetime(_)) => {
+                Ok(String::from_utf8_lossy(crate::strings::trimmed(b)).into_owned())
+            }
             _ => crate::strings::ascii(crate::strings::trimmed(b)),
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1331,6 +1347,22 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                     let w = both(u, v, true)?;
                     let nat = |p: i64, q: i64| p == NAT || q == NAT;
                     let it = x.iter().zip(&y);
+                    let mut flags = 0u8;
+                    for (&p, &q) in it.clone() {
+                        flags |= match op {
+                            Ufunc::FloorDivide if q == 0 => FpFlags::DIVIDE.bits(),
+                            Ufunc::FloorDivide if nat(p, q) => FpFlags::INVALID.bits(),
+                            Ufunc::Remainder if q == 0 && p != NAT => FpFlags::DIVIDE.bits(),
+                            Ufunc::Divide | Ufunc::TrueDivide if q == 0 && p == 0 => {
+                                FpFlags::INVALID.bits()
+                            }
+                            Ufunc::Divide | Ufunc::TrueDivide if q == 0 && p != NAT => {
+                                FpFlags::DIVIDE.bits()
+                            }
+                            _ => 0,
+                        };
+                    }
+                    report(FpFlags::from_bits(flags), "divide")?;
                     match op {
                         Ufunc::FloorDivide => {
                             let f = |(&p, &q)| {
@@ -1367,6 +1399,9 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                 // NumPy divides timedeltas by integers, not by `bool`.
                 (Delta(u), Int) if op != Ufunc::Remainder && !b.dtype().is_bool() => {
                     let (x, y) = joined(u)?;
+                    if y.contains(&0) {
+                        report(FpFlags::DIVIDE, "divide")?;
+                    }
                     let f = |(&p, &q): (&i64, &i64)| {
                         if p == NAT || q == 0 {
                             NAT
@@ -1379,6 +1414,15 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                 (Delta(u), Float) if op != Ufunc::Remainder => {
                     let x = ints(a, Some(a.dtype()), &shape)?;
                     let y = floats(b, &shape)?;
+                    let mut flags = 0u8;
+                    for (&p, &q) in x.iter().zip(&y) {
+                        flags |= match q == 0.0 {
+                            true if !floor && p == 0 => FpFlags::INVALID.bits(),
+                            true if floor || p != NAT => FpFlags::DIVIDE.bits(),
+                            _ => 0,
+                        };
+                    }
+                    report(FpFlags::from_bits(flags), "divide")?;
                     let f = |(&p, &q): (&i64, &f64)| {
                         let r = p as f64 / q;
                         if p == NAT {

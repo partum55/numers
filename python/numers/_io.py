@@ -117,6 +117,9 @@ def loadtxt(fname, dtype=float, comments="#", delimiter=None, converters=None, s
     comments = [] if comments is None else [comments] if isinstance(comments, str) else list(comments)
     out = _n._loadtxt(_read(fname, encoding or "utf-8"), dtype, comments, delimiter, skiprows, _cols(usecols),
                        unpack, ndmin, encoding, max_rows, quotechar, converters)
+    if out.ndim and out.shape[-1 if unpack else 0] == 0:
+        import warnings
+        warnings.warn(f'loadtxt: input contained no data: "{fname}"', UserWarning, stacklevel=2)
     if unpack and out.dtype.names is not None:
         return [out[n] for n in out.dtype.names]
     return out
@@ -166,13 +169,17 @@ def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, 
     else:
         missing = [str(m) for m in missing_values]
     try:
-        return _n._genfromtxt(_read(fname, encoding or "utf-8"), dtype, comments or "", delimiter, skip_header,
-                              skip_footer, _cols(usecols), missing, filling_values, ndmin, encoding, converters,
-                              names)
+        out = _n._genfromtxt(_read(fname, encoding or "utf-8"), dtype, comments or "", delimiter, skip_header,
+                             skip_footer, _cols(usecols), missing, filling_values, ndmin, encoding, converters,
+                             names)
     except ValueError as e:
         if dtype is None and str(e).startswith("Converter #"):
             raise ConverterError(str(e)) from None
         raise
+    if out.size == 0:
+        import warnings
+        warnings.warn(f'genfromtxt: Empty input file: "{fname}"', UserWarning, stacklevel=2)
+    return out
 
 
 def savetxt(fname, X, fmt="%.18e", delimiter=" ", newline="\n", header="", footer="", comments="# ",

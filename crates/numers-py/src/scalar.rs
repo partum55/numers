@@ -381,6 +381,7 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
                 return Ok(Scalar::Bool(true));
             }
             let v = Scalar::F64(obj.extract()?);
+            crate::error::check_scalar_cast(obj.py(), v, dtype, true)?;
             return v
                 .cast_unsafe(dtype)
                 .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"));
@@ -416,7 +417,10 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
     };
     match s {
         Scalar::F16(_) | Scalar::F32(_) | Scalar::F64(_)
-            if dtype.is_integer() && !s.is_finite() =>
+            if dtype.is_integer()
+                && !s.is_finite()
+                // NumPy casts its own float scalars into unsigned integers, with a warning.
+                && !(dtype.kind_char() == 'u' && is_scalar(obj)?) =>
         {
             Err(if s.is_nan() {
                 PyValueError::new_err("cannot convert float NaN to integer")
@@ -424,12 +428,19 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
                 PyOverflowError::new_err("cannot convert float infinity to integer")
             })
         }
-        Scalar::C64(_) | Scalar::C128(_) if !dtype.is_complex() => Err(PyTypeError::new_err(
-            format!("cannot convert complex to {}", dtype.name()),
-        )),
-        _ => s
-            .cast_unsafe(dtype)
-            .map_err(|e| crate::error::to_py(obj.py(), e, "setitem")),
+        // A numers complex scalar loses its imaginary part with a warning, as NumPy's do.
+        Scalar::C64(_) | Scalar::C128(_) if !dtype.is_complex() && !is_scalar(obj)? => Err(
+            PyTypeError::new_err(format!("cannot convert complex to {}", dtype.name())),
+        ),
+        _ => {
+            if numers::discards_imaginary(s.dtype(), dtype) {
+                crate::error::complex_warning(obj.py())?;
+            }
+            let python = obj.is_instance_of::<PyFloat>() || obj.is_instance_of::<PyComplex>();
+            crate::error::check_scalar_cast(obj.py(), s, dtype, python && !is_scalar(obj)?)?;
+            s.cast_unsafe(dtype)
+                .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"))
+        }
     }
 }
 
@@ -586,6 +597,11 @@ pub fn _time_scalar(
         DType::parse(&code).map_err(core)?,
         std::slice::from_ref(value),
     )?;
+    // `None` alone says "no time" for a timedelta, but NumPy warns for a datetime without one.
+    let generic = matches!(dtype, DType::Datetime(u) | DType::Timedelta(u) if u.is_generic());
+    if generic && (kind == "M" || !value.is_none()) {
+        crate::error::deprecated(value.py(), numers::GENERIC_TIMEDELTA)?;
+    }
     match coerce(value, dtype)? {
         Scalar::Datetime(v, _) | Scalar::Timedelta(v, _) => Ok((v, dtype.into())),
         _ => Err(PyTypeError::new_err("not a time")),
@@ -608,5 +624,15 @@ pub fn _same_element(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Opt
 /// A hash that equal times share.
 #[pyfunction]
 pub fn _time_hash(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
-    Ok(infer(obj)?.map_or(0, Scalar::hash_bits))
+    let value = infer(obj)?;
+    match value {
+        // Each NaT hashes as itself, as NumPy's do.
+        Some(Scalar::Datetime(i64::MIN, _) | Scalar::Timedelta(i64::MIN, _)) => {
+            Ok(obj.as_ptr() as u64)
+        }
+        Some(Scalar::Timedelta(_, unit)) if unit.is_generic() => {
+            Err(PyValueError::new_err("Can't hash generic timedelta64"))
+        }
+        _ => Ok(value.map_or(0, Scalar::hash_bits)),
+    }
 }

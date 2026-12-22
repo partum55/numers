@@ -142,6 +142,13 @@ class recarray(_Array):
         return self[attr]
 
     def __setattr__(self, attr, val):
+        if attr == "shape":  # NumPy tries the array's attribute before the field, which is deprecated
+            try:
+                _Array.__setattr__(self, attr, val)
+                return
+            except (TypeError, ValueError):
+                if attr not in (self.dtype.names or ()):
+                    raise
         if attr in (self.dtype.names or ()):
             self[attr] = val
         else:

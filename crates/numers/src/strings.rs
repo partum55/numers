@@ -292,6 +292,15 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
             .map(|b| b.iter().any(|&x| x != 0));
         return Array::from_vec(full.map(RawBool::from).collect(), src.shape());
     }
+    // Into a narrower float, read in double precision and let `astype` find what does not fit.
+    let wide = match to {
+        DType::F16 | DType::F32 => DType::F64,
+        DType::C64 => DType::C128,
+        t => t,
+    };
+    if wide != to && crate::signals::watched_cast(wide, to).is_some() {
+        return cast(src, wide)?.astype(to);
+    }
     if to.is_numeric() {
         let flat = Array::zeros(to, &[src.len()], Order::C)?;
         for (i, b) in src.element_bytes().into_iter().enumerate() {

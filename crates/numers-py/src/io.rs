@@ -6,7 +6,9 @@ use std::io::Cursor;
 
 use std::sync::Mutex;
 
-use pyo3::exceptions::{PyNotImplementedError, PyOSError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyMemoryError, PyNotImplementedError, PyOSError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
@@ -66,7 +68,10 @@ pub fn _save_npy<'py>(py: Python<'py>, arr: &Obj<'py>) -> PyResult<Bound<'py, Py
     let a = to_array(arr, None)?.0;
     guard(py, "save", || numers::io::check_npy(a.dtype()))?;
     let mut out = Vec::new();
-    numers::write_npy(&mut out, &a).map_err(|e| PyOSError::new_err(e.to_string()))?;
+    numers::write_npy(&mut out, &a).map_err(|e| match e.kind() {
+        std::io::ErrorKind::OutOfMemory => PyMemoryError::new_err(e.to_string()),
+        _ => PyOSError::new_err(e.to_string()),
+    })?;
     Ok(PyBytes::new(py, &out))
 }
 
@@ -453,7 +458,7 @@ pub fn frombuffer(
         }
         None => (nbytes - offset) / size,
     };
-    if n * size > nbytes - offset {
+    if n.checked_mul(size).is_none_or(|end| end > nbytes - offset) {
         return Err(PyValueError::new_err(
             "buffer is smaller than requested size",
         ));

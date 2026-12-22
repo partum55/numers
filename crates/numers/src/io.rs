@@ -133,6 +133,10 @@ pub fn npy_header(
     )
 }
 
+fn no_memory(e: crate::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, e.to_string())
+}
+
 fn overlapping() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -208,7 +212,7 @@ pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
     let data = if a.is_c_contiguous() || fortran {
         a
     } else {
-        copy = a.copy(Order::C);
+        copy = a.try_copy(Order::C).map_err(no_memory)?;
         &copy
     };
 
@@ -340,7 +344,7 @@ fn descr(dtype: DType) -> Option<String> {
 
 /// The fields of a `descr` list, the `[` already read; fields named `''` of raw bytes are padding.
 /// Adds to `swap` the bytes of each record that are in the other byte order, as in [`Swaps`].
-fn parse_fields(p: &mut Parser<'_>, swap: &mut Swaps) -> Option<DType> {
+fn parse_fields(p: &mut Parser<'_>, swap: &mut Swaps, depth: u8) -> Option<DType> {
     let (mut fields, mut at) = (Vec::new(), 0usize);
     while !p.eat(b']') {
         p.expect(b'(')?;
@@ -354,14 +358,18 @@ fn parse_fields(p: &mut Parser<'_>, swap: &mut Swaps) -> Option<DType> {
             (None, p.string()?.to_string())
         };
         p.expect(b',')?;
-        let (dtype, part, inner) = parse_field_descr(p)?;
+        let (dtype, part, inner) = parse_field_descr(p, depth)?;
         let mut shape = if p.eat(b',') && p.peek() == Some(b'(') {
             p.tuple_any()?
         } else {
             Vec::new()
         };
         shape.extend(part);
-        let count: usize = shape.iter().product();
+        // A record has at most `i32::MAX` bytes, as NumPy's.
+        let count = crate::layout::checked_count(&shape)?;
+        count
+            .checked_mul(dtype.size())
+            .filter(|&bytes| i32::try_from(bytes).is_ok())?;
         for k in 0..if inner.is_empty() { 0 } else { count } {
             let base = at + k * dtype.size();
             swap.extend(inner.iter().map(|&(o, u)| (base + o, u)));
@@ -390,13 +398,16 @@ fn parse_fields(p: &mut Parser<'_>, swap: &mut Swaps) -> Option<DType> {
 }
 
 /// The descr of a field: a dtype, or `(dtype, shape)` for several elements of it.
-fn parse_field_descr(p: &mut Parser<'_>) -> Option<(DType, Vec<usize>, Swaps)> {
+fn parse_field_descr(p: &mut Parser<'_>, depth: u8) -> Option<(DType, Vec<usize>, Swaps)> {
+    let depth = depth
+        .checked_add(1)
+        .filter(|&d| d <= crate::structured::MAX_DTYPE_DEPTH)?;
     if p.eat(b'[') {
         let mut swap = Vec::new();
-        return parse_fields(p, &mut swap).map(|d| (d, Vec::new(), swap));
+        return parse_fields(p, &mut swap, depth).map(|d| (d, Vec::new(), swap));
     }
     if p.eat(b'(') {
-        let (dtype, inner, swap) = parse_field_descr(p)?;
+        let (dtype, inner, swap) = parse_field_descr(p, depth)?;
         p.expect(b',')?;
         let mut shape = p.tuple_any()?;
         shape.extend(inner);
@@ -541,7 +552,7 @@ impl<'a> Parser<'a> {
     fn descr(&mut self) -> Result<(DType, Swaps), NpyError> {
         if self.eat(b'[') {
             let mut swap = Vec::new();
-            return match parse_fields(self, &mut swap) {
+            return match parse_fields(self, &mut swap, 0) {
                 Some(d) => Ok((d, swap)),
                 None => Err(NpyError::UnsupportedDtype("this list of fields".into())),
             };

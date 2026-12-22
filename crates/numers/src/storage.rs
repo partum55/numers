@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use memmap2::MmapRaw;
 
 use crate::error::Result;
+use crate::memory::out_of_memory;
 
 /// Alignment of the storage that numers allocates: a cache line, enough for every SIMD load.
 pub const ALIGN: usize = 64;
@@ -21,6 +22,10 @@ pub const ALIGN: usize = 64;
 /// Bytes from which zeroed storage comes from `calloc` (see [`Storage::calloc`]).
 #[cfg(all(unix, not(miri)))]
 const CALLOC: usize = 1 << 16;
+
+fn layout(len: usize) -> Result<Layout> {
+    Layout::from_size_align(len, ALIGN).map_err(|_| out_of_memory(len))
+}
 
 /// A block of bytes that arrays point into.
 pub struct Storage {
@@ -61,7 +66,15 @@ unsafe impl Sync for Storage {}
 
 impl Storage {
     /// `len` zero bytes. Freshly allocated pages cost nothing until they are touched.
+    ///
+    /// # Panics
+    /// If there is no memory for it; [`Storage::try_zeroed`] reports that instead.
     pub fn zeroed(len: usize) -> Self {
+        Self::try_zeroed(len).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`Storage::zeroed`], or [`Error::Memory`] if there is no memory for it.
+    pub fn try_zeroed(len: usize) -> Result<Self> {
         #[cfg(all(unix, not(miri)))]
         if len >= CALLOC {
             return Self::calloc(len);
@@ -70,17 +83,17 @@ impl Storage {
             // Nothing is ever read here, but views check the alignment of the address.
             NonNull::new(std::ptr::without_provenance_mut(ALIGN)).expect("not null")
         } else {
-            let layout = Layout::from_size_align(len, ALIGN).expect("size fits isize");
+            let layout = layout(len)?;
             // SAFETY: the size is not 0.
             let ptr = unsafe { alloc::alloc_zeroed(layout) };
-            NonNull::new(ptr).unwrap_or_else(|| alloc::handle_alloc_error(layout))
+            NonNull::new(ptr).ok_or_else(|| out_of_memory(len))?
         };
-        Storage {
+        Ok(Storage {
             ptr,
             len,
             owner: Owner::Own,
             exports: AtomicUsize::new(0),
-        }
+        })
     }
 
     /// `len` bytes that hold nothing yet, for a result that is about to be written in full: unlike
@@ -89,47 +102,45 @@ impl Storage {
     ///
     /// # Safety
     /// Every byte must be written before any is read, and before the storage is shared.
-    pub(crate) unsafe fn uninit(len: usize) -> Self {
+    pub(crate) unsafe fn uninit(len: usize) -> Result<Self> {
         if len == 0 {
-            return Self::zeroed(0);
+            return Self::try_zeroed(0);
         }
-        let layout = Layout::from_size_align(len, ALIGN).expect("size fits isize");
+        let layout = layout(len)?;
         // SAFETY: the size is not 0; the caller writes the bytes before reading them.
         let ptr = unsafe { alloc::alloc(layout) };
-        Storage {
-            ptr: NonNull::new(ptr).unwrap_or_else(|| alloc::handle_alloc_error(layout)),
+        Ok(Storage {
+            ptr: NonNull::new(ptr).ok_or_else(|| out_of_memory(len))?,
             len,
             owner: Owner::Own,
             exports: AtomicUsize::new(0),
-        }
+        })
     }
 
     /// Large zeroed storage from `calloc`, which hands out fresh pages that the system has already
     /// zeroed. Rust's allocator zeroes memory aligned beyond 16 bytes by writing it, which
     /// touches every page once before the array is filled: twice the work of NumPy.
     #[cfg(all(unix, not(miri)))]
-    fn calloc(len: usize) -> Self {
+    fn calloc(len: usize) -> Result<Self> {
         unsafe extern "C" {
             fn calloc(count: usize, size: usize) -> *mut std::ffi::c_void;
         }
-        let size = len.checked_add(ALIGN).expect("size fits isize");
+        let size = len.checked_add(ALIGN).ok_or_else(|| out_of_memory(len))?;
         // SAFETY: plain call; the result is checked for null and freed with `free` in `drop`.
         let base = unsafe { calloc(size, 1) }.cast::<u8>();
-        let Some(base) = NonNull::new(base) else {
-            alloc::handle_alloc_error(Layout::from_size_align(len, ALIGN).expect("size fits"));
-        };
+        let base = NonNull::new(base).ok_or_else(|| out_of_memory(len))?;
         let skip = base.as_ptr().align_offset(ALIGN);
         assert!(
             skip < ALIGN,
             "calloc returned an address that cannot be aligned"
         );
-        Storage {
+        Ok(Storage {
             // `skip + len <= size`, so the whole range lies inside the allocation.
             ptr: NonNull::new(base.as_ptr().wrapping_add(skip)).expect("not null"),
             len,
             owner: Owner::Calloc(base),
             exports: AtomicUsize::new(0),
-        }
+        })
     }
 
     /// The memory of `v`, without copying it.

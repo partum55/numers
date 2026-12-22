@@ -134,7 +134,7 @@ impl PyArray {
         }
         let a = slf.borrow().inner.clone();
         let array = if copy == Some(true) {
-            a.copy(Order::C)
+            guard(slf.py(), "copy", || a.try_copy(Order::C))?
         } else {
             a
         };
@@ -682,7 +682,8 @@ fn on_memory(
         false,
     )
     .map_err(err)?
-    .copy(Order::C);
+    .try_copy(Order::C)
+    .map_err(err)?;
     let strides = numers::contiguous_strides(shape, dtype.size(), Order::C).map_err(err)?;
     bytes
         .view_with_dtype(dtype, 0, shape, &strides)

@@ -428,7 +428,7 @@ fn reduce_f16(
             )?;
             let free = ufunc(Ufunc::Maximum, &[Input::Array(&free), Input::Float(0.0)])?;
             let var = divide_f16(&total, &free)?
-                .copy(Order::C)
+                .try_copy(Order::C)?
                 .reshape(&shape)
                 .ok_or(Error::InvalidValue)?;
             if what == Var {
@@ -884,13 +884,13 @@ fn reduce_inner(
         let plain = mask_bcast.is_none() && init_scalar.is_none();
         let res = if plain && !matches!(what, Var | Std | Norm) {
             if a.dtype() == dtype {
-                a.copy(Order::C)
+                a.try_copy(Order::C)?
             } else {
                 a.astype(dtype)?
             }
         } else {
             let mask = match &mask_bcast {
-                Some(m) => Some(m.to_vec::<RawBool>().ok_or(Error::InvalidValue)?),
+                Some(m) => Some(m.values::<RawBool>()?),
                 None => None,
             };
             let mut flags = FpFlags::NONE;
@@ -937,7 +937,7 @@ fn reduce_inner(
     let (perm_a, n_kept, inner_rows) = permute_for_reduction(a, &lost)?;
     let mask_rows = if let Some(m) = &mask_bcast {
         let (perm_m, _, _) = permute_for_reduction(m, &lost)?;
-        Some(perm_m.to_vec::<RawBool>().ok_or(Error::InvalidValue)?)
+        Some(perm_m.values::<RawBool>()?)
     } else {
         None
     };
@@ -2683,7 +2683,7 @@ fn cumulate_impl(
 
     let (src, ax) = match axis {
         None => {
-            let flat = a.copy(Order::C);
+            let flat = a.try_copy(Order::C)?;
             let n = flat.len();
             let flat = flat.reshape(&[n]).ok_or(Error::InvalidValue)?;
             (flat, 0usize)
@@ -3283,7 +3283,9 @@ fn nan_moment_f16(
     if what == NanOp::Std {
         r = call(Ufunc::Sqrt, &[Arg::Array(&r)], None)?.array;
     }
-    r.copy(Order::C).reshape(&shape).ok_or(Error::InvalidValue)
+    r.try_copy(Order::C)?
+        .reshape(&shape)
+        .ok_or(Error::InvalidValue)
 }
 
 fn nan_op_name(what: NanOp) -> &'static str {
@@ -3627,7 +3629,7 @@ pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) ->
     let orig_ndim = a.ndim();
     let (src, ax) = match axis {
         None => {
-            let flat = a.copy(Order::C);
+            let flat = a.try_copy(Order::C)?;
             let n = flat.len();
             if n == 0 {
                 return Err(Error::Empty);
@@ -3817,7 +3819,7 @@ pub fn nan_quantile(
     let orig_ndim = a.ndim();
     let (src, ax) = match axis {
         None => {
-            let flat = a.copy(Order::C);
+            let flat = a.try_copy(Order::C)?;
             let n = flat.len();
             if n == 0 {
                 let shape = if keepdims {

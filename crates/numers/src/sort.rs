@@ -534,10 +534,10 @@ fn select_all<K: Ord>(v: &mut [K], positions: &[usize]) {
 /// Sorts `a` along `axis` (or flattened when `None`), returning a new array.
 pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
     let (src, ax) = match axis {
-        None => (a.flatten(Order::C), 0usize),
+        None => (a.try_flatten(Order::C)?, 0usize),
         Some(ax) => {
             let resolved = resolve_axis(ax, a.ndim())?;
-            (a.copy_with(CopyOrder::K), resolved)
+            (a.try_copy_with(CopyOrder::K)?, resolved)
         }
     };
     sort_in_place(&src, ax as isize, kind)?;
@@ -666,10 +666,10 @@ fn argsort_rows<T: Sortable, O: radix::Index + Item>(
 /// Partitions `a` at `kth` along `axis`, returning a new array.
 pub fn partition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array> {
     let (src, ax) = match axis {
-        None => (a.flatten(Order::C), 0usize),
+        None => (a.try_flatten(Order::C)?, 0usize),
         Some(ax) => {
             let resolved = resolve_axis(ax, a.ndim())?;
-            (a.copy_with(CopyOrder::K), resolved)
+            (a.try_copy_with(CopyOrder::K)?, resolved)
         }
     };
     partition_in_place(&src, kth, ax as isize)?;
@@ -819,7 +819,7 @@ pub fn searchsorted_with_sorter(
     let mut positions = Vec::with_capacity(v_c.len());
 
     with_numeric!(common, T => {
-        let a_vec = a_c.to_vec::<T>().expect("casted to T");
+        let a_vec = a_c.values::<T>()?;
         v_c.for_each_strided::<T>(|x| {
             let pos = match side {
                 SearchSide::Left => a_vec.partition_point(|&y| T::numpy_cmp(y, x) == Ordering::Less),
@@ -903,6 +903,8 @@ pub fn median_with(
     } else {
         DType::F64
     };
+    // The values are sorted in a copy of them.
+    crate::memory::fits::<f64>(a.len())?;
     let count: usize = out_shape.iter().product();
     let n: usize = reduced.iter().map(|&ax| a.shape()[ax]).product();
     if count == 0 {
@@ -1072,6 +1074,8 @@ pub fn quantile_with(
     axes: Option<&[isize]>,
     opts: QuantileOptions<'_>,
 ) -> Result<Array> {
+    // The values are sorted in a copy of them.
+    crate::memory::fits::<f64>(a.len())?;
     let dtype = a.dtype();
     // Whole quantiles (the minimum and the maximum) need no interpolation either.
     let whole = (q.dtype().is_integer() || q.dtype().is_bool()) && !opts.percent;
@@ -1412,7 +1416,7 @@ pub fn unique_with(a: &Array, opts: UniqueOptions) -> Result<UniqueResult> {
     let values: Array;
 
     with_numeric!(flat.dtype(), T => {
-        let mut data = flat.to_vec::<T>().expect("ravel matches dtype");
+        let mut data = flat.values::<T>()?;
         // The stable order: the first of equal elements is the first in `a`.
         let mut order: Vec<usize> = Vec::new();
         if return_index || return_inverse {
@@ -1483,13 +1487,13 @@ fn unique_slices(a: &Array, axis: usize, opts: UniqueOptions) -> Result<UniqueRe
     let n = a.shape()[axis];
     let rest = a.shape().iter().enumerate().filter(|&(i, _)| i != axis);
     let width: usize = rest.map(|(_, &d)| d).product();
-    let rows = a.moveaxis(&[axis as isize], &[0])?.copy(Order::C);
+    let rows = a.moveaxis(&[axis as isize], &[0])?.try_copy(Order::C)?;
     let mut order: Vec<usize> = (0..n).collect();
     let mut first = Vec::new();
     let mut counts = Vec::new();
     let mut inverse = vec![0usize; n];
     with_numeric!(a.dtype(), T => {
-        let data = rows.to_vec::<T>().expect("the dtype of `a`");
+        let data = rows.values::<T>()?;
         let row = |i: usize| &data[i * width..(i + 1) * width];
         let cmp = |i: usize, j: usize| {
             let mut pairs = row(i).iter().zip(row(j)).map(|(&x, &y)| T::numpy_cmp(x, y));

@@ -215,11 +215,11 @@ fn cast_array(a: &Array, target: DType) -> Result<Array> {
     }
 }
 
-fn c_copy_if_needed(a: &Array) -> Array {
+fn c_copy_if_needed(a: &Array) -> Result<Array> {
     if a.is_c_contiguous() {
-        a.clone()
+        Ok(a.clone())
     } else {
-        a.copy(Order::C)
+        a.try_copy(Order::C)
     }
 }
 
@@ -237,7 +237,7 @@ fn pos<T: PartialEq>(labels: &[T], l: &T) -> Result<usize> {
 }
 
 fn reshape_c(a: &Array, shape: &[usize]) -> Result<Array> {
-    let c = c_copy_if_needed(a);
+    let c = c_copy_if_needed(a)?;
     c.reshape(shape).ok_or(Error::ShapeMismatch)
 }
 
@@ -528,12 +528,22 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
     };
     let (a_t, b_t) = (transposed(&a), transposed(&b));
     let flags = [a_t.is_some(), b_t.is_some()];
-    let a_c = a_t.unwrap_or_else(|| c_copy_if_needed(&a));
-    let b_c = b_t.unwrap_or_else(|| c_copy_if_needed(&b));
+    let a_c = match a_t {
+        Some(t) => t,
+        None => c_copy_if_needed(&a)?,
+    };
+    let b_c = match b_t {
+        Some(t) => t,
+        None => c_copy_if_needed(&b)?,
+    };
     let starts: Vec<(usize, usize)> = batch_starts(&batch, stack_a, am * ak)
         .into_iter()
         .zip(batch_starts(&batch, stack_b, ak * bn))
         .collect();
+    crate::memory::check(
+        starts.len().saturating_mul(am).saturating_mul(bn),
+        run.size(),
+    )?;
     let dims = [am, ak, bn];
 
     macro_rules! exact {
@@ -597,8 +607,8 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
     if a.is_empty() {
         return Ok(out);
     }
-    let a_c = c_copy_if_needed(&a);
-    let b_c = c_copy_if_needed(&b);
+    let a_c = c_copy_if_needed(&a)?;
+    let b_c = c_copy_if_needed(&b)?;
     macro_rules! sum_t {
         ($t:ty) => {{
             let sa = c_slice::<$t>(&a_c)?;
@@ -767,6 +777,8 @@ pub fn inner(a: &Array, b: &Array) -> Result<Array> {
 /// `numpy.outer`: outer product of two arrays (flattened in C-order if non-1D).
 pub fn outer(a: &Array, b: &Array) -> Result<Array> {
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
+    // Before the operands are cast and flattened, which may copy them.
+    crate::memory::check(a.len().saturating_mul(b.len()), run.size())?;
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
     let a_flat = reshape_c(&a, &[a.len(), 1])?;
@@ -825,7 +837,7 @@ pub fn cross_axes(
         return Array::zeros(run, &final_shape, Order::C);
     }
     // Rows of 3, in the order of `moved_shape`; the vector axis then moves to `out_ax`.
-    let (a_c, b_c) = (a_b.copy(Order::C), b_b.copy(Order::C));
+    let (a_c, b_c) = (a_b.try_copy(Order::C)?, b_b.try_copy(Order::C)?);
     macro_rules! rows {
         ($t:ty, $f:expr) => {{
             let (x, y) = (c_slice::<$t>(&a_c)?, c_slice::<$t>(&b_c)?);
@@ -869,7 +881,7 @@ pub fn cross_axes(
         .chain([ndim - 1])
         .chain(out_ax..ndim - 1)
         .collect();
-    Ok(moved.permute(&perm)?.copy(Order::C))
+    Ok(moved.permute(&perm)?.try_copy(Order::C)?)
 }
 
 /// `numpy.linalg.matvec`: matrix-vector product `(..., m, n) @ (..., n) -> (..., m)`.
@@ -945,7 +957,7 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
     if batch.contains(&0) || k == 0 {
         return Array::zeros(run, &batch, Order::C);
     }
-    let (a_c, b_c) = (c_copy_if_needed(&a_m), c_copy_if_needed(&b_m));
+    let (a_c, b_c) = (c_copy_if_needed(&a_m)?, c_copy_if_needed(&b_m)?);
     let sa = batch_starts(&batch, &a_m.shape()[..a_m.ndim() - 1], k);
     let sb = batch_starts(&batch, &b_m.shape()[..b_m.ndim() - 1], k);
 
@@ -1005,6 +1017,8 @@ pub fn kron(a: &Array, b: &Array) -> Result<Array> {
     if ndim == 0 {
         return multiply_broadcast(a, b, run);
     }
+    // Before the operands are cast and laid out, which may copy them.
+    crate::memory::check(a.len().saturating_mul(b.len()), run.size())?;
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
 
@@ -1021,8 +1035,8 @@ pub fn kron(a: &Array, b: &Array) -> Result<Array> {
         if out.is_empty() {
             return Ok(out);
         }
-        let ac = c_copy_if_needed(&a);
-        let bc = c_copy_if_needed(&b);
+        let ac = c_copy_if_needed(&a)?;
+        let bc = c_copy_if_needed(&b)?;
         let total = out.len();
         for idx in 0..total {
             let mut rem = idx;
@@ -1121,6 +1135,14 @@ pub fn tensordot(a: &Array, b: &Array, axes_a: &[usize], axes_b: &[usize]) -> Re
             return Err(Error::value("shape-mismatch for sum"));
         }
     }
+
+    // The result has the free axes of both; check it before they are copied next to each other.
+    let free = |a: &Array, seen: &[bool]| {
+        let kept = a.shape().iter().zip(seen).filter(|(_, s)| !**s);
+        kept.fold(1usize, |n, (&d, _)| n.saturating_mul(d))
+    };
+    let count = free(a, &seen_a).saturating_mul(free(b, &seen_b));
+    crate::memory::check(count, run.size())?;
 
     let free_a: Vec<usize> = (0..a.ndim()).filter(|ax| !seen_a[*ax]).collect();
     let free_b: Vec<usize> = (0..b.ndim()).filter(|ax| !seen_b[*ax]).collect();
@@ -1311,7 +1333,7 @@ fn collapse_single_operand(
     }
     if !has_repeats {
         let arr = if needs_bcast {
-            a.broadcast_to(&bcast_target)?.copy(Order::C)
+            a.broadcast_to(&bcast_target)?.try_copy(Order::C)?
         } else {
             a.clone()
         };
@@ -1335,7 +1357,7 @@ fn collapse_single_operand(
         }
     }
     let view = a.view(0, &out_shape, &diag_strides)?;
-    Ok((view.copy(Order::C), unique_labels))
+    Ok((view.try_copy(Order::C)?, unique_labels))
 }
 
 fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
@@ -1361,7 +1383,7 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
 
     let mut perm = kept;
     perm.extend_from_slice(axes_to_sum);
-    let ordered = c_copy_if_needed(&a.permute(&perm)?);
+    let ordered = c_copy_if_needed(&a.permute(&perm)?)?;
     let out_count = out.len();
 
     macro_rules! sum_t {
@@ -1583,31 +1605,31 @@ pub fn einsum_with_spec(
     let permuted = summed.permute(&perm)?;
 
     let out = match order {
-        CopyOrder::C => permuted.copy(Order::C),
-        CopyOrder::F => permuted.copy(Order::F),
+        CopyOrder::C => permuted.try_copy(Order::C)?,
+        CopyOrder::F => permuted.try_copy(Order::F)?,
         CopyOrder::A => {
             if operands.iter().all(|o| o.is_f_contiguous())
                 && !operands.iter().all(|o| o.is_c_contiguous())
             {
-                permuted.copy(Order::F)
+                permuted.try_copy(Order::F)?
             } else {
-                permuted.copy(Order::C)
+                permuted.try_copy(Order::C)?
             }
         }
         CopyOrder::K => {
             if n_out <= 1 {
-                permuted.copy(Order::C)
+                permuted.try_copy(Order::C)?
             } else {
                 let axes = einsum_keep_order(spec, operands);
                 if axes.len() == n_out && !axes.is_sorted() {
-                    let laid = permuted.permute(&axes)?.copy(Order::C);
+                    let laid = permuted.permute(&axes)?.try_copy(Order::C)?;
                     let mut back = vec![0usize; n_out];
                     for (i, &ax) in axes.iter().enumerate() {
                         back[ax] = i;
                     }
                     laid.permute(&back)?
                 } else {
-                    permuted.copy(Order::C)
+                    permuted.try_copy(Order::C)?
                 }
             }
         }
@@ -1696,7 +1718,7 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
     let mut perm = kept;
     perm.extend_from_slice(&axes_resolved);
     let xc = cast_array(&x.permute(&perm)?, work_dt)?;
-    let xc = c_copy_if_needed(&xc);
+    let xc = c_copy_if_needed(&xc)?;
     let out_count: usize = out_shape.iter().product();
     let mut out_vals = Vec::with_capacity(out_count);
 
@@ -1826,7 +1848,7 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
     if batch.contains(&0) {
         return Array::zeros(real_dt, &out_shape, Order::C);
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     if m == 0 || n == 0 {
         return Array::zeros(real_dt, &out_shape, Order::C);
     }
@@ -1852,7 +1874,7 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
         return real_scalar_to_array(0.0, real_dt, &out_shape, vals);
     }
 
-    let xc = c_copy_if_needed(&cast_array(x, work_dt)?);
+    let xc = c_copy_if_needed(&cast_array(x, work_dt)?)?;
     let mat_len = m * n;
     if ord == MatrixNormOrd::Fro {
         // NumPy: sqrt(add.reduce(x * x)) over both axes, which sums pairwise.
@@ -2061,7 +2083,7 @@ fn real_norm(x: &Array, keepdims: bool, by_dot: bool) -> Result<Option<Array>> {
     } else if by_dot && x.is_f_contiguous() {
         x.transpose(None)?
     } else {
-        x.copy(Order::C)
+        x.try_copy(Order::C)?
     };
     macro_rules! go {
         ($t:ty) => {{
@@ -2097,7 +2119,7 @@ pub fn cond(x: &Array, p: Option<MatrixNormOrd>) -> Result<Array> {
     if batch.contains(&0) {
         return Array::zeros(real_dt, batch, Order::C);
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     if !crate::manip::all_finite(x) {
         // NumPy: NaN for a matrix with a NaN, and infinity where the result is NaN otherwise.
         let all = reshape_c(x, &[batch_count, m, n])?;
@@ -2145,7 +2167,7 @@ pub fn cond(x: &Array, p: Option<MatrixNormOrd>) -> Result<Array> {
             let n1 = matrix_norm(x, other, false)?;
             let n1_64 = cast_array(&n1, DType::F64)?;
             let n1_s = c_slice::<f64>(&n1_64)?;
-            let xc = c_copy_if_needed(&cast_array(x, work_dt)?);
+            let xc = c_copy_if_needed(&cast_array(x, work_dt)?)?;
             let mat_len = m * n;
             let mut vals = Vec::with_capacity(batch_count);
             for b in 0..batch_count {
@@ -2186,7 +2208,7 @@ fn identity_stack(dtype: DType, batch: &[usize], m: usize) -> Result<Array> {
     if out.is_empty() {
         return Ok(out);
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let one = Scalar::one(dtype)?;
     let mat_len = m * m;
     let total_elems = batch_count * mat_len;
@@ -2224,7 +2246,7 @@ pub fn matrix_power(a: &Array, n: i64) -> Result<Array> {
         return identity_stack(base.dtype(), batch, m);
     }
     if exp == 1 {
-        return Ok(c_copy_if_needed(&base));
+        return Ok(c_copy_if_needed(&base)?);
     }
     let mut acc: Option<Array> = None;
     while exp > 0 {
@@ -2298,7 +2320,7 @@ pub fn matrix_rank_with(a: &Array, tol: Option<Tolerance<'_>>, hermitian: bool) 
     if batch.contains(&0) {
         return Array::zeros(INTP, batch, Order::C);
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let k = m.min(n);
     if k == 0 {
         return Array::zeros(INTP, batch, Order::C);
@@ -2568,7 +2590,7 @@ fn load_solver_vec<T: SolverScalar>(
 }
 
 fn load_any_vec<T: SolverScalar>(a: &Array, target_work_dt: DType) -> Result<Vec<T>> {
-    let c = c_copy_if_needed(&cast_array(a, target_work_dt)?);
+    let c = c_copy_if_needed(&cast_array(a, target_work_dt)?)?;
     Ok(if target_work_dt == DType::C128 {
         let s = array_to_c_vec::<Complex<f64>>(&c)?;
         s.into_iter().map(|z| T::from_re_im(z.re, z.im)).collect()
@@ -2778,7 +2800,7 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
 
     let a_b = a.broadcast_to(&a_bshape)?;
     let b_b = b.broadcast_to(&b_bshape)?;
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = batch_count * m * m >= 1 << 20;
 
@@ -2859,7 +2881,7 @@ pub fn inv(a: &Array) -> Result<Array> {
     if a.is_empty() {
         return Array::zeros(work_dt, a.shape(), Order::C);
     }
-    let batch_count: usize = a.shape()[..nd - 2].iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&a.shape()[..nd - 2])?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -2918,7 +2940,7 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
             Array::zeros(real_dt, batch, Order::C)?,
         ));
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     if m == 0 {
         let ones = vec![1.0f64; batch_count];
         let zeros = vec![0.0f64; batch_count];
@@ -3059,7 +3081,7 @@ pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
     if a.is_empty() {
         return Array::zeros(work_dt, a.shape(), Order::C);
     }
-    let batch_count: usize = a.shape()[..nd - 2].iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&a.shape()[..nd - 2])?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3130,7 +3152,7 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
         };
         return Ok((q, Array::zeros(work_dt, &r_shape, Order::C)?));
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3322,7 +3344,7 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
         return Ok((u, Array::zeros(real_dt, &s_shape, Order::C)?, vh));
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3430,7 +3452,7 @@ pub fn svdvals(a: &Array) -> Result<Array> {
         return Array::zeros(real_dt, &s_shape, Order::C);
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3489,7 +3511,7 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
         ));
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3574,7 +3596,7 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
         return Array::zeros(real_dt, &w_shape, Order::C);
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3633,7 +3655,7 @@ pub fn eig(a: &Array) -> Result<Eig> {
         });
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3729,7 +3751,7 @@ pub(crate) fn real_or_complex_eigvals(a: &Array) -> Result<EigVals> {
         return Array::zeros(work_dt, &val_shape, Order::C);
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3969,7 +3991,7 @@ pub fn pinv_with(a: &Array, rcond: Option<&Array>, hermitian: bool) -> Result<Ar
     if a.is_empty() {
         return Array::zeros(work_dt, &out_shape, Order::C);
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let rconds = match rcond {
         None => vec![m.max(n) as f64 * eps; batch_count],
         Some(r) => array_to_c_vec::<f64>(&cast_array(r, DType::F64)?.broadcast_to(batch)?)?,

@@ -477,7 +477,7 @@ impl RandomState {
         }
         let pop = usize::try_from(n).unwrap_or(0);
         let weights = p.map(|p| check_weights(p, pop)).transpose()?;
-        let k = size.iter().product();
+        let k = crate::memory::elements::<i64>(size)?;
         if replace {
             return match weights {
                 None => self.randint(0_i64.into(), Some(n.into()), Some(size), DType::I64),
@@ -495,7 +495,7 @@ impl RandomState {
         }
         let Some(mut w) = weights else {
             let all = self.permutation_range(pop)?;
-            let mut idx = all.to_vec::<i64>().expect("int64");
+            let mut idx = all.values::<i64>()?;
             idx.truncate(k);
             return Array::from_vec(idx, size);
         };
@@ -891,7 +891,7 @@ impl RandomState {
         if n < 0 {
             return value_error("n < 0");
         }
-        let (shape, rows) = rows_of(size, p.len());
+        let (shape, rows) = rows_of(size, p.len())?;
         let mut out = vec![0i64; rows * p.len()];
         for row in out.chunks_exact_mut(p.len().max(1)) {
             let (last, head) = row.split_last_mut().expect("not empty");
@@ -920,7 +920,7 @@ impl RandomState {
         if alpha.iter().any(|&a| a <= 0.0) {
             return value_error("alpha <= 0");
         }
-        let (shape, rows) = rows_of(size, alpha.len());
+        let (shape, rows) = rows_of(size, alpha.len())?;
         let mut out = Vec::with_capacity(rows * alpha.len());
         for _ in 0..rows {
             let row: Vec<f64> = alpha.iter().map(|&a| self.legacy_gamma(a)).collect();
@@ -941,7 +941,7 @@ impl RandomState {
         tol: f64,
     ) -> Result<(Array, bool)> {
         let d = check_mean_cov(mean, cov)?;
-        let (shape, _) = rows_of(size, d);
+        let (shape, _) = rows_of(size, d)?;
         let mut x = flat(&self.standard_normal(Some(&shape))?)?;
         let (mean, cov) = (flat(mean)?, cov.astype(DType::F64)?);
         let (_, s, vt) = crate::linalg::svd(&cov, true)?;
@@ -972,11 +972,12 @@ fn flat(a: &Array) -> Result<Vec<f64>> {
 }
 
 /// The output shape `[..size, k]` of a multivariate draw, and its number of rows.
-fn rows_of(size: Option<&[usize]>, k: usize) -> (Vec<usize>, usize) {
+fn rows_of(size: Option<&[usize]>, k: usize) -> Result<(Vec<usize>, usize)> {
     let mut shape = size.unwrap_or(&[]).to_vec();
-    let rows = shape.iter().product();
+    let rows = shape.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+    crate::memory::check(rows, k.max(1).saturating_mul(size_of::<f64>()))?;
     shape.push(k);
-    (shape, rows)
+    Ok((shape, rows))
 }
 
 /// The checks of `choice` on `p`, for a population of `pop`.

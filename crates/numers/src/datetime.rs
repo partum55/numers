@@ -885,14 +885,17 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         (DType::Datetime(_), DType::Datetime(_)) => convert_datetime,
         // Between datetimes and timedeltas NumPy keeps the counts, whatever the units.
         (_, DType::Datetime(_) | DType::Timedelta(_)) => {
-            return src.view_as(DType::I64)?.copy(crate::Order::C).view_as(to);
+            return src
+                .view_as(DType::I64)?
+                .try_copy(crate::Order::C)?
+                .view_as(to);
         }
         _ => return src.view_as(DType::I64)?.astype(to),
     };
     let (u, v) = (unit_of(from), unit_of(to));
     let ints = src.view_as(DType::I64)?;
     let mut out = Vec::with_capacity(src.len());
-    for x in ints.to_vec::<i64>().ok_or(Error::InvalidValue)? {
+    for x in ints.values::<i64>()? {
         out.push(convert(x, u, v)?);
     }
     Array::from_vec(out, src.shape())?.view_as(to)
@@ -949,7 +952,7 @@ pub(crate) fn cast_text(src: &Array, to: DType) -> Result<Array> {
         return Array::from_bytes(to, src.shape(), &bytes);
     }
     let texts = src
-        .element_bytes()
+        .try_element_bytes()?
         .into_iter()
         .map(|b| match from {
             DType::Str(_) => crate::strings::decode(b),
@@ -1776,6 +1779,7 @@ pub fn datetime_as_string(
         Some(u) => iso_len(u.base),
         None => iso_len(own.base),
     };
+    crate::memory::fits::<String>(a.len())?;
     let mut texts = Vec::with_capacity(a.len());
     let mut done = Ok(());
     a.for_each_scalar(|_, s| {
@@ -1878,6 +1882,7 @@ pub fn arange(
     let span = i128::from(b) - i128::from(a);
     let n = (span / i128::from(step) + i128::from(span % i128::from(step) != 0)).max(0);
     let n = usize::try_from(n).map_err(|_| Error::Overflow)?;
+    crate::memory::fits::<i64>(n)?;
     let v: Vec<i64> = (0..n as i64).map(|i| a + i * step).collect();
     let to = if dated {
         DType::Datetime(unit)

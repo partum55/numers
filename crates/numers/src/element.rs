@@ -52,7 +52,7 @@ impl PartialEq for Element {
                     && match (structured::field_values(a), structured::field_values(b)) {
                         // Field by field: the padding of records says nothing.
                         (Ok(x), Ok(y)) => x.iter().zip(&y).all(|(x, y)| same_elements(x, y)),
-                        _ => a.element_bytes() == b.element_bytes(),
+                        _ => a.try_element_bytes().ok() == b.try_element_bytes().ok(),
                     }
             }
             _ => false,
@@ -140,7 +140,7 @@ impl Array {
         Ok(match self.dtype() {
             DType::Str(_) => Element::Str(strings::decode(view.element_bytes()[0])?),
             DType::Bytes(_) => Element::Bytes(strings::trimmed(view.element_bytes()[0]).to_vec()),
-            DType::Struct(_) | DType::Opaque { .. } => Element::Record(view.copy(Order::C)),
+            DType::Struct(_) | DType::Opaque { .. } => Element::Record(view.try_copy(Order::C)?),
             _ => Element::Scalar(view.get_scalar(&[])?),
         })
     }
@@ -426,7 +426,7 @@ pub(crate) fn where_select(cond: &Array, x: Input, y: Input) -> Result<Array> {
     let (x, y) = (array(x)?, array(y)?);
     let shape = broadcast_many(&[cond.shape(), x.shape(), y.shape()])?;
     let cond = cond.astype(DType::Bool)?.broadcast_to(&shape)?;
-    let out = y.broadcast_to(&shape)?.copy(Order::C);
+    let out = y.broadcast_to(&shape)?.try_copy(Order::C)?;
     crate::manip::copyto(&out, &x, Casting::No, Some(&cond))?;
     Ok(out)
 }
@@ -446,6 +446,7 @@ pub(crate) fn words(a: &Array, o: &PrintOptions) -> Result<Vec<String>> {
 /// Whether [`crate::array_repr`] and the like can print `a`: an error for strings that are no
 /// Unicode, and for datetimes without a unit, which NumPy cannot print either.
 pub fn printable(a: &Array) -> Result<()> {
+    crate::print::check_size(a, &crate::print::get_printoptions())?;
     if a.dtype().is_numeric() {
         return Ok(());
     }

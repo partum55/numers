@@ -33,9 +33,10 @@ fn floats(o: &Obj<'_>) -> PyResult<Vec<f64>> {
         false => numers::Casting::Unsafe,
     };
     let f = guard(o.py(), "astype", || {
-        numers::manip::astype_with(&a, DType::F64, numers::CopyOrder::C, casting, true)
+        numers::manip::astype_with(&a, DType::F64, numers::CopyOrder::C, casting, true)?
+            .try_copy(numers::Order::C)
     })?;
-    Ok(f.copy(numers::Order::C).to_vec::<f64>().unwrap_or_default())
+    Ok(f.to_vec::<f64>().unwrap_or_default())
 }
 
 fn tuple(py: Python<'_>, parts: Vec<Py<PyAny>>) -> PyResult<Py<PyAny>> {

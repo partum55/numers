@@ -192,7 +192,7 @@ pub(crate) fn run_loop(
         };
         a.dtype().numeric("this ufunc")?;
         if target.may_overlap(a) && !(a.dtype() == run && target.same_layout(a)) {
-            detached[i] = Some(a.copy(Order::C));
+            detached[i] = Some(a.try_copy(Order::C)?);
         }
         let a = detached[i].as_ref().unwrap_or(a);
         let bs = broadcast_strides(a.shape(), &a.element_strides(), shape)?;
@@ -213,7 +213,7 @@ pub(crate) fn run_loop(
                 });
             }
             mask_owned = if target.may_overlap(m) {
-                Cow::Owned(m.copy(Order::C))
+                Cow::Owned(m.try_copy(Order::C)?)
             } else {
                 Cow::Borrowed(m)
             };
@@ -681,7 +681,7 @@ fn input_for<'a>(
     let a = a.broadcast_to(o1.shape())?;
     let aliased = (o1.may_overlap(&a) && !(same_ok && o1.same_layout(&a))) || o2.may_overlap(&a);
     Ok(if aliased {
-        Cow::Owned(a.copy(Order::C))
+        Cow::Owned(a.try_copy(Order::C)?)
     } else {
         Cow::Owned(a)
     })

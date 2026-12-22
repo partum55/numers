@@ -428,7 +428,9 @@ pub(crate) fn roll_into(src: &crate::Array, dst: &crate::Array, shifts: &[isize]
     let ndim = shape.len();
     let mut src_off = [0usize; MAX_NDIM];
     for (ax, (&n, &sh)) in shape.iter().zip(shifts).enumerate() {
-        src_off[ax] = (-sh).rem_euclid(n as isize) as usize;
+        // Not `-sh`, which overflows for `isize::MIN`.
+        let n = n as isize;
+        src_off[ax] = ((n - sh.rem_euclid(n)) % n) as usize;
     }
     let last = shape[ndim - 1];
     let last_off = src_off[ndim - 1];

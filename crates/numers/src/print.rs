@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::array::Array;
 use crate::dtype::{DType, Item};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
 use crate::scalar::Scalar;
@@ -151,6 +151,31 @@ pub fn with_printoptions<R>(options: PrintOptions, f: impl FnOnce() -> R) -> R {
     }
     let _guard = Guard(set_printoptions(options));
     f()
+}
+
+/// Whether the text of `a` can be made: NumPy's error for more fixed digits than its float
+/// formatting holds, or for more elements to show than there is memory for.
+pub(crate) fn check_size(a: &Array, o: &PrintOptions) -> Result<()> {
+    let float = a.dtype().is_float() || a.dtype().is_complex();
+    if float && o.floatmode == FloatMode::Fixed && o.precision >= MAX_FLOAT_TEXT {
+        return Err(too_long());
+    }
+    // Records and strings are all made before the summary leaves any out.
+    let shown = if a.dtype().is_numeric() && a.len() > o.threshold {
+        a.shape().iter().fold(1usize, |n, &len| {
+            n.saturating_mul(len.min(o.edgeitems.saturating_mul(2)))
+        })
+    } else {
+        a.len()
+    };
+    crate::memory::fits::<[u64; 4]>(shown)
+}
+
+/// The characters of NumPy's buffer for one float, less the sign and the end of the text.
+pub(crate) const MAX_FLOAT_TEXT: usize = 16382;
+
+pub(crate) fn too_long() -> Error {
+    Error::Runtime("Float formatting result too large".into())
 }
 
 /// The elements in brackets, as `numpy.array2string(a, separator=separator, prefix=prefix)`.
@@ -711,10 +736,11 @@ impl Digits {
         unique: bool,
     ) -> Self {
         let exact = |p: usize| {
+            let p = p.min(MAX_FLOAT_TEXT);
             Digits::parse(&if sci {
-                format!("{x:.p$e}")
+                exact_sci(x, p)
             } else {
-                format!("{x:.p$}")
+                exact_fixed(x, p)
             })
         };
         let mut d = match precision {
@@ -809,6 +835,8 @@ impl Digits {
         } else {
             ""
         };
+        // No wider than NumPy's buffer, which also keeps within what `format!` takes.
+        let (pad_left, pad_right) = (pad_left.min(MAX_FLOAT_TEXT), pad_right.min(MAX_FLOAT_TEXT));
         let int = format!("{sign}{}", self.int);
         let mut out = format!("{int:>pad_left$}");
         if !(trim == Trim::DotZeros && self.frac.is_empty()) {
@@ -817,7 +845,7 @@ impl Digits {
         match self.exp {
             Some(e) => {
                 out += &self.frac;
-                let width = exp_digits.max(2);
+                let width = exp_digits.clamp(2, 5);
                 out += &format!(
                     "e{}{:0width$}",
                     if e < 0 { '-' } else { '+' },
@@ -828,6 +856,26 @@ impl Digits {
         }
         out
     }
+}
+
+/// The digits after the point past which every float has only zeros (an `f64` has 1074 at most).
+const EXACT: usize = 1100;
+
+/// `format!("{v:.p$}")` for any `p`: Rust itself panics past `u16::MAX`.
+pub(crate) fn exact_fixed(v: impl Display, p: usize) -> String {
+    let q = p.min(EXACT);
+    let mut s = format!("{v:.q$}");
+    s.extend(std::iter::repeat_n('0', p - q));
+    s
+}
+
+/// `format!("{v:.p$e}")` for any `p`.
+pub(crate) fn exact_sci(v: impl LowerExp, p: usize) -> String {
+    let q = p.min(EXACT);
+    let mut s = format!("{v:.q$e}");
+    let at = s.find('e').unwrap_or(s.len());
+    s.insert_str(at, &"0".repeat(p - q));
+    s
 }
 
 /// `str` of a float scalar.

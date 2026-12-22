@@ -27,6 +27,7 @@ pub mod ma;
 pub mod manip;
 pub mod math_fn;
 pub mod memmap;
+pub mod memory;
 pub mod misc;
 pub mod nditer;
 pub mod poly;

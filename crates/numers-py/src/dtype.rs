@@ -6,7 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
 use pyo3::exceptions::{
-    PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyTypeError, PyValueError,
+    PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyRecursionError,
+    PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
@@ -14,7 +15,9 @@ use pyo3::types::{
     PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyGenericAlias, PyInt, PyList, PyMappingProxy,
     PyMemoryView, PySequence, PyString, PyTuple, PyType,
 };
+use std::cell::Cell;
 
+use numers::structured::MAX_DTYPE_DEPTH;
 use numers::{DType, Field, INTP, StructLayout};
 
 use crate::error::repr;
@@ -76,9 +79,37 @@ pub fn to_dtype(obj: &Bound<'_, PyAny>) -> PyResult<DType> {
     }
 }
 
+thread_local! {
+    static DEPTH: Cell<u8> = const { Cell::new(0) };
+}
+
+/// One level of recursion into a dtype spec, until dropped. A spec may hold itself, so this
+/// counts on the thread and not down one chain of calls, which objects can restart.
+struct Deeper;
+
+impl Deeper {
+    fn enter() -> PyResult<Deeper> {
+        let depth = DEPTH.get();
+        if depth >= MAX_DTYPE_DEPTH {
+            return Err(PyRecursionError::new_err(
+                "maximum recursion depth exceeded while reading a dtype",
+            ));
+        }
+        DEPTH.set(depth + 1);
+        Ok(Deeper)
+    }
+}
+
+impl Drop for Deeper {
+    fn drop(&mut self) {
+        DEPTH.set(DEPTH.get() - 1);
+    }
+}
+
 /// [`to_dtype`] that also takes what only a field can be: several elements of a dtype, with their
 /// shape. With `align`, fields without offsets are placed as in C.
 fn shaped_dtype(obj: &Bound<'_, PyAny>, align: bool) -> PyResult<(DType, Vec<usize>)> {
+    let _deeper = Deeper::enter()?;
     let py = obj.py();
     let one = |d: DType| Ok((d, Vec::new()));
     if let Ok(d) = obj.cast::<PyDType>() {
@@ -469,6 +500,7 @@ pub fn ctypes_record(obj: &Bound<'_, PyAny>) -> PyResult<Option<DType>> {
 
 /// What `numers.dtype` takes for the ctypes type `t` (NumPy's `_dtype_from_ctypes_type`).
 fn ctypes_spec<'py>(t: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let _deeper = Deeper::enter()?;
     let py = t.py();
     let mut base = t.clone();
     let mut shape: Vec<usize> = Vec::new();

@@ -1603,7 +1603,7 @@ impl Ufunc {
             if axes.len() == 1 {
                 return Ok(x);
             }
-            x.copy(Order::C)
+            x.try_copy(Order::C)?
                 .reshape(&lane_shape)
                 .ok_or(Error::InvalidValue)
         };
@@ -1613,7 +1613,7 @@ impl Ufunc {
             && start.is_none()
         {
             // NumPy puts the first element in `out` and goes on with what that holds.
-            src = src.copy(Order::C);
+            src = src.try_copy(Order::C)?;
             let mut one = out_shape.clone();
             one.push(1);
             let first = src.view(0, &one, src.strides())?;
@@ -1688,8 +1688,7 @@ impl Ufunc {
         let len = a.shape()[ax];
         let at = indices
             .astype(INTP)?
-            .to_vec::<i64>()
-            .ok_or(Error::InvalidValue)?
+            .values::<i64>()?
             .into_iter()
             .map(|i| match usize::try_from(i) {
                 Ok(at) if at < len => Ok(at),
@@ -2107,7 +2106,7 @@ impl Ufunc {
         let (work, slots) = if in_place {
             (a.reshape(&[a.len()]).ok_or(Error::InvalidValue)?, slots)
         } else if whole {
-            let flat = a.copy(Order::C).reshape(&[a.len()]);
+            let flat = a.try_copy(Order::C)?.reshape(&[a.len()]);
             (flat.ok_or(Error::InvalidValue)?, slots)
         } else {
             used = slots.clone();
@@ -2258,7 +2257,7 @@ fn selected(a: &Array, key: &[IndexItem]) -> Result<(Vec<usize>, Vec<usize>)> {
         IndexOutput::Scalar(s) => Array::from_scalar(s)?,
         IndexOutput::Element(x) => x,
     };
-    let slots = got.to_vec::<i64>().ok_or(Error::InvalidValue)?;
+    let slots = got.values::<i64>()?;
     let slots = slots.into_iter().map(|i| i as usize).collect();
     Ok((got.shape().to_vec(), slots))
 }
@@ -2403,7 +2402,7 @@ impl ScalarJob for AtJob<'_> {
         // One value for all, as `1` broadcast, needs no copy of its own.
         if !self.b.is_empty() && self.b.strides().iter().all(|&s| s == 0) {
             let one = self.b.view(0, &[1], &[0])?;
-            let b = one.to_vec::<T>().ok_or(Error::InvalidValue)?[0];
+            let b = one.values::<T>()?[0];
             self.work.for_each_row_mut::<T>(0, |_, work| {
                 for &at in self.slots {
                     let (y, fl) = f(work[at], b);
@@ -2417,7 +2416,7 @@ impl ScalarJob for AtJob<'_> {
         let b = match self.b.as_slice::<T>() {
             Some(b) => b,
             None => {
-                owned = self.b.to_vec::<T>().ok_or(Error::InvalidValue)?;
+                owned = self.b.values::<T>()?;
                 &owned
             }
         };
@@ -2888,7 +2887,7 @@ fn clip_impl(
     crate::element::numbers_only("clip", bounds)?;
     match (low, high) {
         (None, None) => {
-            let res = a.copy_with(crate::layout::CopyOrder::K);
+            let res = a.try_copy_with(crate::layout::CopyOrder::K)?;
             if let Some(o) = out {
                 if o.shape() != res.shape() {
                     return Err(Error::ShapeMismatch);
@@ -3082,7 +3081,7 @@ pub fn assign(dst: &Array, src: &Array) -> Result<()> {
         return crate::kernels::shape::copy_into(&cast, dst);
     }
     let src_detached = if dst.may_overlap(src) && !dst.same_layout(src) {
-        std::borrow::Cow::Owned(src.copy(Order::C))
+        std::borrow::Cow::Owned(src.try_copy(Order::C)?)
     } else {
         std::borrow::Cow::Borrowed(src)
     };
@@ -3273,7 +3272,7 @@ pub fn call_inputs(
         if let Some(o) = out
             && o.may_overlap(&mb_bool)
         {
-            Some(mb_bool.copy(Order::C))
+            Some(mb_bool.try_copy(Order::C)?)
         } else {
             Some(mb_bool)
         }
@@ -4151,7 +4150,9 @@ impl MixedUfunc {
                 Ok((*o).clone())
             }
             (None, Some(m)) => m.where_select(&r, 0i64),
-            (None, None) if r.shape() != &*shape => Ok(r.broadcast_to(&shape)?.copy(Order::C)),
+            (None, None) if r.shape() != &*shape => {
+                Ok(r.broadcast_to(&shape)?.try_copy(Order::C)?)
+            }
             (None, None) => Ok(r),
         };
         results.into_iter().zip(out).map(finish).collect()

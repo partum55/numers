@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use pyo3::exceptions::{
-    PyIndexError, PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError,
+    PyIndexError, PyMemoryError, PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError,
     PyZeroDivisionError,
 };
 use pyo3::prelude::*;
@@ -117,7 +117,8 @@ fn plain_numbers(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<Optio
     }
     let mut kind = Plain::Bool;
     // Bits of f64 or i64 by `kind`, or 0 and 1.
-    let mut bits: Vec<u64> = Vec::with_capacity(shape.iter().product());
+    let n = fits_elements(obj.py(), &shape)?;
+    let mut bits: Vec<u64> = Vec::with_capacity(n);
     if !gather(obj, &shape, &mut kind, &mut bits)? {
         return Ok(None);
     }
@@ -489,6 +490,7 @@ fn discover<'py>(
         }
         if depth == shape.len() {
             shape.push(n);
+            fits_elements(obj.py(), shape)?;
         } else if shape[depth] != n {
             return Err(ragged(shape, depth));
         }
@@ -560,6 +562,18 @@ fn check_leaf(
 
 /// A new array from nested sequences, in `dtype` or the one NumPy would find
 /// (`bool < int64 < uint64 < float64 < complex128` by promotion).
+/// How many elements nested lists of `shape` hold, if there is memory to read them: a list may
+/// hold the same list many times over.
+fn fits_elements(py: Python<'_>, shape: &[usize]) -> PyResult<usize> {
+    let n = shape.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+    // NumPy: a `MemoryError`, even where the bytes are past what can be counted.
+    numers::memory::fits::<u64>(n).map_err(|e| match e {
+        numers::Error::Memory(_) => numers_err(py, e),
+        _ => PyMemoryError::new_err(format!("Unable to allocate {n} elements")),
+    })?;
+    Ok(n)
+}
+
 fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>, ndmax: usize) -> PyResult<Array> {
     let py = obj.py();
     if let Some(a) = stacked_arrays(obj, dtype, ndmax)? {
@@ -578,6 +592,9 @@ fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>, ndmax: usize) -> 
         )?;
     } else {
         // Another sequence (a `range`): its items, one level.
+        if let Ok(n) = obj.len() {
+            fits_elements(py, &[n])?;
+        }
         let list = PyList::new(py, obj.try_iter()?.collect::<PyResult<Vec<_>>>()?)?;
         discover(
             list.as_any(),
@@ -824,7 +841,7 @@ pub fn _asarray<'py>(
         out = guard(py, "astype", || out.astype(want.expect("cast")))?;
     }
     if reorder || (copy == Some(true) && base.is_some() && !cast) {
-        out = out.copy_with(order);
+        out = guard(py, "array", || out.try_copy_with(order))?;
     }
     let changed = cast || reorder || (copy == Some(true) && base.is_some()) || out.ndim() < ndmin;
     if out.ndim() < ndmin {
@@ -857,6 +874,10 @@ pub fn _asarray<'py>(
 
 /// `a.tolist()`: nested lists of Python numbers.
 pub fn tolist<'py>(py: Python<'py>, a: &Array) -> PyResult<Bound<'py, PyAny>> {
+    // A list for each row, even of no elements.
+    let outer = a.shape().split_last().map_or(&[][..], |(_, outer)| outer);
+    fits_elements(py, outer)?;
+    fits_elements(py, &[a.len()])?;
     let mut flat = Vec::with_capacity(a.len());
     let mut err = None;
     if a.dtype().is_numeric() {
@@ -945,9 +966,20 @@ pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
 pub fn shape_of(shape: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     // A tuple first: a failed `extract::<i64>` makes an exception, which costs more than the rest.
     let dims: Vec<i64> = match shape.cast::<PyTuple>() {
-        Ok(t) => t.iter().map(|n| n.extract()).collect::<PyResult<_>>()?,
+        Ok(t) => t
+            .iter()
+            .map(|n| {
+                n.extract().map_err(|e| match n.is_instance_of::<PyInt>() {
+                    true => PyValueError::new_err("Maximum allowed dimension exceeded"),
+                    false => e,
+                })
+            })
+            .collect::<PyResult<_>>()?,
         Err(_) => match shape.extract::<i64>() {
             Ok(n) => vec![n],
+            Err(_) if shape.is_instance_of::<PyInt>() => {
+                return Err(PyValueError::new_err("Maximum allowed dimension exceeded"));
+            }
             Err(_) => shape.extract()?,
         },
     };
@@ -1058,6 +1090,15 @@ pub fn empty(
     )
 }
 
+/// The shape, dtype and contiguous order of an array to be made, without making one.
+pub(crate) fn described(
+    shape: &Bound<'_, PyAny>,
+    dtype: Option<&Bound<'_, PyAny>>,
+    order: &str,
+) -> PyResult<(Vec<usize>, DType, Order)> {
+    Ok((shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?))
+}
+
 fn dtype_or_float(dtype: Option<&Bound<'_, PyAny>>) -> PyResult<DType> {
     dtype.map_or(Ok(DType::F64), to_dtype)
 }
@@ -1111,7 +1152,7 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
         Ok(v) => v.0,
         Err(e) => {
             if nested {
-                check(nesting(value)?)?;
+                check(nesting(value, 0)?)?;
             }
             return Err(e);
         }
@@ -1129,11 +1170,13 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
 
 /// How many axes nested lists and tuples reach, counting those of arrays inside them: deeper
 /// than the shape NumPy would find where they are ragged.
-fn nesting(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
-    if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+fn nesting(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<usize> {
+    // Past the most dimensions there is nothing to learn, and a list may hold itself.
+    let list = obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>();
+    if list && depth <= MAX_NDIM {
         let mut deepest = 0;
         for item in obj.try_iter()? {
-            deepest = deepest.max(nesting(&item?)?);
+            deepest = deepest.max(nesting(&item?, depth + 1)?);
         }
         return Ok(deepest + 1);
     }

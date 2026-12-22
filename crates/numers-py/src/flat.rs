@@ -235,8 +235,10 @@ impl FlatIter {
     }
 
     /// The elements as a new 1-d array.
-    fn copy(&self, py: Python<'_>) -> PyArray {
-        PyArray::new(self.inner(py).flatten(Order::C))
+    fn copy(&self, py: Python<'_>) -> PyResult<PyArray> {
+        let inner = self.inner(py);
+        let flat = guard(py, "copy", || inner.try_flatten(Order::C))?;
+        Ok(PyArray::new(flat))
     }
 
     #[pyo3(signature = (dtype=None, /, *, copy=None))]

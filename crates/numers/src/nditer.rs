@@ -1054,7 +1054,7 @@ impl NdIter {
             .filter(|&n| isize::try_from(n).is_ok())
             .ok_or_else(|| Error::value("array is too big"))?;
         Array::new(
-            Arc::new(Storage::zeroed(bytes)),
+            Arc::new(Storage::try_zeroed(bytes)?),
             0,
             dtype,
             &dims,
@@ -1321,7 +1321,7 @@ impl NdIter {
         let mask = from.view(start + first as isize * stride, &[len], &[stride])?;
         // Contiguous, so that it can take the shape of the block it masks.
         if mask.dtype() == DType::Bool {
-            Ok(mask.copy(Order::C))
+            Ok(mask.try_copy(Order::C)?)
         } else {
             mask.astype(DType::Bool)
         }

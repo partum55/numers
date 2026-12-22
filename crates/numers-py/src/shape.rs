@@ -2,7 +2,9 @@
 //! converts its arguments and calls one core function.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyIndexError, PyOverflowError, PyRecursionError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyTuple};
 
@@ -371,6 +373,11 @@ fn block_leaves(
         leaves.push(to_array(obj, None)?.0);
         return Ok(at.clone());
     };
+    if at.len() >= numers::MAX_NDIM {
+        return Err(PyRecursionError::new_err(
+            "maximum recursion depth exceeded in np.block: a list may hold itself",
+        ));
+    }
     let mut first: Option<Vec<Option<usize>>> = None;
     for (i, item) in list.iter().enumerate() {
         at.push(Some(i));
@@ -593,7 +600,9 @@ fn index_list(
             })?;
             raw
         } else {
-            let at = guard(py, what, || at.astype(numers::DType::I64))?.copy(numers::Order::C);
+            let at = guard(py, what, || {
+                at.astype(numers::DType::I64)?.try_copy(numers::Order::C)
+            })?;
             let ints = at.as_slice::<i64>().unwrap_or(&[]);
             ints.iter().map(|&v| v as isize).collect()
         }

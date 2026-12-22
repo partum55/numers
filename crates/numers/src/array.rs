@@ -53,17 +53,23 @@ impl Array {
     fn alloc(dtype: DType, shape: &[usize], order: Order, uninit: bool) -> Result<Self> {
         let dtype = dtype.allocated();
         let layout = Layout::contiguous(shape, dtype.size(), order)?;
-        let count = checked_count(shape).ok_or(Error::InvalidValue)?;
-        let bytes = count
-            .checked_mul(dtype.size())
-            .filter(|&b| b <= isize::MAX as usize)
-            .ok_or(Error::InvalidValue)?;
-        let storage = Arc::new(if uninit && dtype.is_numeric() {
+        // As `check_bounds`, which every view of the result goes through.
+        crate::memory::addressable(shape, dtype.size())?;
+        let bytes = layout.len() * dtype.size();
+        let storage = if uninit && dtype.is_numeric() {
             // SAFETY: only for `alloc_k_order_uninit`, whose caller writes every element first.
             unsafe { Storage::uninit(bytes) }
         } else {
-            Storage::zeroed(bytes)
-        });
+            Storage::try_zeroed(bytes)
+        };
+        let storage = Arc::new(storage.map_err(|_| {
+            Error::Memory(format!(
+                "Unable to allocate {} for an array with shape {} and data type {}",
+                crate::memory::size_text(bytes),
+                crate::layout::shape_text(shape),
+                dtype
+            ))
+        })?);
         Ok(Array {
             storage,
             offset: 0,
@@ -668,26 +674,41 @@ impl Array {
 
     /// Copies elements into a row-major `Vec<T>`.
     pub fn to_vec<T: Item>(&self) -> Option<Vec<T>> {
+        self.values().ok()
+    }
+
+    /// [`Array::to_vec`] that says why it failed.
+    pub(crate) fn values<T: Item>(&self) -> Result<Vec<T>> {
         if self.dtype != T::DTYPE {
-            return None;
+            return Err(Error::InvalidValue);
         }
         if let Some(s) = self.as_slice::<T>() {
-            return Some(s.to_vec());
+            crate::memory::fits::<T>(s.len())?;
+            return Ok(s.to_vec());
         }
-        let copy = self.copy(Order::C);
+        let copy = self.try_copy(Order::C)?;
         let n = copy.len();
+        crate::memory::fits::<T>(n)?;
         // SAFETY: `copy` holds `n` contiguous aligned `T` elements.
-        Some(unsafe { std::slice::from_raw_parts(copy.as_ptr().cast::<T>(), n).to_vec() })
+        Ok(unsafe { std::slice::from_raw_parts(copy.as_ptr().cast::<T>(), n).to_vec() })
     }
 
     /// Copies elements into a fresh storage laid out in `order`.
+    ///
+    /// # Panics
+    /// If there is no memory for the copy; [`Array::try_copy`] reports that instead.
     pub fn copy(&self, order: Order) -> Self {
+        self.try_copy(order).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`Array::copy`], or [`Error::Memory`] if there is no memory for it.
+    pub fn try_copy(&self, order: Order) -> Result<Self> {
         if (order == Order::C || self.ndim() <= 1)
             && let Some(out) = crate::create::copy_c_contiguous(self)
         {
-            return out;
+            return Ok(out);
         }
-        let out = Self::zeros(self.dtype, self.shape(), order).expect("same shape as self");
+        let out = Self::zeros(self.dtype, self.shape(), order)?;
         let copy_fn = match order {
             Order::C => crate::kernels::shape::copy_strided_c,
             Order::F => crate::kernels::shape::copy_strided_f,
@@ -702,44 +723,62 @@ impl Array {
                 self.dtype.size(),
             )
         };
-        out
+        Ok(out)
     }
 
     /// Copies elements according to NumPy's `C`/`F`/`A`/`K` `CopyOrder`.
+    ///
+    /// # Panics
+    /// If there is no memory for the copy; [`Array::try_copy_with`] reports that instead.
     pub fn copy_with(&self, order: CopyOrder) -> Self {
+        self.try_copy_with(order).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`Array::copy_with`], or [`Error::Memory`] if there is no memory for it.
+    pub fn try_copy_with(&self, order: CopyOrder) -> Result<Self> {
         match order {
-            CopyOrder::C => self.copy(Order::C),
-            CopyOrder::F => self.copy(Order::F),
+            CopyOrder::C => self.try_copy(Order::C),
+            CopyOrder::F => self.try_copy(Order::F),
             CopyOrder::A => {
                 if self.is_f_contiguous() && !self.is_c_contiguous() {
-                    self.copy(Order::F)
+                    self.try_copy(Order::F)
                 } else {
-                    self.copy(Order::C)
+                    self.try_copy(Order::C)
                 }
             }
             CopyOrder::K => {
                 let n = self.ndim();
                 if n <= 1 || self.is_c_contiguous() {
-                    return self.copy(Order::C);
+                    return self.try_copy(Order::C);
                 }
                 if self.is_f_contiguous() {
-                    return self.copy(Order::F);
+                    return self.try_copy(Order::F);
                 }
                 let axes = crate::layout::axis_order(n, &[self.strides()]).expect("same ndim");
                 let src = self.permute(&axes).expect("axes is a permutation");
-                let out = src.copy(Order::C);
+                let out = src.try_copy(Order::C)?;
                 let mut back = vec![0; n];
                 for (i, &ax) in axes.iter().enumerate() {
                     back[ax] = i;
                 }
-                out.permute(&back).expect("inverse permutation")
+                Ok(out.permute(&back).expect("inverse permutation"))
             }
         }
+    }
+
+    /// [`Array::element_bytes`], failing if there is no memory for the list: a view can repeat
+    /// few bytes many times.
+    pub fn try_element_bytes(&self) -> Result<Vec<&[u8]>> {
+        crate::memory::fits::<&[u8]>(self.len())?;
+        Ok(self.element_bytes())
     }
 
     /// The bytes of each element in row-major order, whatever the dtype.
     ///
     /// Callers must not change the elements through other views while they hold the slices.
+    ///
+    /// # Panics
+    /// If there is no memory for the list; [`Array::try_element_bytes`] reports that instead.
     pub fn element_bytes(&self) -> Vec<&[u8]> {
         if self.is_empty() {
             return Vec::new();
@@ -773,13 +812,13 @@ impl Array {
         let storage = checked_count(shape)
             .and_then(|n| n.checked_mul(dtype.size()))
             .filter(|&n| n == bytes.len())
-            .map(Storage::zeroed)
             .ok_or(Error::LengthMismatch {
                 data: bytes.len(),
                 shape: checked_count(shape)
                     .unwrap_or(usize::MAX)
                     .saturating_mul(dtype.size()),
-            })?;
+            })
+            .and_then(Storage::try_zeroed)?;
         // SAFETY: the storage is new and has exactly `bytes.len()` bytes; any bytes are an element
         // of any dtype (`RawBool` included).
         unsafe {
@@ -960,7 +999,7 @@ impl Array {
         if out.is_empty() {
             return Ok(());
         }
-        let src = detach_if_overlaps(&b_src, out, true);
+        let src = detach_if_overlaps(&b_src, out, true)?;
         let sa = src.element_strides();
         let so = out.element_strides();
         // SAFETY: `src` is detached if it aliases `out` incompatibly; `out` has no internal overlap.
@@ -1020,8 +1059,8 @@ impl Array {
         if out.is_empty() {
             return Ok(());
         }
-        let a_src = detach_if_overlaps(&ba, out, true);
-        let b_src = detach_if_overlaps(&bb, out, false);
+        let a_src = detach_if_overlaps(&ba, out, true)?;
+        let b_src = detach_if_overlaps(&bb, out, false)?;
         let sa = a_src.element_strides();
         let sb = b_src.element_strides();
         let so = out.element_strides();
@@ -1091,9 +1130,9 @@ impl Array {
         if out.is_empty() {
             return Ok(());
         }
-        let a_src = detach_if_overlaps(&ba, out, false);
-        let b_src = detach_if_overlaps(&bb, out, false);
-        let c_src = detach_if_overlaps(&bc, out, false);
+        let a_src = detach_if_overlaps(&ba, out, false)?;
+        let b_src = detach_if_overlaps(&bb, out, false)?;
+        let c_src = detach_if_overlaps(&bc, out, false)?;
         let sa = a_src.element_strides();
         let sb = b_src.element_strides();
         let sc = c_src.element_strides();
@@ -1218,7 +1257,7 @@ impl Array {
         if out.is_empty() {
             return Ok(());
         }
-        let src = detach_if_overlaps(self, out, false);
+        let src = detach_if_overlaps(self, out, false)?;
         let src = src.move_axis_to_back(axis)?;
         let dst = out.move_axis_to_back(axis)?;
         let outer = &dst.shape()[..nd - 1];
@@ -1285,13 +1324,13 @@ fn detach_if_overlaps<'a>(
     src: &'a Array,
     out: &Array,
     allow_same_layout: bool,
-) -> std::borrow::Cow<'a, Array> {
+) -> Result<std::borrow::Cow<'a, Array>> {
     let safe_alias = allow_same_layout && src.dtype == out.dtype && out.same_layout(src);
-    if out.may_overlap(src) && !safe_alias {
-        std::borrow::Cow::Owned(src.copy(Order::C))
+    Ok(if out.may_overlap(src) && !safe_alias {
+        std::borrow::Cow::Owned(src.try_copy(Order::C)?)
     } else {
         std::borrow::Cow::Borrowed(src)
-    }
+    })
 }
 
 fn check_bounds(storage: &Storage, offset: usize, dtype: DType, layout: &Layout) -> Result<()> {

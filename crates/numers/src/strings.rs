@@ -99,7 +99,10 @@ impl Array {
                 got: self.dtype(),
             });
         }
-        self.element_bytes().iter().map(|b| decode(b)).collect()
+        self.try_element_bytes()?
+            .iter()
+            .map(|b| decode(b))
+            .collect()
     }
 }
 
@@ -287,14 +290,14 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
     }
     if to == DType::Bool {
         let full = src
-            .element_bytes()
+            .try_element_bytes()?
             .into_iter()
             .map(|b| b.iter().any(|&x| x != 0));
         return Array::from_vec(full.map(RawBool::from).collect(), src.shape());
     }
     if to.is_numeric() {
         let flat = Array::zeros(to, &[src.len()], Order::C)?;
-        for (i, b) in src.element_bytes().into_iter().enumerate() {
+        for (i, b) in src.try_element_bytes()?.into_iter().enumerate() {
             let text = match from {
                 DType::Str(_) => decode(b)?,
                 _ => ascii(trimmed(b))?,
@@ -314,6 +317,7 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
             width(to).unwrap_or(0)
         )));
     }
+    crate::memory::check(src.len(), to.size())?;
     let mut bytes = Vec::with_capacity(src.len() * to.size());
     if from.is_numeric() || from.is_time() {
         let mut done = Ok(());
@@ -325,7 +329,7 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         done?;
         return Array::from_bytes(to, src.shape(), &bytes);
     }
-    for b in src.element_bytes() {
+    for b in src.try_element_bytes()? {
         if from.kind_char() == to.kind_char() {
             pad(b, to.size(), &mut bytes);
             continue;
@@ -437,7 +441,10 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
     }
     let shape = broadcast_many(&[a.shape(), b.shape()])?;
     let (x, y) = (a.broadcast_to(&shape)?, b.broadcast_to(&shape)?);
-    let pairs = x.element_bytes().into_iter().zip(y.element_bytes());
+    let pairs = x
+        .try_element_bytes()?
+        .into_iter()
+        .zip(y.try_element_bytes()?);
     let keep: fn(Ordering) -> bool = match op {
         Ufunc::Equal => Ordering::is_eq,
         Ufunc::NotEqual => Ordering::is_ne,
@@ -453,6 +460,13 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                 DType::Str(_) => DType::Str(n),
                 _ => DType::Bytes(n),
             };
+            if to.size() > i32::MAX as usize {
+                return Err(Error::Type(format!(
+                    "addition result string of length {} is too large to store inside an array.",
+                    to.size()
+                )));
+            }
+            crate::memory::check(x.len(), to.size())?;
             let mut bytes = Vec::with_capacity(x.len() * to.size());
             for (p, q) in pairs {
                 pad(
@@ -578,7 +592,8 @@ pub(crate) fn cumulate(a: &Array, _axis: Option<isize>, _opts: ReduceOptions<'_>
 /// full.
 pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
     let kind = arrays[0].dtype();
-    let items: Vec<Vec<&[u8]>> = arrays.iter().map(|a| a.element_bytes()).collect();
+    let items = arrays.iter().map(|a| a.try_element_bytes());
+    let items: Vec<Vec<&[u8]>> = items.collect::<Result<_>>()?;
     let all: Vec<&[u8]> = items.iter().flatten().copied().collect();
     let unit = if matches!(kind, DType::Str(_)) { 4 } else { 1 };
     let skip = shared_prefix(&all) / unit * unit;
@@ -649,7 +664,7 @@ fn shared_prefix(elements: &[&[u8]]) -> usize {
 
 /// The elements of the 1-d `a` as `numpy.array2string` writes them.
 pub(crate) fn words(a: &Array, _o: &PrintOptions) -> Result<Vec<String>> {
-    a.element_bytes()
+    a.try_element_bytes()?
         .iter()
         .map(|b| match a.dtype() {
             DType::Str(_) => decode(b).map(|s| quote(&s)),

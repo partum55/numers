@@ -116,17 +116,17 @@ fn is_index_dtype(d: DType) -> bool {
     d.is_integer() && d != DType::U64
 }
 
-pub(crate) fn ravel_c(a: &Array) -> Array {
+pub(crate) fn ravel_c(a: &Array) -> Result<Array> {
     let n = a.len();
     if a.ndim() == 1 && a.is_c_contiguous() {
-        return a.clone();
+        return Ok(a.clone());
     }
     if a.is_c_contiguous() {
-        return a.reshape(&[n]).expect("c-contiguous reshape to 1-D");
+        return Ok(a.reshape(&[n]).expect("c-contiguous reshape to 1-D"));
     }
-    a.copy(Order::C)
+    Ok(a.try_copy(Order::C)?
         .reshape(&[n])
-        .expect("fresh c-contiguous reshape to 1-D")
+        .expect("fresh c-contiguous reshape to 1-D"))
 }
 
 fn read_indices_i64(a: &Array) -> Result<Vec<i64>> {
@@ -145,7 +145,7 @@ fn truths(m: &Array) -> Result<Array> {
     Ok(if b.is_c_contiguous() {
         b
     } else {
-        b.copy(Order::C)
+        b.try_copy(Order::C)?
     })
 }
 
@@ -155,11 +155,11 @@ fn bools(t: &Array) -> &[RawBool] {
 }
 
 /// `a` in C order, without a copy where it already is.
-fn c_order(a: &Array) -> Array {
+fn c_order(a: &Array) -> Result<Array> {
     if a.is_c_contiguous() {
-        a.clone()
+        Ok(a.clone())
     } else {
-        a.copy(Order::C)
+        a.try_copy(Order::C)
     }
 }
 
@@ -198,7 +198,7 @@ pub(crate) fn mask_select(src: &Array, m: &Array) -> Result<Option<Array>> {
     let block: usize = tail.iter().product();
     let mut shape = vec![mask::count(mb)];
     shape.extend_from_slice(tail);
-    let src = c_order(src);
+    let src = c_order(src)?;
     let mut out = Array::empty(src.dtype(), &shape, Order::C)?;
     with_item!(src.dtype(), T => {
         let s = src.as_slice::<T>().expect("C order");
@@ -223,10 +223,10 @@ pub(crate) fn mask_assign(dst: &Array, m: &Array, value: &Array) -> Result<bool>
     if !dst.is_writeable() {
         return Err(Error::ReadOnly);
     }
-    let t = truths(&detach_if_shares(dst, m))?;
+    let t = truths(&detach_if_shares(dst, m)?)?;
     let mb = bools(&t);
     let block: usize = dst.shape()[m.ndim()..].iter().product();
-    let value = c_order(&detach_if_shares(dst, value));
+    let value = c_order(&detach_if_shares(dst, value)?)?;
     let flat = reshape(dst, &[dst.len()], Order::C, Some(false))?;
     with_item!(dst.dtype(), T => {
         let v = value.as_slice::<T>().ok_or(Error::ShapeMismatch)?;
@@ -246,11 +246,11 @@ fn flat_to_coord(mut flat: usize, shape: &[usize], coord: &mut [usize]) {
     }
 }
 
-fn detach_if_shares(dst: &Array, src: &Array) -> Array {
+fn detach_if_shares(dst: &Array, src: &Array) -> Result<Array> {
     if dst.may_overlap(src) {
-        src.copy(Order::C)
+        src.try_copy(Order::C)
     } else {
-        src.clone()
+        Ok(src.clone())
     }
 }
 
@@ -281,9 +281,9 @@ pub fn copyto(dst: &Array, src: &Array, casting: Casting, where_: Option<&Array>
         return Ok(());
     }
 
-    let safe_mask = detach_if_shares(dst, &b_mask);
+    let safe_mask = detach_if_shares(dst, &b_mask)?;
     let safe_src = if b_src.dtype() == dst.dtype() {
-        detach_if_shares(dst, &b_src)
+        detach_if_shares(dst, &b_src)?
     } else {
         let tmp = Array::alloc_k_order(dst.dtype(), dst.shape(), &[&b_src, dst])?;
         cast_into_array(&b_src, &tmp, casting == Casting::Unsafe)?;
@@ -341,7 +341,7 @@ pub fn astype_with(
         return Ok(a.clone());
     }
     if a.dtype() == dtype {
-        return Ok(a.copy_with(order));
+        return Ok(a.try_copy_with(order)?);
     }
     let out = empty_like(a, Some(dtype), order, None)?;
     cast_into_array(a, &out, casting == Casting::Unsafe)?;
@@ -714,7 +714,7 @@ fn take_axis_indices(src: &Array, indices: &[usize], axis: usize, order: Order) 
         return Ok(if out.is_c_contiguous() {
             out
         } else {
-            out.copy(Order::C)
+            out.try_copy(Order::C)?
         });
     }
     let out = Array::zeros(src.dtype(), &out_shape, order)?;
@@ -732,7 +732,7 @@ fn take_axis_indices(src: &Array, indices: &[usize], axis: usize, order: Order) 
 /// Appends `values` to the end of `a` along `axis` (or flattened if `None`, `numpy.append`).
 pub fn append(a: &Array, values: &Array, axis: Option<isize>) -> Result<Array> {
     match axis {
-        None => concat_axis(&[&ravel_c(a), &ravel_c(values)], 0),
+        None => concat_axis(&[&ravel_c(a)?, &ravel_c(values)?], 0),
         Some(ax) => {
             let axis = resolve_axis(ax, a.ndim())?;
             concat_axis(&[a, values], axis)
@@ -743,7 +743,7 @@ pub fn append(a: &Array, values: &Array, axis: Option<isize>) -> Result<Array> {
 /// Returns a new array with sub-arrays along `axis` deleted (`numpy.delete`).
 pub fn delete(a: &Array, drop: &[usize], axis: Option<isize>) -> Result<Array> {
     let (src, ax) = match axis {
-        None => (ravel_c(a), 0),
+        None => (ravel_c(a)?, 0),
         Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
     };
     let dim = src.shape()[ax];
@@ -757,7 +757,7 @@ pub fn delete(a: &Array, drop: &[usize], axis: Option<isize>) -> Result<Array> {
     }
     if src.ndim() == 1 && src.dtype().is_numeric() {
         // The kept runs copied as slices.
-        let src = c_order(&src);
+        let src = c_order(&src)?;
         let n = keep.iter().filter(|&&k| k).count();
         with_item!(src.dtype(), T => {
             let s = src.as_slice::<T>().expect("C order");
@@ -798,7 +798,7 @@ pub fn insert(
     axis: Option<isize>,
 ) -> Result<Array> {
     let (src, ax) = match axis {
-        None => (ravel_c(a), 0),
+        None => (ravel_c(a)?, 0),
         Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
     };
     let ndim = src.ndim();
@@ -876,7 +876,7 @@ pub fn insert(
 
     if ndim == 1 && src.dtype().is_numeric() && n > 0 {
         // The runs copied as slices, with the values between them.
-        let (src, v) = (c_order(&src), v.copy(Order::C));
+        let (src, v) = (c_order(&src)?, v.try_copy(Order::C)?);
         with_item!(src.dtype(), T => {
             let s = src.as_slice::<T>().expect("C order");
             let vals = v.as_slice::<T>().expect("C order");
@@ -917,7 +917,7 @@ pub fn resize(a: &Array, shape: &[usize]) -> Result<Array> {
         return Ok(out);
     }
     with_item!(a.dtype(), T => {
-        let flat = ravel_c(a);
+        let flat = ravel_c(a)?;
         let src = flat.as_slice::<T>().ok_or(Error::InvalidValue)?;
         let mut data = Vec::with_capacity(out_len);
         while data.len() < out_len {
@@ -965,7 +965,7 @@ fn number_bytes(a: &Array) -> Result<Array> {
 /// ```
 pub fn byteswap(a: &Array) -> Result<Array> {
     if matches!(a.dtype(), DType::Bytes(_) | DType::Opaque { .. }) {
-        return Ok(a.copy_with(CopyOrder::K)); // single bytes have no order
+        return Ok(a.try_copy_with(CopyOrder::K)?); // single bytes have no order
     }
     let out = Array::alloc_k_order(a.dtype(), a.shape(), &[a])?;
     let size = number_bytes(a)?.shape().last().copied().unwrap_or(1);
@@ -1126,7 +1126,7 @@ pub fn fill_diagonal(a: &Array, val: &Array, wrap: bool) -> Result<()> {
         let at: Vec<usize> = (0..end).step_by(step.max(1)).collect();
         return put_cyclic(a, &at, val, |k, _| k);
     }
-    let safe_val = detach_if_shares(a, val);
+    let safe_val = detach_if_shares(a, val)?;
     let casted = cast_checked_array(&safe_val, a.dtype())?;
     let mut vals = Vec::with_capacity(casted.len());
     casted.for_each_scalar(|_, s| vals.push(s))?;
@@ -1186,7 +1186,7 @@ pub fn argwhere(a: &Array) -> Result<Array> {
 
 /// Elements of `a` where flattened `cond` is true (`numpy.extract`).
 pub fn extract(cond: &Array, a: &Array) -> Result<Array> {
-    compress(&ravel_c(cond), a, None)
+    compress(&ravel_c(cond)?, a, None)
 }
 
 /// Selected slices of `a` along `axis` where `cond` is true (`numpy.compress`).
@@ -1195,7 +1195,7 @@ pub fn compress(cond: &Array, a: &Array, axis: Option<isize>) -> Result<Array> {
         return Err(Error::value("condition must be a 1-d array"));
     }
     let (src, ax) = match axis {
-        None => (ravel_c(a), 0),
+        None => (ravel_c(a)?, 0),
         Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
     };
     if src.dtype().is_numeric() {
@@ -1232,7 +1232,7 @@ fn compress_mask(cond: &Array, src: &Array, axis: usize) -> Result<Array> {
     let count = mask::count(mb);
     let mut shape = src.shape().to_vec();
     shape[axis] = count;
-    let src = c_order(src);
+    let src = c_order(src)?;
     let mut out = Array::empty(src.dtype(), &shape, Order::C)?;
     if out.is_empty() {
         return Ok(out);
@@ -1272,6 +1272,7 @@ pub fn choose(idx: &Array, choices: &[Array], mode: IndexMode) -> Result<Array> 
         shapes.push(c.shape());
     }
     let out_shape = broadcast_many(&shapes)?;
+    crate::memory::elements::<i64>(&out_shape)?;
 
     let b_idx = idx.broadcast_to(&out_shape)?;
     let b_choices: Vec<Array> = cast
@@ -1301,12 +1302,12 @@ pub fn choose(idx: &Array, choices: &[Array], mode: IndexMode) -> Result<Array> 
             .iter()
             .map(|c| {
                 if c.is_c_contiguous() {
-                    c.clone()
+                    Ok(c.clone())
                 } else {
-                    c.copy(Order::C)
+                    c.try_copy(Order::C)
                 }
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let out = Array::empty(dtype, &out_shape, Order::C)?;
         crate::kernels::shape::choose_flat(&out, &which, &flat);
         return Ok(out);
@@ -1372,6 +1373,7 @@ pub fn select_with(conds: &[Array], choices: &[Array], default: &Array) -> Resul
         shapes.push(ch.shape());
     }
     let out_shape = broadcast_many(&shapes)?;
+    crate::memory::elements::<Scalar>(&out_shape)?;
     let b_default = default.broadcast_to(&out_shape)?;
 
     let b_conds: Vec<Array> = conds
@@ -1387,7 +1389,7 @@ pub fn select_with(conds: &[Array], choices: &[Array], default: &Array) -> Resul
     let mut out_scalars = Vec::with_capacity(total);
     let mut cond_flags: Vec<Vec<RawBool>> = Vec::with_capacity(b_conds.len());
     for c in &b_conds {
-        cond_flags.push(c.to_vec::<RawBool>().ok_or(Error::InvalidValue)?);
+        cond_flags.push(c.values::<RawBool>()?);
     }
     let hit = |flat: usize| cond_flags.iter().position(|c| bool::from(c[flat]));
     if !dtype.is_numeric() {
@@ -1445,12 +1447,12 @@ fn put_cyclic(
 
 /// `vals` cast to the dtype of `a`, flat in C order, apart from any memory of `a`.
 fn flat_values(a: &Array, vals: &Array) -> Result<Array> {
-    let safe = detach_if_shares(a, vals);
-    Ok(c_order(&ravel_c(&cast_checked_array(&safe, a.dtype())?)))
+    let safe = detach_if_shares(a, vals)?;
+    Ok(c_order(&ravel_c(&cast_checked_array(&safe, a.dtype())?)?)?)
 }
 
 fn values_for(a: &Array, vals: &Array) -> Result<Vec<Scalar>> {
-    let safe = detach_if_shares(a, vals);
+    let safe = detach_if_shares(a, vals)?;
     let casted = cast_checked_array(&safe, a.dtype())?;
     let mut out = Vec::with_capacity(casted.len());
     casted.for_each_scalar(|_, s| out.push(s))?;
@@ -1466,11 +1468,11 @@ pub fn put(a: &Array, ind: &Array, vals: &Array, mode: IndexMode) -> Result<()> 
     // copied by bytes.
     let fast = a.dtype().is_numeric() && a.is_c_contiguous();
     let cast = if fast {
-        let c = cast_checked_array(&detach_if_shares(a, vals), a.dtype())?;
+        let c = cast_checked_array(&detach_if_shares(a, vals)?, a.dtype())?;
         Some(if c.is_c_contiguous() {
             c
         } else {
-            c.copy(Order::C)
+            c.try_copy(Order::C)?
         })
     } else {
         None
@@ -1530,7 +1532,7 @@ pub fn place(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
         return Err(Error::value("place: mask and data must be the same size"));
     }
     let mask = &reshape(mask, a.shape(), Order::C, None)?;
-    let safe_mask = detach_if_shares(a, mask);
+    let safe_mask = detach_if_shares(a, mask)?;
     let bool_mask = cast_checked_array(&safe_mask, DType::Bool)?;
     if !a.dtype().is_numeric() {
         let at = true_positions(&bool_mask)?;
@@ -1601,7 +1603,7 @@ pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
     } else {
         return Err(Error::value("putmask: mask and data must be the same size"));
     };
-    let safe_mask = detach_if_shares(a, &b_mask);
+    let safe_mask = detach_if_shares(a, &b_mask)?;
     if vals.dtype().is_time() && !a.dtype().is_time() {
         return Err(Error::Type(format!(
             "Cannot cast array data from dtype('{}') to dtype('{}') according to the rule 'safe'",
@@ -1665,7 +1667,7 @@ fn along_axis_ndim() -> Error {
 pub fn take_along_axis(a: &Array, idx: &Array, axis: Option<isize>) -> Result<Array> {
     check_along_axis(idx)?;
     let (src, ax) = match axis {
-        None if idx.ndim() == 1 => (ravel_c(a), 0),
+        None if idx.ndim() == 1 => (ravel_c(a)?, 0),
         None => {
             return Err(Error::value(
                 "when axis=None, `indices` must have a single dimension.",
@@ -1751,8 +1753,8 @@ pub fn put_along_axis(a: &Array, idx: &Array, vals: &Array, axis: isize) -> Resu
     if iter_shape.contains(&0) {
         return Ok(());
     }
-    let safe_idx = detach_if_shares(a, idx);
-    let safe_vals = detach_if_shares(a, vals);
+    let safe_idx = detach_if_shares(a, idx)?;
+    let safe_vals = detach_if_shares(a, vals)?;
     let casted_vals = cast_checked_array(&safe_vals, a.dtype())?;
     let b_idx = safe_idx.broadcast_to(&iter_shape)?;
     let b_vals = casted_vals.broadcast_to(&iter_shape)?;
@@ -1856,7 +1858,7 @@ pub fn ix(arrays: &[Array]) -> Result<Vec<Array>> {
                 let len = pos.len();
                 intp_from_isize(pos.into_iter().map(|p| p as isize).collect(), &[len])?
             } else {
-                a.copy(Order::C)
+                a.try_copy(Order::C)?
             };
             let mut shape = vec![1usize; ndim];
             shape[ax] = col.len();
@@ -1873,7 +1875,7 @@ pub fn packbits(a: &Array, axis: Option<isize>, order: BitOrder) -> Result<Array
         ));
     }
     let (src, ax) = match axis {
-        None => (ravel_c(a), 0),
+        None => (ravel_c(a)?, 0),
         Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
     };
     let bool_src = cast_checked_array(&src, DType::Bool)?;
@@ -1932,7 +1934,7 @@ pub fn unpackbits(
         ));
     }
     let (src, ax) = match axis {
-        None => (ravel_c(a), 0),
+        None => (ravel_c(a)?, 0),
         Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
     };
     let bits = src.shape()[ax].checked_mul(8).ok_or(Error::Overflow)?;

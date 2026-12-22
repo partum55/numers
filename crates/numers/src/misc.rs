@@ -8,7 +8,7 @@ use crate::dtype::{Casting, DType, Item};
 use crate::error::{Error, Result};
 use crate::layout::{Order, contiguous_strides, resolve_axis};
 use crate::manip::copyto;
-use crate::print::{self, Digits, Real};
+use crate::print::{self, Digits, MAX_FLOAT_TEXT, Real, exact_fixed, too_long};
 use crate::scalar::Scalar;
 use crate::ufunc::{Arg, Ufunc, call};
 
@@ -19,6 +19,7 @@ pub fn base_repr(number: i64, base: u32, padding: usize) -> Result<String> {
     if !(2..=36).contains(&base) {
         return Err(Error::InvalidValue);
     }
+    crate::memory::fits::<u8>(padding)?;
     let mut n = number.unsigned_abs();
     let mut digits = Vec::new();
     while n > 0 {
@@ -38,10 +39,11 @@ pub fn base_repr(number: i64, base: u32, padding: usize) -> Result<String> {
 /// `numpy.binary_repr`: `num` in binary; with a `width`, zero-padded, and negative numbers in
 /// two's complement. A width too small for the number is an error.
 pub fn binary_repr(num: i64, width: Option<usize>) -> Result<String> {
+    crate::memory::fits::<u8>(width.unwrap_or(0))?;
     let fits = |len: usize| width.is_none_or(|w| w >= len);
     let out = |bits: String| {
         let w = width.unwrap_or(0).max(bits.len());
-        format!("{bits:0>w$}")
+        "0".repeat(w - bits.len()) + &bits
     };
     if num >= 0 {
         let bits = format!("{num:b}");
@@ -63,7 +65,7 @@ pub fn binary_repr(num: i64, width: Option<usize>) -> Result<String> {
     if bits.len() > width {
         return Err(Error::InvalidValue);
     }
-    Ok(format!("{bits:1>width$}"))
+    Ok("1".repeat(width - bits.len()) + &bits)
 }
 
 /// How trailing zeros are trimmed, NumPy's `trim` argument.
@@ -162,19 +164,26 @@ fn positional<F: Real>(x: F, o: &FloatPos) -> Result<String> {
     if let Some(s) = special(x.into(), o.sign) {
         return Ok(s);
     }
+    // NumPy's buffer holds no more.
+    let asked = o.precision.filter(|_| !o.unique).unwrap_or(0);
+    if asked.max(left).max(right) >= MAX_FLOAT_TEXT {
+        return Err(too_long());
+    }
     let min = o.min_digits.unwrap_or(0);
     let v: f64 = x.into();
     // A non-zero value that rounds to zero keeps all its zero digits, as in NumPy.
     let to_zero = o
         .precision
-        .is_some_and(|p| v != 0.0 && format!("{v:.p$}").parse::<f64>() == Ok(0.0));
+        .is_some_and(|p| v != 0.0 && exact_fixed(v, p).parse::<f64>() == Ok(0.0));
     let digits = if o.fractional {
         Digits::new(x, false, o.precision, min, o.unique && !to_zero)
     } else {
         let sig = |p: usize| p.saturating_sub(1);
         Digits::new(x, true, o.precision.map(sig), sig(min), o.unique).positional()
     };
-    Ok(digits.render(o.trim.into(), o.sign, left, right, 0))
+    let mut text = digits.render(o.trim.into(), o.sign, left, right, 0);
+    text.truncate(MAX_FLOAT_TEXT + 1);
+    Ok(text)
 }
 
 fn scientific<F: Real>(x: F, o: &FloatSci) -> Result<String> {
@@ -183,7 +192,9 @@ fn scientific<F: Real>(x: F, o: &FloatSci) -> Result<String> {
         return Ok(s);
     }
     let digits = Digits::new(x, true, o.precision, o.min_digits.unwrap_or(0), o.unique);
-    Ok(digits.render(o.trim.into(), o.sign, left, 0, o.exp_digits.unwrap_or(0)))
+    let mut text = digits.render(o.trim.into(), o.sign, left, 0, o.exp_digits.unwrap_or(0));
+    text.truncate(MAX_FLOAT_TEXT + 1);
+    Ok(text)
 }
 
 /// Checks NumPy's argument rules and dispatches on the float type of `x`.

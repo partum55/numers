@@ -658,7 +658,7 @@ pub fn _ma_check_fill(
             || is_scalar(value)? && value.getattr("dtype")?.getattr("kind")?.eq("V")?;
         let r = if whole {
             let a = array(value)?;
-            guard(py, "fill_value", || a.astype(d))?.copy(numers::Order::C)
+            guard(py, "fill_value", || a.astype(d)?.try_copy(numers::Order::C))?
         } else {
             let fill = record_fill(value)?;
             guard(py, "fill_value", || ma::record_fill_value(&fill, d))?
@@ -686,7 +686,7 @@ pub fn _ma_check_fill(
         if lost {
             return Err(PyValueError::new_err("cannot convert float to integer"));
         }
-        guard(py, "fill_value", || Ok(a.astype(d)?.copy(numers::Order::C)))
+        guard(py, "fill_value", || a.astype(d)?.try_copy(numers::Order::C))
     });
     match made {
         Ok(a) => new(py, a),

@@ -972,20 +972,29 @@ impl PyArray {
         strides: Option<Vec<isize>>,
         order: &str,
     ) -> PyResult<Self> {
-        let a = crate::convert::empty(py, shape, dtype, order, None)?;
-        let a = a.borrow(py).inner.clone();
         let Some(buffer) = buffer.filter(|b| !b.is_none()) else {
+            let a = crate::convert::empty(py, shape, dtype, order, None)?;
+            let a = a.borrow(py).inner.clone();
             return Ok(PyArray::new(a));
         };
+        // Not an array of its own first: a view can be far larger than memory.
+        let (shape, dtype, order) = crate::convert::described(shape, dtype, order)?;
+        numers::memory::addressable(&shape, dtype.size())
+            .map_err(|e| crate::error::to_py(py, e, "ndarray"))?;
         let raw = crate::ffi::from_buffer(buffer)?
             .ok_or_else(|| PyTypeError::new_err("buffer must support the buffer protocol"))?;
         if !raw.is_c_contiguous() {
             return Err(PyValueError::new_err("buffer is not contiguous"));
         }
-        let strides = strides.unwrap_or_else(|| a.strides().to_vec());
+        let strides = match strides {
+            Some(s) => s,
+            None => numers::layout::contiguous_strides(&shape, dtype.size(), order)
+                .map_err(|e| crate::error::to_py(py, e, "ndarray"))?
+                .to_vec(),
+        };
         let inner = guard(py, "ndarray", || {
             let bytes = raw.view_with_dtype(DType::U8, 0, &[raw.nbytes()], &[1])?;
-            bytes.view_with_dtype(a.dtype(), offset, a.shape(), &strides)
+            bytes.view_with_dtype(dtype, offset, &shape, &strides)
         })
         .map_err(|_| PyTypeError::new_err("buffer is too small for requested array"))?;
         Ok(PyArray {
@@ -1362,7 +1371,7 @@ impl PyArray {
                 a.astype(to)?
             };
             Ok(if to == a.dtype() || order != CopyOrder::K {
-                c.copy_with(order)
+                c.try_copy_with(order)?
             } else {
                 c
             })
@@ -1374,18 +1383,19 @@ impl PyArray {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.copy.html
     #[pyo3(signature = (order="C"))]
-    fn copy(&self, order: &str) -> PyResult<PyArray> {
-        Ok(PyArray::new(
-            self.inner.copy_with(parse_order(Some(order))?),
-        ))
+    fn copy(&self, py: Python<'_>, order: &str) -> PyResult<PyArray> {
+        let order = parse_order(Some(order))?;
+        let copy = guard(py, "copy", || self.inner.try_copy_with(order))?;
+        Ok(PyArray::new(copy))
     }
 
-    fn __copy__(&self) -> PyArray {
-        PyArray::new(self.inner.copy_with(CopyOrder::K))
+    fn __copy__(&self, py: Python<'_>) -> PyResult<PyArray> {
+        let copy = guard(py, "copy", || self.inner.try_copy_with(CopyOrder::K))?;
+        Ok(PyArray::new(copy))
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyArray {
-        self.__copy__()
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyResult<PyArray> {
+        self.__copy__(_memo.py())
     }
 
     /// The array with a new shape and the same data.
@@ -1558,9 +1568,8 @@ impl PyArray {
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.tobytes.html
     #[pyo3(signature = (order="C"))]
     fn tobytes<'py>(&self, py: Python<'py>, order: &str) -> PyResult<Bound<'py, PyBytes>> {
-        let c = self
-            .inner
-            .copy(memory_order(&self.inner, parse_order(Some(order))?));
+        let order = memory_order(&self.inner, parse_order(Some(order))?);
+        let c = guard(py, "tobytes", || self.inner.try_copy(order))?;
         let n = c.nbytes();
         let bytes = guard(py, "tobytes", || {
             c.view_with_dtype(DType::U8, 0, &[n], &[1])

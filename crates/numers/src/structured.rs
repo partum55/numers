@@ -109,6 +109,8 @@ pub struct StructLayout {
 #[derive(Clone, Copy, Debug)]
 pub struct StructId {
     id: u32,
+    /// Records within records, this one included.
+    depth: u8,
     /// The first layout that is equal to this one.
     same: u32,
     size: u32,
@@ -158,6 +160,18 @@ impl StructId {
         let table = TABLE.read().unwrap_or_else(|e| e.into_inner());
         table.layouts[self.id as usize]
     }
+}
+
+/// How deeply records may lie within records, and specs of dtypes within one another. Printing,
+/// casting and the like walk them by recursion, which would run out of stack far past this.
+pub const MAX_DTYPE_DEPTH: u8 = 200;
+
+fn deepest(fields: &[Field]) -> u8 {
+    let depth = |f: &Field| match f.dtype {
+        DType::Struct(s) => s.depth,
+        _ => 0,
+    };
+    fields.iter().map(depth).max().unwrap_or(0)
 }
 
 fn align_up(n: usize, to: usize) -> usize {
@@ -229,6 +243,11 @@ impl StructLayout {
             }
             Some(n) => n,
         };
+        if deepest(&fields) >= MAX_DTYPE_DEPTH {
+            return Err(Error::Recursion(
+                "maximum recursion depth exceeded in a structured dtype".into(),
+            ));
+        }
         if size > i32::MAX as usize {
             return Err(Error::value(
                 "the records of a structured dtype are too large",
@@ -240,6 +259,10 @@ impl StructLayout {
             align,
             aligned,
         })))
+    }
+
+    fn depth(&self) -> u8 {
+        deepest(&self.fields) + 1
     }
 
     /// What equality looks at, as text: nested dtypes by the number of the first equal one.
@@ -268,6 +291,7 @@ impl StructLayout {
         let same = *table.equal.entry(layout.equal_key()).or_insert(id);
         let made = StructId {
             id,
+            depth: layout.depth(),
             same,
             size: layout.size as u32,
             align: layout.align as u8,
@@ -428,6 +452,18 @@ pub fn from_pep3118(format: &str, size: usize) -> Option<DType> {
         "c" => DType::Bytes(1),
         "x" => DType::opaque(size, 1).ok()?,
         _ => {
+            let mut open = 0usize;
+            let too_deep = format.bytes().any(|b| {
+                match b {
+                    b'{' => open += 1,
+                    b'}' => open = open.saturating_sub(1),
+                    _ => {}
+                }
+                open > usize::from(MAX_DTYPE_DEPTH)
+            });
+            if too_deep {
+                return None;
+            }
             let body = format.strip_prefix("T{")?;
             let (fields, _, rest) = pep3118_fields(body, &mut '@')?;
             if !rest.is_empty() {
@@ -736,7 +772,7 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
     match (from.fields(), to.fields()) {
         (None, None) if from.kind_char() == 'V' && to.kind_char() == 'V' => {
             let mut bytes = Vec::with_capacity(src.len() * to.size());
-            for b in src.element_bytes() {
+            for b in src.try_element_bytes()? {
                 crate::strings::pad(b, to.size(), &mut bytes);
             }
             Array::from_bytes(to, src.shape(), &bytes)
@@ -828,7 +864,7 @@ fn field_of(a: &Array, f: &Field) -> Result<Array> {
     if let Ok(v) = a.view_with_dtype(f.dtype, f.offset as isize, &shape, &strides) {
         return Ok(v);
     }
-    let bytes = raw_field(a, f)?.element_bytes().concat();
+    let bytes = raw_field(a, f)?.try_element_bytes()?.concat();
     let mut out = Array::from_bytes(f.dtype, &shape, &bytes)?;
     if !a.is_writeable() {
         out.set_read_only();
@@ -850,7 +886,7 @@ fn put(a: &Array, f: &Field, value: &Array) -> Result<()> {
     shape.extend_from_slice(&f.shape);
     let v = value.astype(f.dtype)?.broadcast_to(&shape)?;
     let raw = raw_field(a, f)?;
-    let v = Array::from_bytes(raw.dtype(), a.shape(), &v.element_bytes().concat())?;
+    let v = Array::from_bytes(raw.dtype(), a.shape(), &v.try_element_bytes()?.concat())?;
     copy_into(&v, &raw)
 }
 
@@ -864,7 +900,10 @@ pub(crate) fn copy_fields(src: &Array, dst: &Array) -> Option<Result<()>> {
     }
     let owned;
     let src = if dst.may_overlap(src) {
-        owned = src.copy(Order::C);
+        owned = match src.try_copy(Order::C) {
+            Ok(copy) => copy,
+            Err(e) => return Some(Err(e)),
+        };
         &owned
     } else {
         src
@@ -1127,9 +1166,9 @@ fn equal(x: &Array, y: &Array) -> Result<Array> {
     let Some(layout) = common.fields() else {
         let (a, b) = (x.broadcast_to(&shape)?, y.broadcast_to(&shape)?);
         let same: Vec<bool> = a
-            .element_bytes()
+            .try_element_bytes()?
             .iter()
-            .zip(b.element_bytes())
+            .zip(b.try_element_bytes()?)
             .map(|(p, q)| *p == q)
             .collect();
         let same: Vec<u8> = same.into_iter().map(u8::from).collect();
@@ -1193,11 +1232,14 @@ pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
     let dtype = arrays[0].dtype();
     let flat: Vec<Array> = arrays
         .iter()
-        .map(|a| {
-            a.reshape(&[a.len()])
-                .unwrap_or_else(|| a.copy(Order::C).reshape(&[a.len()]).expect("contiguous"))
+        .map(|a| match a.reshape(&[a.len()]) {
+            Some(flat) => Ok(flat),
+            None => Ok(a
+                .try_copy(Order::C)?
+                .reshape(&[a.len()])
+                .expect("contiguous")),
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let refs: Vec<&Array> = flat.iter().collect();
     let all = crate::shape::concatenate(&refs, Some(0))?;
     let n = all.len();
@@ -1205,14 +1247,14 @@ pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
     let mut keys: Vec<Vec<RankKey>> = vec![Vec::new(); n];
     match dtype.fields() {
         None => {
-            for (k, b) in keys.iter_mut().zip(all.element_bytes()) {
+            for (k, b) in keys.iter_mut().zip(all.try_element_bytes()?) {
                 k.extend(b.iter().map(|&v| RankKey::Unsigned(u64::from(v))));
             }
         }
         Some(layout) => {
             for f in &layout.fields {
                 let per: usize = f.shape.iter().product();
-                let column = field_of(&all, f)?.copy(Order::C);
+                let column = field_of(&all, f)?.try_copy(Order::C)?;
                 let column = column.reshape(&[n * per]).ok_or(Error::InvalidValue)?;
                 let column = if f.dtype.is_numeric() || f.dtype.is_time() {
                     column
@@ -1258,7 +1300,7 @@ pub(crate) fn void_text(bytes: &[u8]) -> String {
 /// The elements of the 1-d `a` as `numpy.array2string` writes them: each field is formatted over
 /// all records, so that columns line up.
 pub(crate) fn words(a: &Array, o: &PrintOptions) -> Result<Vec<String>> {
-    let records = a.element_bytes();
+    let records = a.try_element_bytes()?;
     let Some(layout) = a.dtype().fields() else {
         return Ok(records.iter().map(|b| void_text(b)).collect());
     };

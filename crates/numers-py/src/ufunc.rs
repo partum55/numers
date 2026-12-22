@@ -441,7 +441,9 @@ impl<'py> Extra<'py> {
         let Ok(a) = r.bind(py).cast::<PyArray>() else {
             return Ok(r);
         };
-        let a = a.borrow().inner.copy_with(parse_order(Some(order))?);
+        let order = parse_order(Some(order))?;
+        let inner = a.borrow().inner.clone();
+        let a = guard(py, "copy", || inner.try_copy_with(order))?;
         Ok(Py::new(py, PyArray::new(a))?.into_any())
     }
 }

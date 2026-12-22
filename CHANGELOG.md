@@ -33,6 +33,10 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `array(subok=True)`; `asanyarray` keeps masked and record arrays, and `asarray` makes plain arrays of them;
   `Array.view(cls)` calls `__array_finalize__`; `Array.choose` takes the choices one by one; `Array.flags` has `fnc`,
   `forc`, `behaved`, `carray` and `farray`.
+- Nothing a caller passes kills Python: sizes past memory raise `MemoryError` or `ValueError` instead of aborting;
+  dtype specs, nested lists and `.npy` headers that nest too deep or hold themselves raise instead of overflowing
+  the stack; wide float formats raise NumPy's `RuntimeError` instead of panicking. In Rust, `Error::Memory`,
+  `Error::Recursion`, `numers::memory` and the `try_` forms of `Array::copy`, `flatten` and `element_bytes`.
 
 ### Changed
 - `numers.ma.MaskedArray` is a subclass of `numers.Array` (as in NumPy), and `ma.masked_array` is the class itself.

@@ -292,7 +292,9 @@ pub(crate) fn copy_c_contiguous(a: &Array) -> Option<Array> {
     }
     let copy = || -> Result<Array> {
         with_item!(a.dtype(), T => {
-            let data = a.as_slice::<T>().ok_or(Error::InvalidValue)?.to_vec();
+            let data = a.as_slice::<T>().ok_or(Error::InvalidValue)?;
+            crate::memory::fits::<T>(data.len())?;
+            let data = data.to_vec();
             Array::from_vec(data, a.shape())
         })
     };
@@ -426,7 +428,7 @@ pub(crate) fn cast_into_array(src: &Array, dst: &Array, unsafe_cast: bool) -> Re
         }
     }
     let b_src = if dst.may_overlap(&b_src) {
-        b_src.copy(Order::C)
+        b_src.try_copy(Order::C)?
     } else {
         b_src
     };
@@ -700,7 +702,8 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
             return Err(Error::value("Maximum allowed size exceeded"));
         }
         if len > MAX_ARANGE_LEN as f64 {
-            return Err(Error::Overflow);
+            let bytes = (len as usize).saturating_mul(target.size());
+            return Err(crate::memory::out_of_memory(bytes));
         }
         let len = len as usize;
         // The first two elements as they are, then `$s + i * $delta`.
@@ -750,10 +753,11 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
     } else {
         s.abs_diff(e).div_ceil(st.unsigned_abs())
     };
-    let len = usize::try_from(len_u128)
-        .ok()
-        .filter(|&n| n <= MAX_ARANGE_LEN)
-        .ok_or(Error::Overflow)?;
+    let len = usize::try_from(len_u128).unwrap_or(usize::MAX);
+    if len > MAX_ARANGE_LEN {
+        let bytes = crate::memory::check(len, target.size())?;
+        return Err(crate::memory::out_of_memory(bytes));
+    }
     // NumPy casts the first two values to the dtype and adds their difference in the dtype from
     // there, so past its range the values wrap around.
     let second = if len > 1 { s + st } else { s };
@@ -801,6 +805,7 @@ pub fn linspace_with(
     endpoint: bool,
     dtype: Option<DType>,
 ) -> Result<(Array, Scalar)> {
+    crate::memory::fits::<f64>(num)?;
     if !start.is_finite() || !stop.is_finite() {
         return Err(Error::InvalidValue);
     }
@@ -878,6 +883,7 @@ pub fn logspace(
     base: Scalar,
     dtype: Option<DType>,
 ) -> Result<Array> {
+    crate::memory::fits::<f64>(num)?;
     if !start.is_finite() || !stop.is_finite() || !base.is_finite() {
         return Err(Error::InvalidValue);
     }
@@ -950,6 +956,7 @@ pub fn geomspace(
     endpoint: bool,
     dtype: Option<DType>,
 ) -> Result<Array> {
+    crate::memory::fits::<f64>(num)?;
     if !start.is_finite() || !stop.is_finite() {
         return Err(Error::InvalidValue);
     }
@@ -1115,6 +1122,7 @@ pub fn linspace_arrays(
     stop: &Array,
     space: Space,
 ) -> Result<(Array, Option<Array>)> {
+    crate::memory::fits::<f64>(space.num)?;
     let num = space.num;
     let dt = result_type(&[
         Operand::Array(start.dtype()),
@@ -1192,7 +1200,7 @@ pub fn geomspace_arrays(start: &Array, stop: &Array, space: Space) -> Result<Arr
     };
     let ten = Array::from_scalar(Scalar::F64(10.0))?;
     let (log_start, log_stop) = (unary(Ufunc::Log10, &start)?, unary(Ufunc::Log10, &stop)?);
-    let y = logspace_arrays(&log_start, &log_stop, &ten, logs)?.copy(Order::C);
+    let y = logspace_arrays(&log_start, &log_stop, &ten, logs)?.try_copy(Order::C)?;
     if space.num > 0 {
         let first = y.slice(0, 0, 1, 1)?;
         copy_same_dtype(&first, &start.broadcast_to(first.shape())?)?;
@@ -1268,9 +1276,9 @@ fn tri_mask(a: &Array, k: isize, upper: bool) -> Result<Array> {
     }
     let out = if shape.len() == 1 {
         let n = shape[0];
-        a.broadcast_to(&[n, n])?.copy(Order::C)
+        a.broadcast_to(&[n, n])?.try_copy(Order::C)?
     } else {
-        a.copy(Order::C)
+        a.try_copy(Order::C)?
     };
     if out.is_empty() {
         return Ok(out);
@@ -1370,7 +1378,7 @@ pub fn diagflat(v: &Array, k: isize) -> Result<Array> {
     let flat = if v.is_c_contiguous() {
         v.reshape(&[total]).ok_or(Error::InvalidValue)?
     } else {
-        v.copy(Order::C)
+        v.try_copy(Order::C)?
             .reshape(&[total])
             .ok_or(Error::InvalidValue)?
     };
@@ -1397,6 +1405,7 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
         }
         _ => INTP,
     };
+    crate::memory::check(len, cols.saturating_mul(dtype.size()))?;
     let x_cast = cast_checked_array(x, dtype)?;
     let out = Array::zeros(dtype, &[len, cols], Order::C)?;
     if len == 0 || cols == 0 {
@@ -1405,7 +1414,7 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
 
     macro_rules! fill_vander {
         ($t:ty, $one:expr, $mul:expr) => {{
-            let xs = x_cast.to_vec::<$t>().ok_or(Error::InvalidValue)?;
+            let xs = x_cast.values::<$t>()?;
             out.for_each_row_mut::<$t>(1, |idx, row| {
                 let xi = xs[idx[0]];
                 let mut acc = $one;
@@ -1453,7 +1462,9 @@ pub fn meshgrid(xs: &[&Array], indexing: Indexing, sparse: bool) -> Result<Vec<A
             } else if x.is_c_contiguous() {
                 x.reshape(&[n]).ok_or(Error::InvalidValue)
             } else {
-                x.copy(Order::C).reshape(&[n]).ok_or(Error::InvalidValue)
+                x.try_copy(Order::C)?
+                    .reshape(&[n])
+                    .ok_or(Error::InvalidValue)
             }
         })
         .collect::<Result<_>>()?;
@@ -1476,11 +1487,11 @@ pub fn meshgrid(xs: &[&Array], indexing: Indexing, sparse: bool) -> Result<Vec<A
                 sp_shape[axis] = x.len();
                 let mut sp_strides = vec![0isize; ndim];
                 sp_strides[axis] = x.strides()[0];
-                Ok(x.view(0, &sp_shape, &sp_strides)?.copy(Order::C))
+                Ok(x.view(0, &sp_shape, &sp_strides)?.try_copy(Order::C)?)
             } else {
                 let mut strides = vec![0isize; ndim];
                 strides[axis] = x.strides()[0];
-                Ok(x.view(0, &full_shape, &strides)?.copy(Order::C))
+                Ok(x.view(0, &full_shape, &strides)?.try_copy(Order::C)?)
             }
         })
         .collect()
@@ -1541,6 +1552,7 @@ pub fn indices_sparse(dims: &[usize], dtype: DType) -> Result<Vec<Array>> {
 
 fn tri_indices_impl(n: usize, m: usize, k: isize, upper: bool) -> Result<(Array, Array)> {
     let count = tri_indices_count(n, m, k, upper);
+    crate::memory::fits::<[isize; 2]>(count)?;
     let mut rows = Vec::with_capacity(count);
     let mut cols = Vec::with_capacity(count);
     for r in 0..n {
@@ -1588,6 +1600,7 @@ pub fn triu_indices_from(arr: &Array, k: isize) -> Result<(Array, Array)> {
 
 /// Indices to access the main diagonal of an `n`-sided array of rank `ndim` (`numpy.diag_indices`).
 pub fn diag_indices(n: usize, ndim: usize) -> Result<Vec<Array>> {
+    crate::memory::fits::<isize>(n)?;
     if ndim == 0 {
         return Err(Error::InvalidValue);
     }
@@ -1637,6 +1650,7 @@ pub fn mask_indices(
 
 /// Evaluates a window function of length `m` (`f64` 1-D array).
 pub fn window(w: Window, m: usize) -> Result<Array> {
+    crate::memory::fits::<f64>(m)?;
     let mut out = vec![0.0; m];
     match w {
         Window::Bartlett => window_bartlett(m, &mut out),

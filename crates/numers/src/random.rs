@@ -3125,7 +3125,7 @@ macro_rules! bit_draws {
             /// assert_eq!(raw.to_vec::<u64>().unwrap(), [14276969152011380360, 8095878257575067585]);
             /// ```
             pub fn random_raw(&mut self, size: &[usize]) -> Result<Array> {
-                let n = size.iter().product();
+                let n = crate::memory::elements::<u64>(size)?;
                 let v: Vec<u64> = (0..n).map(|_| self.next_raw()).collect();
                 Array::from_vec(v, size)
             }
@@ -3394,8 +3394,11 @@ pub(crate) fn resolve_sample_shape(
                 tuple(&all)
             )));
         }
+        // Every draw of this shape, before any of them is made.
+        crate::memory::elements::<f64>(sz)?;
         Ok(sz.to_vec())
     } else {
+        crate::memory::elements::<f64>(&bshape)?;
         Ok(bshape)
     }
 }
@@ -4026,7 +4029,7 @@ impl Generator {
         if size.len() > MAX_NDIM {
             return Err(Error::TooManyDims(size.len()));
         }
-        let n: usize = size.iter().product();
+        let n = crate::memory::elements::<f64>(size)?;
         match dtype {
             DType::F64 => {
                 let data: Vec<f64> = (0..n).map(|_| draw_f64(self)).collect();
@@ -4325,6 +4328,10 @@ impl Generator {
         if n == 0 || (!replace && k > n) {
             return Err(Error::InvalidValue);
         }
+        crate::memory::fits::<usize>(k)?;
+        if !replace {
+            crate::memory::fits::<usize>(n)?;
+        }
         let mut out = Vec::with_capacity(k);
         if let Some(probs) = p {
             if probs.len() != n {
@@ -4517,13 +4524,14 @@ impl Generator {
 
     /// `Generator.permutation(a, axis)`: returns a shuffled copy of `a` along `axis`.
     pub fn permutation(&mut self, a: &Array, axis: isize) -> Result<Array> {
-        let out = a.copy(Order::C);
+        let out = a.try_copy(Order::C)?;
         self.shuffle(&out, axis)?;
         Ok(out)
     }
 
     /// `Generator.permutation(n)`: randomly permutes `0..n` into a 1-D `INTP` array.
     pub fn permutation_range(&mut self, n: usize) -> Result<Array> {
+        crate::memory::fits::<i64>(n)?;
         let mut vals: Vec<i64> = (0..n as i64).collect();
         for i in (1..n).rev() {
             let j = self.rng.random_interval(i as u64) as usize;
@@ -4556,7 +4564,7 @@ impl Generator {
             }
             None => None,
         };
-        let k: usize = size.iter().product();
+        let k = crate::memory::elements::<i64>(size)?;
         let idxs = self.choice_indices(n, k, replace, p_vec.as_deref(), shuffle_result)?;
 
         let outer: usize = a.shape()[..ax].iter().product();
@@ -4568,6 +4576,7 @@ impl Generator {
 
         dispatch_item!(a.dtype(), |T| {
             let src = to_vec_req::<T>(a)?;
+            crate::memory::check(outer.saturating_mul(k).saturating_mul(inner), a.itemsize())?;
             let mut out = Vec::with_capacity(outer * k * inner);
             for o in 0..outer {
                 for &idx in &idxs {
@@ -4600,7 +4609,7 @@ impl Generator {
             }
             None => None,
         };
-        let k: usize = size.iter().product();
+        let k = crate::memory::elements::<i64>(size)?;
         let idxs = self.choice_indices(n, k, replace, p_vec.as_deref(), shuffle_result)?;
         let vals: Vec<i64> = idxs.into_iter().map(|i| i as i64).collect();
         Array::from_vec(vals, size)
@@ -5957,7 +5966,8 @@ impl Generator {
         }
         let mut out_shape = batch.to_vec();
         out_shape.push(k);
-        let n_draws: usize = batch.iter().product();
+        let n_draws = batch.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+        crate::memory::check(n_draws.saturating_mul(k), size_of::<f64>())?;
         let mut out = Vec::with_capacity(n_draws * k);
         for _ in 0..n_draws {
             out.extend_from_slice(&self.dirichlet_vec(&alpha_vec)?);
@@ -5983,7 +5993,8 @@ impl Generator {
         }
         let mut out_shape = batch.to_vec();
         out_shape.push(d);
-        let n_samples: usize = batch.iter().product();
+        let n_samples = batch.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+        crate::memory::check(n_samples, d.max(1).saturating_mul(size_of::<f64>()))?;
 
         let mean_vec = extract_array_as_f64(mean)?;
         let cov_vec = extract_array_as_f64(cov)?;
@@ -6235,7 +6246,8 @@ impl Generator {
         let ns = resolve_i128_param(n, &batch_shape, |v| v >= 0).map_err(named("n < 0"))?;
         let mut out_shape = batch_shape.clone();
         out_shape.push(k);
-        let n_batches: usize = batch_shape.iter().product();
+        let n_batches = batch_shape.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+        crate::memory::check(n_batches.saturating_mul(k), size_of::<i64>())?;
         if n_batches == 0 || k == 0 {
             return Array::zeros(DType::I64, &out_shape, Order::C);
         }
@@ -6281,6 +6293,7 @@ impl Generator {
             if total == 0 || nsample == 0 {
                 return Ok(out);
             }
+            crate::memory::fits::<usize>(total)?;
             let mut choices: Vec<usize> = (colors.iter().enumerate())
                 .flat_map(|(i, &c)| std::iter::repeat_n(i, c as usize))
                 .collect();
@@ -6339,7 +6352,8 @@ impl Generator {
         }
         let mut out_shape = batch.to_vec();
         out_shape.push(k);
-        let n_draws: usize = batch.iter().product();
+        let n_draws = batch.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+        crate::memory::check(n_draws.saturating_mul(k), size_of::<i64>())?;
         Array::from_vec(draw(self, &cols, n_draws)?, &out_shape)
     }
 }

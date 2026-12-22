@@ -118,6 +118,8 @@ pub fn to_py(py: Python<'_>, e: Error, op: &str) -> PyErr {
         Error::Io(_) => PyOSError::new_err(msg),
         Error::Runtime(_) => pyo3::exceptions::PyRuntimeError::new_err(msg),
         Error::Bounds(_) => PyOverflowError::new_err(msg),
+        Error::Memory(_) => pyo3::exceptions::PyMemoryError::new_err(msg),
+        Error::Recursion(_) => pyo3::exceptions::PyRecursionError::new_err(msg),
         Error::Codec {
             encode,
             encoding,

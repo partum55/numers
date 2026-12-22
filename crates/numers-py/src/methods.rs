@@ -783,7 +783,8 @@ impl PyArray {
     fn flatten(slf: &Bound<'_, Self>, order: &str) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
         let order = layout_order(&a, order)?;
-        result(slf.py(), a.flatten(order), None)
+        let flat = guard(slf.py(), "flatten", || a.try_flatten(order))?;
+        result(slf.py(), flat, None)
     }
 
     /// The array without its axes of length one.

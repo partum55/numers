@@ -22,6 +22,7 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::kernels::element::RawBool;
 use crate::layout::broadcast_many;
+use crate::print::{exact_fixed, exact_sci};
 use crate::{Array, Scalar};
 
 #[rustfmt::skip]
@@ -96,7 +97,10 @@ fn like(a: &Array, x: &Array) -> Result<Array> {
 
 fn shape_of(arrays: &[&Array]) -> Result<Vec<usize>> {
     let shapes: Vec<&[usize]> = arrays.iter().map(|a| a.shape()).collect();
-    Ok(broadcast_many(&shapes)?.to_vec())
+    let shape = broadcast_many(&shapes)?.to_vec();
+    // Every function keeps at least this much for each string.
+    crate::memory::elements::<[usize; 2]>(&shape)?;
+    Ok(shape)
 }
 
 /// The strings of an array without their padding, all in one buffer: `t[i]` is the `i`th.
@@ -120,6 +124,13 @@ impl Texts {
             index: None,
             len: 0,
         }
+    }
+
+    /// Room for `more` characters, or NumPy's `MemoryError`.
+    fn reserve(&mut self, more: usize) -> Result<()> {
+        self.chars
+            .try_reserve(more)
+            .map_err(|_| crate::memory::out_of_memory(more.saturating_mul(4)))
     }
 
     /// Adds `t` as the next string.
@@ -174,6 +185,7 @@ impl<'a> IntoIterator for &'a Texts {
 /// The strings of `a`, broadcast to `shape`, without their padding. Each string of `a` is read
 /// once, however often broadcasting repeats it.
 fn texts(a: &Array, shape: &[usize]) -> Result<Texts> {
+    crate::memory::elements::<[usize; 2]>(shape)?;
     let index = match a.shape() == shape {
         true => None,
         // One string for all needs no index, see `Texts::index`.
@@ -191,7 +203,7 @@ fn texts(a: &Array, shape: &[usize]) -> Result<Texts> {
         }
     };
     let str = matches!(a.dtype(), DType::Str(_));
-    let items = a.element_bytes();
+    let items = a.try_element_bytes()?;
     let mut t = Texts::with_capacity(items.len());
     for b in items {
         decode_into(str, b, &mut t.chars);
@@ -223,13 +235,14 @@ fn each_text(
     shape: &[usize],
     mut f: impl FnMut(usize, &[u32]) -> Result<()>,
 ) -> Result<()> {
+    crate::memory::elements::<[usize; 2]>(shape)?;
     if a.shape() != shape {
         let t = texts(a, shape)?;
         return t.iter().enumerate().try_for_each(|(i, t)| f(i, t));
     }
     let str = matches!(a.dtype(), DType::Str(_));
     let mut buf = Vec::new();
-    for (i, b) in a.element_bytes().into_iter().enumerate() {
+    for (i, b) in a.try_element_bytes()?.into_iter().enumerate() {
         buf.clear();
         decode_into(str, b, &mut buf);
         f(i, &buf)?;
@@ -265,6 +278,13 @@ impl Ints {
     fn len(&self) -> usize {
         self.len
     }
+
+    /// The sum of the integers that are positive.
+    fn total(&self) -> usize {
+        (0..self.len).fold(0, |n, i| {
+            n.saturating_add(usize::try_from(self[i]).unwrap_or(0))
+        })
+    }
 }
 
 impl std::ops::Index<usize> for Ints {
@@ -288,6 +308,7 @@ fn strings(kind: Kind, items: &Texts, shape: &[usize], width: Option<usize>) -> 
     let n = width.unwrap_or_else(|| items.iter().map(<[u32]>::len).max().unwrap_or(0));
     let to = kind.dtype(n)?;
     let n = width_of(to);
+    crate::memory::check(items.len(), n.saturating_mul(4))?;
     // Made as code units and seen as strings, so that the buffer is not copied again.
     let flat = match kind {
         Kind::Str => {
@@ -435,7 +456,7 @@ pub fn is(a: &Array, class: Class) -> Result<Array> {
             a.dtype()
         )));
     }
-    let shape = a.shape().to_vec();
+    let shape = shape_of(&[a])?;
     let mut v = Vec::with_capacity(a.len());
     each_text(a, &shape, |_, t| {
         v.push(test(kind, class, t));
@@ -528,7 +549,7 @@ fn recased(kind: Kind, how: Case, t: &[u32], out: &mut Text) {
 /// `numpy.strings.upper`, `lower`, `swapcase`, `capitalize` and `title`, in the width of `a`.
 pub fn recase(a: &Array, how: Case) -> Result<Array> {
     let kind = Kind::of("upper", a)?;
-    let shape = a.shape().to_vec();
+    let shape = shape_of(&[a])?;
     let mut out = Texts::with_capacity(a.len());
     each_text(a, &shape, |_, t| {
         recased(kind, how, t, &mut out.chars);
@@ -541,7 +562,7 @@ pub fn recase(a: &Array, how: Case) -> Result<Array> {
 /// `numpy.strings.str_len`: the number of characters of each string.
 pub fn str_len(a: &Array) -> Result<Array> {
     Kind::of("str_len", a)?;
-    let shape = a.shape().to_vec();
+    let shape = shape_of(&[a])?;
     let mut n = Vec::with_capacity(a.len());
     each_text(a, &shape, |_, t| {
         n.push(t.len() as i64);
@@ -699,6 +720,7 @@ pub fn replace(a: &Array, old: &Array, new: &Array, count: &Array) -> Result<Arr
             for (j, &c) in t.iter().enumerate() {
                 if left > 0 {
                     r.extend_from_slice(new);
+                    kind.room(r.len() as i128)?;
                     left -= 1;
                 }
                 r.push(c);
@@ -706,6 +728,7 @@ pub fn replace(a: &Array, old: &Array, new: &Array, count: &Array) -> Result<Arr
             }
             if left > 0 {
                 r.extend_from_slice(new);
+                kind.room(r.len() as i128)?;
             }
         }
         while !old.is_empty() && left > 0 {
@@ -714,10 +737,12 @@ pub fn replace(a: &Array, old: &Array, new: &Array, count: &Array) -> Result<Arr
             };
             r.extend_from_slice(&t[at..at + p]);
             r.extend_from_slice(new);
+            kind.room(r.len() as i128)?;
             at += p + old.len();
             left -= 1;
         }
         r.extend_from_slice(&t[at..]);
+        out.reserve(r.len())?;
         out.push(&r);
         Ok(())
     })?;
@@ -740,6 +765,7 @@ pub fn justify(a: &Array, width: &Array, fill: &Array, how: Justify) -> Result<A
     let shape = shape_of(&[a, width, fill])?;
     let fill = texts(fill, &shape)?;
     let width = ints(width, &shape, "width")?;
+    crate::memory::check(width.total(), 4)?;
     let mut out = Texts::with_capacity(width.len());
     each_text(a, &shape, |i, t| {
         let [f] = fill[i][..] else {
@@ -754,6 +780,7 @@ pub fn justify(a: &Array, width: &Array, fill: &Array, how: Justify) -> Result<A
             Justify::Right => marg,
             Justify::Center => marg / 2 + (marg & width[i] & 1),
         };
+        out.reserve((len + marg) as usize)?;
         let o = &mut out.chars;
         let end = o.len() + (len + marg) as usize;
         o.resize(o.len() + left as usize, f);
@@ -771,12 +798,16 @@ pub fn zfill(a: &Array, width: &Array) -> Result<Array> {
     let shape = shape_of(&[a, width])?;
     let width = ints(width, &shape, "width")?;
     let zero = u32::from(b'0');
+    crate::memory::check(width.total(), 4)?;
     let mut out = Texts::with_capacity(width.len());
     let mut r = Text::new();
     each_text(a, &shape, |i, t| {
         let w = width[i];
         let fill = (kind.room(i128::from(w.max(0)))? as i64 - t.len() as i64).max(0) as usize;
         r.clear();
+        out.reserve(fill + t.len())?;
+        r.try_reserve(fill + t.len())
+            .map_err(|_| crate::memory::out_of_memory(fill.saturating_mul(4)))?;
         r.resize(fill, zero);
         r.extend_from_slice(t);
         if fill > 0
@@ -835,8 +866,14 @@ pub(crate) fn multiply_capped(a: &Array, n: &Array, cap: Option<usize>) -> Resul
     let kind = Kind::of("multiply", a)?;
     let shape = shape_of(&[a, n])?;
     let n = ints(n, &shape, "i")?;
+    let t = texts(a, &shape)?;
+    let total = t.iter().enumerate().fold(0usize, |sum, (i, t)| {
+        let len = t.len().saturating_mul(n[i].max(0) as usize);
+        sum.saturating_add(cap.map_or(len, |cap| cap.min(len)))
+    });
+    crate::memory::check(total, 4)?;
     let mut out = Texts::with_capacity(n.len());
-    each_text(a, &shape, |i, t| {
+    for (i, t) in t.iter().enumerate() {
         let n = n[i].max(0) as usize;
         let len = match cap {
             Some(_) if t.len() as i128 * n as i128 > i128::from(i64::MAX) => {
@@ -845,10 +882,10 @@ pub(crate) fn multiply_capped(a: &Array, n: &Array, cap: Option<usize>) -> Resul
             Some(cap) => cap.min(t.len() * n),
             None => kind.room(t.len() as i128 * n as i128)?,
         };
+        out.reserve(len)?;
         out.chars.extend(t.iter().cycle().take(len));
         out.ends.push(out.chars.len());
-        Ok(())
-    })?;
+    }
     strings(kind, &out, &shape, None)
 }
 
@@ -868,6 +905,8 @@ pub fn expandtabs(a: &Array, tabsize: &Array) -> Result<Array> {
             match char::from_u32(c) {
                 Some('\t') if size > 0 => {
                     let n = size as usize - column % size as usize;
+                    r.try_reserve(n)
+                        .map_err(|_| crate::memory::out_of_memory(n.saturating_mul(4)))?;
                     r.resize(r.len() + n, u32::from(b' '));
                     column += n;
                 }
@@ -961,7 +1000,7 @@ pub type Table = HashMap<u32, Option<Vec<u32>>>;
 /// left out if that is `None`; the characters of `delete` left out first. In the width of `a`.
 pub fn translate(a: &Array, table: &Table, delete: &[u32]) -> Result<Array> {
     let kind = Kind::of("translate", a)?;
-    let shape = a.shape().to_vec();
+    let shape = shape_of(&[a])?;
     let mut out = Texts::with_capacity(a.len());
     for t in &texts(a, &shape)? {
         let mut r = Vec::with_capacity(t.len());
@@ -1043,7 +1082,7 @@ pub fn encode(a: &Array, encoding: &str, errors: &str) -> Result<Array> {
         Codec::Ascii => 0x80,
         Codec::Latin1 => 0x100,
     };
-    let shape = a.shape().to_vec();
+    let shape = shape_of(&[a])?;
     let mut out = Texts::with_capacity(a.len());
     for t in &texts(a, &shape)? {
         let mut r = Text::new();
@@ -1084,7 +1123,7 @@ pub fn decode(a: &Array, encoding: &str, errors: &str) -> Result<Array> {
         return Err(Error::Type("decode takes only bytes arrays".into()));
     }
     let (codec, errors) = (Codec::of(encoding)?, Errors::of(errors)?);
-    let shape = a.shape().to_vec();
+    let shape = shape_of(&[a])?;
     let mut out = Texts::with_capacity(a.len());
     for t in &texts(a, &shape)? {
         let bytes: Vec<u8> = t.iter().map(|&c| c as u8).collect();
@@ -1281,14 +1320,14 @@ impl Spec {
         let digits = match conv.to_ascii_lowercase() {
             'e' => exp_form(v.abs(), p, self.alt),
             'f' => {
-                let s = format!("{:.p$}", v.abs());
+                let s = exact_fixed(v.abs(), p);
                 if self.alt && p == 0 { s + "." } else { s }
             }
             _ => {
                 let p = p.max(1);
                 let x = exp_of(v.abs(), p - 1);
-                let s = if (-4..p as i32).contains(&x) {
-                    format!("{:.*}", (p as i32 - 1 - x) as usize, v.abs())
+                let s = if (-4..p as i64).contains(&i64::from(x)) {
+                    exact_fixed(v.abs(), (p as i64 - 1 - i64::from(x)) as usize)
                 } else {
                     exp_form(v.abs(), p - 1, self.alt)
                 };
@@ -1306,7 +1345,7 @@ impl Spec {
 
 /// The decimal exponent of `v` written with `p` digits after the point.
 fn exp_of(v: f64, p: usize) -> i32 {
-    let s = format!("{v:.p$e}");
+    let s = exact_sci(v, p);
     s.rsplit('e')
         .next()
         .and_then(|x| x.parse().ok())
@@ -1315,7 +1354,7 @@ fn exp_of(v: f64, p: usize) -> i32 {
 
 /// `v` as `%.{p}e` writes it: `1.500000e+00`.
 fn exp_form(v: f64, p: usize, alt: bool) -> String {
-    let s = format!("{v:.p$e}");
+    let s = exact_sci(v, p);
     let (m, x) = s.split_once('e').unwrap_or((&s, "0"));
     let x: i32 = x.parse().unwrap_or(0);
     let dot = if alt && p == 0 { "." } else { "" };
@@ -1372,7 +1411,7 @@ fn format_one(kind: Kind, format: &[u32], value: &Value) -> Result<Text> {
         spec.width = kind.room(number(&mut i) as i128)?;
         if at(i) == Some('.') {
             i += 1;
-            spec.precision = Some(number(&mut i));
+            spec.precision = Some(kind.room(number(&mut i) as i128)?);
         }
         while matches!(at(i), Some('h' | 'l' | 'L')) {
             i += 1;

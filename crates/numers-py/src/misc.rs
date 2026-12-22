@@ -80,9 +80,13 @@ pub fn _same_locations(
 /// See https://numpy.org/doc/stable/reference/generated/numpy.base_repr.html
 #[pyfunction]
 #[pyo3(signature = (number, base=2, padding=0))]
-pub fn base_repr(number: i64, base: u32, padding: usize) -> PyResult<String> {
-    misc::base_repr(number, base, padding)
-        .map_err(|_| PyValueError::new_err("Bases greater than 36 not handled in base_repr."))
+pub fn base_repr(py: Python<'_>, number: i64, base: u32, padding: usize) -> PyResult<String> {
+    misc::base_repr(number, base, padding).map_err(|e| match e {
+        numers::Error::InvalidValue => {
+            PyValueError::new_err("Bases greater than 36 not handled in base_repr.")
+        }
+        e => crate::error::to_py(py, e, "base_repr"),
+    })
 }
 
 /// The binary text of an integer, in two's complement with a width.
@@ -90,9 +94,11 @@ pub fn base_repr(number: i64, base: u32, padding: usize) -> PyResult<String> {
 /// See https://numpy.org/doc/stable/reference/generated/numpy.binary_repr.html
 #[pyfunction]
 #[pyo3(signature = (num, width=None))]
-pub fn binary_repr(num: i64, width: Option<usize>) -> PyResult<String> {
-    misc::binary_repr(num, width)
-        .map_err(|_| PyValueError::new_err("Insufficient bit width provided"))
+pub fn binary_repr(py: Python<'_>, num: i64, width: Option<usize>) -> PyResult<String> {
+    misc::binary_repr(num, width).map_err(|e| match e {
+        numers::Error::InvalidValue => PyValueError::new_err("Insufficient bit width provided"),
+        e => crate::error::to_py(py, e, "binary_repr"),
+    })
 }
 
 fn trim(t: &str) -> PyResult<Trim> {

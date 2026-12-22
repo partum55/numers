@@ -85,6 +85,8 @@ pub fn polyder(py: Python<'_>, p: &Obj<'_>, m: usize) -> PyResult<Py<PyAny>> {
 #[pyo3(signature = (p, m=1, k=None))]
 pub fn polyint(py: Python<'_>, p: &Obj<'_>, m: usize, k: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
     let x = arr(p)?;
+    // A constant for each step.
+    numers::memory::fits::<[f64; 2]>(m).map_err(|e| to_py(py, e, "polyint"))?;
     let k: Vec<f64> = match k.filter(|k| !k.is_none()) {
         Some(k) => k
             .extract::<f64>()

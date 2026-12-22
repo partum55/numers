@@ -17,7 +17,7 @@ use numers::{Array, Casting, DType, Error, Scalar};
 use crate::array::{_matmul, PyArray, casting_name, no_loop, result, ufunc_with};
 use crate::convert::{foreign, index_key, parse_order, to_array};
 use crate::dtype::{PyDType, to_dtype};
-use crate::error::{deprecated, guard, run, shape_text, to_py};
+use crate::error::{check_imaginary, deprecated, guard, run, shape_text, to_py};
 use crate::scalar::{Operand, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -1093,8 +1093,13 @@ impl PyUfunc {
             where_: mask.as_ref(),
             ..Default::default()
         };
-        let r = run(py, "reduce", || op.reduce(&a, axes.as_deref(), opts))?
-            .map_err(|e| reduction_error(py, op, e, "reduce", dtype.is_some()))?;
+        if let Some(d) = dtype {
+            check_imaginary(py, a.dtype(), d)?;
+        }
+        let r = run(py, "reduce", || {
+            numers::reporting_casts("reduce", || op.reduce(&a, axes.as_deref(), opts))
+        })?
+        .map_err(|e| reduction_error(py, op, e, "reduce", dtype.is_some()))?;
         wrapped(py, wrap, keep_array(py, result(py, r, out)?, keep)?)
     }
 
@@ -1118,8 +1123,11 @@ impl PyUfunc {
         let ([out], _) = out.one()?;
         let wrap = wrapper(array).filter(|_| out.is_none());
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
+        if let Some(d) = dtype {
+            check_imaginary(py, a.dtype(), d)?;
+        }
         let r = run(py, "accumulate", || {
-            op.accumulate(&a, axis, dtype, o.as_ref())
+            numers::reporting_casts("accumulate", || op.accumulate(&a, axis, dtype, o.as_ref()))
         })?
         .map_err(|e| reduction_error(py, op, e, "accumulate", dtype.is_some()))?;
         wrapped(py, wrap, result(py, r, out)?)
@@ -1146,8 +1154,11 @@ impl PyUfunc {
         let ([out], _) = out.one()?;
         let wrap = wrapper(array).filter(|_| out.is_none());
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
+        if let Some(d) = dtype {
+            check_imaginary(py, a.dtype(), d)?;
+        }
         let r = run(py, "reduceat", || {
-            op.reduceat(&a, &at, axis, dtype, o.as_ref())
+            numers::reporting_casts("reduceat", || op.reduceat(&a, &at, axis, dtype, o.as_ref()))
         })?
         .map_err(|e| reduction_error(py, op, e, "reduceat", dtype.is_some()))?;
         wrapped(py, wrap, result(py, r, out)?)

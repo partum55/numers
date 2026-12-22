@@ -1,5 +1,6 @@
 //! The thread's floating-point error policy (`seterr`/`geterr`) and print options
-//! (`set_printoptions`/`get_printoptions`, `array2string`), on the core's thread-local state.
+//! (`set_printoptions`/`get_printoptions`, `array2string`): the first in a context variable, as NumPy
+//! keeps it, the second in the core's thread-local state.
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
@@ -51,6 +52,17 @@ pub fn err_state(py: Python<'_>) -> PyResult<ErrState> {
     })
 }
 
+/// Whether the context ignores every error, without making its `ErrState`.
+pub fn all_ignored(py: Python<'_>) -> PyResult<bool> {
+    let state = state_var(py)?.call_method0("get")?;
+    for action in state.try_iter()? {
+        if action?.cast::<PyString>()?.to_str()? != "ignore" {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// `(divide, over, under, invalid)` of the context's `ErrState`.
 #[pyfunction]
 pub fn _geterr(py: Python<'_>) -> PyResult<Policy> {
@@ -85,8 +97,6 @@ pub fn _seterr(
         }
     }
     state_var(py)?.call_method1("set", (policy(s),))?;
-    // For the calls into the core that do not go through the guard.
-    numers::set_err(s);
     Ok(policy(old))
 }
 

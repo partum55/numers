@@ -33,6 +33,7 @@ use crate::kernels::element::{Bits, Cast, Element, Float, Number, RawBool, Reduc
 use crate::kernels::extreme;
 use crate::kernels::reduce::NUMPY_BUFFER;
 use crate::layout::{MAX_NDIM, Order, axis_order, normalize_axes, resolve_axis};
+use crate::signals::reporting_arithmetic;
 use crate::ufunc::assign;
 use crate::{Array, Scalar};
 
@@ -77,6 +78,14 @@ pub enum NanOp {
 }
 
 impl NanOp {
+    /// The ufunc that NumPy's version does its arithmetic with, as its warnings name it.
+    pub const fn ufunc_name(self) -> &'static str {
+        match self {
+            NanOp::Var | NanOp::Std => "multiply",
+            _ => "reduce",
+        }
+    }
+
     /// NumPy's `RuntimeWarning` for a slice without a result, which `errstate` does not govern;
     /// `None` for the reductions that have one for every slice.
     pub const fn empty_slice_warning(self) -> Option<&'static str> {
@@ -955,17 +964,24 @@ fn reduce_inner(
         None
     };
 
-    let (flat_result, flags) = dispatch_reduce(
-        &perm_a,
-        what,
-        dtype,
-        results,
-        n_kept,
-        inner_rows,
-        opts.ddof,
-        init_scalar,
-        mask_rows.as_deref(),
-    )?;
+    let dispatch = || {
+        dispatch_reduce(
+            &perm_a,
+            what,
+            dtype,
+            results,
+            n_kept,
+            inner_rows,
+            opts.ddof,
+            init_scalar,
+            mask_rows.as_deref(),
+        )
+    };
+    // NumPy's variance squares the deviations with a ufunc of its own, which reports.
+    let (flat_result, flags) = match what {
+        Var | Std => reporting_arithmetic("square", dispatch)?,
+        _ => dispatch()?,
+    };
     report(flags, op_name(what))?;
 
     // Move flat C-order result into K-order layout (or directly into `opts.out` if safe).
@@ -2735,7 +2751,10 @@ fn cumulate_impl(
         return Ok(result);
     }
 
-    if include_initial {
+    reporting_arithmetic("accumulate", || {
+        if !include_initial {
+            return run_cumulate_typed(&cast_src, &result, ax, multiply, skip_nan);
+        }
         // Compute regular cumulative into `result` shifted by 1 along `ax`, and set index 0 to identity.
         let init_val = if multiply {
             Scalar::one(target_dt)?
@@ -2748,9 +2767,8 @@ fn cumulate_impl(
             let tail = result.slice(ax, 1, 1, src.shape()[ax])?;
             run_cumulate_typed(&cast_src, &tail, ax, multiply, skip_nan)?;
         }
-    } else {
-        run_cumulate_typed(&cast_src, &result, ax, multiply, skip_nan)?;
-    }
+        Ok(())
+    })?;
 
     if let Some(o) = out {
         assign(o, &result)?;
@@ -3183,6 +3201,20 @@ pub fn nan_reduce(
 /// # Ok::<(), numers::Error>(())
 /// ```
 pub fn nan_reduce_with(
+    a: &Array,
+    what: NanOp,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+) -> Result<Array> {
+    let run = || nan_reduce_opts(a, what, axes, opts);
+    match what {
+        // The others compare with NaN, and report nothing but their empty slices.
+        NanOp::Min | NanOp::Max | NanOp::Ptp => run(),
+        _ => reporting_arithmetic(what.ufunc_name(), run),
+    }
+}
+
+fn nan_reduce_opts(
     a: &Array,
     what: NanOp,
     axes: Option<&[isize]>,

@@ -54,7 +54,7 @@ def qr(a, mode="reduced"):
         mode = "reduced"
     if mode in ("e", "economic"):
         _warnings.warn("The 'economic' option is deprecated.", DeprecationWarning, stacklevel=2)
-        return _n._decomp("qr_raw", a)[0].swapaxes(-1, -2)
+        return _n._decomp("qr_economic", a)
     if mode == "raw":
         return _n._decomp("qr_raw", a)
     if mode not in ("reduced", "complete", "r"):

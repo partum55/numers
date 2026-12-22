@@ -1,6 +1,7 @@
 """Warnings and the floating-point error state, against NumPy."""
 
 import asyncio
+import contextvars
 import re
 import warnings
 
@@ -121,7 +122,154 @@ CASES = [
     "np.nanmax(np.array([[np.nan, 1.]]), axis=0)",
     "np.nanmean([np.nan])",
     "np.nanvar([np.nan])",
+    # casts made through dtype=, out= and casting="unsafe"
+    "np.sum(np.array([1+1j]), dtype='f8')",
+    "np.mean(np.array([1+1j]), dtype='f8')",
+    "np.add.reduce(np.array([1+1j]), dtype='f8')",
+    "np.cumsum(np.array([1+1j]), dtype='f8')",
+    "np.var(np.array([1+1j]), dtype='f8')",
+    "np.nansum(np.array([1+1j]), dtype='f8')",
+    "np.stack([np.array([1+1j])], dtype='f8', casting='unsafe')",
+    "np.concatenate([np.array([1+1j])], dtype='f8', casting='unsafe')",
+    "np.concatenate([np.array([1e300])], dtype='f4')",
+    "np.stack([np.array([1e300])], dtype='f4')",
+    "np.linspace(0, 1e300, 2, dtype='f4')",
+    "np.array(['1e300']).astype('f4')",
+    "np.linspace(0, 1e300, 2, dtype='e')",
+    "np.logspace(0, 300, 2, dtype='f4')",
+    "assert np.linspace(0, 1, 3, dtype='f2').tolist() == [0, 0.5, 1]",
+    "np.sum(np.array([1e300]), dtype='f4')",
+    "assert np.full(2, 1j, dtype='f8').tolist() == [0, 0]",
+    "assert np.full(2, np.nan, dtype='i4').shape == (2,)",
+    "np.full_like(np.zeros(2), 1j)",
+    "a = np.zeros(1, 'f4'); a += np.array([1e300])",
+    "np.add(np.array([1e300]), 0, out=np.zeros(1, 'f4'))",
+    "np.add(np.array([np.nan]), 0, out=np.zeros(1, 'i4'), casting='unsafe')",
+    "np.add(np.array([1e300]), 0, out=np.zeros(1, 'f4'), where=np.array([True]))",
+    "np.add(np.array([1e300]), 0, out=np.zeros(1, 'f4'), where=np.array([False]))",
+    "np.add.reduce(np.array([1e300]), out=np.zeros((), 'f4'))",
+    "np.sqrt(np.array([1e300]), out=np.zeros(1, 'e'))",
+    "np.copyto(np.zeros(2, 'f4'), np.array([1e300, 1.]), where=[False, True])",
+    "a = np.zeros((300, 300), 'f4'); a[1:] = np.full((299, 300), 1e300)",
+    # matrix products
+    "np.matmul(np.array([[60000]], 'f2'), np.array([[60000]], 'f2'))",
+    "np.dot(np.array([60000], 'f2'), np.array([60000], 'f2'))",
+    "np.matmul(np.array([[1e200]]), np.eye(1), out=np.zeros((1, 1), 'f4'))",
+    "np.vecdot([1e308], [10.])",
+    "np.outer([1e308], [10.])",
+    "np.kron([1e308], [10.])",
+    "np.inner([1e308], [10.])",
+    "np.tensordot([1e308], [10.], 1)",
+    "np.dot(2., np.array([1e308]))",
+    "np.dot(np.array([1e308, np.nan]), np.array([10., 1]))",
+    "np.matmul(np.full((200, 200), 1e200), np.full((200, 200), 1e200))",
+    "np.matmul(np.full((200, 200), np.nan), np.eye(200))",
+    "np.matmul(np.full((2, 2), np.nan + 0j), np.eye(2))",
+    "np.einsum('i,i', np.array([1e308]), np.array([10.]))",
+    "np.einsum('i->', np.array([1e308, 1e308]))",
+    "np.vdot(np.array([1e308]), np.array([10.]))",
+    # reductions and accumulations
+    "np.cumsum(np.array([1e308, 1e308]))",
+    "np.cumprod(np.array([1e308, 10.]))",
+    "np.cumsum(np.array([np.inf, -np.inf]))",
+    "np.nancumsum(np.array([1e308, 1e308]))",
+    "np.cumsum(np.array([np.nan, 1.]))",
+    "np.var([1e308, -1e308])",
+    "np.std([1e200, -1e200])",
+    "np.var([np.nan, 1.])",
+    "np.linalg.norm([1e200, 1e200])",
+    "np.linalg.norm([np.nan, 1.])",
+    "np.nanmean([np.inf, -np.inf])",
+    "np.nansum([np.inf, -np.inf])",
+    "np.nanprod([1e308, 10.])",
+    "np.nanvar([1e308, -1e308])",
+    "np.nansum([np.nan, 1.])",
+    "np.nanmean([[np.nan, 1.], [2., np.nan]], axis=0)",
+    "np.nanstd([np.nan, 1., 2.])",
+    "np.sum(np.array([1e308, 1e308]))",
+    "np.round(np.array([1e308]), 2)",
+    "np.round(np.array([np.nan, 1.25]), 1)",
+    "np.trapezoid([1e308, 1e308])",
+    "np.trapezoid([np.nan, 1.])",
+    # rot90 and the triangles with floats or huge integers
+    "assert np.rot90(np.eye(2), 2**70).tolist() == np.eye(2).tolist()",
+    "np.rot90(np.eye(2), np.nan)",
+    "np.rot90(np.eye(2), np.inf)",
+    "assert np.tril(np.ones((2, 2)), 0.5).sum() == 4",
+    "assert np.triu(np.ones((2, 2)), 1.5).sum() == 0",
+    # datetime parsing
+    "np.datetime64('x' * 200)",
+    "np.array([b'\\xffbad']).astype('M8[us]')",
 ]
+
+TRIANGLES = [
+    "np.tri(3, k=0.5)",
+    "np.tri(3, 2.5, k=-0.5)",
+    "np.tri(2.5, k=1.7)",
+    "np.tri(3, k=-1.7)",
+    "np.tri(3, k=1e300)",
+    "np.tri(3, k=-1e300)",
+    "np.tri(3, k=np.nan)",
+    "np.tri(np.nan)",
+    "np.tri(-np.inf)",
+    "np.tri(3, k=2**70)",
+    "np.tri(-2**70)",
+    "np.triu_indices(3, 1.5)",
+    "np.triu_indices(3, 0.5)",
+    "np.tril_indices(3, 0.5)",
+    "np.tril_indices(3, -0.5)",
+    "np.triu_indices(2**70)",
+    "np.triu_indices(2**62)",
+    "np.tril_indices(2**70)",
+    "np.triu_indices(3, 2**70)",
+    "np.triu_indices(3, np.nan)",
+    "np.triu_indices_from(np.eye(3), 1.5)",
+    "np.tril_indices_from(np.eye(3), 0.5)",
+    "np.tril(np.ones((2, 2)), np.nan)",
+    "np.tril(np.ones(3), 0.5)",
+    "np.tril(np.ones((2, 2)), 2**70)",
+]
+
+
+def made(mod, source):
+    """The values ``source`` gives, or the kind of its error."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = eval(source, {"np": mod})
+    except Exception as e:
+        return type(e).__name__
+    return [(a.shape, a.tolist()) for a in (r if isinstance(r, tuple) else [r])]
+
+
+@pytest.mark.parametrize("source", TRIANGLES)
+def test_triangles_like_numpy(source):
+    assert made(nr, source) == made(np, source)
+
+
+@pytest.mark.parametrize("shape", [(), (7,)])
+def test_one_state_for_every_function(shape):
+    # median and cov look at the context's state, not at the thread's.
+    ctx = contextvars.copy_context()
+    ctx.run(nr.seterr, all="ignore")
+    with pytest.warns(RuntimeWarning, match="invalid value"):
+        nr.median(nr.zeros((0, *shape)), axis=0)
+    with pytest.warns(RuntimeWarning, match="divide by zero"):
+        nr.cov([[1.0]])
+
+
+def test_ignore_all_still_names_empty_slices():
+    with nr.errstate(all="ignore"), pytest.warns(RuntimeWarning, match="Mean of empty slice"):
+        nr.nanmean(nr.full(100_000, nr.nan))
+
+
+def test_large_casts_report_from_every_thread():
+    a = nr.zeros(10**6)
+    a[-1] = 1e300
+    f = nr.zeros(10**6, "f4")
+    for source in ("a.astype('f4')", "f[:] = a", "np.copyto(f, a)", "np.array(a, 'f4')"):
+        with pytest.warns(RuntimeWarning, match="overflow encountered in cast"):
+            exec(source, {"np": nr, "a": a, "f": f})
 
 
 @pytest.mark.parametrize("source", CASES)

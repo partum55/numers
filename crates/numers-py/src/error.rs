@@ -48,6 +48,10 @@ pub fn run<T: Send>(
 /// Calls on fewer elements keep the GIL: to release it and take it back costs more than they do.
 const RELEASE_GIL: usize = 4096;
 
+/// Calls on fewer elements do not look whether all errors are ignored: it would cost more than
+/// finding them does.
+const LOOK_AHEAD: usize = 1 << 14;
+
 /// [`run`] for a call that works on about `work` elements.
 pub fn run_sized<T: Send>(
     py: Python<'_>,
@@ -55,7 +59,12 @@ pub fn run_sized<T: Send>(
     work: usize,
     f: impl FnOnce() -> numers::Result<T> + Send,
 ) -> PyResult<numers::Result<T>> {
-    let (out, events) = capture(py, work, f);
+    // With all errors ignored the loops need not look for any.
+    let action = match work >= LOOK_AHEAD && crate::options::all_ignored(py)? {
+        true => ErrAction::Ignore,
+        false => ErrAction::Warn,
+    };
+    let (out, events) = capture_as(py, work, action, f);
     // A failed call raises its error alone, as NumPy stops at the first problem.
     if out.is_ok() && !events.is_empty() {
         signal(py, op, events)?;
@@ -70,7 +79,16 @@ pub fn capture<T: Send>(
     work: usize,
     f: impl FnOnce() -> numers::Result<T> + Send,
 ) -> (numers::Result<T>, Vec<FpEvent>) {
-    let all = || with_errstate(ErrState::all(ErrAction::Warn), f);
+    capture_as(py, work, ErrAction::Warn, f)
+}
+
+fn capture_as<T: Send>(
+    py: Python<'_>,
+    work: usize,
+    action: ErrAction,
+    f: impl FnOnce() -> numers::Result<T> + Send,
+) -> (numers::Result<T>, Vec<FpEvent>) {
+    let all = || with_errstate(ErrState::all(action), f);
     match work < RELEASE_GIL {
         true => capture_events(all),
         false => py.detach(|| capture_events(all)),
@@ -82,13 +100,13 @@ pub fn capture<T: Send>(
 pub fn signal(py: Python<'_>, op: &str, mut events: Vec<FpEvent>) -> PyResult<()> {
     let state = crate::options::err_state(py)?;
     let status = events.iter().fold(0, |bits, e| bits | e.flags.bits());
-    // NumPy names the casts inside an operation `cast`.
-    let cast = |e: &FpEvent| e.op == "cast";
+    // NumPy names the casts inside an operation `cast`, and the squares of a variance `square`.
+    let cast = |e: &FpEvent| e.op == "cast" || e.op == "square";
     events.sort_by_key(|e| (!cast(e), e.flags.bits()));
     events.dedup_by_key(|e| (cast(e), e.flags.bits()));
     for e in events {
         let kind = e.flags.label();
-        let op = if cast(&e) { "cast" } else { op };
+        let op = if cast(&e) { e.op.as_str() } else { op };
         let msg = format!("{kind} encountered in {op}");
         // `numers.seterrcall` keeps its function here.
         let errcall = || {
@@ -132,12 +150,28 @@ fn warn(py: Python<'_>, msg: &str) -> PyResult<()> {
 /// Warns as NumPy does when the elements of `src` are cast to `to`: `ComplexWarning` for the
 /// imaginary parts it drops, and the floating-point errors of values that do not fit.
 pub fn check_cast(py: Python<'_>, src: &Array, to: DType) -> PyResult<()> {
-    if numers::discards_imaginary(src.dtype(), to) {
-        complex_warning(py)?;
-    }
+    check_imaginary(py, src.dtype(), to)?;
     guard_sized(py, "cast", src.len(), || {
         numers::report_fp(numers::cast_flags(src, to)?, "cast")
     })
+}
+
+/// `ComplexWarning` if a cast from `from` to `to` drops imaginary parts.
+pub fn check_imaginary(py: Python<'_>, from: DType, to: DType) -> PyResult<()> {
+    match numers::discards_imaginary(from, to) {
+        true => complex_warning(py),
+        false => Ok(()),
+    }
+}
+
+/// [`guard_sized`] for a call whose casts NumPy warns about.
+pub fn guard_casts<T: Send>(
+    py: Python<'_>,
+    op: &str,
+    work: usize,
+    f: impl FnOnce() -> numers::Result<T> + Send,
+) -> PyResult<T> {
+    guard_sized(py, op, work, || numers::reporting_casts("cast", f))
 }
 
 /// [`check_cast`] of one value, without its `ComplexWarning`. NumPy does not report underflow for
@@ -165,11 +199,14 @@ pub fn deprecated(py: Python<'_>, msg: &str) -> PyResult<()> {
     PyErr::warn(py, &py.get_type::<PyDeprecationWarning>(), &msg, 1)
 }
 
-/// An integer argument where NumPy still takes a float: the number, and the deprecation warning
-/// for it, which the function gives once however many of its arguments need one.
-pub struct Lenient {
-    pub value: f64,
-    pub warning: Option<String>,
+/// An integer argument where NumPy still takes a float.
+pub enum Lenient {
+    Int(isize),
+    /// An integer that does not fit the machine's.
+    Huge,
+    /// Anything else that is a number, and the deprecation warning for it, which a function gives
+    /// once however many of its arguments need one.
+    Float(f64, String),
 }
 
 impl<'a, 'py> FromPyObject<'a, 'py> for Lenient {
@@ -178,27 +215,20 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Lenient {
     fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         let flag = obj.is_instance_of::<PyBool>() || obj.get_type().name()? == "bool";
         let int = obj.extract::<isize>();
-        if !flag && let Ok(i) = int {
-            return Ok(Lenient::from(i));
+        match &int {
+            Ok(i) if !flag => return Ok(Lenient::Int(*i)),
+            Err(e) if e.is_instance_of::<PyOverflowError>(obj.py()) => return Ok(Lenient::Huge),
+            _ => {}
         }
         let Ok(value) = obj.extract::<f64>() else {
-            return int.map(Lenient::from);
+            return int.map(Lenient::Int);
         };
-        let warning = Some(format!(
+        let warning = format!(
             "Cannot convert {} safely to an integer. This will raise an error in future versions \
              (Deprecated NumPy 2.5)",
             obj.get_type().name()?
-        ));
-        Ok(Lenient { value, warning })
-    }
-}
-
-impl From<isize> for Lenient {
-    fn from(value: isize) -> Self {
-        Lenient {
-            value: value as f64,
-            warning: None,
-        }
+        );
+        Ok(Lenient::Float(value, warning))
     }
 }
 

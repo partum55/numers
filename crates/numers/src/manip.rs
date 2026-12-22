@@ -286,7 +286,10 @@ pub fn copyto(dst: &Array, src: &Array, casting: Casting, where_: Option<&Array>
         detach_if_shares(dst, &b_src)
     } else {
         let tmp = Array::alloc_k_order(dst.dtype(), dst.shape(), &[&b_src, dst])?;
-        cast_into_array(&b_src, &tmp, casting == Casting::Unsafe)?;
+        // Only the values that are copied can be lost.
+        crate::signals::masked_cast(&b_src, &b_mask, dst.dtype(), || {
+            cast_into_array(&b_src, &tmp, casting == Casting::Unsafe)
+        })?;
         tmp
     };
 

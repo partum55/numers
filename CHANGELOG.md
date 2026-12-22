@@ -75,6 +75,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   empty input to `loadtxt` and `genfromtxt`, and NumPy's `DeprecationWarning`s for the names numers has.
 - `astype(casting='same_value')` raises for a value that would change.
 - `dtype` reads `'3S'` as `S3` in a field list, and `linalg.qr` takes the deprecated modes `'full'` and `'economic'`.
+- The same warnings come from casts made through `dtype=`, `out=` and `full`, from accumulations, variances, norms,
+  the NaN reductions, rounding and the other matrix products; `einsum` and `vdot` report none, as in NumPy. Casts find
+  what they lose in their own pass.
+- `tri`, `tril`, `triu` and the triangle indices count a float size or diagonal as NumPy does, and `rot90` takes a
+  `k` of any size. A datetime parsing error shows at most 100 characters of the text.
+- `linspace` into `float16` no longer rounds its values down to whole numbers.
 
 ## [1.1.0] - 2026-12-21
 

@@ -1,11 +1,14 @@
 //! What NumPy warns about beyond the ufunc loops: casts that lose a value, `casting="same_value"`
 //! and integer scalar arithmetic that wraps around.
 
+use std::cell::Cell;
+
 use crate::array::Array;
 use crate::dtype::DType;
-use crate::err_state::{FpFlags, report};
+use crate::err_state::{ErrAction, ErrState, FpFlags, get_err, report, with_errstate};
 use crate::error::{Error, Result};
 use crate::half::f16;
+use crate::index::{IndexItem, IndexOutput};
 use crate::kernels::complex::Complex;
 use crate::scalar::Scalar;
 use crate::ufunc::Ufunc;
@@ -27,7 +30,7 @@ fn float_bits(d: DType) -> u32 {
 
 /// What casting a value can lose, by the dtypes alone.
 #[derive(Clone, Copy)]
-enum Narrowing {
+pub(crate) enum Narrowing {
     /// A float into an integer: valid only inside `[low, high)` or `(low, high)`.
     ToInt(f64, f64),
     /// Into a float that overflows from `over` and is subnormal below `tiny`.
@@ -67,27 +70,100 @@ fn narrowing(from: DType, to: DType) -> Option<Narrowing> {
 }
 
 impl Narrowing {
-    /// The flags of one real part, as bits; without branches, so that a scan vectorizes.
+    /// The flags of one real part, as bits; without branches, so that a loop vectorizes.
     #[inline(always)]
-    fn flags(self, x: f64) -> u8 {
+    pub(crate) fn flags(self, x: f64) -> u8 {
         match self {
             Narrowing::ToInt(low, high) => {
                 u8::from(!((x > low) & (x < high))) * FpFlags::INVALID.bits()
             }
             Narrowing::ToFloat { over, tiny, bits } => {
                 let m = x.abs();
-                let mut f = u8::from((m >= over) & (m < f64::INFINITY)) * FpFlags::OVER.bits();
-                if (m < tiny) & (x != 0.0) {
-                    let back = match bits {
-                        16 => f16::from_f64(x).to_f64(),
-                        _ => f64::from(x as f32),
-                    };
-                    f |= u8::from(back != x) * FpFlags::UNDER.bits();
-                }
-                f
+                let small = (m < tiny) & (x != 0.0);
+                // float16 has no hardware conversion: only tiny values pay for it.
+                let under = match bits {
+                    16 => small && f16::from_f64(x).to_f64() != x,
+                    _ => small & (f64::from(x as f32) != x),
+                };
+                u8::from((m >= over) & (m < f64::INFINITY)) * FpFlags::OVER.bits()
+                    | u8::from(under) * FpFlags::UNDER.bits()
             }
         }
     }
+}
+
+thread_local! {
+    /// The name under which the casts made now report what they lose; `None`: they do not.
+    static CASTS: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+fn with_casts<T>(name: Option<&'static str>, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<&'static str>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CASTS.set(self.0);
+        }
+    }
+    let _guard = Guard(CASTS.replace(name));
+    f()
+}
+
+/// Runs `f` so that every cast of numbers it makes reports the values that do not fit as errors
+/// of `name` (`"cast"` for a cast of its own, as NumPy words it). Casts report nothing otherwise.
+pub fn reporting_casts<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+    with_casts(Some(name), f)
+}
+
+/// Whether some floating-point error is not ignored.
+fn tracking() -> bool {
+    get_err() != ErrState::all(ErrAction::Ignore)
+}
+
+/// What a cast from `from` to `to` made now has to check, and under which name: `None` if it can
+/// lose nothing or nobody asks.
+pub(crate) fn watched_cast(from: DType, to: DType) -> Option<(Narrowing, &'static str)> {
+    let name = CASTS.get()?;
+    let narrowing = narrowing(from, to)?;
+    tracking().then_some((narrowing, name))
+}
+
+/// For a cast of `src` of which only the elements where `mask` is true are used: reports what
+/// those lose, and returns what `cast` makes without reporting.
+pub(crate) fn masked_cast<T>(
+    src: &Array,
+    mask: &Array,
+    to: DType,
+    cast: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let Some((_, name)) = watched_cast(src.dtype(), to) else {
+        return cast();
+    };
+    let out = with_casts(None, cast)?;
+    // The scan of everything is cheaper than the gather, and most often finds nothing.
+    if !cast_flags(src, to)?.is_empty() {
+        let (src, mask) = (src.broadcast_to(mask.shape())?, mask.clone());
+        if let IndexOutput::Array(used) = src.get(&[IndexItem::BoolMask(mask)])? {
+            report(cast_flags(&used, to)?, name)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Runs `f`, a float computation, and reports as `name` the overflow and invalid values it met,
+/// which the processor keeps. Its comparisons with NaN must be quiet ones.
+pub(crate) fn reporting_arithmetic<T>(name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !tracking() {
+        return f();
+    }
+    let (out, flags) = crate::kernels::par::errors_of(f);
+    let out = out?;
+    report(flags, name)?;
+    Ok(out)
+}
+
+/// Runs `f` without floating-point errors, for the functions of NumPy that never report any.
+pub(crate) fn silently<T>(f: impl FnOnce() -> T) -> T {
+    with_errstate(ErrState::all(ErrAction::Ignore), f)
 }
 
 macro_rules! scan {
@@ -234,38 +310,6 @@ pub fn check_same_value(src: &Array, cast: &Array) -> Result<()> {
         (true, _) => Err(error(": imag is not 0")),
         (_, true) => Err(error("")),
         _ => Ok(()),
-    }
-}
-
-/// Reports overflow and invalid values of a matrix product of `a` and `b` with the result `out`.
-/// Its loops show them only in what they gave, so the operands are read if `out` is not finite.
-pub(crate) fn report_product(out: &Array, a: &Array, b: &Array, name: &str) -> Result<()> {
-    // Bit 0 for a value that is not finite, bit 1 for a NaN.
-    let of = |x: f64| u8::from(!x.is_finite()) | u8::from(x.is_nan()) << 1;
-    let both = |z: (f64, f64)| of(z.0) | of(z.1);
-    let odd = |x: &Array| -> Result<u8> {
-        Ok(match x.dtype() {
-            DType::F64 => scan!(x, f64, of),
-            DType::F32 => scan!(x, f32, |v| of(f64::from(v))),
-            DType::F16 => scan!(x, f16, |v: f16| of(v.to_f64())),
-            DType::C128 => scan!(x, Complex<f64>, |z: Complex<f64>| both((z.re, z.im))),
-            DType::C64 => scan!(x, Complex<f32>, |z: Complex<f32>| {
-                both((f64::from(z.re), f64::from(z.im)))
-            }),
-            _ => 0,
-        })
-    };
-    let got = odd(out)?;
-    if got == 0 {
-        return Ok(());
-    }
-    let given = odd(a)? | odd(b)?;
-    if got & 2 != 0 && given & 2 == 0 {
-        report(FpFlags::INVALID, name)
-    } else if given == 0 {
-        report(FpFlags::OVER, name)
-    } else {
-        Ok(())
     }
 }
 

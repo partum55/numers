@@ -432,7 +432,8 @@ pub(crate) fn cast_into_array(src: &Array, dst: &Array, unsafe_cast: bool) -> Re
     };
     let from = b_src.dtype();
     let to = dst.dtype();
-    if !from.is_complex() && !to.is_complex() {
+    // `assign` has the loops that find what a cast loses.
+    if !from.is_complex() && !to.is_complex() || crate::signals::watched_cast(from, to).is_some() {
         return crate::ufunc::assign(dst, &b_src);
     }
     match (from, to) {
@@ -1027,6 +1028,10 @@ fn complex_vec_to_dtype(data: Vec<Complex<f64>>, dtype: DType) -> Result<Array> 
 
 fn f64_vec_to_dtype(values: Vec<f64>, dtype: DType, floor_ints: bool) -> Result<Array> {
     let n = values.len();
+    // Into a narrower float, let `astype` report what does not fit.
+    if crate::signals::watched_cast(DType::F64, dtype).is_some() && !dtype.is_integer() {
+        return Array::from_vec(values, &[n])?.astype(dtype);
+    }
     match dtype {
         DType::F64 => Array::from_vec(values, &[n]),
         DType::F32 => Array::from_vec(values.into_iter().map(|v| v as f32).collect(), &[n]),
@@ -1040,7 +1045,13 @@ fn f64_vec_to_dtype(values: Vec<f64>, dtype: DType, floor_ints: bool) -> Result<
         _ => {
             let scalars: Vec<Scalar> = values
                 .into_iter()
-                .map(|v| Scalar::F64(if floor_ints { v.floor() } else { v }))
+                .map(|v| {
+                    Scalar::F64(if floor_ints && dtype.is_integer() {
+                        v.floor()
+                    } else {
+                        v
+                    })
+                })
                 .collect();
             vec_from_scalars(scalars, dtype, &[n])
         }
@@ -1226,6 +1237,30 @@ pub fn eye(n: usize, m: Option<usize>, k: isize, dtype: DType, order: Order) -> 
 /// Square identity matrix of size `n x n` (`numpy.identity`).
 pub fn identity(n: usize, dtype: DType) -> Result<Array> {
     eye(n, Some(n), 0, dtype, Order::C)
+}
+
+/// A number of rows or columns given as a float, counted as NumPy's `arange(n)` counts it.
+pub fn float_size(n: f64) -> Result<usize> {
+    if n.is_nan() {
+        return Err(Error::value("arange: cannot compute length"));
+    }
+    if n.abs() >= 9_223_372_036_854_775_808.0 {
+        return Err(Error::value("Maximum allowed size exceeded"));
+    }
+    Ok(n.ceil().max(0.0) as usize)
+}
+
+/// The columns and the diagonal of `tri(_, m, k)` when a float is among the two. NumPy compares
+/// its row numbers with `arange(-k, m - k)` in integers, so a huge `k` leaves no column, and a
+/// `k` between 0 and 1 (both ends of a step cut to 0) leaves every element.
+pub fn float_tri(m: f64, k: f64) -> Result<(usize, isize)> {
+    let columns = float_size((m - k) + k)?;
+    let k = if k > 0.0 && k < 1.0 {
+        columns as isize
+    } else {
+        k as isize
+    };
+    Ok((columns, k))
 }
 
 /// 2-D array with ones at and below the `k`-th diagonal and zeros above (`numpy.tri`).
@@ -1540,6 +1575,12 @@ pub fn indices_sparse(dims: &[usize], dtype: DType) -> Result<Vec<Array>> {
 }
 
 fn tri_indices_impl(n: usize, m: usize, k: isize, upper: bool) -> Result<(Array, Array)> {
+    // NumPy makes an `n` by `m` mask first: a size too large for that is refused, not counted.
+    let cells = n.checked_mul(m);
+    if cells.is_none_or(|cells| Vec::<bool>::new().try_reserve_exact(cells).is_err()) {
+        return Err(Error::value("array is too big"));
+    }
+    let n = if m == 0 { 0 } else { n };
     let count = tri_indices_count(n, m, k, upper);
     let mut rows = Vec::with_capacity(count);
     let mut cols = Vec::with_capacity(count);

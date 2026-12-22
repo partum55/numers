@@ -13,7 +13,7 @@ use numers::{Array, DType, IndexMode, Order};
 use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::{parse_order, to_array};
 use crate::dtype::to_dtype;
-use crate::error::{deprecated, guard, guard_sized};
+use crate::error::{check_imaginary, deprecated, guard, guard_sized};
 use crate::scalar::{Operand, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -99,8 +99,13 @@ fn reduce(
         initial,
         where_: mask.as_ref(),
     };
+    if let Some(d) = opts.dtype {
+        check_imaginary(py, a.dtype(), d)?;
+    }
     let r = guard_sized(py, op, a.len(), || {
-        numers::reduce::reduce_with(&a, what, axes.as_deref(), opts)
+        numers::reporting_casts("reduce", || {
+            numers::reduce::reduce_with(&a, what, axes.as_deref(), opts)
+        })
     })
     .map_err(|e| no_identity(py, e, op))?;
     result(py, r, out)
@@ -141,7 +146,9 @@ pub fn write_out(
             crate::error::shape_text(r.shape())
         )));
     };
-    guard(py, op, || numers::ufunc::assign(&dst, &r))
+    guard(py, op, || {
+        numers::reporting_casts("cast", || numers::ufunc::assign(&dst, &r))
+    })
 }
 
 fn truthy(o: Option<&Obj<'_>>) -> PyResult<Option<bool>> {
@@ -352,13 +359,13 @@ reduction!(
     sum,
     "The sum of the elements along the given axes.",
     Reduction::Sum,
-    "add"
+    "reduce"
 );
 reduction!(
     prod,
     "The product of the elements along the given axes.",
     Reduction::Prod,
-    "multiply"
+    "reduce"
 );
 
 macro_rules! extreme {
@@ -556,7 +563,12 @@ macro_rules! cumulative {
                 out: Option<Bound<'_, PyArray>>,
             ) -> PyResult<Py<PyAny>> {
                 let (a, dtype, o) = (inner(slf), dtype_opt(dtype)?, out_inner(&out));
-                let r = guard(slf.py(), $op, || $f(&a, axis, dtype, o.as_ref()))?;
+                if let Some(d) = dtype {
+                    check_imaginary(slf.py(), a.dtype(), d)?;
+                }
+                let r = guard(slf.py(), $op, || {
+                    numers::reporting_casts($op, || $f(&a, axis, dtype, o.as_ref()))
+                })?;
                 result(slf.py(), r, out)
             }
         }
@@ -567,13 +579,13 @@ cumulative!(
     cumsum,
     "The cumulative sum along an axis.",
     numers::reduce::cumsum,
-    "add"
+    "accumulate"
 );
 cumulative!(
     cumprod,
     "The cumulative product along an axis.",
     numers::reduce::cumprod,
-    "multiply"
+    "accumulate"
 );
 
 #[pymethods]
@@ -759,7 +771,9 @@ impl PyArray {
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
-        let r = guard(slf.py(), "round", || numers::math_fn::round(&a, decimals))?;
+        let r = guard(slf.py(), "multiply", || {
+            numers::math_fn::round(&a, decimals)
+        })?;
         into_out(slf.py(), r, out)
     }
 
@@ -1078,7 +1092,9 @@ impl PyArray {
         let r = r.bind(slf.py());
         let r = to_array(r, None)?.0;
         let a = inner(slf);
-        guard(slf.py(), "matmul", || numers::ufunc::assign(&a, &r))
+        guard(slf.py(), "matmul", || {
+            numers::reporting_casts("matmul", || numers::ufunc::assign(&a, &r))
+        })
     }
 
     #[setter(real)]

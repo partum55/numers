@@ -4,6 +4,8 @@ use std::hint::black_box;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::err_state::FpFlags;
+
 /// The pool: `NUMERS_NUM_THREADS` threads, or one per logical processor. None for one thread, and
 /// in a child process after `fork`, which has none of the threads of its parent.
 fn pool() -> Option<&'static rayon::ThreadPool> {
@@ -78,6 +80,28 @@ fn raise(errors: u32) {
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = errors;
+}
+
+/// `f()`, and the overflow and invalid errors its arithmetic raised on any thread of the pool.
+pub(crate) fn errors_of<R>(f: impl FnOnce() -> R) -> (R, FpFlags) {
+    let before = take_errors();
+    let out = black_box(f());
+    let errors = take_errors();
+    raise(before | errors);
+    // Invalid is bit 0 of MXCSR and of FPSR; overflow is bit 3 of the one and bit 2 of the other.
+    let over = if cfg!(target_arch = "aarch64") {
+        0x04
+    } else {
+        0x08
+    };
+    let mut flags = FpFlags::NONE;
+    if errors & 0x01 != 0 {
+        flags.insert(FpFlags::INVALID);
+    }
+    if errors & over != 0 {
+        flags.insert(FpFlags::OVER);
+    }
+    (out, flags)
 }
 
 /// Lets a value cross threads that the compiler cannot see are safe to cross.

@@ -975,6 +975,38 @@ impl Array {
         Ok(())
     }
 
+    /// [`Array::map_unary_into`] that also gathers, in the same pass, the bits `flags` gives for
+    /// the elements of `self`. It skips blocks in which every result is `quiet`.
+    pub(crate) fn map_unary_into_flagged<I: Item, O: Item>(
+        &self,
+        out: &Array,
+        f: impl Fn(I) -> O + Sync,
+        quiet: impl Fn(O) -> bool + Sync,
+        flags: impl Fn(I) -> u8 + Sync,
+    ) -> Result<u8> {
+        out.check_write_target(O::DTYPE)?;
+        self.check_dtype(I::DTYPE)?;
+        let b_src = self.broadcast_to(out.shape())?;
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let src = detach_if_overlaps(&b_src, out, true);
+        let sa = src.element_strides();
+        let so = out.element_strides();
+        // SAFETY: as for `map_unary_into`.
+        Ok(unsafe {
+            crate::kernels::walk::unary_fp(
+                out.shape(),
+                (src.as_ptr().cast::<I>(), &sa),
+                (out.as_ptr().cast::<O>(), &so),
+                f,
+                quiet,
+                |x, _| flags(x),
+                crate::kernels::walk::GRAIN,
+            )
+        })
+    }
+
     /// Applies binary `f` over broadcasted `self` and `other`, allocating the output in K-order.
     pub fn map_binary<A: Item, B: Item, O: Item>(
         &self,

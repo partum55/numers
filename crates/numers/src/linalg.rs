@@ -21,8 +21,8 @@ pub use crate::kernels::linalg_extra::{
 use crate::kernels::manip::diagonal_layout;
 use crate::kernels::par;
 use crate::layout::shape_text;
-use crate::signals::report_product;
-use crate::ufunc::{Arg, Ufunc, call};
+use crate::signals::{reporting_arithmetic, silently};
+use crate::ufunc::{Arg, Ufunc, call, narrow_report};
 use crate::{
     Array, Casting, CopyOrder, DType, Dims, Error, INTP, Item, MAX_NDIM, Order, Result, Scalar,
     axis_order, broadcast_shapes, can_cast, normalize_axes, promote_types, resolve_axis,
@@ -478,7 +478,7 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
     if run == DType::F16 {
         // NumPy's float16 matmul accumulates in float32.
-        return narrow(matmul(&widen(a)?, &widen(b)?)?);
+        return narrow_report(matmul(&widen(a)?, &widen(b)?)?, "matmul");
     }
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
@@ -562,7 +562,7 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
             matmul_complex::<$t>(x, y, &starts, dims, big)
         }};
     }
-    let out = match run {
+    reporting_arithmetic("matmul", || match run {
         DType::Bool => Array::from_vec(exact!(RawBool), &out_shape),
         DType::I8 => Array::from_vec(exact!(i8), &out_shape),
         DType::U8 => Array::from_vec(exact!(u8), &out_shape),
@@ -580,19 +580,13 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
             op: "matmul",
             dtype: d,
         }),
-    }?;
-    report_product(&out, &a, &b, "matmul")?;
-    Ok(out)
+    })
 }
 
 fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<Array> {
     if run == DType::F16 {
-        return narrow(flat_dot_sum(
-            &widen(a)?,
-            &widen(b)?,
-            DType::F32,
-            conjugate_a,
-        )?);
+        let wide = flat_dot_sum(&widen(a)?, &widen(b)?, DType::F32, conjugate_a)?;
+        return narrow_report(wide, "dot");
     }
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
@@ -610,41 +604,43 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
             out.set_scalar(&[], ScalarItemExt::from_item(acc))?;
         }};
     }
-    match run {
-        DType::Bool => sum_t!(RawBool),
-        DType::I8 => sum_t!(i8),
-        DType::U8 => sum_t!(u8),
-        DType::I16 => sum_t!(i16),
-        DType::U16 => sum_t!(u16),
-        DType::I32 => sum_t!(i32),
-        DType::U32 => sum_t!(u32),
-        DType::I64 => sum_t!(i64),
-        DType::U64 => sum_t!(u64),
-        DType::F32 => sum_t!(f32),
-        DType::F64 => sum_t!(f64),
-        DType::C64 => {
-            let sa = c_slice::<Complex<f32>>(&a_c)?;
-            let sb = c_slice::<Complex<f32>>(&b_c)?;
-            let mut acc = Complex::<f32>::zero();
-            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                let lhs = if conjugate_a { x.conj() } else { x };
-                acc += lhs * y;
+    reporting_arithmetic("dot", || {
+        match run {
+            DType::Bool => sum_t!(RawBool),
+            DType::I8 => sum_t!(i8),
+            DType::U8 => sum_t!(u8),
+            DType::I16 => sum_t!(i16),
+            DType::U16 => sum_t!(u16),
+            DType::I32 => sum_t!(i32),
+            DType::U32 => sum_t!(u32),
+            DType::I64 => sum_t!(i64),
+            DType::U64 => sum_t!(u64),
+            DType::F32 => sum_t!(f32),
+            DType::F64 => sum_t!(f64),
+            DType::C64 => {
+                let sa = c_slice::<Complex<f32>>(&a_c)?;
+                let sb = c_slice::<Complex<f32>>(&b_c)?;
+                let mut acc = Complex::<f32>::zero();
+                for (&x, &y) in sa.iter().zip(sb.iter()) {
+                    let lhs = if conjugate_a { x.conj() } else { x };
+                    acc += lhs * y;
+                }
+                out.set_scalar(&[], Scalar::C64(acc))?;
             }
-            out.set_scalar(&[], Scalar::C64(acc))?;
-        }
-        DType::C128 => {
-            let sa = c_slice::<Complex<f64>>(&a_c)?;
-            let sb = c_slice::<Complex<f64>>(&b_c)?;
-            let mut acc = Complex::<f64>::zero();
-            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                let lhs = if conjugate_a { x.conj() } else { x };
-                acc += lhs * y;
+            DType::C128 => {
+                let sa = c_slice::<Complex<f64>>(&a_c)?;
+                let sb = c_slice::<Complex<f64>>(&b_c)?;
+                let mut acc = Complex::<f64>::zero();
+                for (&x, &y) in sa.iter().zip(sb.iter()) {
+                    let lhs = if conjugate_a { x.conj() } else { x };
+                    acc += lhs * y;
+                }
+                out.set_scalar(&[], Scalar::C128(acc))?;
             }
-            out.set_scalar(&[], Scalar::C128(acc))?;
+            DType::F16 | crate::dtype::not_numeric!() => unreachable!(),
         }
-        DType::F16 | crate::dtype::not_numeric!() => unreachable!(),
-    }
-    report_product(&out, &a, &b, "dot")?;
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -738,7 +734,7 @@ pub fn dot(a: &Array, b: &Array) -> Result<Array> {
         aligned(a, b, b.ndim().saturating_sub(2))?;
     }
     match (a.ndim(), b.ndim()) {
-        (0, _) | (_, 0) => multiply_broadcast(a, b, run),
+        (0, _) | (_, 0) => reporting_arithmetic("dot", || multiply_broadcast(a, b, run)),
         (1, 1) => flat_dot_sum(a, b, run, false),
         (2, 2) => matmul(a, b),
         (na, 1) => tensordot(a, b, &[na - 1], &[0]),
@@ -752,14 +748,15 @@ pub fn vdot(a: &Array, b: &Array) -> Result<Array> {
     if a.len() != b.len() {
         return Err(Error::ShapeMismatch);
     }
-    flat_dot_sum(a, b, run, true)
+    // NumPy's `vdot` never reports floating-point errors.
+    silently(|| flat_dot_sum(a, b, run, true))
 }
 
 /// `numpy.inner`: inner product over the last axes of `a` and `b`.
 pub fn inner(a: &Array, b: &Array) -> Result<Array> {
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
     if a.ndim() == 0 || b.ndim() == 0 {
-        return multiply_broadcast(a, b, run);
+        return reporting_arithmetic("dot", || multiply_broadcast(a, b, run));
     }
     aligned(a, b, b.ndim() - 1)?;
     if a.ndim() == 1 && b.ndim() == 1 {
@@ -775,7 +772,7 @@ pub fn outer(a: &Array, b: &Array) -> Result<Array> {
     let b = cast_array(b, run)?;
     let a_flat = reshape_c(&a, &[a.len(), 1])?;
     let b_flat = reshape_c(&b, &[1, b.len()])?;
-    multiply_broadcast(&a_flat, &b_flat, run)
+    reporting_arithmetic("multiply", || multiply_broadcast(&a_flat, &b_flat, run))
 }
 
 /// `numpy.cross`: cross product of length-3 vectors along `axis`, broadcasting remaining axes.
@@ -928,7 +925,7 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
     }
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
     if run == DType::F16 {
-        return narrow(vecdot(&widen(a)?, &widen(b)?, axis)?);
+        return narrow_report(vecdot(&widen(a)?, &widen(b)?, axis)?, "vecdot");
     }
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
@@ -970,7 +967,7 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
             Array::from_vec(crate::kernels::reduce::dots(x, y, &starts, k), &batch)
         }};
     }
-    match run {
+    reporting_arithmetic("vecdot", || match run {
         DType::Bool => sum_lanes!(RawBool, |acc: RawBool, x: RawBool, y: RawBool| acc
             .add(x.multiply(y))),
         DType::I8 => sum_lanes!(i8, |acc: i8, x: i8, y: i8| acc.add(x.multiply(y))),
@@ -999,7 +996,7 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
             op: "vecdot",
             dtype: d,
         }),
-    }
+    })
 }
 
 /// `numpy.kron`: Kronecker product of two arrays.
@@ -1077,7 +1074,7 @@ pub fn kron(a: &Array, b: &Array) -> Result<Array> {
     }
     let aa = reshape_c(&a, &inter_a)?;
     let bb = reshape_c(&b, &inter_b)?;
-    let prod = multiply_broadcast(&aa, &bb, run)?;
+    let prod = reporting_arithmetic("multiply", || multiply_broadcast(&aa, &bb, run))?;
     reshape_c(&prod, &out_shape)
 }
 
@@ -1514,6 +1511,18 @@ fn contract_pair_arrays(
 
 /// Evaluates an Einstein summation given a pre-parsed [`EinsumSpec`].
 pub fn einsum_with_spec(
+    spec: &EinsumSpec,
+    operands: &[&Array],
+    optimize: EinsumOptimize,
+    order: CopyOrder,
+    dtype_override: Option<DType>,
+    casting: Casting,
+) -> Result<Array> {
+    // NumPy's `einsum` never reports floating-point errors.
+    silently(|| contract(spec, operands, optimize, order, dtype_override, casting))
+}
+
+fn contract(
     spec: &EinsumSpec,
     operands: &[&Array],
     optimize: EinsumOptimize,
@@ -2078,10 +2087,12 @@ fn real_norm(x: &Array, keepdims: bool, by_dot: bool) -> Result<Option<Array>> {
             Array::from_vec(vec![sq.sqrt()], &shape)?
         }};
     }
-    Ok(Some(match flat.dtype() {
-        DType::F64 => go!(f64),
-        _ => go!(f32),
-    }))
+    reporting_arithmetic("dot", || {
+        Ok(Some(match flat.dtype() {
+            DType::F64 => go!(f64),
+            _ => go!(f32),
+        }))
+    })
 }
 
 /// `numpy.linalg.cond`: condition number of a matrix (or stack of matrices).
@@ -3242,6 +3253,12 @@ pub fn qr_raw(a: &Array) -> Result<(Array, Array)> {
     } else {
         qr_raw_impl::<f64>(a, work_dt)
     }
+}
+
+/// NumPy's deprecated `qr(a, mode='economic')`: the factored matrix of [`qr_raw`], with `R` in its
+/// upper triangle.
+pub fn qr_economic(a: &Array) -> Result<Array> {
+    qr_raw(a)?.0.swapaxes(-1, -2)
 }
 
 fn qr_raw_impl<T: SolverScalar>(a: &Array, work_dt: DType) -> Result<(Array, Array)> {

@@ -41,7 +41,8 @@ use numers::{Array, Casting, CopyOrder, DType, Element, Order, Scalar};
 use crate::convert::{index_key, parse_order, tolist};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::{
-    check_cast, check_scalar_cast, complex_warning, deprecated, guard, guard_sized,
+    check_cast, check_imaginary, check_scalar_cast, complex_warning, deprecated, guard,
+    guard_casts, guard_sized,
 };
 use crate::memmap::Memmap;
 use crate::scalar::{self, Operand};
@@ -1432,13 +1433,8 @@ impl PyArray {
         if !copy && to == a.dtype() && fits {
             return Ok(slf.clone().into_any().unbind());
         }
-        // With `same_value` a value that does not fit is an error.
-        match same_value {
-            true if numers::discards_imaginary(a.dtype(), to) => complex_warning(py)?,
-            true => {}
-            false => check_cast(py, &a, to)?,
-        }
-        let out = guard(py, "astype", || {
+        check_imaginary(py, a.dtype(), to)?;
+        let convert = || {
             let c = if to == a.dtype() {
                 a.clone()
             } else {
@@ -1452,7 +1448,12 @@ impl PyArray {
             } else {
                 c
             })
-        })?;
+        };
+        // With `same_value` a value that does not fit is an error; otherwise a warning.
+        let out = match same_value {
+            true => guard(py, "astype", convert)?,
+            false => guard_casts(py, "astype", a.len(), convert)?,
+        };
         Ok(Py::new(py, PyArray::new(out))?.into_any())
     }
 

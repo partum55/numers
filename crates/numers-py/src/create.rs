@@ -2,18 +2,19 @@
 //! `vander`, `meshgrid`, `indices` and the `*_indices` helpers, windows.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use numers::create::{self, Indexing, Space};
+use numers::reporting_casts;
 use numers::{Array, DType, Order, Scalar};
 
 use crate::array::{PyArray, result};
-use crate::convert::{parse_order, to_array};
+use crate::convert::{fill_scalar, parse_order, to_array};
 use crate::dtype::to_dtype;
 use crate::error::{Lenient, deprecated, guard};
-use crate::scalar::{coerce, infer};
+use crate::scalar::infer;
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -74,7 +75,7 @@ pub fn _like(
         return new(py, r);
     }
     let fill = match fill_value {
-        Some(v) => Some(coerce(v, dtype.unwrap_or(x.dtype()))?),
+        Some(v) => Some(fill_scalar(py, v, dtype.unwrap_or(x.dtype()))?),
         None => None,
     };
     let r = guard(py, kind, || match (kind, fill) {
@@ -119,7 +120,7 @@ pub fn _space(
         let same_sign = a.to_f64().zip(b.to_f64()).is_some_and(|(a, b)| a * b > 0.0);
         if kind == "linspace" {
             let (r, step) = guard(py, kind, || {
-                create::linspace_with(a, b, num, endpoint, dtype)
+                reporting_casts("cast", || create::linspace_with(a, b, num, endpoint, dtype))
             })?;
             let r = new(py, r)?;
             if retstep {
@@ -129,9 +130,11 @@ pub fn _space(
             return Ok(r);
         }
         if kind == "logspace" || same_sign {
-            let r = guard(py, kind, || match kind {
-                "logspace" => create::logspace(a, b, num, endpoint, base, dtype),
-                _ => create::geomspace(a, b, num, endpoint, dtype),
+            let r = guard(py, kind, || {
+                reporting_casts("cast", || match kind {
+                    "logspace" => create::logspace(a, b, num, endpoint, base, dtype),
+                    _ => create::geomspace(a, b, num, endpoint, dtype),
+                })
             })?;
             return new(py, r);
         }
@@ -144,7 +147,9 @@ pub fn _space(
         axis,
     };
     if kind == "linspace" {
-        let (r, step) = guard(py, "multiply", || create::linspace_arrays(&a, &b, space))?;
+        let (r, step) = guard(py, "multiply", || {
+            reporting_casts("cast", || create::linspace_arrays(&a, &b, space))
+        })?;
         let r = new(py, r)?;
         if !retstep {
             return Ok(r);
@@ -161,10 +166,12 @@ pub fn _space(
             None => guard(py, kind, || Array::from_scalar(Scalar::F64(10.0)))?,
         };
         guard(py, "power", || {
-            create::logspace_arrays(&a, &b, &base, space)
+            reporting_casts("cast", || create::logspace_arrays(&a, &b, &base, space))
         })?
     } else {
-        guard(py, "log10", || create::geomspace_arrays(&a, &b, space))?
+        guard(py, "log10", || {
+            reporting_casts("cast", || create::geomspace_arrays(&a, &b, space))
+        })?
     };
     new(py, r)
 }
@@ -204,25 +211,58 @@ pub fn identity(py: Python<'_>, n: usize, dtype: Option<&Obj<'_>>) -> PyResult<P
     new(py, guard(py, "identity", || create::identity(n, dtype))?)
 }
 
-/// A number of rows or columns; NumPy takes a negative one as none.
-fn size(n: &Lenient) -> usize {
-    // A float counts as `arange(n)` would, a negative number as none.
-    n.value.ceil() as usize
+/// A number of rows or columns of `tri` and its relatives; a negative one is none.
+fn size(py: Python<'_>, n: &Lenient) -> PyResult<usize> {
+    match *n {
+        Lenient::Int(i) => Ok(i.max(0) as usize),
+        Lenient::Huge => Err(PyValueError::new_err("Maximum allowed size exceeded")),
+        Lenient::Float(n, _) => {
+            create::float_size(n).map_err(|e| crate::error::to_py(py, e, "arange"))
+        }
+    }
 }
 
-/// The diagonal `k` of `tri` and `tril`, which NumPy's integer `arange` cuts towards zero.
-fn diagonal(k: &Lenient) -> isize {
-    k.value as isize
+fn long_overflow() -> PyErr {
+    PyOverflowError::new_err("Python int too large to convert to C long")
 }
 
-/// The diagonal `k` of `triu`: NumPy takes what `tril` of `k - 1` leaves.
-fn upper(k: &Lenient) -> isize {
-    ((k.value - 1.0) as isize).saturating_add(1)
+/// The columns and the diagonal of `tri(n, m, k)`; with `upper`, the diagonal from which `triu`
+/// keeps, which NumPy takes from `tri` of `k - 1`.
+fn triangle(py: Python<'_>, m: &Lenient, k: &Lenient, upper: bool) -> PyResult<(usize, isize)> {
+    use Lenient::{Float, Huge, Int};
+    if let (Int(_) | Huge, Int(_) | Huge) = (m, k) {
+        let columns = size(py, m)?;
+        let Int(k) = *k else {
+            return Err(long_overflow());
+        };
+        // NumPy computes `-k`, and `k - 1` for `triu`.
+        let fits = if upper { k.checked_sub(1) } else { Some(k) };
+        fits.and_then(isize::checked_neg)
+            .ok_or_else(long_overflow)?;
+        return Ok((columns, k));
+    }
+    let m = match *m {
+        Int(i) => i as f64,
+        Float(m, _) => m,
+        Huge => size(py, m)? as f64,
+    };
+    let k = match *k {
+        Int(i) => i as f64,
+        Float(k, _) => k,
+        Huge => return Err(long_overflow()),
+    };
+    let k = if upper { k - 1.0 } else { k };
+    let (columns, k) = create::float_tri(m, k).map_err(|e| crate::error::to_py(py, e, "arange"))?;
+    Ok((columns, if upper { k.saturating_add(1) } else { k }))
 }
 
 /// The deprecation warning of the first argument that has one.
 fn warn_once(py: Python<'_>, args: &[Option<&Lenient>]) -> PyResult<()> {
-    match args.iter().flatten().find_map(|a| a.warning.as_deref()) {
+    let warning = args.iter().flatten().find_map(|a| match a {
+        Lenient::Float(_, warning) => Some(warning),
+        _ => None,
+    });
+    match warning {
         Some(msg) => deprecated(py, msg),
         None => Ok(()),
     }
@@ -233,7 +273,7 @@ fn warn_once(py: Python<'_>, args: &[Option<&Lenient>]) -> PyResult<()> {
 /// See https://numpy.org/doc/stable/reference/generated/numpy.tri.html
 #[pyfunction]
 #[pyo3(
-    signature = (N, M=None, k=Lenient::from(0), dtype=None),
+    signature = (N, M=None, k=Lenient::Int(0), dtype=None),
     text_signature = "(N, M=None, k=0, dtype=None)"
 )]
 #[allow(non_snake_case)]
@@ -245,15 +285,32 @@ pub fn tri(
     dtype: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     warn_once(py, &[Some(&N), M.as_ref(), Some(&k)])?;
-    let (N, M, k) = (size(&N), M.as_ref().map(size), diagonal(&k));
+    let (M, k) = triangle(py, M.as_ref().unwrap_or(&N), &k, false)?;
+    let (N, M) = (size(py, &N)?, Some(M));
     let dtype = dt(dtype)?.unwrap_or(DType::F64);
     new(py, guard(py, "tri", || create::tri(N, M, k, dtype))?)
 }
 
 /// `tril`, `triu`, `diag`, `diagflat`: an array and an offset `k`.
 #[pyfunction]
-pub fn _offset(py: Python<'_>, kind: &str, m: &Obj<'_>, k: isize) -> PyResult<Py<PyAny>> {
+pub fn _offset(py: Python<'_>, kind: &str, m: &Obj<'_>, k: Lenient) -> PyResult<Py<PyAny>> {
     let a = to_array(m, None)?.0;
+    // Only `tril` and `triu`, which go through `tri`, take a float.
+    let k = match (kind, &k) {
+        ("tril" | "triu", _) => {
+            warn_once(py, &[Some(&k)])?;
+            let cols = a.shape().last().copied().unwrap_or(0);
+            let (columns, k) = triangle(py, &Lenient::Int(cols as isize), &k, kind == "triu")?;
+            if columns != cols {
+                return Err(PyValueError::new_err(
+                    "operands could not be broadcast together",
+                ));
+            }
+            k
+        }
+        (_, Lenient::Int(k)) => *k,
+        _ => return Err(PyTypeError::new_err("k must be an integer")),
+    };
     let r = guard(py, kind, || match kind {
         "tril" => create::tril(&a, k),
         "triu" => create::triu(&a, k),
@@ -344,7 +401,7 @@ pub fn indices(
 /// See https://numpy.org/doc/stable/reference/generated/numpy.tril_indices.html
 #[pyfunction]
 #[pyo3(
-    signature = (n, k=Lenient::from(0), m=None),
+    signature = (n, k=Lenient::Int(0), m=None),
     text_signature = "(n, k=0, m=None)"
 )]
 pub fn tril_indices(
@@ -354,7 +411,8 @@ pub fn tril_indices(
     m: Option<Lenient>,
 ) -> PyResult<Py<PyAny>> {
     warn_once(py, &[Some(&n), Some(&k), m.as_ref()])?;
-    let (n, k, m) = (size(&n), diagonal(&k), m.as_ref().map(size));
+    let (m, k) = triangle(py, m.as_ref().unwrap_or(&n), &k, false)?;
+    let (n, m) = (size(py, &n)?, Some(m));
     pair(
         py,
         guard(py, "tril_indices", || create::tril_indices(n, k, m))?,
@@ -366,7 +424,7 @@ pub fn tril_indices(
 /// See https://numpy.org/doc/stable/reference/generated/numpy.triu_indices.html
 #[pyfunction]
 #[pyo3(
-    signature = (n, k=Lenient::from(0), m=None),
+    signature = (n, k=Lenient::Int(0), m=None),
     text_signature = "(n, k=0, m=None)"
 )]
 pub fn triu_indices(
@@ -376,7 +434,8 @@ pub fn triu_indices(
     m: Option<Lenient>,
 ) -> PyResult<Py<PyAny>> {
     warn_once(py, &[Some(&n), Some(&k), m.as_ref()])?;
-    let (n, k, m) = (size(&n), upper(&k), m.as_ref().map(size));
+    let (m, k) = triangle(py, m.as_ref().unwrap_or(&n), &k, true)?;
+    let (n, m) = (size(py, &n)?, Some(m));
     pair(
         py,
         guard(py, "triu_indices", || create::triu_indices(n, k, m))?,
@@ -387,11 +446,15 @@ pub fn triu_indices(
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.tril_indices_from.html
 #[pyfunction]
-#[pyo3(signature = (arr, k=Lenient::from(0)), text_signature = "(arr, k=0)")]
+#[pyo3(signature = (arr, k=Lenient::Int(0)), text_signature = "(arr, k=0)")]
 pub fn tril_indices_from(py: Python<'_>, arr: &Obj<'_>, k: Lenient) -> PyResult<Py<PyAny>> {
     let a = to_array(arr, None)?.0;
     warn_once(py, &[Some(&k)])?;
-    let k = diagonal(&k);
+    // An array that is not 2-d is the core's to refuse.
+    let k = match *a.shape() {
+        [_, m] => triangle(py, &Lenient::Int(m as isize), &k, false)?.1,
+        _ => 0,
+    };
     pair(
         py,
         guard(py, "tril_indices_from", || create::tril_indices_from(&a, k))?,
@@ -402,11 +465,15 @@ pub fn tril_indices_from(py: Python<'_>, arr: &Obj<'_>, k: Lenient) -> PyResult<
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.triu_indices_from.html
 #[pyfunction]
-#[pyo3(signature = (arr, k=Lenient::from(0)), text_signature = "(arr, k=0)")]
+#[pyo3(signature = (arr, k=Lenient::Int(0)), text_signature = "(arr, k=0)")]
 pub fn triu_indices_from(py: Python<'_>, arr: &Obj<'_>, k: Lenient) -> PyResult<Py<PyAny>> {
     let a = to_array(arr, None)?.0;
     warn_once(py, &[Some(&k)])?;
-    let k = upper(&k);
+    // An array that is not 2-d is the core's to refuse.
+    let k = match *a.shape() {
+        [_, m] => triangle(py, &Lenient::Int(m as isize), &k, true)?.1,
+        _ => 0,
+    };
     pair(
         py,
         guard(py, "triu_indices_from", || create::triu_indices_from(&a, k))?,

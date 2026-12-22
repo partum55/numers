@@ -6,14 +6,13 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyString, PyTuple};
 
-use numers::index::{IndexItem, IndexOutput};
 use numers::manip::PadOptions;
 use numers::sort::UniqueOptions;
 use numers::{Array, BitOrder, Casting, DType, IndexMode, PadMode, manip, math_fn};
 
 use crate::array::{PyArray, result};
 use crate::convert::to_array;
-use crate::error::{cast_error, check_cast, guard};
+use crate::error::{cast_error, check_imaginary, guard, guard_casts};
 use crate::methods::{common_arrays, index_mode};
 use crate::scalar::{coerce, is_number};
 
@@ -480,22 +479,11 @@ pub fn copyto(
         _ => arr(src)?,
     };
     if numers::can_cast(s.dtype(), d.dtype(), rule) {
-        // Only the values that are copied can raise anything.
-        let copied = match &w {
-            Some(w) if !numers::cast_flags(&s, d.dtype()).is_ok_and(|f| f.is_empty()) => {
-                guard(py, "copyto", || {
-                    let (s, w) = (s.broadcast_to(d.shape())?, w.broadcast_to(d.shape())?);
-                    Ok(match s.get(&[IndexItem::BoolMask(w)])? {
-                        IndexOutput::Array(a) => a,
-                        _ => s,
-                    })
-                })?
-            }
-            _ => s.clone(),
-        };
-        check_cast(py, &copied, d.dtype())?;
+        check_imaginary(py, s.dtype(), d.dtype())?;
     }
-    guard(py, "copyto", || manip::copyto(&d, &s, rule, w.as_ref()))
+    guard_casts(py, "copyto", d.len(), || {
+        manip::copyto(&d, &s, rule, w.as_ref())
+    })
 }
 
 fn bit_order(o: &str) -> PyResult<BitOrder> {

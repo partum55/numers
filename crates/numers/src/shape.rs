@@ -657,6 +657,10 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
     if !from.is_numeric() || !dtype.is_numeric() {
         return crate::element::cast(a, dtype);
     }
+    // `astype` has the loops that find what a cast loses.
+    if crate::signals::watched_cast(from, dtype).is_some() {
+        return a.astype(dtype);
+    }
     if dtype == DType::Bool {
         return match from {
             DType::Bool => Ok(a.clone()),

@@ -14,7 +14,7 @@ use numers::sort::{QuantileMethod, QuantileOptions};
 
 use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::to_array;
-use crate::error::{capture, guard, signal};
+use crate::error::{capture, check_imaginary, guard, signal};
 use crate::methods::{dtype_opt, into_out, no_numbers_in_text, write_out};
 use crate::scalar::infer;
 
@@ -66,20 +66,24 @@ pub fn _nan(
         initial,
         where_: mask.as_ref(),
     };
+    if let Some(d) = opts.dtype {
+        check_imaginary(py, x.dtype(), d)?;
+    }
     let (r, mut events) = capture(py, x.len(), || {
-        numers::reduce::nan_reduce_with(&x, what, axes.as_deref(), opts)
+        numers::reporting_casts("reduce", || {
+            numers::reduce::nan_reduce_with(&x, what, axes.as_deref(), opts)
+        })
     });
     if r.is_ok() {
         // An invalid value here is a slice with nothing in it, which NumPy words by function.
         if let Some(msg) = what.empty_slice_warning() {
-            let all = events.len();
-            events.retain(|e| e.flags != numers::FpFlags::INVALID);
-            if events.len() < all {
+            if events.iter().any(|e| e.op == kind) {
+                events.retain(|e| e.flags != numers::FpFlags::INVALID);
                 let msg = std::ffi::CString::new(msg).expect("no NUL in a message");
                 PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 1)?;
             }
         }
-        signal(py, kind, events)?;
+        signal(py, what.ufunc_name(), events)?;
     }
     let r = r.map_err(|e| match e {
         Error::UnsupportedDType { .. } if matches!(what, NanOp::Mean | NanOp::Var | NanOp::Std) => {
@@ -127,9 +131,14 @@ pub fn _nancum(
         dtype_opt(dtype)?,
         out.as_ref().map(|o| o.borrow().inner.clone()),
     );
-    let r = guard(py, "nancum", || match (dtype, &o) {
-        (None, None) => numers::reduce::nan_cumulate(&x, axis, multiply),
-        _ => numers::reduce::nan_cumulate_with(&x, axis, multiply, dtype, o.as_ref()),
+    if let Some(d) = dtype {
+        check_imaginary(py, x.dtype(), d)?;
+    }
+    let r = guard(py, "accumulate", || {
+        numers::reporting_casts("accumulate", || match (dtype, &o) {
+            (None, None) => numers::reduce::nan_cumulate(&x, axis, multiply),
+            _ => numers::reduce::nan_cumulate_with(&x, axis, multiply, dtype, o.as_ref()),
+        })
     })?;
     result(py, r, out)
 }
@@ -160,8 +169,13 @@ pub fn _cumulative(
         dtype_opt(dtype)?,
         out.as_ref().map(|o| o.borrow().inner.clone()),
     );
-    let r = guard(py, "cumulative", || {
-        numers::reduce::cumulative(&a, axis, multiply, include_initial, dtype, o.as_ref())
+    if let Some(d) = dtype {
+        check_imaginary(py, a.dtype(), d)?;
+    }
+    let r = guard(py, "accumulate", || {
+        numers::reporting_casts("accumulate", || {
+            numers::reduce::cumulative(&a, axis, multiply, include_initial, dtype, o.as_ref())
+        })
     })?;
     result(py, r, out)
 }
@@ -177,8 +191,8 @@ pub fn _median(
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
     let (x, axes) = (to_array(a, None)?.0, axes_of(axis)?);
-    let (r, events) = py.detach(|| {
-        numers::capture_events(|| numers::sort::median_with(&x, axes.as_deref(), keepdims, nan))
+    let (r, events) = capture(py, x.len(), || {
+        numers::sort::median_with(&x, axes.as_deref(), keepdims, nan)
     });
     let r = r.map_err(|e| crate::error::to_py(py, e, "divide"))?;
     if !events.is_empty() {
@@ -194,15 +208,11 @@ pub fn _median(
             1,
         )?;
         if !nan {
-            PyErr::warn(
-                py,
-                &category,
-                match r.ndim() {
-                    0 => c"invalid value encountered in scalar divide",
-                    _ => c"invalid value encountered in divide",
-                },
-                1,
-            )?;
+            let op = match r.ndim() {
+                0 => "scalar divide",
+                _ => "divide",
+            };
+            signal(py, op, events)?;
         }
     }
     into_out(py, r, out)
@@ -287,8 +297,8 @@ pub fn _quantile(
         weights: weights.as_ref(),
         weak_q: q.is_exact_instance_of::<PyFloat>() || q.is_exact_instance_of::<PyInt>(),
     };
-    let (r, events) = py.detach(|| {
-        numers::capture_events(|| numers::sort::quantile_with(&x, &qa, axes.as_deref(), opts))
+    let (r, events) = capture(py, x.len(), || {
+        numers::sort::quantile_with(&x, &qa, axes.as_deref(), opts)
     });
     let r = r.map_err(|e| match e {
         Error::Empty => PyIndexError::new_err("index -1 is out of bounds for axis 0 with size 0"),

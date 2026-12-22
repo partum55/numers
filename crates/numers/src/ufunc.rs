@@ -33,6 +33,7 @@ use crate::layout::{
     resolve_axis,
 };
 use crate::reduce::{ReduceOptions, Reduction, pairwise_fold, reduce_with};
+use crate::signals::{Narrowing, masked_cast, reporting_casts, watched_cast};
 use crate::{Array, Scalar, f16};
 
 /// An operand: an [`Array`], or a Python number (which follows NEP 50 weak-scalar promotion).
@@ -451,6 +452,11 @@ macro_rules! ufuncs {
             /// NumPy's name for this ufunc.
             pub fn name(self) -> &'static CStr {
                 match self { $($(Ufunc::$op => $name,)*)* }
+            }
+
+            /// [`Ufunc::name`] as text.
+            fn text(self) -> &'static str {
+                self.name().to_str().unwrap_or("ufunc")
             }
 
             /// Number of input operands (`1` or `2`).
@@ -3091,31 +3097,37 @@ pub fn assign(dst: &Array, src: &Array) -> Result<()> {
         std::borrow::Cow::Borrowed(src)
     };
     let s_ref = src_detached.as_ref();
+    let check = watched_cast(s_ref.dtype(), dst.dtype());
+    // Only a complex target takes the imaginary part along.
+    let both = dst.dtype().is_complex();
+    macro_rules! map {
+        ($i:ty, $o:ty, $f:expr) => {
+            cast_map::<$i, $o>(s_ref, dst, check, both, $f)
+        };
+    }
 
     // float16 goes through f32 (exact) or straight from f64, never rounding twice.
     match (s_ref.dtype(), dst.dtype()) {
-        (DType::F16, DType::F16) => return s_ref.map_unary_into::<f16, f16>(dst, |x| x),
+        (DType::F16, DType::F16) => return map!(f16, f16, |x| x),
         (DType::F16, DType::C64) => {
-            return s_ref
-                .map_unary_into::<f16, Complex<f32>>(dst, |x| Complex::new(x.to_f32(), 0.0));
+            return map!(f16, Complex<f32>, |x| Complex::new(x.to_f32(), 0.0));
         }
         (DType::F16, DType::C128) => {
-            return s_ref
-                .map_unary_into::<f16, Complex<f64>>(dst, |x| Complex::new(x.to_f64(), 0.0));
+            return map!(f16, Complex<f64>, |x| Complex::new(x.to_f64(), 0.0));
         }
         (DType::F16, d) => {
-            return with_real!(d, O => s_ref.map_unary_into::<f16, O>(dst, |x| {
+            return with_real!(d, O => map!(f16, O, |x| {
                 Cast::<O>::cast(x.to_f32())
             }), Err(Error::InvalidValue));
         }
         (DType::C64, DType::F16) => {
-            return s_ref.map_unary_into::<Complex<f32>, f16>(dst, |z| f16::from_f32(z.re));
+            return map!(Complex<f32>, f16, |z| f16::from_f32(z.re));
         }
         (DType::C128, DType::F16) => {
-            return s_ref.map_unary_into::<Complex<f64>, f16>(dst, |z| f16::from_f64(z.re));
+            return map!(Complex<f64>, f16, |z| f16::from_f64(z.re));
         }
         (s, DType::F16) => {
-            return with_real!(s, I => s_ref.map_unary_into::<I, f16>(dst, |x| {
+            return with_real!(s, I => map!(I, f16, |x| {
                 f16::from_f64(Cast::<f64>::cast(x))
             }), Err(Error::InvalidValue));
         }
@@ -3124,39 +3136,39 @@ pub fn assign(dst: &Array, src: &Array) -> Result<()> {
 
     if !dst.dtype().is_complex() && !s_ref.dtype().is_complex() {
         return with_real!(dst.dtype(), O => with_real!(s_ref.dtype(), I => {
-            s_ref.map_unary_into::<I, O>(dst, |x: I| -> O { Cast::<O>::cast(x) })
+            map!(I, O, |x: I| -> O { Cast::<O>::cast(x) })
         }, Err(Error::InvalidValue)), Err(Error::InvalidValue));
     }
 
     // Complex source or destination: use `map_unary_into` safely.
     macro_rules! c_cast_to_real {
         ($src_c:ty, $dst_t:ty) => {
-            s_ref.map_unary_into::<$src_c, $dst_t>(dst, |z| Cast::<$dst_t>::cast(z.re))
+            map!($src_c, $dst_t, |z| Cast::<$dst_t>::cast(z.re))
         };
     }
     macro_rules! real_cast_to_c {
         ($src_t:ty, $dst_f:ty) => {
-            s_ref.map_unary_into::<$src_t, Complex<$dst_f>>(dst, |x| {
+            map!($src_t, Complex<$dst_f>, |x| {
                 Complex::new(Cast::<$dst_f>::cast(x), 0.0 as $dst_f)
             })
         };
     }
 
     match (s_ref.dtype(), dst.dtype()) {
-        (DType::C64, DType::C64) => s_ref.map_unary_into::<Complex<f32>, Complex<f32>>(dst, |z| z),
+        (DType::C64, DType::C64) => map!(Complex<f32>, Complex<f32>, |z| z),
         (DType::C128, DType::C128) => {
-            s_ref.map_unary_into::<Complex<f64>, Complex<f64>>(dst, |z| z)
+            map!(Complex<f64>, Complex<f64>, |z| z)
         }
-        (DType::C64, DType::C128) => s_ref.map_unary_into::<Complex<f32>, Complex<f64>>(dst, |z| {
+        (DType::C64, DType::C128) => map!(Complex<f32>, Complex<f64>, |z| {
             Complex::new(f64::from(z.re), f64::from(z.im))
         }),
-        (DType::C128, DType::C64) => s_ref.map_unary_into::<Complex<f64>, Complex<f32>>(dst, |z| {
+        (DType::C128, DType::C64) => map!(Complex<f64>, Complex<f32>, |z| {
             Complex::new(z.re as f32, z.im as f32)
         }),
-        (DType::C64, DType::Bool) => s_ref.map_unary_into::<Complex<f32>, RawBool>(dst, |z| {
+        (DType::C64, DType::Bool) => map!(Complex<f32>, RawBool, |z| {
             RawBool::from(z.re != 0.0 || z.im != 0.0)
         }),
-        (DType::C128, DType::Bool) => s_ref.map_unary_into::<Complex<f64>, RawBool>(dst, |z| {
+        (DType::C128, DType::Bool) => map!(Complex<f64>, RawBool, |z| {
             RawBool::from(z.re != 0.0 || z.im != 0.0)
         }),
         (DType::C64, d) => {
@@ -3169,6 +3181,84 @@ pub fn assign(dst: &Array, src: &Array) -> Result<()> {
         (s, DType::C128) => with_real!(s, I => real_cast_to_c!(I, f64), Err(Error::InvalidValue)),
         _ => Err(Error::InvalidValue),
     }
+}
+
+/// What [`cast_flags`](crate::cast_flags) looks at in a value: its real and imaginary parts.
+trait Parts: Item {
+    fn parts(self) -> (f64, f64);
+}
+
+macro_rules! real_parts {
+    ($($t:ty),*) => {$(impl Parts for $t {
+        #[inline(always)]
+        fn parts(self) -> (f64, f64) {
+            (Cast::<f64>::cast(self), 0.0)
+        }
+    })*};
+}
+real_parts!(RawBool, i8, u8, i16, u16, i32, u32, i64, u64, f32, f64);
+
+impl Parts for f16 {
+    #[inline(always)]
+    fn parts(self) -> (f64, f64) {
+        (self.to_f64(), 0.0)
+    }
+}
+
+impl Parts for Complex<f32> {
+    #[inline(always)]
+    fn parts(self) -> (f64, f64) {
+        (f64::from(self.re), f64::from(self.im))
+    }
+}
+
+impl Parts for Complex<f64> {
+    #[inline(always)]
+    fn parts(self) -> (f64, f64) {
+        (self.re, self.im)
+    }
+}
+
+/// Whether [`assign`] can lose something from `from` to `to`: only floats and `float16` can.
+const fn may_narrow(from: DType, to: DType) -> bool {
+    matches!(
+        from,
+        DType::F16 | DType::F32 | DType::F64 | DType::C64 | DType::C128
+    ) || matches!(to, DType::F16)
+}
+
+/// The loop of [`assign`]: `src.map_unary_into(dst, f)`, and if the cast is watched, the values
+/// that do not fit are found in the same pass and reported.
+fn cast_map<I: Parts, O: Parts>(
+    src: &Array,
+    dst: &Array,
+    check: Option<(Narrowing, &str)>,
+    both: bool,
+    f: impl Fn(I) -> O + Sync,
+) -> Result<()> {
+    // Constant for each pair, so that the second loop is compiled only where something can be lost.
+    let check = if const { may_narrow(I::DTYPE, O::DTYPE) } {
+        check
+    } else {
+        None
+    };
+    let Some((narrowing, name)) = check else {
+        return src.map_unary_into(dst, f);
+    };
+    // A float result that is finite and normal lost nothing, which spares the look at the values.
+    let tiny = match narrowing {
+        Narrowing::ToFloat { tiny, .. } if !both => tiny,
+        _ => f64::INFINITY,
+    };
+    let quiet = move |y: O| {
+        let y = y.parts().0.abs();
+        (y > tiny) & (y < f64::INFINITY)
+    };
+    let flags = src.map_unary_into_flagged(dst, f, quiet, |x: I| {
+        let (re, im) = x.parts();
+        narrowing.flags(re) | if both { narrowing.flags(im) } else { 0 }
+    })?;
+    report(FpFlags::from_bits(flags), name)
 }
 
 /// Whether `a` and `b` reference the exact same elements in the exact same order.
@@ -3295,7 +3385,9 @@ pub fn call_inputs(
             if !can_cast(result, o.dtype(), casting) {
                 return Err(Error::InvalidValue);
             }
-            store_masked(o, &done.array, mask_owned.as_ref())?;
+            reporting_casts(op.text(), || {
+                store_masked(o, &done.array, mask_owned.as_ref())
+            })?;
             return Ok(Done {
                 array: o.clone(),
                 failed: done.failed,
@@ -3314,11 +3406,10 @@ pub fn call_inputs(
             });
         if !direct {
             let done = call_inputs(op, args, None, where_mask, casting)?;
-            if let Some(m) = &mask_owned {
-                assign_masked(o, &done.array, m)?;
-            } else {
-                assign(o, &done.array)?;
-            }
+            reporting_casts(op.text(), || match &mask_owned {
+                Some(m) => assign_masked(o, &done.array, m),
+                None => assign(o, &done.array),
+            })?;
             return Ok(Done {
                 array: o.clone(),
                 failed: done.failed,
@@ -3440,7 +3531,7 @@ fn assign_masked(dst: &Array, src: &Array, mask: &Array) -> Result<()> {
     let casted = if src.dtype() == dst.dtype() {
         src.clone()
     } else {
-        src.astype(dst.dtype())?
+        masked_cast(src, mask, dst.dtype(), || src.astype(dst.dtype()))?
     };
     macro_rules! go {
         ($t:ty) => {
@@ -3538,7 +3629,7 @@ fn f16_via_f32(
             (other, _) => *other,
         });
     }
-    let name = op.name().to_str().unwrap_or("ufunc");
+    let name = op.text();
     let mut done = if matches!(op, Ufunc::Nextafter | Ufunc::Spacing) {
         // These step in float16 units, so they cannot run in float32.
         if where_mask.is_some() {
@@ -3575,14 +3666,14 @@ fn f16_via_f32(
     if o.has_internal_overlap() || !can_cast(result, o.dtype(), casting) {
         return Err(Error::InvalidValue);
     }
-    match where_mask {
+    reporting_casts(name, || match where_mask {
         Some(m) => assign_masked(
             o,
             &done.array,
             &m.broadcast_to(o.shape())?.astype(DType::Bool)?,
-        )?,
-        None => assign(o, &done.array)?,
-    }
+        ),
+        None => assign(o, &done.array),
+    })?;
     Ok(Done {
         array: o.clone(),
         failed: done.failed,
@@ -4386,7 +4477,8 @@ impl Gufunc {
                 got[i], want[i]
             )));
         }
-        assign(&target, &r.broadcast_to(target.shape())?)?;
+        let r = r.broadcast_to(target.shape())?;
+        reporting_casts("cast", || assign(&target, &r))?;
         Ok(out.clone())
     }
 }

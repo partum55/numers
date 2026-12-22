@@ -19,6 +19,7 @@ use crate::kernels::extra::{bins_monotonicity, correlate_len, prepare_periodic_i
 use crate::layout::{CopyOrder, Order, broadcast_shapes, normalize_axes, resolve_axis};
 use crate::manip::ravel_c;
 use crate::scalar::Scalar;
+use crate::signals::reporting_arithmetic;
 use crate::ufunc::{Arg, Input, Ufunc, call};
 
 pub use crate::kernels::extra::ConvolveMode;
@@ -97,6 +98,10 @@ fn to_c128_vec(a: &Array) -> Result<Vec<Complex<f64>>> {
 
 /// Rounds elements of `a` to `decimals` decimal places (`numpy.round`), supporting `C64`/`C128`.
 pub fn round(a: &Array, decimals: i32) -> Result<Array> {
+    reporting_arithmetic("multiply", || rounded(a, decimals))
+}
+
+fn rounded(a: &Array, decimals: i32) -> Result<Array> {
     let dtype = a.dtype();
     dtype.numeric("round")?;
     if dtype == DType::Bool && decimals < 0 {
@@ -986,6 +991,10 @@ pub fn gradient(
 
 /// Integrates `y` along `axis` using the composite trapezoidal rule (`numpy.trapezoid`).
 pub fn trapezoid(y: &Array, x: Option<&Array>, dx: f64, axis: isize) -> Result<Array> {
+    reporting_arithmetic("add", || integrate(y, x, dx, axis))
+}
+
+fn integrate(y: &Array, x: Option<&Array>, dx: f64, axis: isize) -> Result<Array> {
     let nd = y.ndim();
     let ax = resolve_axis(axis, nd)?;
     if y.dtype() == DType::Bool
@@ -1978,7 +1987,15 @@ fn estimate_bin_count(
 
 /// Computes only the bin edges used by [`histogram`] (`numpy.histogram_bin_edges`).
 pub fn histogram_bin_edges(a: &Array, bins: Bins<'_>, range: Option<(f64, f64)>) -> Result<Array> {
-    bin_edges(a, None, bins, range)
+    bin_edges(&booleans_as_bytes(a)?, None, bins, range)
+}
+
+/// NumPy bins booleans as `uint8` (and says so with a warning).
+fn booleans_as_bytes(a: &Array) -> Result<Array> {
+    match a.dtype() {
+        DType::Bool => a.astype(DType::U8),
+        _ => Ok(a.clone()),
+    }
 }
 
 /// [`histogram_bin_edges`], reading `a` from `flat` (its values as f64) when given.
@@ -2082,7 +2099,8 @@ pub fn histogram(
     density: bool,
     weights: Option<&Array>,
 ) -> Result<(Array, Array)> {
-    if a.dtype() == DType::Bool || a.dtype().is_complex() || !a.dtype().is_numeric() {
+    let a = &booleans_as_bytes(a)?;
+    if a.dtype().is_complex() || !a.dtype().is_numeric() {
         return Err(Error::InvalidValue);
     }
     let owned;

@@ -17,7 +17,7 @@ use numers::{Array, CopyOrder, DType, Element, INTP, MAX_NDIM, Order, Scalar, Ti
 
 use crate::array::PyArray;
 use crate::dtype::to_dtype;
-use crate::error::{check_cast, guard, guard_sized, unsupported};
+use crate::error::{check_imaginary, guard, guard_casts, guard_sized, unsupported};
 use crate::scalar::{builtin, coerce, element_builtin, element_of, infer, is_number, is_scalar};
 
 /// `obj` as an array, without copying buffers and `__array_interface__` data; the second item is
@@ -829,8 +829,9 @@ pub fn _asarray<'py>(
     }
     let mut out = a.clone();
     if cast {
-        check_cast(py, &out, want.expect("cast"))?;
-        out = guard(py, "astype", || out.astype(want.expect("cast")))?;
+        let want = want.expect("cast");
+        check_imaginary(py, out.dtype(), want)?;
+        out = guard_casts(py, "astype", out.len(), || out.astype(want))?;
     }
     if reorder || (copy == Some(true) && base.is_some() && !cast) {
         out = out.copy_with(order);
@@ -1091,7 +1092,7 @@ pub fn full(
         None => to_array(fill_value, None)?.0.dtype(),
     };
     if dtype.is_numeric() && is_number(fill_value)? {
-        let value = coerce(fill_value, dtype)?;
+        let value = fill_scalar(py, fill_value, dtype)?;
         let out = guard_sized(py, "full", size_of(&shape), || {
             Array::full(dtype, &shape, value, order)
         })?;
@@ -1100,6 +1101,23 @@ pub fn full(
     let out = guard(py, "full", || Array::empty(dtype, &shape, order))?;
     set(py, &out, &[IndexItem::Ellipsis], fill_value)?;
     new_array(py, out)
+}
+
+/// `fill_value` of `full` as `dtype`. NumPy copies it with `casting="unsafe"`, so what setting
+/// an element refuses, an imaginary part or a NaN into integers, only warns here.
+pub fn fill_scalar(py: Python<'_>, fill: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
+    // Integers are `coerce`'s: those that no integer dtype holds are floats next to floats.
+    if !fill.is_instance_of::<PyInt>()
+        && let Some(s) = infer(fill)?
+        && (s.dtype().is_float() || s.dtype().is_complex())
+    {
+        check_imaginary(py, s.dtype(), dtype)?;
+        let a = guard_casts(py, "full", 1, || Array::from_scalar(s)?.astype(dtype))?;
+        return a
+            .item_flat(0)
+            .map_err(|e| crate::error::to_py(py, e, "full"));
+    }
+    coerce(fill, dtype)
 }
 
 /// `a[key] = value` on the core array.
@@ -1133,13 +1151,14 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
     if nested {
         check(v.ndim())?;
     }
-    check_cast(py, &v, a.dtype())?;
+    check_imaginary(py, v.dtype(), a.dtype())?;
     // NumPy assigns the real parts, with the warning above; the core refuses.
     let v = match numers::discards_imaginary(v.dtype(), a.dtype()) {
-        true => guard(py, "setitem", || v.astype(a.dtype()))?,
+        true => guard_casts(py, "setitem", v.len(), || v.astype(a.dtype()))?,
         false => v,
     };
-    guard(py, "setitem", || a.set(key, IndexValue::Array(&v)))
+    let work = v.len();
+    guard_casts(py, "setitem", work, || a.set(key, IndexValue::Array(&v)))
 }
 
 /// How many axes nested lists and tuples reach, counting those of arrays inside them: deeper

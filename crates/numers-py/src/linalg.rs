@@ -42,7 +42,13 @@ pub fn _product(
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
     let (x, y) = (arr(a)?, arr(b)?);
-    let r = guard(py, kind, || match kind {
+    // The ufunc or function that NumPy's own computes with, which its warnings name.
+    let op = match kind {
+        "inner" => "dot",
+        "outer" | "kron" => "multiply",
+        _ => kind,
+    };
+    let r = guard(py, op, || match kind {
         "dot" => la::dot(&x, &y),
         "vdot" => la::vdot(&x, &y),
         "inner" => la::inner(&x, &y),
@@ -117,7 +123,7 @@ pub fn tensordot(
             axis_list(&pair.get_item(1)?, y.ndim())?,
         ),
     };
-    let r = guard(py, "tensordot", || la::tensordot(&x, &y, &ax, &bx))?;
+    let r = guard(py, "dot", || la::tensordot(&x, &y, &ax, &bx))?;
     Ok(Py::new(py, PyArray::new(r))?.into_any())
 }
 
@@ -304,7 +310,7 @@ pub fn norm(
     let axes = axes_of(axis)?;
     new(
         py,
-        guard(py, "norm", || la::norm(&a, ord, axes.as_deref(), keepdims))?,
+        guard(py, "dot", || la::norm(&a, ord, axes.as_deref(), keepdims))?,
     )
 }
 
@@ -440,6 +446,7 @@ pub fn _decomp(
             let (q, r) = guard(py, kind, || la::qr(&x, flag))?;
             tuple(py, vec![q, r])
         }
+        "qr_economic" => new(py, guard(py, kind, || la::qr_economic(&x))?),
         "qr_raw" => {
             let (h, tau) = guard(py, kind, || la::qr_raw(&x))?;
             tuple(py, vec![h, tau])

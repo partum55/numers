@@ -5,6 +5,8 @@ with NumPy and fail with numers count. Failures listed in numpy_suite_known.txt 
 
     python tests/numpy_suite.py [--json FILE] [module ...]      e.g. test_umath test_numeric
 
+Without modules, all of NumPy's but those in SKIPPED. NUMERS_SUITE_JOBS sets the pytest workers (8).
+
 Needs pytest, pytest-xdist, pytest-timeout and hypothesis next to numpy.
 """
 
@@ -20,10 +22,36 @@ import xml.etree.ElementTree as ET
 
 import numpy
 
-MODULES = ["test_numeric", "test_umath", "test_ufunc", "test_multiarray", "test_indexing", "test_shape_base",
-           "test_function_base", "test_einsum", "test_nep50_promotions", "test_item_selection", "test_errstate",
-           "test_array_coercion", "test_half", "test_scalarmath", "test_linalg", "test_twodim_base", "test_index_tricks",
-           "test_random", "test_generator_mt19937", "test_pocketfft"]
+# Every test module of NumPy runs, except these: they test what numers does not have or NumPy's own
+# insides. A key is a folder of NumPy or "folder/module".
+SKIPPED = {
+    "f2py": "f2py wraps Fortran code for NumPy",
+    "_pyinstaller": "NumPy's packaging",
+    "_core/test_cpu_dispatcher": "NumPy's C dispatch by CPU features",
+    "_core/test_cpu_features": "NumPy's C dispatch by CPU features",
+    "_core/test_simd": "NumPy's C SIMD layer",
+    "_core/test_simd_module": "NumPy's C SIMD layer",
+    "_core/test_cython": "NumPy's C API",
+    "_core/test_limited_api": "NumPy's C API",
+    "_core/test_mem_policy": "NumPy's C allocator hooks",
+    "_core/test_hashtable": "a private C helper",
+    "_core/test_conversion_utils": "private C helpers",
+    "_core/test_argparse": "a private C helper",
+    "_core/test_arraymethod": "a private C helper",
+    "_core/test_custom_dtypes": "NumPy's C API for new dtypes",
+    "_core/test_extint128": "a private C helper",
+    "_core/test_stringdtype": "numers has no StringDType",
+    "tests/test_public_api": "walks NumPy's own package",
+    "tests/test_configtool": "NumPy's packaging",
+    "tests/test_numpy_config": "NumPy's packaging",
+    "tests/test_numpy_version": "NumPy's packaging",
+    "tests/test_scripts": "NumPy's packaging",
+    "tests/test_lazyloading": "how NumPy imports itself",
+    "tests/test_reloading": "how NumPy imports itself",
+    "tests/test_warnings": "reads NumPy's source files",
+    "typing/test_isfile": "NumPy's own type stubs",
+    "typing/test_typing": "NumPy's own type stubs",
+}
 
 # The copied tests import this instead of numpy (it is also loaded as a pytest plugin). Every public name
 # comes from numers. A name numers lacks is borrowed from numpy while pytest collects (parametrize lists and
@@ -121,7 +149,7 @@ def run(root, path, plugin, lenient=False):
     report = root / f"{path.stem}-{path.parent.parent.name}.xml"
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")]),
                NUMERS_SHIM_LOG=str(root / "borrowed.txt"), NUMERS_SHIM_LENIENT=str(int(lenient)))
-    done = subprocess.run([sys.executable, "-m", "pytest", *plugin, "-q", "-n", "8", "--timeout=60", "--tb=native", "--continue-on-collection-errors",
+    done = subprocess.run([sys.executable, "-m", "pytest", *plugin, "-q", "-n", os.environ.get("NUMERS_SUITE_JOBS", "8"), "--timeout=60", "--tb=native", "--continue-on-collection-errors",
                            "-p", "no:cacheprovider", "-p", "no:randomly", f"--junitxml={report}", "-o", "junit_family=xunit1",
                            str(path)], check=False, cwd=root, capture_output=True, text=True, env=env)
     if not report.exists():
@@ -135,18 +163,22 @@ def run(root, path, plugin, lenient=False):
     return results
 
 
+def skipped(path):
+    return path.parts[0] in SKIPPED or f"{path.parts[0]}/{path.stem}" in SKIPPED
+
+
 def main():
     args = sys.argv[1:]
     dump = args.pop(args.index("--json") + 1) if "--json" in args else None
     args = [a for a in args if a != "--json"]
-    wanted = args or MODULES
     source = pathlib.Path(numpy.__file__).parent
     table, details = [], {}
     with tempfile.TemporaryDirectory() as tmp:
         roots = {name: pathlib.Path(tmp, name) for name in ("numpy", "numers")}
         (roots["numers"]).mkdir()
         (roots["numers"] / "_numers_shim.py").write_text(SHIM)
-        files = sorted(f for f in source.rglob("tests/test_*.py") if f.stem in wanted and "matrixlib" not in f.parts)
+        files = sorted(f for f in source.rglob("tests/test_*.py")
+                       if (f.stem in args if args else not skipped(f.relative_to(source))))
         for f in files:
             outcome = {}
             for name, root in roots.items():

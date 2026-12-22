@@ -17,7 +17,7 @@ use numers::{Array, CopyOrder, DType, Element, INTP, MAX_NDIM, Order, Scalar, Ti
 
 use crate::array::PyArray;
 use crate::dtype::to_dtype;
-use crate::error::{guard, guard_sized, unsupported};
+use crate::error::{check_cast, guard, guard_sized, unsupported};
 use crate::scalar::{builtin, coerce, element_builtin, element_of, infer, is_number, is_scalar};
 
 /// `obj` as an array, without copying buffers and `__array_interface__` data; the second item is
@@ -819,8 +819,17 @@ pub fn _asarray<'py>(
             "Unable to avoid copy while creating an array as requested.",
         ));
     }
+    // Numbers and text made into timedeltas without a unit.
+    if matches!(a.dtype(), DType::Timedelta(u) if u.is_generic())
+        && want.is_some()
+        && obj.cast::<PyArray>().is_err()
+        && !is_scalar(obj)?
+    {
+        crate::error::deprecated(py, numers::GENERIC_TIMEDELTA)?;
+    }
     let mut out = a.clone();
     if cast {
+        check_cast(py, &out, want.expect("cast"))?;
         out = guard(py, "astype", || out.astype(want.expect("cast")))?;
     }
     if reorder || (copy == Some(true) && base.is_some() && !cast) {
@@ -1124,6 +1133,12 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
     if nested {
         check(v.ndim())?;
     }
+    check_cast(py, &v, a.dtype())?;
+    // NumPy assigns the real parts, with the warning above; the core refuses.
+    let v = match numers::discards_imaginary(v.dtype(), a.dtype()) {
+        true => guard(py, "setitem", || v.astype(a.dtype()))?,
+        false => v,
+    };
     guard(py, "setitem", || a.set(key, IndexValue::Array(&v)))
 }
 

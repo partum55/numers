@@ -13,7 +13,7 @@ use numers::{Array, Error, INTP, Order};
 
 use crate::array::PyArray;
 use crate::convert::{index_item, to_array};
-use crate::error::{guard, guard_sized};
+use crate::error::{check_cast, guard, guard_sized};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -218,6 +218,7 @@ impl FlatIter {
             Err(e) if !one => return Err(e),
             _ => return Err(single()),
         };
+        check_cast(py, &v, a.dtype())?;
         guard(py, "flat", || flat_set(&a, &key, &v)).map_err(|e| self.bounds(py, e))
     }
 
@@ -288,6 +289,7 @@ impl PyArray {
     fn set_flat(slf: &Bound<'_, Self>, value: &Obj<'_>) -> PyResult<()> {
         let a = slf.borrow().inner.clone();
         let v = to_array(value, Some(a.dtype()))?.0;
+        check_cast(slf.py(), &v, a.dtype())?;
         guard(slf.py(), "flat", || flat_set(&a, &IndexItem::Ellipsis, &v))
     }
 

@@ -14,7 +14,7 @@ use numers::sort::{QuantileMethod, QuantileOptions};
 
 use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::to_array;
-use crate::error::{guard, run};
+use crate::error::{capture, guard, signal};
 use crate::methods::{dtype_opt, into_out, no_numbers_in_text, write_out};
 use crate::scalar::infer;
 
@@ -66,10 +66,22 @@ pub fn _nan(
         initial,
         where_: mask.as_ref(),
     };
-    let r = run(py, kind, || {
+    let (r, mut events) = capture(py, x.len(), || {
         numers::reduce::nan_reduce_with(&x, what, axes.as_deref(), opts)
-    })?
-    .map_err(|e| match e {
+    });
+    if r.is_ok() {
+        // An invalid value here is a slice with nothing in it, which NumPy words by function.
+        if let Some(msg) = what.empty_slice_warning() {
+            let all = events.len();
+            events.retain(|e| e.flags != numers::FpFlags::INVALID);
+            if events.len() < all {
+                let msg = std::ffi::CString::new(msg).expect("no NUL in a message");
+                PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 1)?;
+            }
+        }
+        signal(py, kind, events)?;
+    }
+    let r = r.map_err(|e| match e {
         Error::UnsupportedDType { .. } if matches!(what, NanOp::Mean | NanOp::Var | NanOp::Std) => {
             PyTypeError::new_err("If a is inexact, then dtype must be inexact")
         }

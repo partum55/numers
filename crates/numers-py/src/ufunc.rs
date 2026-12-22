@@ -17,7 +17,7 @@ use numers::{Array, Casting, DType, Error, Scalar};
 use crate::array::{_matmul, PyArray, casting_name, no_loop, result, ufunc_with};
 use crate::convert::{foreign, index_key, parse_order, to_array};
 use crate::dtype::{PyDType, to_dtype};
-use crate::error::{guard, run, shape_text, to_py};
+use crate::error::{deprecated, guard, run, shape_text, to_py};
 use crate::scalar::{Operand, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -286,9 +286,9 @@ pub fn mask_of(w: Option<&Obj<'_>>) -> PyResult<Option<Array>> {
 
 fn casting_of(s: &str) -> PyResult<Casting> {
     Casting::parse(s).map_err(|_| {
-        PyValueError::new_err(
-            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', or 'unsafe'",
-        )
+        PyValueError::new_err(format!(
+            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', 'unsafe' (got '{s}')"
+        ))
     })
 }
 
@@ -745,6 +745,15 @@ impl PyUfunc {
             )));
         }
         if args.len() > nin {
+            if let Kind::Plain(Ufunc::Maximum | Ufunc::Minimum) = self.0 {
+                deprecated(
+                    py,
+                    "Passing more than 2 positional arguments to np.maximum and np.minimum is \
+                     deprecated. If you meant to use the third argument as an output, use the \
+                     `out` keyword argument instead. If you hoped to work with more than 2 inputs, \
+                     combine them into a single array and get the extrema for the relevant axis.",
+                )?;
+            }
             if matches!(&out, OutArg::Given(o) if !o.is_none()) {
                 return Err(PyTypeError::new_err(
                     "cannot specify 'out' as both a positional and keyword argument",

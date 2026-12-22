@@ -13,7 +13,7 @@ use numers::{Array, DType, IndexMode, Order};
 use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::{parse_order, to_array};
 use crate::dtype::to_dtype;
-use crate::error::{guard, guard_sized};
+use crate::error::{deprecated, guard, guard_sized};
 use crate::scalar::{Operand, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -889,6 +889,19 @@ impl PyArray {
         mode: &str,
     ) -> PyResult<Py<PyAny>> {
         let (a, idx, mode) = (inner(slf), index_array(indices)?, index_mode(mode)?);
+        if let Some(o) = &out
+            && !numers::can_cast(
+                a.dtype(),
+                o.borrow().inner.dtype(),
+                numers::Casting::SameKind,
+            )
+        {
+            deprecated(
+                slf.py(),
+                "Implicit casting of output to a different kind. This will raise an error in \
+                 future versions (Deprecated NumPy 2.5)",
+            )?;
+        }
         let r = guard(slf.py(), "take", || {
             numers::index::take_with(&a, &idx, axis, mode)
         })?;

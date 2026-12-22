@@ -35,6 +35,7 @@ pub mod reduce;
 pub mod scalar;
 pub mod scimath;
 pub mod shape;
+pub mod signals;
 pub mod sort;
 pub mod storage;
 pub mod stride_tricks;
@@ -87,4 +88,8 @@ pub use print::{
 };
 pub use random::{Generator, MvNormMethod, Pcg64, RandomState, SeedSequence};
 pub use scalar::Scalar;
+pub use signals::{
+    GENERIC_TIMEDELTA, cast_flags, cast_scalar_flags, check_same_value, discards_imaginary,
+    scalar_overflows, takes_integer_as_time,
+};
 pub use storage::{ALIGN, Export, MapAccess, Storage};

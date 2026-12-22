@@ -11,7 +11,7 @@ use numers::{Array, DType};
 
 use crate::array::{PyArray, result};
 use crate::convert::to_array;
-use crate::error::guard;
+use crate::error::{deprecated, guard};
 use crate::methods::{dtype_opt, write_out};
 use crate::scalar::infer;
 
@@ -138,6 +138,13 @@ pub fn _unary(
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
     let a = arr(x)?;
+    if kind == "fix" {
+        deprecated(
+            py,
+            "numpy.fix is deprecated. Use numpy.trunc instead, which is faster and follows the \
+             Array API standard.",
+        )?;
+    }
     let r = guard(py, kind, || match kind {
         "isposinf" => math_fn::isposinf(&a),
         "isneginf" => math_fn::isneginf(&a),
@@ -656,6 +663,16 @@ fn range_of(r: Option<&Obj<'_>>) -> PyResult<Option<(f64, f64)>> {
     }
 }
 
+/// NumPy bins booleans as `uint8`, and says so.
+fn bool_input(py: Python<'_>, a: Array) -> PyResult<Array> {
+    if a.dtype() != numers::DType::Bool {
+        return Ok(a);
+    }
+    let msg = c"Converting input from bool to <class 'numpy.uint8'> for compatibility.";
+    PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), msg, 1)?;
+    guard(py, "astype", || a.astype(numers::DType::U8))
+}
+
 /// The histogram of some data.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.histogram.html
@@ -669,7 +686,7 @@ pub fn histogram(
     density: Option<bool>,
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let x = arr(a)?;
+    let x = bool_input(py, arr(a)?)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {
         Some(b) => bins_of(b, &mut held)?,
@@ -700,7 +717,7 @@ pub fn histogram_bin_edges(
             "Automated estimation of the number of bins is not supported for weighted data",
         ));
     }
-    let x = arr(a)?;
+    let x = bool_input(py, arr(a)?)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {
         Some(b) => bins_of(b, &mut held)?,

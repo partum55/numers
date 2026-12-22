@@ -40,7 +40,9 @@ use numers::{Array, Casting, CopyOrder, DType, Element, Order, Scalar};
 
 use crate::convert::{index_key, parse_order, tolist};
 use crate::dtype::{PyDType, to_dtype};
-use crate::error::{guard, guard_sized};
+use crate::error::{
+    check_cast, check_scalar_cast, complex_warning, deprecated, guard, guard_sized,
+};
 use crate::memmap::Memmap;
 use crate::scalar::{self, Operand};
 
@@ -246,6 +248,17 @@ pub fn ufunc_with(
         numers::element::is_foreign(&probe, dtype)
     };
     if foreign {
+        let timed = ops.iter().any(|o| match o {
+            Operand::Array(a) => a.dtype().is_time(),
+            Operand::Scalar(s) => s.dtype().is_time(),
+            _ => false,
+        });
+        if timed
+            && numers::takes_integer_as_time(op)
+            && ops.iter().any(|o| matches!(o, Operand::Int(_)))
+        {
+            deprecated(py, numers::GENERIC_TIMEDELTA)?;
+        }
         for o in &ops {
             if let Operand::BigInt(_) = *o {
                 return Err(crate::scalar::too_big());
@@ -281,6 +294,11 @@ pub fn ufunc_with(
                 Operand::Scalar(s) => s.dtype(),
                 _ => continue,
             };
+            if let Operand::Array(a) = o
+                && numers::can_cast(from, d, casting)
+            {
+                check_cast(py, a, d)?;
+            }
             if !numers::can_cast(from, d, casting) {
                 let which = match ops.len() {
                     1 => "input".to_string(),
@@ -328,7 +346,25 @@ pub fn ufunc_with(
             )));
         }
     }
+    // A Python number that does not fit the loop's float overflows when it is converted.
+    if matches!(run, DType::F16 | DType::F32 | DType::C64) {
+        for o in &ops {
+            let v = match *o {
+                Operand::Int(v) => Scalar::F64(v as f64),
+                Operand::BigInt(v) | Operand::Float(v) => Scalar::F64(v),
+                Operand::Complex(v) => Scalar::C128(v),
+                _ => continue,
+            };
+            check_scalar_cast(py, v, run, true)?;
+        }
+    }
     let out_arr = out.as_ref().map(|o| o.borrow().inner.clone());
+    if let Some(o) = &out_arr
+        && numers::discards_imaginary(out_dtype(op, dtype, res), o.dtype())
+        && casting == Casting::Unsafe
+    {
+        complex_warning(py)?;
+    }
     if let Some(o) = &out_arr
         && !numers::can_cast(out_dtype(op, dtype, res), o.dtype(), casting)
     {
@@ -548,7 +584,44 @@ pub fn _ufunc(py: Python<'_>, name: &str, args: &Bound<'_, PyTuple>) -> PyResult
         .ok_or_else(|| PyValueError::new_err(format!("no ufunc {name}")))?;
     let args: Vec<Bound<'_, PyAny>> = args.iter().collect();
     let refs: Vec<&Bound<'_, PyAny>> = args.iter().collect();
-    Ok(ufunc(py, op, &refs, None)?.unwrap_or_else(|| py.NotImplemented()))
+    let r = ufunc(py, op, &refs, None)?.unwrap_or_else(|| py.NotImplemented());
+    scalar_overflow(py, op, &refs, r.bind(py))?;
+    Ok(r)
+}
+
+/// NumPy's scalar operators warn when integer arithmetic wraps around; its ufuncs do not.
+fn scalar_overflow(
+    py: Python<'_>,
+    op: Ufunc,
+    args: &[&Bound<'_, PyAny>],
+    r: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    use Ufunc::{Absolute, Add, Multiply, Negative, Subtract};
+    if !matches!(op, Add | Subtract | Multiply | Negative | Absolute) {
+        return Ok(());
+    }
+    let Some(dtype) = scalar::infer(r)?.map(Scalar::dtype) else {
+        return Ok(());
+    };
+    if !dtype.is_integer() {
+        return Ok(());
+    }
+    let mut values = [0i128; 2];
+    for (slot, a) in values.iter_mut().zip(args) {
+        *slot = match Operand::of(a)? {
+            Some(Operand::Int(v)) => v,
+            Some(Operand::Scalar(Scalar::U64(v))) => v.into(),
+            Some(Operand::Scalar(s)) => s.to_i64().unwrap_or(0).into(),
+            _ => return Ok(()),
+        };
+    }
+    if numers::scalar_overflows(op, values[0], values[1], dtype) {
+        let what = format!("scalar {}", ufunc_name(op));
+        guard(py, &what, || {
+            numers::report_fp(numers::FpFlags::OVER, "scalar")
+        })?;
+    }
+    Ok(())
 }
 
 /// `a @ b`.
@@ -1014,6 +1087,15 @@ impl PyArray {
 
     #[setter(shape)]
     fn set_shape(&mut self, py: Python<'_>, shape: &Bound<'_, PyAny>) -> PyResult<()> {
+        // As NumPy, which warns before it looks at the shape.
+        let msg = c"Setting the shape on a NumPy array has been deprecated in NumPy 2.5.\nAs an \
+            alternative, you can create a new view using np.reshape (with copy=False if needed).";
+        PyErr::warn(
+            py,
+            &py.get_type::<pyo3::exceptions::PyDeprecationWarning>(),
+            msg,
+            1,
+        )?;
         let dims: Vec<i64> = shape
             .extract::<i64>()
             .map(|n| vec![n])
@@ -1027,14 +1109,6 @@ impl PyArray {
                  with the desired shape.",
             ));
         };
-        let msg = c"Setting the shape on a NumPy array has been deprecated in NumPy 2.5.\nAs an \
-            alternative, you can create a new view using np.reshape (with copy=False if needed).";
-        PyErr::warn(
-            py,
-            &py.get_type::<pyo3::exceptions::PyDeprecationWarning>(),
-            msg,
-            1,
-        )?;
         self.inner = reshaped;
         Ok(())
     }
@@ -1338,13 +1412,16 @@ impl PyArray {
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let (to, order) = (to_dtype(dtype)?, parse_order(Some(order))?);
-        let rule = Casting::parse(casting).map_err(|_| {
+        let same_value = casting == "same_value";
+        let rule = Casting::parse(if same_value { "unsafe" } else { casting }).map_err(|_| {
             PyValueError::new_err(
                 "casting must be one of 'no', 'equiv', 'safe', 'same_kind', or 'unsafe'",
             )
         })?;
         let a = slf.borrow().inner.clone();
-        if !numers::can_cast(a.dtype(), to, rule) {
+        // Only numbers have values to compare.
+        let numbers = a.dtype().is_numeric() && to.is_numeric();
+        if !numers::can_cast(a.dtype(), to, rule) || same_value && to != a.dtype() && !numbers {
             return Err(crate::error::cast_error(a.dtype(), to, casting));
         }
         let fits = match order {
@@ -1355,12 +1432,21 @@ impl PyArray {
         if !copy && to == a.dtype() && fits {
             return Ok(slf.clone().into_any().unbind());
         }
+        // With `same_value` a value that does not fit is an error.
+        match same_value {
+            true if numers::discards_imaginary(a.dtype(), to) => complex_warning(py)?,
+            true => {}
+            false => check_cast(py, &a, to)?,
+        }
         let out = guard(py, "astype", || {
             let c = if to == a.dtype() {
                 a.clone()
             } else {
                 a.astype(to)?
             };
+            if same_value {
+                numers::check_same_value(&a, &c)?;
+            }
             Ok(if to == a.dtype() || order != CopyOrder::K {
                 c.copy_with(order)
             } else {

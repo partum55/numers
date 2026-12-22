@@ -100,6 +100,7 @@ pub enum ErrAction {
     Raise,
     Print,
     Call,
+    Log,
 }
 
 impl ErrAction {
@@ -111,6 +112,7 @@ impl ErrAction {
             "raise" => ErrAction::Raise,
             "print" => ErrAction::Print,
             "call" => ErrAction::Call,
+            "log" => ErrAction::Log,
             _ => return Err(Error::InvalidValue),
         })
     }
@@ -123,6 +125,7 @@ impl ErrAction {
             ErrAction::Raise => "raise",
             ErrAction::Print => "print",
             ErrAction::Call => "call",
+            ErrAction::Log => "log",
         }
     }
 }
@@ -149,6 +152,16 @@ impl Default for ErrState {
 }
 
 impl ErrState {
+    /// The same action for every category.
+    pub const fn all(action: ErrAction) -> Self {
+        ErrState {
+            divide: action,
+            over: action,
+            under: action,
+            invalid: action,
+        }
+    }
+
     /// Action configured for a single flag.
     pub fn action_for(&self, flag: FpFlags) -> ErrAction {
         if flag.contains(FpFlags::INVALID) {
@@ -251,7 +264,7 @@ pub fn report(flags: FpFlags, op: &str) -> Result<()> {
                     eprintln!("RuntimeWarning: {msg}");
                 }
             }
-            ErrAction::Print => {
+            ErrAction::Print | ErrAction::Log => {
                 if CAPTURE_EVENTS.get() {
                     EVENTS.with(|e| {
                         e.borrow_mut().push(FpEvent {

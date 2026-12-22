@@ -11,7 +11,7 @@ use numers::{Array, Casting, Error};
 
 use crate::array::{PyArray, axes_of, result};
 use crate::convert::to_array;
-use crate::error::{broadcast_error, cast_error, guard, guard_sized, run};
+use crate::error::{broadcast_error, cast_error, deprecated, guard, guard_sized, run};
 use crate::methods::dtype_opt;
 use crate::scalar::Operand;
 
@@ -304,12 +304,40 @@ pub fn flip(m: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
     view(&p, guard(m.py(), "flip", || x.flip(axes.as_deref()))?)
 }
 
+/// The `k` of `rot90`: NumPy still takes a float, with a warning.
+pub struct Turns(isize);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Turns {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let k = obj.extract::<isize>().or_else(|e| {
+            let v: f64 = obj.extract().map_err(|_| e)?;
+            deprecated(
+                obj.py(),
+                &format!(
+                    "Passing a value for k ({}) that is not an integer type has been deprecated \
+                     in NumPy 2.5. The value will be cast to an integer.  In the future this will \
+                     be an error.",
+                    crate::error::repr(&obj)
+                ),
+            )?;
+            PyResult::Ok(v as isize)
+        })?;
+        Ok(Turns(k))
+    }
+}
+
 /// The array rotated by 90 degrees in a plane.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.rot90.html
 #[pyfunction]
-#[pyo3(signature = (m, k=1, axes=vec![0, 1]))]
-pub fn rot90(m: &Obj<'_>, k: isize, axes: Vec<isize>) -> PyResult<Py<PyAny>> {
+#[pyo3(
+    signature = (m, k=Turns(1), axes=vec![0, 1]),
+    text_signature = "(m, k=1, axes=(0, 1))"
+)]
+pub fn rot90(m: &Obj<'_>, k: Turns, axes: Vec<isize>) -> PyResult<Py<PyAny>> {
+    let k = k.0;
     let p = arr(m)?;
     let x = p.borrow().inner.clone();
     let [a0, a1] = axes[..] else {

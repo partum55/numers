@@ -12,7 +12,7 @@ use numers::{Array, DType, Order, Scalar};
 use crate::array::{PyArray, result};
 use crate::convert::{parse_order, to_array};
 use crate::dtype::to_dtype;
-use crate::error::guard;
+use crate::error::{Lenient, deprecated, guard};
 use crate::scalar::{coerce, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -204,19 +204,48 @@ pub fn identity(py: Python<'_>, n: usize, dtype: Option<&Obj<'_>>) -> PyResult<P
     new(py, guard(py, "identity", || create::identity(n, dtype))?)
 }
 
+/// A number of rows or columns; NumPy takes a negative one as none.
+fn size(n: &Lenient) -> usize {
+    // A float counts as `arange(n)` would, a negative number as none.
+    n.value.ceil() as usize
+}
+
+/// The diagonal `k` of `tri` and `tril`, which NumPy's integer `arange` cuts towards zero.
+fn diagonal(k: &Lenient) -> isize {
+    k.value as isize
+}
+
+/// The diagonal `k` of `triu`: NumPy takes what `tril` of `k - 1` leaves.
+fn upper(k: &Lenient) -> isize {
+    ((k.value - 1.0) as isize).saturating_add(1)
+}
+
+/// The deprecation warning of the first argument that has one.
+fn warn_once(py: Python<'_>, args: &[Option<&Lenient>]) -> PyResult<()> {
+    match args.iter().flatten().find_map(|a| a.warning.as_deref()) {
+        Some(msg) => deprecated(py, msg),
+        None => Ok(()),
+    }
+}
+
 /// An array with ones at and below a diagonal and zeros elsewhere.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.tri.html
 #[pyfunction]
-#[pyo3(signature = (N, M=None, k=0, dtype=None))]
+#[pyo3(
+    signature = (N, M=None, k=Lenient::from(0), dtype=None),
+    text_signature = "(N, M=None, k=0, dtype=None)"
+)]
 #[allow(non_snake_case)]
 pub fn tri(
     py: Python<'_>,
-    N: usize,
-    M: Option<usize>,
-    k: isize,
+    N: Lenient,
+    M: Option<Lenient>,
+    k: Lenient,
     dtype: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    warn_once(py, &[Some(&N), M.as_ref(), Some(&k)])?;
+    let (N, M, k) = (size(&N), M.as_ref().map(size), diagonal(&k));
     let dtype = dt(dtype)?.unwrap_or(DType::F64);
     new(py, guard(py, "tri", || create::tri(N, M, k, dtype))?)
 }
@@ -314,8 +343,18 @@ pub fn indices(
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.tril_indices.html
 #[pyfunction]
-#[pyo3(signature = (n, k=0, m=None))]
-pub fn tril_indices(py: Python<'_>, n: usize, k: isize, m: Option<usize>) -> PyResult<Py<PyAny>> {
+#[pyo3(
+    signature = (n, k=Lenient::from(0), m=None),
+    text_signature = "(n, k=0, m=None)"
+)]
+pub fn tril_indices(
+    py: Python<'_>,
+    n: Lenient,
+    k: Lenient,
+    m: Option<Lenient>,
+) -> PyResult<Py<PyAny>> {
+    warn_once(py, &[Some(&n), Some(&k), m.as_ref()])?;
+    let (n, k, m) = (size(&n), diagonal(&k), m.as_ref().map(size));
     pair(
         py,
         guard(py, "tril_indices", || create::tril_indices(n, k, m))?,
@@ -326,8 +365,18 @@ pub fn tril_indices(py: Python<'_>, n: usize, k: isize, m: Option<usize>) -> PyR
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.triu_indices.html
 #[pyfunction]
-#[pyo3(signature = (n, k=0, m=None))]
-pub fn triu_indices(py: Python<'_>, n: usize, k: isize, m: Option<usize>) -> PyResult<Py<PyAny>> {
+#[pyo3(
+    signature = (n, k=Lenient::from(0), m=None),
+    text_signature = "(n, k=0, m=None)"
+)]
+pub fn triu_indices(
+    py: Python<'_>,
+    n: Lenient,
+    k: Lenient,
+    m: Option<Lenient>,
+) -> PyResult<Py<PyAny>> {
+    warn_once(py, &[Some(&n), Some(&k), m.as_ref()])?;
+    let (n, k, m) = (size(&n), upper(&k), m.as_ref().map(size));
     pair(
         py,
         guard(py, "triu_indices", || create::triu_indices(n, k, m))?,
@@ -338,9 +387,11 @@ pub fn triu_indices(py: Python<'_>, n: usize, k: isize, m: Option<usize>) -> PyR
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.tril_indices_from.html
 #[pyfunction]
-#[pyo3(signature = (arr, k=0))]
-pub fn tril_indices_from(py: Python<'_>, arr: &Obj<'_>, k: isize) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (arr, k=Lenient::from(0)), text_signature = "(arr, k=0)")]
+pub fn tril_indices_from(py: Python<'_>, arr: &Obj<'_>, k: Lenient) -> PyResult<Py<PyAny>> {
     let a = to_array(arr, None)?.0;
+    warn_once(py, &[Some(&k)])?;
+    let k = diagonal(&k);
     pair(
         py,
         guard(py, "tril_indices_from", || create::tril_indices_from(&a, k))?,
@@ -351,9 +402,11 @@ pub fn tril_indices_from(py: Python<'_>, arr: &Obj<'_>, k: isize) -> PyResult<Py
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.triu_indices_from.html
 #[pyfunction]
-#[pyo3(signature = (arr, k=0))]
-pub fn triu_indices_from(py: Python<'_>, arr: &Obj<'_>, k: isize) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (arr, k=Lenient::from(0)), text_signature = "(arr, k=0)")]
+pub fn triu_indices_from(py: Python<'_>, arr: &Obj<'_>, k: Lenient) -> PyResult<Py<PyAny>> {
     let a = to_array(arr, None)?.0;
+    warn_once(py, &[Some(&k)])?;
+    let k = upper(&k);
     pair(
         py,
         guard(py, "triu_indices_from", || create::triu_indices_from(&a, k))?,

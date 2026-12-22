@@ -21,6 +21,7 @@ pub use crate::kernels::linalg_extra::{
 use crate::kernels::manip::diagonal_layout;
 use crate::kernels::par;
 use crate::layout::shape_text;
+use crate::signals::report_product;
 use crate::ufunc::{Arg, Ufunc, call};
 use crate::{
     Array, Casting, CopyOrder, DType, Dims, Error, INTP, Item, MAX_NDIM, Order, Result, Scalar,
@@ -561,7 +562,7 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
             matmul_complex::<$t>(x, y, &starts, dims, big)
         }};
     }
-    match run {
+    let out = match run {
         DType::Bool => Array::from_vec(exact!(RawBool), &out_shape),
         DType::I8 => Array::from_vec(exact!(i8), &out_shape),
         DType::U8 => Array::from_vec(exact!(u8), &out_shape),
@@ -579,7 +580,9 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
             op: "matmul",
             dtype: d,
         }),
-    }
+    }?;
+    report_product(&out, &a, &b, "matmul")?;
+    Ok(out)
 }
 
 fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<Array> {
@@ -641,6 +644,7 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
         }
         DType::F16 | crate::dtype::not_numeric!() => unreachable!(),
     }
+    report_product(&out, &a, &b, "dot")?;
     Ok(out)
 }
 

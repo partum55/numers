@@ -2,16 +2,20 @@
 #![forbid(unsafe_code)]
 
 use pyo3::exceptions::{
-    PyFloatingPointError, PyIndexError, PyNotImplementedError, PyOSError, PyOverflowError,
-    PyRuntimeWarning, PyTypeError, PyUnicodeDecodeError, PyUnicodeEncodeError, PyValueError,
+    PyDeprecationWarning, PyFloatingPointError, PyIndexError, PyNameError, PyNotImplementedError,
+    PyOSError, PyOverflowError, PyRuntimeWarning, PyTypeError, PyUnicodeDecodeError,
+    PyUnicodeEncodeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyString};
+use pyo3::types::{PyBool, PyBytes, PyString};
 
-use numers::{ErrAction, Error, capture_events};
+use numers::{
+    Array, DType, ErrAction, ErrState, Error, FpEvent, FpFlags, Scalar, capture_events,
+    with_errstate,
+};
 
 /// Runs a core call for the operation `op` (`"divide"`, `"scalar divide"`, `"sum"`) without the
-/// GIL, then reports its floating-point events per the thread's `ErrState` and maps its error.
+/// GIL, then reports its floating-point events per the context's `ErrState` and maps its error.
 /// Calls into the core that can raise floating-point errors go through here or [`run`], or their
 /// `_sized` forms, exactly once.
 pub fn guard<T: Send>(
@@ -51,35 +55,158 @@ pub fn run_sized<T: Send>(
     work: usize,
     f: impl FnOnce() -> numers::Result<T> + Send,
 ) -> PyResult<numers::Result<T>> {
-    let (out, events) = match work < RELEASE_GIL {
-        true => capture_events(f),
-        false => py.detach(|| capture_events(f)),
-    };
+    let (out, events) = capture(py, work, f);
     // A failed call raises its error alone, as NumPy stops at the first problem.
-    for e in events.into_iter().filter(|_| out.is_ok()) {
-        let msg = format!("{} encountered in {op}", e.flags.label());
-        match e.action {
+    if out.is_ok() && !events.is_empty() {
+        signal(py, op, events)?;
+    }
+    Ok(out)
+}
+
+/// Runs a core call and gives every floating-point error it reports, whatever the `ErrState`:
+/// what to do about them is decided by [`signal`].
+pub fn capture<T: Send>(
+    py: Python<'_>,
+    work: usize,
+    f: impl FnOnce() -> numers::Result<T> + Send,
+) -> (numers::Result<T>, Vec<FpEvent>) {
+    let all = || with_errstate(ErrState::all(ErrAction::Warn), f);
+    match work < RELEASE_GIL {
+        true => capture_events(all),
+        false => py.detach(|| capture_events(all)),
+    }
+}
+
+/// Handles the floating-point events of `op` as the context's `ErrState` says, each kind once
+/// and in NumPy's order: divide, over, under, invalid.
+pub fn signal(py: Python<'_>, op: &str, mut events: Vec<FpEvent>) -> PyResult<()> {
+    let state = crate::options::err_state(py)?;
+    let status = events.iter().fold(0, |bits, e| bits | e.flags.bits());
+    // NumPy names the casts inside an operation `cast`.
+    let cast = |e: &FpEvent| e.op == "cast";
+    events.sort_by_key(|e| (!cast(e), e.flags.bits()));
+    events.dedup_by_key(|e| (cast(e), e.flags.bits()));
+    for e in events {
+        let kind = e.flags.label();
+        let op = if cast(&e) { "cast" } else { op };
+        let msg = format!("{kind} encountered in {op}");
+        // `numers.seterrcall` keeps its function here.
+        let errcall = || {
+            let call = py.import("numers")?.getattr("_errcall")?;
+            PyResult::Ok((!call.is_none()).then_some(call))
+        };
+        match state.action_for(e.flags) {
+            ErrAction::Ignore => {}
+            ErrAction::Warn => warn(py, &msg)?,
+            ErrAction::Raise => return Err(PyFloatingPointError::new_err(msg)),
             ErrAction::Print => {
                 let print = py.import("builtins")?.getattr("print")?;
                 print.call1((format!("Warning: {msg}"),))?;
             }
-            ErrAction::Call => {
-                // `numers.seterrcall` keeps its function here; NumPy calls it like this.
-                let call = py.import("numers")?.getattr("_errcall").ok();
-                match call.filter(|c| !c.is_none()) {
-                    Some(c) => drop(c.call1((e.flags.label(), e.flags.bits()))?),
-                    None => warn(py, &msg)?,
+            ErrAction::Call => match errcall()? {
+                Some(call) => drop(call.call1((kind, status))?),
+                None => {
+                    return Err(PyNameError::new_err(format!(
+                        "python callback specified for {kind} (in  {op}) but no function found."
+                    )));
                 }
-            }
-            _ => warn(py, &msg)?,
+            },
+            ErrAction::Log => match errcall()? {
+                Some(log) => drop(log.call_method1("write", (format!("Warning: {msg}\n"),))?),
+                None => {
+                    return Err(PyNameError::new_err(format!(
+                        "log specified for {kind} (in {op}) but no object with write method found."
+                    )));
+                }
+            },
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn warn(py: Python<'_>, msg: &str) -> PyResult<()> {
     let msg = std::ffi::CString::new(msg).expect("no NUL in a message");
     PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 1)
+}
+
+/// Warns as NumPy does when the elements of `src` are cast to `to`: `ComplexWarning` for the
+/// imaginary parts it drops, and the floating-point errors of values that do not fit.
+pub fn check_cast(py: Python<'_>, src: &Array, to: DType) -> PyResult<()> {
+    if numers::discards_imaginary(src.dtype(), to) {
+        complex_warning(py)?;
+    }
+    guard_sized(py, "cast", src.len(), || {
+        numers::report_fp(numers::cast_flags(src, to)?, "cast")
+    })
+}
+
+/// [`check_cast`] of one value, without its `ComplexWarning`. NumPy does not report underflow for
+/// a Python number (`python`).
+pub fn check_scalar_cast(py: Python<'_>, s: Scalar, to: DType, python: bool) -> PyResult<()> {
+    let mut flags = numers::cast_scalar_flags(s, to);
+    if python {
+        flags = FpFlags::from_bits(flags.bits() & !FpFlags::UNDER.bits());
+    }
+    if flags.is_empty() {
+        return Ok(());
+    }
+    guard_sized(py, "cast", 1, || numers::report_fp(flags, "cast"))
+}
+
+/// [`complex_warning`] for `float()` and `int()` of a complex scalar.
+#[pyfunction]
+pub fn _complex_warning(py: Python<'_>) -> PyResult<()> {
+    complex_warning(py)
+}
+
+/// A `DeprecationWarning` with NumPy's words.
+pub fn deprecated(py: Python<'_>, msg: &str) -> PyResult<()> {
+    let msg = std::ffi::CString::new(msg).expect("no NUL in a message");
+    PyErr::warn(py, &py.get_type::<PyDeprecationWarning>(), &msg, 1)
+}
+
+/// An integer argument where NumPy still takes a float: the number, and the deprecation warning
+/// for it, which the function gives once however many of its arguments need one.
+pub struct Lenient {
+    pub value: f64,
+    pub warning: Option<String>,
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Lenient {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let flag = obj.is_instance_of::<PyBool>() || obj.get_type().name()? == "bool";
+        let int = obj.extract::<isize>();
+        if !flag && let Ok(i) = int {
+            return Ok(Lenient::from(i));
+        }
+        let Ok(value) = obj.extract::<f64>() else {
+            return int.map(Lenient::from);
+        };
+        let warning = Some(format!(
+            "Cannot convert {} safely to an integer. This will raise an error in future versions \
+             (Deprecated NumPy 2.5)",
+            obj.get_type().name()?
+        ));
+        Ok(Lenient { value, warning })
+    }
+}
+
+impl From<isize> for Lenient {
+    fn from(value: isize) -> Self {
+        Lenient {
+            value: value as f64,
+            warning: None,
+        }
+    }
+}
+
+/// `numers.exceptions.ComplexWarning`, as NumPy words it.
+pub fn complex_warning(py: Python<'_>) -> PyResult<()> {
+    let class = py.import("numers.exceptions")?.getattr("ComplexWarning")?;
+    let msg = c"Casting complex values to real discards the imaginary part";
+    PyErr::warn(py, &class, msg, 1)
 }
 
 /// The Python exception for `e`, raised by the operation `op`.

@@ -364,9 +364,9 @@ pub fn can_cast(from_: &Obj<'_>, to: &Obj<'_>, casting: &str) -> PyResult<bool> 
         ));
     }
     let rule = Casting::parse(casting).map_err(|_| {
-        PyValueError::new_err(
-            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', or 'unsafe'",
-        )
+        PyValueError::new_err(format!(
+            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', 'unsafe' (got '{casting}')"
+        ))
     })?;
     Ok(numers::can_cast(dtype_arg(from_)?, to_dtype(to)?, rule))
 }

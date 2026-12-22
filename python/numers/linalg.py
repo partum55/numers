@@ -1,5 +1,6 @@
 """``numpy.linalg`` on the Rust core."""
 
+import warnings as _warnings
 from collections import namedtuple as _nt
 
 from . import _numers as _n
@@ -47,6 +48,13 @@ def cholesky(a, /, *, upper=False):
 
 def qr(a, mode="reduced"):
     """The QR decomposition; ``mode`` is ``"reduced"``, ``"complete"``, ``"r"`` or ``"raw"``."""
+    if mode in ("f", "full"):
+        _warnings.warn("The 'full' option is deprecated in favor of 'reduced'.\nFor backward compatibility let "
+                       "mode default.", DeprecationWarning, stacklevel=2)
+        mode = "reduced"
+    if mode in ("e", "economic"):
+        _warnings.warn("The 'economic' option is deprecated.", DeprecationWarning, stacklevel=2)
+        return _n._decomp("qr_raw", a)[0].swapaxes(-1, -2)
     if mode == "raw":
         return _n._decomp("qr_raw", a)
     if mode not in ("reduced", "complete", "r"):

@@ -76,6 +76,19 @@ pub enum NanOp {
     Ptp,
 }
 
+impl NanOp {
+    /// NumPy's `RuntimeWarning` for a slice without a result, which `errstate` does not govern;
+    /// `None` for the reductions that have one for every slice.
+    pub const fn empty_slice_warning(self) -> Option<&'static str> {
+        match self {
+            NanOp::Min | NanOp::Max => Some("All-NaN slice encountered"),
+            NanOp::Mean => Some("Mean of empty slice"),
+            NanOp::Var | NanOp::Std => Some("Degrees of freedom <= 0 for slice."),
+            NanOp::Sum | NanOp::Prod | NanOp::Ptp => None,
+        }
+    }
+}
+
 /// Optional parameters for [`reduce_with`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReduceOptions<'a> {

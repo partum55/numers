@@ -235,6 +235,10 @@ fn check_binary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, a: F, b: F,
                 f |= FpFlags::DIVIDE.bits();
             } else {
                 f |= FpFlags::OVER.bits();
+                // NumPy's floored quotient subtracts infinities on the way.
+                if op == Ufunc::FloorDivide {
+                    f |= FpFlags::INVALID.bits();
+                }
             }
         } else if a.isfinite() && b.isfinite() && (out == F::default() || out.subnormal_val()) {
             // IEEE flags an underflow for a tiny result that is also inexact. Sums and differences

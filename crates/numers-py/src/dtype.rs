@@ -17,7 +17,7 @@ use pyo3::types::{
 
 use numers::{DType, Field, INTP, StructLayout};
 
-use crate::error::repr;
+use crate::error::{deprecated, repr};
 
 /// A dtype, its `metadata`, and the shape that a field of several elements has in each record
 /// (empty for every dtype an array can have).
@@ -76,6 +76,32 @@ pub fn to_dtype(obj: &Bound<'_, PyAny>) -> PyResult<DType> {
     }
 }
 
+/// `align=` of `dtype()`: NumPy takes any truth value, but warns for one that is not a boolean.
+fn align_of(align: Option<&Bound<'_, PyAny>>, copy: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
+    let Some(align) = align else {
+        return Ok(false);
+    };
+    let on = align.is_truthy()?;
+    let boolean = align.is_instance_of::<PyBool>() || align.get_type().name()? == "bool";
+    // Old pickles pass `0` and `1`.
+    let is = |o: &Bound<'_, PyAny>, v: i64| {
+        o.is_exact_instance_of::<PyInt>() && o.extract::<i64>().is_ok_and(|i| i == v)
+    };
+    if !boolean && !(is(align, 0) && copy.is_some_and(|c| is(c, 1))) {
+        let msg = std::ffi::CString::new(format!(
+            "dtype(): align should be passed as Python or NumPy boolean but got `align={}`. Did \
+             you mean to pass a tuple to create a subarray type? (Deprecated NumPy 2.4)",
+            repr(align)
+        ))?;
+        let class = align
+            .py()
+            .import("numers.exceptions")?
+            .getattr("VisibleDeprecationWarning")?;
+        PyErr::warn(align.py(), &class, &msg, 1)?;
+    }
+    Ok(on)
+}
+
 /// [`to_dtype`] that also takes what only a field can be: several elements of a dtype, with their
 /// shape. With `align`, fields without offsets are placed as in C.
 fn shaped_dtype(obj: &Bound<'_, PyAny>, align: bool) -> PyResult<(DType, Vec<usize>)> {
@@ -95,6 +121,13 @@ fn shaped_dtype(obj: &Bound<'_, PyAny>, align: bool) -> PyResult<(DType, Vec<usi
     let core = |e: numers::Error| crate::error::to_py(py, e, "dtype");
     if let Ok(s) = obj.cast::<PyString>() {
         let d = DType::parse(s.to_str()?).map_err(core)?;
+        if numers::structured::parenthesized_count(s.to_str()?) {
+            deprecated(
+                py,
+                "Passing in a parenthesized single number for repeats is deprecated; pass either a \
+                 single number or indicate a tuple with a comma, like \"(2,)\".",
+            )?;
+        }
         return one(match d.fields() {
             Some(f) if align => StructLayout::packed(f.fields().to_vec(), true).map_err(core)?,
             _ => d,
@@ -522,15 +555,19 @@ fn ctypes_spec<'py>(t: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
 impl PyDType {
     /// `align` places the fields of a structured dtype as in C; `copy` changes nothing.
     #[new]
-    #[pyo3(signature = (dtype, align=false, copy=false, metadata=Metadata(None)))]
+    #[pyo3(
+        signature = (dtype, align=None, copy=None, metadata=Metadata(None)),
+        text_signature = "(dtype, align=False, copy=False, metadata=None)"
+    )]
     #[allow(unused_variables)]
     fn py_new<'py>(
         dtype: &Bound<'py, PyAny>,
-        align: bool,
-        copy: bool,
+        align: Option<&Bound<'py, PyAny>>,
+        copy: Option<&Bound<'py, PyAny>>,
         metadata: Metadata<'py>,
     ) -> PyResult<Bound<'py, Self>> {
         let py = dtype.py();
+        let align = align_of(align, copy)?;
         let old = dtype.cast::<PyDType>().ok();
         let metadata = match (metadata.0, old) {
             (None, Some(d)) => return Ok(d.clone()),

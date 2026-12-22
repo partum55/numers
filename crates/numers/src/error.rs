@@ -75,6 +75,10 @@ pub enum Error {
     Runtime(String),
     /// An integer that does not fit a dtype, with NumPy's message (its `OverflowError`).
     Bounds(String),
+    /// There is no memory for an array (Python's `MemoryError`).
+    Memory(String),
+    /// Data nested too deeply (Python's `RecursionError`).
+    Recursion(String),
     /// Text that a codec cannot encode or decode (Python's `UnicodeEncodeError` or
     /// `UnicodeDecodeError`): `input` holds the code points or bytes, `start..end` the bad ones.
     Codec {
@@ -168,7 +172,9 @@ impl fmt::Display for Error {
             | Error::Promotion(msg)
             | Error::LinAlg(msg)
             | Error::Runtime(msg)
-            | Error::Bounds(msg) => f.write_str(msg),
+            | Error::Bounds(msg)
+            | Error::Memory(msg)
+            | Error::Recursion(msg) => f.write_str(msg),
             Error::Codec {
                 encode,
                 encoding,

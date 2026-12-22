@@ -145,6 +145,8 @@ pub fn real_if_close(a: &Array, tol: f64) -> Result<Option<Array>> {
     if a.is_empty() {
         return complex_part(a, 0).map(Some);
     }
+    // As NumPy, which makes `abs(a.imag)` first: do not scan what that could not be made for.
+    crate::memory::fits::<f64>(a.len())?;
     let mut close = true;
     match d {
         DType::C64 => {
@@ -351,8 +353,8 @@ pub fn sort_complex(a: &Array) -> Result<Array> {
         return Err(Error::AxisOutOfRange { axis: 0, ndim: 0 });
     }
     let out = match d {
-        DType::C64 => a.copy_with(crate::CopyOrder::K),
-        DType::C128 => a.copy_with(crate::CopyOrder::K),
+        DType::C64 => a.try_copy_with(crate::CopyOrder::K)?,
+        DType::C128 => a.try_copy_with(crate::CopyOrder::K)?,
         DType::I8 => a.map_unary(|x: i8| Complex::new(Cast::<f32>::cast(x), 0.0))?,
         DType::U8 => a.map_unary(|x: u8| Complex::new(Cast::<f32>::cast(x), 0.0))?,
         DType::I16 => a.map_unary(|x: i16| Complex::new(Cast::<f32>::cast(x), 0.0))?,

@@ -17,6 +17,7 @@ use numers::memmap::NewNpy;
 use numers::{Array, DType, MapMode, Order, Storage};
 
 use crate::array::PyArray;
+use crate::convert::sized;
 use crate::dtype::from_buffer_format;
 use crate::error::{guard, unsupported};
 
@@ -139,7 +140,7 @@ impl PyArray {
         }
         let a = slf.borrow().inner.clone();
         let array = if copy == Some(true) {
-            a.copy(Order::C)
+            guard(slf.py(), "copy", || a.try_copy(Order::C))?
         } else {
             a
         };
@@ -625,9 +626,9 @@ pub fn from_interface(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
             None => DType::parse(&typestr).map_err(|_| unsupported(&typestr))?,
         },
     };
-    let shape: Vec<usize> = get("shape")?.extract()?;
+    let shape: Vec<usize> = sized(&get("shape")?)?;
     let strides: Vec<isize> = match iface.get_item("strides")?.filter(|s| !s.is_none()) {
-        Some(s) => s.extract()?,
+        Some(s) => sized(&s)?,
         None => numers::contiguous_strides(&shape, dtype.size(), Order::C)
             .map_err(|e| crate::error::to_py(obj.py(), e, "array"))?
             .to_vec(),
@@ -687,7 +688,8 @@ fn on_memory(
         false,
     )
     .map_err(err)?
-    .copy(Order::C);
+    .try_copy(Order::C)
+    .map_err(err)?;
     let strides = numers::contiguous_strides(shape, dtype.size(), Order::C).map_err(err)?;
     bytes
         .view_with_dtype(dtype, 0, shape, &strides)

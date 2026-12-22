@@ -11,7 +11,9 @@ use numers::reporting_casts;
 use numers::{Array, DType, Order, Scalar};
 
 use crate::array::{PyArray, result};
-use crate::convert::{fill_scalar, like_call, other_like, parse_order, to_array, to_array_kept};
+use crate::convert::{
+    fill_scalar, like_call, other_like, parse_order, sized, to_array, to_array_kept,
+};
 use crate::dtype::to_dtype;
 use crate::error::{Lenient, deprecated, guard};
 use crate::scalar::infer;
@@ -28,7 +30,7 @@ fn dims(shape: Option<&Obj<'_>>) -> PyResult<Option<Vec<usize>>> {
         Some(s) => Ok(Some(
             s.extract::<usize>()
                 .map(|n| vec![n])
-                .or_else(|_| s.extract())?,
+                .or_else(|_| sized(s))?,
         )),
     }
 }
@@ -415,7 +417,7 @@ pub fn meshgrid(
 #[pyo3(signature = (dimensions, dtype=None, sparse=false))]
 pub fn indices(
     py: Python<'_>,
-    dimensions: Vec<usize>,
+    #[pyo3(from_py_with = sized)] dimensions: Vec<usize>,
     dtype: Option<&Obj<'_>>,
     sparse: bool,
 ) -> PyResult<Py<PyAny>> {

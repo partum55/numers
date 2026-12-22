@@ -6,7 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
 use pyo3::exceptions::{
-    PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyTypeError, PyValueError,
+    PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyRecursionError,
+    PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
@@ -14,9 +15,12 @@ use pyo3::types::{
     PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyGenericAlias, PyInt, PyList, PyMappingProxy,
     PyMemoryView, PySequence, PyString, PyTuple, PyType,
 };
+use std::cell::Cell;
 
+use numers::structured::MAX_DTYPE_DEPTH;
 use numers::{DType, Field, INTP, StructLayout};
 
+use crate::convert::{check_len, sized};
 use crate::error::{deprecated, repr};
 
 /// A dtype, its `metadata`, and the shape that a field of several elements has in each record
@@ -123,9 +127,37 @@ pub fn array_dtype(obj: Option<&Bound<'_, PyAny>>, shape: &mut Vec<usize>) -> Py
     Ok(d)
 }
 
+thread_local! {
+    static DEPTH: Cell<u8> = const { Cell::new(0) };
+}
+
+/// One level of recursion into a dtype spec, until dropped. A spec may hold itself, so this
+/// counts on the thread and not down one chain of calls, which objects can restart.
+struct Deeper;
+
+impl Deeper {
+    fn enter() -> PyResult<Deeper> {
+        let depth = DEPTH.get();
+        if depth >= MAX_DTYPE_DEPTH {
+            return Err(PyRecursionError::new_err(
+                "maximum recursion depth exceeded while reading a dtype",
+            ));
+        }
+        DEPTH.set(depth + 1);
+        Ok(Deeper)
+    }
+}
+
+impl Drop for Deeper {
+    fn drop(&mut self) {
+        DEPTH.set(DEPTH.get() - 1);
+    }
+}
+
 /// [`to_dtype`] that also takes what only a field can be: several elements of a dtype, with their
 /// shape. With `align`, fields without offsets are placed as in C.
 fn shaped_dtype(obj: &Bound<'_, PyAny>, align: bool) -> PyResult<(DType, Vec<usize>)> {
+    let _deeper = Deeper::enter()?;
     let py = obj.py();
     let one = |d: DType| Ok((d, Vec::new()));
     if let Ok(d) = obj.cast::<PyDType>() {
@@ -419,6 +451,8 @@ fn from_dict(d: &Bound<'_, PyDict>, align: bool) -> PyResult<DType> {
         Some(a) => a.is_truthy()? || align,
         None => align,
     };
+    check_len(&names)?;
+    check_len(&formats)?;
     // Sequences only: a set has no order to give the fields.
     let names = names
         .cast::<PySequence>()?
@@ -429,8 +463,8 @@ fn from_dict(d: &Bound<'_, PyDict>, align: bool) -> PyResult<DType> {
         .cast::<PySequence>()?
         .try_iter()?
         .collect::<PyResult<Vec<_>>>()?;
-    let offsets: Option<Vec<usize>> = get("offsets")?.map(|o| o.extract()).transpose()?;
-    let titles: Option<Vec<Option<String>>> = get("titles")?.map(|t| t.extract()).transpose()?;
+    let offsets: Option<Vec<usize>> = get("offsets")?.map(|o| sized(&o)).transpose()?;
+    let titles: Option<Vec<Option<String>>> = get("titles")?.map(|t| sized(&t)).transpose()?;
     if formats.len() != names.len()
         || offsets.as_ref().is_some_and(|o| o.len() != names.len())
         || titles.as_ref().is_some_and(|t| t.len() != names.len())
@@ -612,6 +646,7 @@ pub fn ctypes_record(obj: &Bound<'_, PyAny>) -> PyResult<Option<DType>> {
 
 /// What `numers.dtype` takes for the ctypes type `t` (NumPy's `_dtype_from_ctypes_type`).
 fn ctypes_spec<'py>(t: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let _deeper = Deeper::enter()?;
     let py = t.py();
     let mut base = t.clone();
     let mut shape: Vec<usize> = Vec::new();
@@ -953,6 +988,7 @@ impl PyDType {
                 f.ok_or_else(|| PyIndexError::new_err(format!("Field index {i} out of range.")))?;
             return Ok(field_dtype(py, f)?.unbind());
         }
+        check_len(key)?;
         let Ok(names) = key.extract::<Vec<String>>() else {
             return Err(PyTypeError::new_err(
                 "Field key must be an integer field offset, single field name, or list of field names.",

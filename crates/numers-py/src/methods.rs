@@ -12,7 +12,7 @@ use numers::ufunc::Ufunc;
 use numers::{Array, DType, IndexMode, Order};
 
 use crate::array::{PyArray, axes_of, reduction_axes, result};
-use crate::convert::{native, parse_order, to_array};
+use crate::convert::{check_len, native, parse_order, sized, to_array};
 use crate::dtype::to_dtype;
 use crate::error::{check_imaginary, deprecated, guard, guard_sized};
 use crate::scalar::{Operand, infer};
@@ -197,7 +197,7 @@ fn ordered(a: Array, order: Option<&Obj<'_>>) -> PyResult<Array> {
     }
     let names: Vec<String> = match order.extract::<String>() {
         Ok(one) => vec![one],
-        Err(_) => order.extract()?,
+        Err(_) => sized(order)?,
     };
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     guard(order.py(), "sort", || {
@@ -322,6 +322,7 @@ fn kth_of(kth: &Obj<'_>, kind: &str) -> PyResult<Vec<isize>> {
             "select kind must be 'introselect' (got '{kind}')"
         )));
     }
+    check_len(kth)?;
     kth.extract::<isize>()
         .map(|k| vec![k])
         .or_else(|_| kth.extract())
@@ -847,7 +848,8 @@ impl PyArray {
     fn flatten(slf: &Bound<'_, Self>, order: &str) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
         let order = layout_order(&a, order)?;
-        result(slf.py(), a.flatten(order), None)
+        let flat = guard(slf.py(), "flatten", || a.try_flatten(order))?;
+        result(slf.py(), flat, None)
     }
 
     /// The array without its axes of length one.
@@ -1008,7 +1010,7 @@ impl PyArray {
         let reps: Vec<i64> = repeats
             .extract::<i64>()
             .map(|r| vec![r])
-            .or_else(|_| repeats.extract())?;
+            .or_else(|_| sized(repeats))?;
         let reps = reps
             .into_iter()
             .map(|r| {
@@ -1033,7 +1035,11 @@ impl PyArray {
         let a = index_array(slf.as_any())?;
         // One sequence of choices, or each as an argument of its own.
         let choices: Vec<Obj<'_>> = match choices.len() {
-            1 => choices.get_item(0)?.try_iter()?.collect::<PyResult<_>>()?,
+            1 => {
+                let one = choices.get_item(0)?;
+                check_len(&one)?;
+                one.try_iter()?.collect::<PyResult<_>>()?
+            }
             _ => choices.iter().collect(),
         };
         let choices = common_arrays(slf.py(), &choices)?;

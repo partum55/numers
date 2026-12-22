@@ -39,7 +39,7 @@ use numers::reduce::Reduction;
 use numers::ufunc::{Gufunc, Input, Ufunc};
 use numers::{Array, Casting, CopyOrder, DType, Element, Order, Scalar};
 
-use crate::convert::{index_key, parse_order, tolist};
+use crate::convert::{index_key, parse_order, sized, tolist};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::{
     check_cast, check_imaginary, check_scalar_cast, complex_warning, deprecated, guard,
@@ -49,6 +49,50 @@ use crate::memmap::Memmap;
 use crate::scalar::{self, Operand};
 
 type Obj<'py> = Bound<'py, PyAny>;
+
+/// Iterates the first axis of an array, one item at a time: a view of huge size has more items
+/// than there is memory for.
+#[pyclass(name = "arrayiterator", module = "numers")]
+pub struct ArrayIter {
+    array: Py<PyArray>,
+    /// The elements of a 1-d array of numbers or times.
+    flat: Option<Array>,
+    at: usize,
+    n: usize,
+}
+
+#[pymethods]
+impl ArrayIter {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// So that `list(a)` of a huge view raises `MemoryError` at once.
+    fn __length_hint__(&self) -> usize {
+        self.n - self.at
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        if self.at == self.n {
+            return Ok(None);
+        }
+        let i = self.at;
+        let item = match &self.flat {
+            Some(a) => {
+                let s = a
+                    .get_scalar(&[i])
+                    .map_err(|e| crate::error::to_py(py, e, "iter"))?;
+                scalar::to_py(py, s)?
+            }
+            None => PyArray::__getitem__(
+                self.array.bind(py),
+                &(i as isize).into_pyobject(py)?.into_any(),
+            )?,
+        };
+        self.at += 1;
+        Ok(Some(item))
+    }
+}
 
 /// An n-dimensional array of elements of one dtype: numers' `numpy.ndarray`, also named `numers.ndarray`.
 ///
@@ -775,7 +819,7 @@ pub fn axes_of(axis: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<isize>>> 
         Some(a) if a.is_none() => Ok(None),
         Some(a) => match a.extract::<isize>() {
             Ok(i) => Ok(Some(vec![i])),
-            Err(_) => Ok(Some(a.extract()?)),
+            Err(_) => Ok(Some(sized(a)?)),
         },
     }
 }
@@ -806,7 +850,7 @@ fn dims_of(args: &Bound<'_, PyTuple>) -> PyResult<Vec<i64>> {
             if let Ok(t) = a.cast::<PyTuple>() {
                 return t.iter().map(|n| n.extract()).collect();
             }
-            a.extract::<i64>().map(|n| vec![n]).or_else(|_| a.extract())
+            a.extract::<i64>().map(|n| vec![n]).or_else(|_| sized(&a))
         }
         _ => args.extract(),
     }
@@ -1133,23 +1177,32 @@ impl PyArray {
         dtype: Option<&Bound<'_, PyAny>>,
         buffer: Option<&Bound<'_, PyAny>>,
         offset: isize,
-        strides: Option<Vec<isize>>,
+        #[pyo3(from_py_with = sized)] strides: Option<Vec<isize>>,
         order: &str,
     ) -> PyResult<Self> {
-        let a = crate::convert::empty(py, shape, dtype, order, None, None)?;
-        let a = a.bind(py).cast::<PyArray>()?.borrow().inner.clone();
         let Some(buffer) = buffer.filter(|b| !b.is_none()) else {
+            let a = crate::convert::empty(py, shape, dtype, order, None, None)?;
+            let a = a.bind(py).cast::<PyArray>()?.borrow().inner.clone();
             return Ok(PyArray::new(a));
         };
+        // Not an array of its own first: a view can be far larger than memory.
+        let (shape, dtype, order) = crate::convert::described(shape, dtype, order)?;
+        numers::memory::addressable(&shape, dtype.size())
+            .map_err(|e| crate::error::to_py(py, e, "ndarray"))?;
         let raw = crate::ffi::from_buffer(buffer)?
             .ok_or_else(|| PyTypeError::new_err("buffer must support the buffer protocol"))?;
         if !raw.is_c_contiguous() {
             return Err(PyValueError::new_err("buffer is not contiguous"));
         }
-        let strides = strides.unwrap_or_else(|| a.strides().to_vec());
+        let strides = match strides {
+            Some(s) => s,
+            None => numers::layout::contiguous_strides(&shape, dtype.size(), order)
+                .map_err(|e| crate::error::to_py(py, e, "ndarray"))?
+                .to_vec(),
+        };
         let inner = guard(py, "ndarray", || {
             let bytes = raw.view_with_dtype(DType::U8, 0, &[raw.nbytes()], &[1])?;
-            bytes.view_with_dtype(a.dtype(), offset, a.shape(), &strides)
+            bytes.view_with_dtype(dtype, offset, &shape, &strides)
         })
         .map_err(|_| PyTypeError::new_err("buffer is too small for requested array"))?;
         Ok(PyArray {
@@ -1190,7 +1243,7 @@ impl PyArray {
         let dims: Vec<i64> = shape
             .extract::<i64>()
             .map(|n| vec![n])
-            .or_else(|_| shape.extract())?;
+            .or_else(|_| sized(shape))?;
         let a = &self.inner;
         let reshaped = numers::shape::resolve_shape(&dims, a.len())
             .and_then(|s| numers::shape::reshape(a, &s, Order::C, Some(false)));
@@ -1328,31 +1381,20 @@ impl PyArray {
         }
     }
 
-    fn __iter__(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+    fn __iter__(slf: &Bound<'_, Self>) -> PyResult<ArrayIter> {
         let n = slf
             .borrow()
             .__len__()
             .map_err(|_| PyTypeError::new_err("iteration over a 0-d array"))?;
         let a = slf.borrow().inner.clone();
-        let items = if a.ndim() == 1 && (a.dtype().is_numeric() || a.dtype().is_time()) {
-            // The elements themselves, without an index object each.
-            (0..n)
-                .map(|i| {
-                    let s = a
-                        .get_scalar(&[i])
-                        .map_err(|e| crate::error::to_py(slf.py(), e, "iter"))?;
-                    scalar::to_py(slf.py(), s)
-                })
-                .collect::<PyResult<Vec<_>>>()?
-        } else {
-            (0..n as isize)
-                .map(|i| Self::__getitem__(slf, &i.into_pyobject(slf.py())?.into_any()))
-                .collect::<PyResult<Vec<_>>>()?
-        };
-        Ok(PyList::new(slf.py(), items)?
-            .try_iter()?
-            .into_any()
-            .unbind())
+        // The elements themselves, without an index object each.
+        let flat = (a.ndim() == 1 && (a.dtype().is_numeric() || a.dtype().is_time())).then_some(a);
+        Ok(ArrayIter {
+            array: slf.clone().unbind(),
+            flat,
+            at: 0,
+            n,
+        })
     }
 
     fn __getitem__(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -1540,7 +1582,7 @@ impl PyArray {
                 numers::check_same_value(&a, &c)?;
             }
             Ok(if to == a.dtype() || order != CopyOrder::K {
-                c.copy_with(order)
+                c.try_copy_with(order)?
             } else {
                 c
             })
@@ -1557,18 +1599,19 @@ impl PyArray {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.copy.html
     #[pyo3(signature = (order="C"))]
-    fn copy(&self, order: &str) -> PyResult<PyArray> {
-        Ok(PyArray::new(
-            self.inner.copy_with(parse_order(Some(order))?),
-        ))
+    fn copy(&self, py: Python<'_>, order: &str) -> PyResult<PyArray> {
+        let order = parse_order(Some(order))?;
+        let copy = guard(py, "copy", || self.inner.try_copy_with(order))?;
+        Ok(PyArray::new(copy))
     }
 
-    fn __copy__(&self) -> PyArray {
-        PyArray::new(self.inner.copy_with(CopyOrder::K))
+    fn __copy__(&self, py: Python<'_>) -> PyResult<PyArray> {
+        let copy = guard(py, "copy", || self.inner.try_copy_with(CopyOrder::K))?;
+        Ok(PyArray::new(copy))
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyArray {
-        self.__copy__()
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyResult<PyArray> {
+        self.__copy__(_memo.py())
     }
 
     /// The array with a new shape and the same data.
@@ -1727,7 +1770,7 @@ impl PyArray {
             }
             _ => {
                 let key = match args.len() {
-                    1 => args.get_item(0)?.extract::<Vec<isize>>()?,
+                    1 => sized::<Vec<isize>>(&args.get_item(0)?)?,
                     _ => args.extract::<Vec<isize>>()?,
                 };
                 let key: Vec<IndexItem> = key.into_iter().map(IndexItem::Int).collect();
@@ -1750,9 +1793,8 @@ impl PyArray {
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.tobytes.html
     #[pyo3(signature = (order="C"))]
     fn tobytes<'py>(&self, py: Python<'py>, order: &str) -> PyResult<Bound<'py, PyBytes>> {
-        let c = self
-            .inner
-            .copy(memory_order(&self.inner, parse_order(Some(order))?));
+        let order = memory_order(&self.inner, parse_order(Some(order))?);
+        let c = guard(py, "tobytes", || self.inner.try_copy(order))?;
         let n = c.nbytes();
         let bytes = guard(py, "tobytes", || {
             c.view_with_dtype(DType::U8, 0, &[n], &[1])
@@ -1863,9 +1905,7 @@ impl PyArray {
         let axes: Option<Vec<isize>> = match axes.len() {
             0 => None,
             1 if axes.get_item(0)?.is_none() => None,
-            1 if axes.get_item(0)?.extract::<isize>().is_err() => {
-                Some(axes.get_item(0)?.extract()?)
-            }
+            1 if axes.get_item(0)?.extract::<isize>().is_err() => Some(sized(&axes.get_item(0)?)?),
             _ => Some(axes.extract()?),
         };
         let a = slf.borrow().inner.clone();

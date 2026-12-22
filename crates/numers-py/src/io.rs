@@ -6,7 +6,9 @@ use std::io::Cursor;
 
 use std::sync::Mutex;
 
-use pyo3::exceptions::{PyNotImplementedError, PyOSError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyMemoryError, PyNotImplementedError, PyOSError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
@@ -17,7 +19,7 @@ use numers::io_text::{
 use numers::{Array, DType, Element, Error, Scalar, io_binary, io_npz};
 
 use crate::array::PyArray;
-use crate::convert::{like_call, other_like, to_array, to_array_kept};
+use crate::convert::{like_call, other_like, sized, to_array, to_array_kept};
 use crate::dtype::to_dtype;
 use crate::error::guard;
 use crate::scalar::{coerce, element_of, infer};
@@ -68,7 +70,10 @@ pub fn _save_npy<'py>(py: Python<'py>, arr: &Obj<'py>) -> PyResult<Bound<'py, Py
     let a = to_array_kept(arr, None)?.0;
     guard(py, "save", || numers::io::check_npy(a.dtype()))?;
     let mut out = Vec::new();
-    numers::write_npy(&mut out, &a).map_err(|e| PyOSError::new_err(e.to_string()))?;
+    numers::write_npy(&mut out, &a).map_err(|e| match e.kind() {
+        std::io::ErrorKind::OutOfMemory => PyMemoryError::new_err(e.to_string()),
+        _ => PyOSError::new_err(e.to_string()),
+    })?;
     Ok(PyBytes::new(py, &out))
 }
 
@@ -231,10 +236,10 @@ pub fn _loadtxt(
     py: Python<'_>,
     data: &[u8],
     dtype: Option<&Obj<'_>>,
-    comments: Vec<String>,
+    #[pyo3(from_py_with = sized)] comments: Vec<String>,
     delimiter: Option<String>,
     skiprows: usize,
-    usecols: Option<Vec<isize>>,
+    #[pyo3(from_py_with = sized)] usecols: Option<Vec<isize>>,
     unpack: bool,
     ndmin: usize,
     encoding_name: Option<&str>,
@@ -306,8 +311,8 @@ pub fn _genfromtxt(
     delimiter: Option<String>,
     skip_header: usize,
     skip_footer: usize,
-    usecols: Option<Vec<Obj<'_>>>,
-    missing_values: Vec<String>,
+    #[pyo3(from_py_with = sized)] usecols: Option<Vec<Obj<'_>>>,
+    #[pyo3(from_py_with = sized)] missing_values: Vec<String>,
     filling_values: Option<&Obj<'_>>,
     ndmin: usize,
     encoding_name: Option<&str>,
@@ -322,7 +327,7 @@ pub fn _genfromtxt(
         None => None,
         Some(n) => Some(match n.cast::<PyString>() {
             Ok(s) => s.to_str()?.split(',').map(str::to_string).collect(),
-            Err(_) => n.extract::<Vec<String>>()?,
+            Err(_) => sized(n)?,
         }),
     };
     let fill = match filling_values.filter(|f| !f.is_none()) {
@@ -416,7 +421,7 @@ pub fn _savetxt<'py>(
     let a = to_array(x, None)?.0;
     let fmt = match fmt.cast::<PyString>() {
         Ok(s) => Fmt::Str(s.to_string()),
-        Err(_) => Fmt::Columns(fmt.extract()?),
+        Err(_) => Fmt::Columns(sized(fmt)?),
     };
     let o = SaveTxt {
         fmt,
@@ -531,7 +536,7 @@ pub fn frombuffer(
         }
         None => (nbytes - offset) / size,
     };
-    if n * size > nbytes - offset {
+    if n.checked_mul(size).is_none_or(|end| end > nbytes - offset) {
         return Err(PyValueError::new_err(
             "buffer is smaller than requested size",
         ));

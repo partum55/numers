@@ -133,6 +133,10 @@ pub fn npy_header(
     )
 }
 
+fn no_memory(e: crate::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, e.to_string())
+}
+
 fn overlapping() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -208,7 +212,7 @@ pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
     let data = if a.is_c_contiguous() || fortran {
         a
     } else {
-        copy = a.copy(Order::C);
+        copy = a.try_copy(Order::C).map_err(no_memory)?;
         &copy
     };
 
@@ -328,7 +332,7 @@ fn descr(dtype: DType) -> Option<String> {
 }
 
 /// The fields of a `descr` list, the `[` already read; fields named `''` of raw bytes are padding.
-fn parse_fields(p: &mut Parser<'_>) -> Option<DType> {
+fn parse_fields(p: &mut Parser<'_>, depth: u8) -> Option<DType> {
     let (mut fields, mut at) = (Vec::new(), 0usize);
     while !p.eat(b']') {
         p.expect(b'(')?;
@@ -342,13 +346,17 @@ fn parse_fields(p: &mut Parser<'_>) -> Option<DType> {
             (None, p.string()?.to_string())
         };
         p.expect(b',')?;
-        let (dtype, part) = parse_field_descr(p)?;
+        let (dtype, part) = parse_field_descr(p, depth)?;
         let mut shape = if p.eat(b',') && p.peek() == Some(b'(') {
             p.tuple_any()?
         } else {
             Vec::new()
         };
         shape.extend(part);
+        // A record has at most `i32::MAX` bytes, as NumPy's.
+        crate::layout::checked_count(&shape)?
+            .checked_mul(dtype.size())
+            .filter(|&bytes| i32::try_from(bytes).is_ok())?;
         p.expect(b')')?;
         let f = crate::structured::Field {
             name,
@@ -373,12 +381,15 @@ fn parse_fields(p: &mut Parser<'_>) -> Option<DType> {
 }
 
 /// The descr of a field: a dtype, or `(dtype, shape)` for several elements of it.
-fn parse_field_descr(p: &mut Parser<'_>) -> Option<(DType, Vec<usize>)> {
+fn parse_field_descr(p: &mut Parser<'_>, depth: u8) -> Option<(DType, Vec<usize>)> {
+    let depth = depth
+        .checked_add(1)
+        .filter(|&d| d <= crate::structured::MAX_DTYPE_DEPTH)?;
     if p.eat(b'[') {
-        return parse_fields(p).map(|d| (d, Vec::new()));
+        return parse_fields(p, depth).map(|d| (d, Vec::new()));
     }
     if p.eat(b'(') {
-        let (dtype, inner) = parse_field_descr(p)?;
+        let (dtype, inner) = parse_field_descr(p, depth)?;
         p.expect(b',')?;
         let mut shape = p.tuple_any()?;
         shape.extend(inner);
@@ -472,7 +483,7 @@ impl<'a> Parser<'a> {
     /// `'<f8'` or a list of fields.
     fn descr(&mut self) -> Result<DType, NpyError> {
         if self.eat(b'[') {
-            return parse_fields(self)
+            return parse_fields(self, 0)
                 .ok_or_else(|| NpyError::UnsupportedDtype("this list of fields".into()));
         }
         let s = self

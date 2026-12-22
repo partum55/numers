@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::io_binary::io_err;
 use crate::kernels::complex::Complex;
 use crate::layout::Order;
-use crate::print::{Trim, complex_str, float_str};
+use crate::print::{Trim, complex_str, exact_fixed, exact_sci, float_str};
 use crate::scalar::Scalar;
 use crate::structured::{Field, StructLayout};
 
@@ -1371,6 +1371,7 @@ fn parse_format(fmt: &str) -> Result<Vec<Piece>> {
         while matches!(chars.peek(), Some('h' | 'l' | 'L')) {
             chars.next();
         }
+        crate::memory::fits::<[u8; 2]>(s.width.max(s.precision.unwrap_or(0)))?;
         s.conv = chars.next().ok_or_else(|| bad_format(fmt))?;
         if !"diufFeEgGxXos".contains(s.conv) {
             return Err(bad_format(fmt));
@@ -1409,7 +1410,7 @@ fn int_digits(x: Scalar, radix: u32) -> Result<(bool, String)> {
 
 /// `v` (finite, not negative) in `%e` form: `1.500000e+02`.
 fn exp_form(v: f64, precision: usize, alt: bool) -> String {
-    let s = format!("{v:.precision$e}");
+    let s = exact_sci(v, precision);
     let (mant, exp) = s.split_once('e').expect("exponent");
     let exp: i32 = exp.parse().expect("integer exponent");
     let point = if alt && precision == 0 { "." } else { "" };
@@ -1425,7 +1426,7 @@ fn float_body(v: f64, conv: char, precision: Option<usize>, alt: bool) -> String
     let p = precision.unwrap_or(6);
     match conv.to_ascii_lowercase() {
         'f' => {
-            let mut s = format!("{v:.p$}");
+            let mut s = exact_fixed(v, p);
             if alt && p == 0 {
                 s.push('.');
             }
@@ -1434,15 +1435,15 @@ fn float_body(v: f64, conv: char, precision: Option<usize>, alt: bool) -> String
         'e' => exp_form(v, p, alt),
         _ => {
             let p = p.max(1);
-            let rounded = format!("{v:.*e}", p - 1);
+            let rounded = exact_sci(v, p - 1);
             let exp: i32 = rounded
                 .split_once('e')
                 .expect("exponent")
                 .1
                 .parse()
                 .expect("int");
-            let mut s = if (-4..p as i32).contains(&exp) {
-                format!("{v:.*}", (p as i32 - 1 - exp) as usize)
+            let mut s = if (-4..p as i64).contains(&i64::from(exp)) {
+                exact_fixed(v, (p as i64 - 1 - i64::from(exp)) as usize)
             } else {
                 exp_form(v, p - 1, alt)
             };
@@ -1622,6 +1623,8 @@ impl Default for SaveTxt {
 /// `numpy.savetxt`: a 1-d array as one column, a 2-d array as rows. Complex elements are written as
 /// ` (re+imj)` with the format applied to each part.
 pub fn savetxt(mut w: impl Write, a: &Array, o: &SaveTxt) -> Result<()> {
+    // All the text is made before it is written.
+    crate::memory::fits::<[u8; 32]>(a.len())?;
     // Records are rows of their fields, each a number.
     let fields = match a.dtype().fields() {
         Some(layout) => {
@@ -1689,7 +1692,7 @@ pub fn savetxt(mut w: impl Write, a: &Array, o: &SaveTxt) -> Result<()> {
             .to_strings()
             .map(Some),
         DType::Bytes(_) => Ok(Some(
-            f.element_bytes()
+            f.try_element_bytes()?
                 .iter()
                 .map(|b| crate::strings::quote_bytes(crate::strings::trimmed(b)))
                 .collect::<Vec<_>>(),

@@ -19,7 +19,7 @@ use numers::random::{
 use numers::{Array, DType, Generator, Pcg64, SeedSequence};
 
 use crate::array::{PyArray, result};
-use crate::convert::{shape_of, to_array, to_array_kept};
+use crate::convert::{check_len, shape_of, to_array, to_array_kept};
 use crate::dtype::to_dtype;
 use crate::error::{guard, repr, to_py};
 use crate::scalar::builtin;
@@ -61,6 +61,7 @@ fn words(obj: &Obj<'_>) -> PyResult<Vec<u32>> {
             .collect());
     }
     let mut out = Vec::new();
+    check_len(obj)?;
     for item in obj.try_iter().map_err(|_| not_int(obj))? {
         let item = item?;
         let nested = !item.is_instance_of::<PyString>() && item.hasattr("__len__")?;
@@ -111,6 +112,9 @@ impl PySeedSequence {
             .transpose()?
             .unwrap_or_default();
         let given = entropy.as_ref().map(words).transpose()?;
+        guard(py, "SeedSequence", || {
+            numers::memory::fits::<u32>(pool_size)
+        })?;
         let mut inner = SeedSequence::from_words(given, key, pool_size);
         inner.n_children_spawned = n_children_spawned;
         let entropy = match entropy {
@@ -173,6 +177,9 @@ impl PySeedSequence {
         n_words: usize,
         dtype: Option<&Obj<'_>>,
     ) -> PyResult<PyArray> {
+        guard(py, "generate_state", || {
+            numers::memory::fits::<u64>(n_words)
+        })?;
         let s = &self.inner;
         let a = match dtype.map(to_dtype).transpose()?.unwrap_or(DType::U32) {
             DType::U32 => guard(py, "generate_state", || {
@@ -189,6 +196,7 @@ impl PySeedSequence {
     fn spawn(&mut self, py: Python<'_>, n_children: isize) -> PyResult<Vec<PySeedSequence>> {
         let n = usize::try_from(n_children)
             .map_err(|_| PyValueError::new_err("n_children must be non-negative"))?;
+        guard(py, "spawn", || numers::memory::fits::<[u64; 32]>(n))?;
         let kids = self.inner.spawn(n);
         Ok(kids
             .into_iter()
@@ -1204,7 +1212,10 @@ impl PyGenerator {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.bytes.html
     fn bytes<'py>(&self, py: Python<'py>, length: usize) -> PyResult<Bound<'py, PyBytes>> {
-        let b = self.run(py, "bytes", |g| Ok(g.bytes(length)))?;
+        let b = self.run(py, "bytes", |g| {
+            numers::memory::fits::<u8>(length)?;
+            Ok(g.bytes(length))
+        })?;
         Ok(PyBytes::new(py, &b))
     }
 

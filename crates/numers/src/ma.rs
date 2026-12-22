@@ -150,7 +150,12 @@ fn from_bits(b: Array, dtype: DType) -> Result<Array> {
     if b.is_empty() {
         return Array::zeros(dtype, shape, Order::C);
     }
-    crate::shape::reshape(&b.copy(Order::C).view_as(dtype)?, shape, Order::C, None)
+    crate::shape::reshape(
+        &b.try_copy(Order::C)?.view_as(dtype)?,
+        shape,
+        Order::C,
+        None,
+    )
 }
 
 fn or(a: &Array, b: &Array) -> Result<Array> {
@@ -227,7 +232,7 @@ fn fit_mask(mask: &Array, dtype: DType, shape: &[usize]) -> Result<Array> {
             .reshape(&[])
             .unwrap_or(m)
             .broadcast_to(shape)?
-            .copy(Order::C));
+            .try_copy(Order::C)?);
     }
     Err(Error::Value(format!(
         "Mask and data not compatible: data size is {n}, mask size is {}.",
@@ -239,7 +244,9 @@ fn fit_mask(mask: &Array, dtype: DType, shape: &[usize]) -> Result<Array> {
 pub fn mask_or(m1: Option<&Array>, m2: Option<&Array>) -> Result<Option<Array>> {
     Ok(match (m1, m2) {
         (None, None) => None,
-        (Some(m), None) | (None, Some(m)) => Some(m.astype(mask_dtype(m.dtype())?)?.copy(Order::C)),
+        (Some(m), None) | (None, Some(m)) => {
+            Some(m.astype(mask_dtype(m.dtype())?)?.try_copy(Order::C)?)
+        }
         (Some(a), Some(b)) => Some(or(a, b)?),
     })
 }
@@ -566,7 +573,7 @@ impl MaskedArray {
         if self.data.is_empty() || !any(mask)? {
             return Ok(self.data.clone());
         }
-        let out = self.data.copy_with(CopyOrder::K);
+        let out = self.data.try_copy_with(CopyOrder::K)?;
         fill_masked(&out, mask, fill)?;
         Ok(out)
     }
@@ -579,7 +586,7 @@ impl MaskedArray {
     pub fn compressed(&self) -> Result<Array> {
         let flat = self.data.ravel(Order::C)?;
         let Some(mask) = &self.mask else {
-            return Ok(flat.copy(Order::C));
+            return Ok(flat.try_copy(Order::C)?);
         };
         let keep = not(&mask.ravel(Order::C)?)?;
         match flat.get(&[IndexItem::BoolMask(keep)])? {
@@ -611,7 +618,7 @@ impl MaskedArray {
                 }
                 Some(m)
             }
-            None => a.mask.map(|m| m.copy(Order::C)),
+            None => a.mask.map(|m| m.try_copy(Order::C)).transpose()?,
         };
         if let Some(m) = &mask
             && result.ndim() > 0
@@ -712,7 +719,7 @@ impl MaskedArray {
             });
         }
         let mut m = match m {
-            Some(m) => Some(m.broadcast_to(self.shape())?.copy(Order::C)),
+            Some(m) => Some(m.broadcast_to(self.shape())?.try_copy(Order::C)?),
             None => None,
         };
         let free = m.as_ref().map(not).transpose()?;
@@ -788,7 +795,7 @@ impl MaskedArray {
             return MaskedArray::new(check, None);
         };
         let shape = check.shape().to_vec();
-        let mask = mask.broadcast_to(&shape)?.copy(Order::C);
+        let mask = mask.broadcast_to(&shape)?.try_copy(Order::C)?;
         let check = if matches!(op, Ufunc::Equal | Ufunc::NotEqual) {
             let ma = a.cloned().map_or_else(|| false_mask(&[]), Ok)?;
             let mb = b.cloned().map_or_else(|| false_mask(&[]), Ok)?;
@@ -814,12 +821,12 @@ impl MaskedArray {
         // Dtypes that cannot be compared are an error before anything else.
         let check = structured::compare(x, y, differ)?;
         let mask = or(&mx, &my)?;
-        let same = x.broadcast_to(check.shape())?.copy(Order::C);
+        let same = x.broadcast_to(check.shape())?.try_copy(Order::C)?;
         fill_masked(&same, &mask.broadcast_to(check.shape())?, y)?;
         let check = structured::compare(&same, y, differ)?;
         let gone = record_mask(&mask)?
             .broadcast_to(check.shape())?
-            .copy(Order::C);
+            .try_copy(Order::C)?;
         let both = structured::compare(&mx, &my, differ)?;
         MaskedArray::new(gone.where_select(&both, &check)?, Some(gone))
     }
@@ -958,7 +965,7 @@ impl MaskedArray {
         let (now, _) = self.get(key)?;
         let held = now.mask_array()?;
         let shape = held.shape().to_vec();
-        let target = now.data.copy(Order::C);
+        let target = now.data.try_copy(Order::C)?;
         let free = not(&held)?;
         copyto(
             &target,
@@ -1089,7 +1096,7 @@ impl MaskedArray {
                     ..Default::default()
                 };
                 let hit = reduce_with(m, Reduction::Any, Some(&[axis as isize]), keep)?;
-                Ok(hit.broadcast_to(m.shape())?.copy(Order::C))
+                Ok(hit.broadcast_to(m.shape())?.try_copy(Order::C)?)
             };
             am = spread(&am, am.ndim() - 1)?;
             bm = spread(&bm, bm.ndim().saturating_sub(2))?;
@@ -1104,7 +1111,7 @@ impl MaskedArray {
     /// value when `None`), now all masked (`numpy.ma.fix_invalid`).
     pub fn fix_invalid(&self, fill: Option<&Element>) -> Result<MaskedArray> {
         let invalid = not(&uf(Ufunc::Isfinite, &[(&self.data).into()])?)?;
-        let mut out = self.with_mask(self.data.copy(Order::C), self.mask.clone());
+        let mut out = self.with_mask(self.data.try_copy(Order::C)?, self.mask.clone());
         if !any(&invalid)? {
             return Ok(out);
         }
@@ -1231,22 +1238,19 @@ impl MaskedArray {
             Some(m) => Some(
                 m.permute(&perm)?
                     .astype(DType::U8)?
-                    .copy(Order::C)
-                    .to_vec::<u8>()
-                    .ok_or(Error::InvalidValue)?,
+                    .try_copy(Order::C)?
+                    .values::<u8>()?,
             ),
             None => None,
         };
         let free = |lane: usize, i: usize| mask.as_ref().is_none_or(|m| m[lane * len + i] == 0);
         let dtype = self.data.dtype();
         let lanes_of = |to: DType| -> Result<Array> {
-            Ok(self.data.permute(&perm)?.astype(to)?.copy(Order::C))
+            Ok(self.data.permute(&perm)?.astype(to)?.try_copy(Order::C)?)
         };
         let (data, gone): (Array, Vec<u8>) = if dtype.is_complex() {
             use crate::Complex;
-            let v = lanes_of(DType::C128)?
-                .to_vec::<Complex<f64>>()
-                .ok_or(Error::InvalidValue)?;
+            let v = lanes_of(DType::C128)?.values::<Complex<f64>>()?;
             let mid = medians(&v, lanes, len, free, |z| z.re.is_nan() || z.im.is_nan(), {
                 |a, b| a.re.total_cmp(&b.re).then(a.im.total_cmp(&b.im))
             });
@@ -1261,9 +1265,7 @@ impl MaskedArray {
             (Array::from_vec(out, &shape)?.astype(dtype)?, gone)
         } else {
             let to = if dtype.is_float() { dtype } else { DType::F64 };
-            let v = lanes_of(DType::F64)?
-                .to_vec::<f64>()
-                .ok_or(Error::InvalidValue)?;
+            let v = lanes_of(DType::F64)?.values::<f64>()?;
             let mid = medians(&v, lanes, len, free, |x| x.is_nan(), f64::total_cmp);
             let two = |(a, b): (f64, f64)| if a == b { a } else { (a + b) / 2.0 };
             let out: Vec<_> = mid.iter().map(|m| m.map_or(0.0, two)).collect();
@@ -1505,10 +1507,7 @@ pub fn runs(mask: &Array, value: bool) -> Result<Vec<(usize, usize)>> {
         .astype(DType::Bool)?
         .astype(DType::U8)?
         .ravel(Order::C)?;
-    let v = flat
-        .copy(Order::C)
-        .to_vec::<u8>()
-        .ok_or(Error::InvalidValue)?;
+    let v = flat.try_copy(Order::C)?.values::<u8>()?;
     let mut out = Vec::new();
     let mut start = None;
     for (i, &m) in v.iter().enumerate() {
@@ -1553,8 +1552,8 @@ pub fn edges(mask: &Array, axis: isize) -> Result<[Vec<Array>; 2]> {
         .collect();
     let perm: Vec<usize> = (0..nd).filter(|&i| i != ax).chain([ax]).collect();
     let len = mask.shape()[ax];
-    let m = mask.permute(&perm)?.astype(DType::U8)?.copy(Order::C);
-    let m = m.to_vec::<u8>().ok_or(Error::InvalidValue)?;
+    let m = mask.permute(&perm)?.astype(DType::U8)?.try_copy(Order::C)?;
+    let m = m.values::<u8>()?;
     let mut found = [vec![Vec::new(); nd], vec![Vec::new(); nd]];
     for lane in 0..shape.iter().product() {
         let at = &m[lane * len..(lane + 1) * len];
@@ -1992,7 +1991,7 @@ pub fn diff(
     let mut edge = a.shape().to_vec();
     edge[ax] = 1;
     let end = |e: &MaskedArray| match e.data.ndim() {
-        0 => e.map(|x| Ok(x.broadcast_to(&edge)?.copy(Order::C))),
+        0 => e.map(|x| Ok(x.broadcast_to(&edge)?.try_copy(Order::C)?)),
         _ => Ok(e.clone()),
     };
     let (first, last) = (prepend.map(end).transpose()?, append.map(end).transpose()?);

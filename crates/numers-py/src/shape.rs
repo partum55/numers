@@ -2,7 +2,9 @@
 //! converts its arguments and calls one core function.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyIndexError, PyOverflowError, PyRecursionError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyTuple};
 
@@ -10,7 +12,7 @@ use numers::shape::{Block, JoinMode};
 use numers::{Array, Casting, Error};
 
 use crate::array::{PyArray, axes_of, result};
-use crate::convert::{to_array, to_array_kept};
+use crate::convert::{check_len, sized, to_array, to_array_kept};
 use crate::error::{
     broadcast_error, cast_error, check_imaginary, deprecated, guard, guard_sized, run,
 };
@@ -37,6 +39,7 @@ fn plain_view(parent: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
 }
 
 fn arrays(seq: &Obj<'_>) -> PyResult<Vec<Array>> {
+    check_len(seq)?;
     seq.try_iter()?
         .map(|x| to_array(&x?, None).map(|a| a.0))
         .collect()
@@ -49,7 +52,7 @@ fn ints(obj: &Obj<'_>) -> PyResult<Vec<isize>> {
     }
     obj.extract::<isize>()
         .map(|i| vec![i])
-        .or_else(|_| obj.extract())
+        .or_else(|_| sized(obj))
 }
 
 fn sizes(obj: &Obj<'_>) -> PyResult<Vec<usize>> {
@@ -353,7 +356,11 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Turns {
     signature = (m, k=Turns(1), axes=vec![0, 1]),
     text_signature = "(m, k=1, axes=(0, 1))"
 )]
-pub fn rot90(m: &Obj<'_>, k: Turns, axes: Vec<isize>) -> PyResult<Py<PyAny>> {
+pub fn rot90(
+    m: &Obj<'_>,
+    k: Turns,
+    #[pyo3(from_py_with = sized)] axes: Vec<isize>,
+) -> PyResult<Py<PyAny>> {
     let k = k.0;
     let p = arr(m)?;
     let x = p.borrow().inner.clone();
@@ -416,6 +423,11 @@ fn block_leaves(
         leaves.push(to_array(obj, None)?.0);
         return Ok(at.clone());
     };
+    if at.len() >= numers::MAX_NDIM {
+        return Err(PyRecursionError::new_err(
+            "maximum recursion depth exceeded in np.block: a list may hold itself",
+        ));
+    }
     let mut first: Option<Vec<Option<usize>>> = None;
     for (i, item) in list.iter().enumerate() {
         at.push(Some(i));
@@ -638,7 +650,9 @@ fn index_list(
             })?;
             raw
         } else {
-            let at = guard(py, what, || at.astype(numers::DType::I64))?.copy(numers::Order::C);
+            let at = guard(py, what, || {
+                at.astype(numers::DType::I64)?.try_copy(numers::Order::C)
+            })?;
             let ints = at.as_slice::<i64>().unwrap_or(&[]);
             ints.iter().map(|&v| v as isize).collect()
         }

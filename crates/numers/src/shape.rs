@@ -203,7 +203,7 @@ pub fn reshape(a: &Array, shape: &[usize], order: Order, copy: Option<bool>) -> 
             "Unable to avoid creating a copy while reshaping.",
         ));
     }
-    let copied = a.copy(order);
+    let copied = a.try_copy(order)?;
     let strides = contiguous_strides(shape, a.dtype().size(), order)?;
     copied.view(0, shape, &strides)
 }
@@ -227,8 +227,16 @@ impl Array {
     }
 
     /// Flattens `self` to 1-D in `order`, always returning a fresh copy.
+    ///
+    /// # Panics
+    /// If there is no memory for the copy; [`Array::try_flatten`] reports that instead.
     pub fn flatten(&self, order: Order) -> Array {
-        reshape(self, &[self.len()], order, Some(true)).expect("1-D shape fits MAX_NDIM")
+        self.try_flatten(order).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`Array::flatten`], failing if there is no memory for the copy.
+    pub fn try_flatten(&self, order: Order) -> Result<Array> {
+        reshape(self, &[self.len()], order, Some(true))
     }
 
     /// Permutes axes of `self` (reversing them when `axes` is `None`). Always a zero-copy view.
@@ -475,7 +483,9 @@ impl Array {
                 for (i, &raw_ax) in ax_list.iter().enumerate() {
                     let ax = resolve_axis(raw_ax, self.ndim())?;
                     let sh = if shift.len() == 1 { shift[0] } else { shift[i] };
-                    total_shifts[ax] += sh;
+                    // Modulo the length, so that large shifts do not overflow.
+                    let n = self.shape()[ax].max(1) as isize;
+                    total_shifts[ax] = (total_shifts[ax] + sh.rem_euclid(n)) % n;
                 }
                 let out = Array::zeros(self.dtype(), self.shape(), Order::C)?;
                 roll_into(self, &out, &total_shifts[..self.ndim()])?;
@@ -530,7 +540,7 @@ impl Array {
             return Err(Error::TooManyDims(ndim));
         }
         if ndim == 0 {
-            return Ok(self.copy(Order::C));
+            return Ok(self.try_copy(Order::C)?);
         }
         let mut out_shape = vec![1usize; ndim];
         let a_lead = ndim - self.ndim();
@@ -827,7 +837,7 @@ pub fn join_with(
             cast_array(&a, common)?
         };
         shaped.push(match out {
-            Some(o) if a.may_overlap(o) => a.copy(Order::C),
+            Some(o) if a.may_overlap(o) => a.try_copy(Order::C)?,
             _ => a,
         });
     }
@@ -872,7 +882,9 @@ pub fn join_with(
                     {
                         return Err(Error::ShapeMismatch);
                     }
-                    out_shape[axis] += a.shape()[axis];
+                    out_shape[axis] = out_shape[axis]
+                        .checked_add(a.shape()[axis])
+                        .ok_or_else(crate::memory::too_big)?;
                 }
             }
         }
@@ -889,7 +901,9 @@ pub fn join_with(
                 {
                     return Err(Error::ShapeMismatch);
                 }
-                out_shape[axis] += a.shape()[axis];
+                out_shape[axis] = out_shape[axis]
+                    .checked_add(a.shape()[axis])
+                    .ok_or_else(crate::memory::too_big)?;
             }
         }
         JoinMode::Vstack | JoinMode::Dstack | JoinMode::ColumnStack => {
@@ -906,7 +920,9 @@ pub fn join_with(
                 {
                     return Err(Error::ShapeMismatch);
                 }
-                out_shape[axis] += a.shape()[axis];
+                out_shape[axis] = out_shape[axis]
+                    .checked_add(a.shape()[axis])
+                    .ok_or_else(crate::memory::too_big)?;
             }
         }
     }
@@ -1065,7 +1081,7 @@ pub fn block(blocks: &Block<'_>) -> Result<Array> {
     Ok(if ours && !fortran {
         out
     } else {
-        out.copy(order)
+        out.try_copy(order)?
     })
 }
 
@@ -1094,6 +1110,7 @@ pub fn split_sections(
     }
     let base_sz = len / sections;
     let rem = len % sections;
+    crate::memory::fits::<Array>(sections)?;
     let mut out = Vec::with_capacity(sections);
     let mut prev = 0usize;
     for i in 0..sections {
@@ -1194,7 +1211,7 @@ pub fn unstack(a: &Array, axis: isize) -> Result<Vec<Array>> {
     let st_ax = strides[ax];
     let mut nst = strides.to_vec();
     nst.remove(ax);
-    let mut out = Vec::with_capacity(len);
+    let mut out = crate::memory::room(len)?;
     for i in 0..len {
         let delta = if ns.contains(&0) {
             0

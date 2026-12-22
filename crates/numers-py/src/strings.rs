@@ -9,7 +9,7 @@ use numers::string_ops::{self, Case, Class, Find, Justify, Side, Table};
 use numers::{Array, DType};
 
 use crate::array::result;
-use crate::convert::to_array;
+use crate::convert::{sized, to_array};
 use crate::error::guard;
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -20,7 +20,7 @@ fn table(a: &Array, table: &Obj<'_>, delete: &Obj<'_>) -> PyResult<(Table, Vec<u
     let mut map = Table::new();
     if matches!(a.dtype(), DType::Bytes(_)) {
         if !table.is_none() {
-            let t: Vec<u8> = table.extract()?;
+            let t: Vec<u8> = sized(table)?;
             if t.len() != 256 {
                 return Err(PyValueError::new_err(
                     "translation table must be 256 characters long",
@@ -35,7 +35,7 @@ fn table(a: &Array, table: &Obj<'_>, delete: &Obj<'_>) -> PyResult<(Table, Vec<u
         let delete: Vec<u8> = if delete.is_none() {
             Vec::new()
         } else {
-            delete.extract()?
+            sized(delete)?
         };
         return Ok((map, delete.into_iter().map(u32::from).collect()));
     }

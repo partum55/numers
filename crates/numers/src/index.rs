@@ -237,7 +237,8 @@ fn basic_view(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<(Array, bool)>
                     delta += st as isize * strides[src_ax];
                 }
                 out_shape.push(count);
-                out_strides.push(strides[src_ax] * sp);
+                // Wraps only for a step past the end, where no element is reached by the stride.
+                out_strides.push(strides[src_ax].wrapping_mul(sp));
                 src_ax += 1;
             }
             ExpandedItem::NewAxis => {
@@ -304,6 +305,7 @@ pub(crate) fn read_checked_indices(idx_arr: &Array, axis: usize, dim_len: usize)
     if let Some(v) = idx_arr.as_slice::<i32>() {
         return Coords::from_ints(v, dim_len).map_err(bad);
     }
+    crate::memory::fits::<usize>(idx_arr.len())?;
     let n = idx_arr.len();
     let mut out = Vec::with_capacity(n);
     let mut err: Option<Error> = None;
@@ -662,7 +664,7 @@ impl Array {
                         return Ok(());
                     }
                     let safe_src = if target.may_overlap(&b_src) {
-                        Cow::Owned(b_src.copy(Order::C))
+                        Cow::Owned(b_src.try_copy(Order::C)?)
                     } else {
                         Cow::Borrowed(&b_src)
                     };
@@ -773,7 +775,7 @@ impl Array {
             return Ok(None);
         }
         let safe_src = if self.may_overlap(&b_src) {
-            Cow::Owned(b_src.copy(Order::C))
+            Cow::Owned(b_src.try_copy(Order::C)?)
         } else {
             Cow::Borrowed(&b_src)
         };
@@ -851,7 +853,7 @@ pub fn flat_get(a: &Array, key: &IndexItem) -> Result<IndexOutput> {
                     e => e,
                 })? {
                 IndexOutput::Array(v) if v.shares_storage(a) => {
-                    IndexOutput::Array(v.copy(Order::C))
+                    IndexOutput::Array(v.try_copy(Order::C)?)
                 }
                 new => new,
             },
@@ -1061,6 +1063,7 @@ pub fn bincount(x: &Array, weights: Option<&Array>, minlength: usize) -> Result<
         return Array::zeros(INTP, &[minlength], Order::C);
     }
 
+    crate::memory::fits::<usize>(x.len())?;
     let mut vals = Vec::with_capacity(x.len());
     let mut err: Option<Error> = None;
     let mut push_signed = |v: i64| {
@@ -1103,6 +1106,7 @@ pub fn bincount(x: &Array, weights: Option<&Array>, minlength: usize) -> Result<
         .ok_or(Error::Overflow)?
         .max(minlength);
 
+    crate::memory::fits::<usize>(length)?;
     match weights {
         None => {
             let mut counts = vec![0usize; length];

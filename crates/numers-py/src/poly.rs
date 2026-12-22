@@ -9,7 +9,7 @@ use numers::poly::{self, Basis, Cov};
 use numers::{Array, DType, Error, Scalar};
 
 use crate::array::{PyArray, result};
-use crate::convert::to_array;
+use crate::convert::{sized, to_array};
 use crate::error::{guard, run, to_py};
 use crate::scalar::Operand;
 
@@ -85,11 +85,13 @@ pub fn polyder(py: Python<'_>, p: &Obj<'_>, m: usize) -> PyResult<Py<PyAny>> {
 #[pyo3(signature = (p, m=1, k=None))]
 pub fn polyint(py: Python<'_>, p: &Obj<'_>, m: usize, k: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
     let x = arr(p)?;
+    // A constant for each step.
+    numers::memory::fits::<[f64; 2]>(m).map_err(|e| to_py(py, e, "polyint"))?;
     let k: Vec<f64> = match k.filter(|k| !k.is_none()) {
         Some(k) => k
             .extract::<f64>()
             .map(|v| vec![v; m])
-            .or_else(|_| k.extract())?,
+            .or_else(|_| sized(k))?,
         None => vec![0.0; m],
     };
     new(py, guard(py, "polyint", || poly::polyint(&x, m, &k))?)
@@ -118,7 +120,7 @@ pub fn _fit(
     prefix: Option<&str>,
     x: &Obj<'_>,
     y: &Obj<'_>,
-    deg: Vec<usize>,
+    #[pyo3(from_py_with = sized)] deg: Vec<usize>,
     rcond: Option<f64>,
     w: Option<&Obj<'_>>,
     cov: &str,
@@ -190,7 +192,11 @@ fn points_arg(x: &Obj<'_>, c: &Array) -> PyResult<Array> {
 
 /// `polyutils.as_series`.
 #[pyfunction]
-pub fn _as_series(py: Python<'_>, arrays: Vec<Obj<'_>>, trim: bool) -> PyResult<Vec<Py<PyAny>>> {
+pub fn _as_series(
+    py: Python<'_>,
+    #[pyo3(from_py_with = sized)] arrays: Vec<Obj<'_>>,
+    trim: bool,
+) -> PyResult<Vec<Py<PyAny>>> {
     let held = arrays
         .iter()
         .map(series_arg)
@@ -309,7 +315,7 @@ pub fn _series_val(
 pub fn _series_val_nd(
     py: Python<'_>,
     prefix: &str,
-    points: Vec<Obj<'_>>,
+    #[pyo3(from_py_with = sized)] points: Vec<Obj<'_>>,
     c: &Obj<'_>,
     grid: bool,
 ) -> PyResult<Py<PyAny>> {
@@ -360,7 +366,7 @@ pub fn _series_int(
     prefix: &str,
     c: &Obj<'_>,
     m: usize,
-    k: Vec<Obj<'_>>,
+    #[pyo3(from_py_with = sized)] k: Vec<Obj<'_>>,
     lbnd: &Obj<'_>,
     scl: &Obj<'_>,
 ) -> PyResult<Py<PyAny>> {
@@ -385,8 +391,8 @@ pub fn _series_int(
 pub fn _series_vander(
     py: Python<'_>,
     prefix: &str,
-    points: Vec<Obj<'_>>,
-    degs: Vec<usize>,
+    #[pyo3(from_py_with = sized)] points: Vec<Obj<'_>>,
+    #[pyo3(from_py_with = sized)] degs: Vec<usize>,
 ) -> PyResult<Py<PyAny>> {
     let on = basis(prefix)?;
     let held = points.iter().map(arr).collect::<PyResult<Vec<_>>>()?;

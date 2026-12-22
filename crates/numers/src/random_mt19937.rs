@@ -107,7 +107,7 @@ impl Mt19937 {
         if seed.ndim() != 1 {
             return Err(Error::Value("Seed array must be 1-d".into()));
         }
-        let seed = seed.astype(DType::I64)?.to_vec::<i64>().expect("int64");
+        let seed = seed.astype(DType::I64)?.values::<i64>()?;
         let words = seed
             .into_iter()
             .map(u32::try_from)

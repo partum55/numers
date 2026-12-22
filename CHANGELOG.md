@@ -79,6 +79,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - Percentiles, medians and `nanargmin`/`nanargmax` of times are exact and round as NumPy's; `random` raises
   `OverflowError` for a count past `int64`; `histogram(density=True)` with complex weights divides by their complex sum;
   `loadtxt` reads lines of bytes in any `encoding` and refuses a delimiter of more than one character.
+- Nothing a caller passes kills Python: sizes past memory raise `MemoryError` or `ValueError` instead of aborting;
+  dtype specs, nested lists and `.npy` headers that nest too deep or hold themselves raise instead of overflowing
+  the stack; wide float formats raise NumPy's `RuntimeError` instead of panicking; iterating an array reads one item
+  at a time, so a view of any size can be iterated. In Rust, `Error::Memory`,
+  `Error::Recursion`, `numers::memory` and the `try_` forms of `Array::copy`, `flatten` and `element_bytes`.
 
 ### Changed
 - `numers.ma.MaskedArray` is a subclass of `numers.Array` (as in NumPy), and `ma.masked_array` is the class itself.

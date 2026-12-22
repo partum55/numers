@@ -9,7 +9,7 @@ use numers::linalg::{self as la, EinsumOptimize, MatrixNormOrd, NormOrd, Toleran
 use numers::{Array, Casting};
 
 use crate::array::{PyArray, axes_of, result};
-use crate::convert::{parse_order, to_array};
+use crate::convert::{check_len, parse_order, sized, to_array};
 use crate::error::guard;
 use crate::methods::{dtype_opt, into_out};
 
@@ -85,7 +85,7 @@ fn axis_list(o: &Obj<'_>, nd: usize) -> PyResult<Vec<usize>> {
     let raw: Vec<isize> = o
         .extract::<isize>()
         .map(|i| vec![i])
-        .or_else(|_| o.extract())?;
+        .or_else(|_| sized(o))?;
     raw.into_iter()
         .map(|i| {
             let j = if i < 0 { i + nd as isize } else { i };
@@ -159,6 +159,7 @@ fn einsum_args<'py>(args: &Bound<'py, PyTuple>) -> PyResult<(String, Vec<Array>)
     }
     let term = |labels: Obj<'py>| -> PyResult<String> {
         let mut s = String::new();
+        check_len(&labels)?;
         for l in labels.try_iter()? {
             let l = l?;
             if l.is(args.py().Ellipsis()) {
@@ -251,7 +252,7 @@ pub fn einsum_path(
 #[pyo3(signature = (arrays, *, out=None))]
 pub fn multi_dot(
     py: Python<'_>,
-    arrays: Vec<Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = sized)] arrays: Vec<Bound<'_, PyAny>>,
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
     let ops = arrays.iter().map(arr).collect::<PyResult<Vec<_>>>()?;
@@ -493,7 +494,7 @@ pub fn tensorsolve(
     py: Python<'_>,
     a: &Obj<'_>,
     b: &Obj<'_>,
-    axes: Option<Vec<isize>>,
+    #[pyo3(from_py_with = sized)] axes: Option<Vec<isize>>,
 ) -> PyResult<Py<PyAny>> {
     let (x, y) = (arr(a)?, arr(b)?);
     new(

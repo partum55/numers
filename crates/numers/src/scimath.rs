@@ -34,6 +34,8 @@ fn any(a: &Array, f: impl Fn(f64) -> bool) -> Result<bool> {
 /// the dtype's values.
 fn widen(a: &Array, outside: impl Fn(f64) -> bool) -> Result<Array> {
     use DType::{C64, C128, F32, I8, I16, U8, U16};
+    // The result has an element for each of `a`: do not scan what cannot be made.
+    crate::memory::fits::<f64>(a.len())?;
     if !any(a, outside)? {
         return Ok(a.clone());
     }

@@ -10,7 +10,7 @@ use numers::misc::{self, FloatPos, FloatSci, Kind, Trim};
 use numers::{Array, Casting, DType, testing};
 
 use crate::array::PyArray;
-use crate::convert::{to_array, to_array_kept};
+use crate::convert::{sized, to_array, to_array_kept};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::guard;
 use crate::scalar::{infer, to_py};
@@ -91,9 +91,13 @@ pub fn _same_locations(
 /// See https://numpy.org/doc/stable/reference/generated/numpy.base_repr.html
 #[pyfunction]
 #[pyo3(signature = (number, base=2, padding=0))]
-pub fn base_repr(number: i64, base: u32, padding: usize) -> PyResult<String> {
-    misc::base_repr(number, base, padding)
-        .map_err(|_| PyValueError::new_err("Bases greater than 36 not handled in base_repr."))
+pub fn base_repr(py: Python<'_>, number: i64, base: u32, padding: usize) -> PyResult<String> {
+    misc::base_repr(number, base, padding).map_err(|e| match e {
+        numers::Error::InvalidValue => {
+            PyValueError::new_err("Bases greater than 36 not handled in base_repr.")
+        }
+        e => crate::error::to_py(py, e, "base_repr"),
+    })
 }
 
 /// The binary text of an integer, in two's complement with a width.
@@ -101,9 +105,11 @@ pub fn base_repr(number: i64, base: u32, padding: usize) -> PyResult<String> {
 /// See https://numpy.org/doc/stable/reference/generated/numpy.binary_repr.html
 #[pyfunction]
 #[pyo3(signature = (num, width=None))]
-pub fn binary_repr(num: i64, width: Option<usize>) -> PyResult<String> {
-    misc::binary_repr(num, width)
-        .map_err(|_| PyValueError::new_err("Insufficient bit width provided"))
+pub fn binary_repr(py: Python<'_>, num: i64, width: Option<usize>) -> PyResult<String> {
+    misc::binary_repr(num, width).map_err(|e| match e {
+        numers::Error::InvalidValue => PyValueError::new_err("Insufficient bit width provided"),
+        e => crate::error::to_py(py, e, "binary_repr"),
+    })
 }
 
 fn trim(t: &str) -> PyResult<Trim> {
@@ -208,7 +214,10 @@ fn dtype_arg(o: &Obj<'_>) -> PyResult<DType> {
 
 /// `isdtype(dtype, kinds)` / `issubdtype`, kinds named as NumPy's (`'integral'`, ...) or dtypes.
 #[pyfunction]
-pub fn _isdtype(dtype: &Obj<'_>, kinds: Vec<Bound<'_, PyAny>>) -> PyResult<bool> {
+pub fn _isdtype(
+    dtype: &Obj<'_>,
+    #[pyo3(from_py_with = sized)] kinds: Vec<Bound<'_, PyAny>>,
+) -> PyResult<bool> {
     let d = dtype_arg(dtype)?;
     let mut ks = Vec::with_capacity(kinds.len());
     for k in &kinds {
@@ -268,7 +277,7 @@ pub fn min_scalar_type(a: &Obj<'_>) -> PyResult<PyDType> {
 }
 
 #[pyfunction]
-pub fn _common_type(dtypes: Vec<Obj<'_>>) -> PyResult<PyDType> {
+pub fn _common_type(#[pyo3(from_py_with = sized)] dtypes: Vec<Obj<'_>>) -> PyResult<PyDType> {
     let dtypes = dtypes.iter().map(to_dtype).collect::<PyResult<Vec<_>>>()?;
     let d = numers::common_type(&dtypes)
         .map_err(|_| PyTypeError::new_err("can't get common type for non-numeric array"))?;

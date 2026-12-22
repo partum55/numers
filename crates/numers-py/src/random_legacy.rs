@@ -276,7 +276,10 @@ impl PyRandomState {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.bytes.html
     fn bytes<'py>(&self, py: Python<'py>, length: usize) -> PyResult<Bound<'py, PyBytes>> {
-        let b = self.run(py, "bytes", |r| Ok(r.bytes(length)))?;
+        let b = self.run(py, "bytes", |r| {
+            numers::memory::fits::<u8>(length)?;
+            Ok(r.bytes(length))
+        })?;
         Ok(PyBytes::new(py, &b))
     }
 

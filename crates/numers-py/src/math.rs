@@ -10,7 +10,7 @@ use numers::math_fn::{self, Bins, ConvolveMode, Spacing};
 use numers::{Array, DType};
 
 use crate::array::{PyArray, result};
-use crate::convert::{to_array, to_array_kept};
+use crate::convert::{sized, to_array, to_array_kept};
 use crate::error::{capture, deprecated, guard, signal};
 use crate::methods::{dtype_opt, write_out};
 use crate::scalar::infer;
@@ -38,9 +38,10 @@ fn floats(o: &Obj<'_>) -> PyResult<Vec<f64>> {
         false => numers::Casting::Unsafe,
     };
     let f = guard(o.py(), "astype", || {
-        numers::manip::astype_with(&a, DType::F64, numers::CopyOrder::C, casting, true)
+        numers::manip::astype_with(&a, DType::F64, numers::CopyOrder::C, casting, true)?
+            .try_copy(numers::Order::C)
     })?;
-    Ok(f.copy(numers::Order::C).to_vec::<f64>().unwrap_or_default())
+    Ok(f.to_vec::<f64>().unwrap_or_default())
 }
 
 fn tuple(py: Python<'_>, parts: Vec<Py<PyAny>>) -> PyResult<Py<PyAny>> {
@@ -684,7 +685,7 @@ fn range_of(r: Option<&Obj<'_>>) -> PyResult<Option<(f64, f64)>> {
     let Some(r) = r.filter(|r| !r.is_none()) else {
         return Ok(None);
     };
-    let ends: Vec<f64> = r.extract()?;
+    let ends: Vec<f64> = sized(r)?;
     match ends[..] {
         [lo, hi] => Ok(Some((lo, hi))),
         _ => Err(PyValueError::new_err("range must have two elements")),
@@ -763,7 +764,7 @@ pub fn _histogramdd(
     py: Python<'_>,
     sample: &Obj<'_>,
     bins: &Obj<'_>,
-    range: Option<Vec<Option<Bound<'_, PyAny>>>>,
+    #[pyo3(from_py_with = sized)] range: Option<Vec<Option<Bound<'_, PyAny>>>>,
     density: bool,
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {

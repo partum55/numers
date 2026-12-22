@@ -12,7 +12,7 @@ use numers::index::{IndexItem, IndexOutput, flat_get, flat_set};
 use numers::{Array, Error, INTP, Order};
 
 use crate::array::PyArray;
-use crate::convert::{index_item, to_array};
+use crate::convert::{index_item, sized, to_array};
 use crate::error::{check_imaginary, guard, guard_casts, guard_sized};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -236,8 +236,10 @@ impl FlatIter {
     }
 
     /// The elements as a new 1-d array.
-    fn copy(&self, py: Python<'_>) -> PyArray {
-        PyArray::new(self.inner(py).flatten(Order::C))
+    fn copy(&self, py: Python<'_>) -> PyResult<PyArray> {
+        let inner = self.inner(py);
+        let flat = guard(py, "copy", || inner.try_flatten(Order::C))?;
+        Ok(PyArray::new(flat))
     }
 
     #[pyo3(signature = (dtype=None, /, *, copy=None))]
@@ -312,7 +314,7 @@ impl PyArray {
                 let one = new_shape.get_item(0)?;
                 match one.extract::<isize>() {
                     Ok(n) => vec![n],
-                    Err(_) => one.extract()?,
+                    Err(_) => sized(&one)?,
                 }
             }
             _ => new_shape.extract()?,

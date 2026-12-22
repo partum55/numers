@@ -9,7 +9,7 @@ use numers::ufunc::Ufunc;
 use numers::{io, scimath, stride_tricks};
 
 use crate::array::{PyArray, result};
-use crate::convert::{_asarray, to_array};
+use crate::convert::{_asarray, check_len, sized, to_array};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::guard;
 
@@ -77,8 +77,8 @@ fn view(
 #[pyfunction]
 fn _as_strided(
     x: &Obj<'_>,
-    shape: Option<Vec<usize>>,
-    strides: Option<Vec<isize>>,
+    #[pyo3(from_py_with = sized)] shape: Option<Vec<usize>>,
+    #[pyo3(from_py_with = sized)] strides: Option<Vec<isize>>,
     writeable: bool,
 ) -> PyResult<Py<PyArray>> {
     view(&array(x)?, writeable, |a| {
@@ -89,8 +89,8 @@ fn _as_strided(
 #[pyfunction]
 fn _sliding_window_view(
     x: &Obj<'_>,
-    window: Vec<isize>,
-    axes: Option<Vec<isize>>,
+    #[pyo3(from_py_with = sized)] window: Vec<isize>,
+    #[pyo3(from_py_with = sized)] axes: Option<Vec<isize>>,
     writeable: bool,
 ) -> PyResult<Py<PyArray>> {
     view(&array(x)?, writeable, |a| {
@@ -141,10 +141,12 @@ fn normalize_axis_tuple<'py>(
         .flatten();
     let given = match one {
         Some(i) => vec![i],
-        None => axis
-            .try_iter()?
-            .map(|i| i?.extract())
-            .collect::<PyResult<Vec<isize>>>()?,
+        None => {
+            check_len(axis)?;
+            axis.try_iter()?
+                .map(|i| i?.extract())
+                .collect::<PyResult<Vec<isize>>>()?
+        }
     };
     let axes = given
         .iter()
@@ -184,7 +186,7 @@ fn _arrayterator_block(
 fn _npy_header<'py>(
     dtype: &Obj<'py>,
     fortran: bool,
-    shape: Vec<usize>,
+    #[pyo3(from_py_with = sized)] shape: Vec<usize>,
     version: Option<(u8, u8)>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let header = io::npy_header(to_dtype(dtype)?, fortran, &shape, version)

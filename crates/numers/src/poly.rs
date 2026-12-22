@@ -157,8 +157,8 @@ fn flat(a: &Array) -> Result<Work> {
         crate::dtype::not_numeric!() => {
             Err(Error::NotImplemented("polynomials of opaque elements"))
         }
-        d if d.is_complex() => Ok(Work::C(a.astype(DType::C128)?.to_vec().expect("C128"))),
-        _ => Ok(Work::R(a.astype(DType::F64)?.to_vec().expect("F64"))),
+        d if d.is_complex() => Ok(Work::C(a.astype(DType::C128)?.values()?)),
+        _ => Ok(Work::R(a.astype(DType::F64)?.values()?)),
     }
 }
 
@@ -356,7 +356,8 @@ pub fn polydiv(u: &Array, v: &Array) -> Result<(Array, Array)> {
 pub fn polyder(p: &Array, m: usize) -> Result<Array> {
     store(on!(load(p)?, p => {
         let mut p = p;
-        for _ in 0..m {
+        // Past the degree nothing is left, however large `m` is.
+        for _ in 0..m.min(p.len()) {
             let n = p.len().saturating_sub(1);
             p = (0..n).map(|i| p[i] * like(&p, (n - i) as f64)).collect();
         }
@@ -367,6 +368,8 @@ pub fn polyder(p: &Array, m: usize) -> Result<Array> {
 /// `numpy.polyint`: the `m`-th antiderivative, with integration constants `k` (one for each step,
 /// one for all of them, or none for zeros).
 pub fn polyint(p: &Array, m: usize, k: &[f64]) -> Result<Array> {
+    // Each step adds a coefficient, and takes a constant.
+    crate::memory::check(m.saturating_add(p.len()), 16)?;
     let k = match k.len() {
         0 => vec![0.0; m],
         1 => vec![k[0]; m],
@@ -520,6 +523,7 @@ pub fn polyfit(
     }
     let order = deg + 1;
     let m = x.len();
+    crate::memory::check(m, order.saturating_mul(16))?;
     let van = match flat(x)? {
         Work::R(x) => Work::R(
             x.iter()
@@ -1120,6 +1124,11 @@ pub fn gauss(basis: Basis, deg: usize) -> Result<(Array, Array)> {
     if deg == 0 {
         return Err(Error::Value("deg must be a positive integer".into()));
     }
+    let side = match basis {
+        Basis::Chebyshev => 1,
+        _ => deg.saturating_add(1),
+    };
+    crate::memory::check(deg, side.saturating_mul(size_of::<f64>()))?;
     let total = match basis {
         Basis::Power => return Err(Error::NotImplemented("Gauss quadrature of the power basis")),
         Basis::Chebyshev => {
@@ -1210,6 +1219,7 @@ pub fn weight(basis: Basis, x: &Array) -> Result<Array> {
 
 /// `numpy.polynomial.chebyshev.chebpts1`: the `n` roots of `Tₙ`, ascending.
 pub fn chebpts1(n: usize) -> Result<Array> {
+    crate::memory::fits::<f64>(n)?;
     let step = 0.5 * std::f64::consts::PI / n as f64;
     let x = (0..n).map(|i| (step * (2.0 * i as f64 + 1.0 - n as f64)).sin());
     Array::from_vec(x.collect(), &[n])
@@ -1220,6 +1230,7 @@ pub fn chebpts2(n: usize) -> Result<Array> {
     if n < 2 {
         return Err(Error::Value("npts must be >= 2".into()));
     }
+    crate::memory::fits::<f64>(n)?;
     let step = std::f64::consts::PI / (n - 1) as f64;
     let x = (0..n).map(|i| (step * i as f64 - std::f64::consts::PI).cos());
     Array::from_vec(x.collect(), &[n])
@@ -1355,6 +1366,10 @@ pub fn int(
         return Err(Error::Value("Too many integration constants".into()));
     }
     let n = c.shape().first().copied().unwrap_or(1);
+    // Each column grows by `m` coefficients.
+    let columns = c.len() / n.max(1);
+    let grown = c.len().saturating_add(m.saturating_mul(columns));
+    crate::memory::check(grown, 16)?;
     let k = k
         .iter()
         .map(|k| k.complex("integrating polynomials"))
@@ -1431,6 +1446,10 @@ pub fn vander_nd(basis: Basis, points: &[&Array], degs: &[usize]) -> Result<Arra
     }
     let mut dtype = inexact(first.dtype());
     let mut out: Option<Work> = None;
+    let cols = degs
+        .iter()
+        .fold(1usize, |n, &d| n.saturating_mul(d.saturating_add(1)));
+    crate::memory::check(first.len(), cols.saturating_mul(16))?;
     for (x, &deg) in points.iter().zip(degs) {
         if x.shape() != first.shape() {
             return Err(Error::ShapeMismatch);

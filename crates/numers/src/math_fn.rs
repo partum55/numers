@@ -87,7 +87,7 @@ fn to_f64_vec(a: &Array) -> Result<Vec<f64>> {
         return Err(Error::InvalidValue);
     }
     let f = cast_checked_array(a, DType::F64)?;
-    Ok(f.to_vec::<f64>().expect("cast to f64"))
+    Ok(f.values::<f64>()?)
 }
 
 fn to_c128_vec(a: &Array) -> Result<Vec<Complex<f64>>> {
@@ -113,7 +113,7 @@ fn rounded(a: &Array, decimals: i32) -> Result<Array> {
     // Past the range of the dtype the factor is infinite and, as in NumPy, the result NaN. Integers
     // round through f64 and wrap back.
     if dtype == DType::Bool || (decimals >= 0 && dtype.is_integer()) {
-        return Ok(a.copy_with(CopyOrder::K));
+        return Ok(a.try_copy_with(CopyOrder::K)?);
     }
     let factor = 10f64.powf(f64::from(decimals).abs());
     match dtype {
@@ -201,7 +201,7 @@ fn replace_float<T: Float>(v: T, nan_v: T, pinf_v: T, ninf_v: T) -> T {
 /// supporting `C64`/`C128`.
 pub fn nan_to_num(a: &Array, nan: f64, posinf: Option<f64>, neginf: Option<f64>) -> Result<Array> {
     a.dtype().native().numeric("nan_to_num")?;
-    let out = a.copy_with(CopyOrder::K);
+    let out = a.try_copy_with(CopyOrder::K)?;
     nan_to_num_in_place(&out, nan, posinf, neginf)?;
     Ok(out)
 }
@@ -606,7 +606,7 @@ pub fn unwrap(p: &Array, discont: Option<f64>, axis: isize, period: f64) -> Resu
         return Err(Error::InvalidValue);
     }
     let dt = real_float_for(p.dtype())?;
-    let out = cast_checked_array(p, dt)?.copy_with(CopyOrder::K);
+    let out = cast_checked_array(p, dt)?.try_copy_with(CopyOrder::K)?;
     match dt {
         DType::F32 => out.for_each_row_mut::<f32>(ax as isize, |_, row| {
             unwrap_lane(row, disc, period);
@@ -626,7 +626,7 @@ pub fn unwrap_int(p: &Array, discont: Option<f64>, axis: isize, period: i64) -> 
     }
     let disc = discont.unwrap_or(period as f64 / 2.0);
     let high = period / 2;
-    let out = p.astype(DType::I64)?.copy_with(CopyOrder::K);
+    let out = p.astype(DType::I64)?.try_copy_with(CopyOrder::K)?;
     out.for_each_row_mut::<i64>(axis, |_, row| {
         let (mut prev, mut total) = (row.first().copied().unwrap_or(0), 0i64);
         for x in row.iter_mut().skip(1) {
@@ -654,7 +654,7 @@ fn diff_compute(a: &Array, n: usize, ax: usize) -> Result<Array> {
         Ufunc::Subtract
     };
     if n == 0 {
-        return Ok(a.copy_with(CopyOrder::K));
+        return Ok(a.try_copy_with(CopyOrder::K)?);
     }
     let mut cur = a.clone();
     for _ in 0..n {
@@ -757,14 +757,14 @@ pub fn ediff1d(a: &Array, to_end: Option<&Array>, to_begin: Option<&Array>) -> R
         }
         // As NumPy assigns them: integers that do not fit wrap.
         let c = p.astype(dtype)?;
-        let mut out = Vec::with_capacity(c.len());
+        let mut out = crate::memory::room(c.len())?;
         c.for_each_scalar(|_, s| out.push(s))?;
         Ok(out)
     };
     let begin = check_part(to_begin, "to_begin")?;
     let end = check_part(to_end, "to_end")?;
 
-    let flat = ravel_c(a);
+    let flat = ravel_c(a)?;
     let n = flat.len();
     let total = begin.len() + n.saturating_sub(1) + end.len();
 
@@ -774,7 +774,7 @@ pub fn ediff1d(a: &Array, to_end: Option<&Array>, to_begin: Option<&Array>) -> R
     }
     macro_rules! build_ediff {
         ($t:ty) => {{
-            let mut out = Vec::with_capacity(total);
+            let mut out = crate::memory::room(total)?;
             for s in begin {
                 out.push(ScalarConv::from_scalar(s));
             }
@@ -979,7 +979,7 @@ pub fn gradient(
     let mut out = Vec::with_capacity(norm_axes.len());
     for (&ax, sp) in norm_axes.iter().zip(spacing) {
         let plan = GradCoeffs::new(f.shape()[ax], sp, edge_order)?;
-        let res = base.copy_with(CopyOrder::K);
+        let res = base.try_copy_with(CopyOrder::K)?;
         match dtype {
             DType::F32 => res.for_each_row_mut::<f32>(ax as isize, |_, row| plan.apply_f32(row))?,
             DType::F64 => res.for_each_row_mut::<f64>(ax as isize, |_, row| plan.apply_f64(row))?,
@@ -1178,15 +1178,15 @@ fn conv_corr_impl(a: &Array, v: &Array, mode: ConvolveMode, is_convolve: bool) -
         }
     }
     let dtype = promote_types(a.dtype(), v.dtype())?;
-    let a_flat = ravel_c(&cast_checked_array(a, dtype)?);
-    let v_flat = ravel_c(&cast_checked_array(v, dtype)?);
+    let a_flat = ravel_c(&cast_checked_array(a, dtype)?)?;
+    let v_flat = ravel_c(&cast_checked_array(v, dtype)?)?;
     let (n, m) = (a_flat.len(), v_flat.len());
     let out_len = correlate_len(n, m, mode);
 
     macro_rules! run_1d {
         ($t:ty, $zero:expr, $add:expr, $mul:expr, $conj:expr) => {{
-            let mut av = a_flat.to_vec::<$t>().ok_or(Error::InvalidValue)?;
-            let mut vv = v_flat.to_vec::<$t>().ok_or(Error::InvalidValue)?;
+            let mut av = a_flat.values::<$t>()?;
+            let mut vv = v_flat.values::<$t>()?;
             if is_convolve {
                 if vv.len() > av.len() {
                     std::mem::swap(&mut av, &mut vv);
@@ -1586,10 +1586,10 @@ fn real_cov(
             _ => unreachable!(),
         };
         if !rowvar && arr.ndim() == 2 {
-            let t = f.t().copy(Order::C);
-            Ok((t.to_vec::<f64>().ok_or(Error::InvalidValue)?, c, r))
+            let t = f.t().try_copy(Order::C)?;
+            Ok((t.values::<f64>()?, c, r))
         } else {
-            Ok((f.to_vec::<f64>().ok_or(Error::InvalidValue)?, r, c))
+            Ok((f.values::<f64>()?, r, c))
         }
     };
     let (mut data, mut n_vars, n_obs) = rows(m)?;
@@ -2040,7 +2040,7 @@ fn bin_edges(
                 return Err(Error::value("`bins` must be 1d, when an array"));
             }
             check_monotonic_edges(&to_f64_vec(e)?)?;
-            Ok(e.copy(Order::C))
+            Ok(e.try_copy(Order::C)?)
         }
         Bins::Edges(v) => {
             check_monotonic_edges(v)?;
@@ -2515,13 +2515,14 @@ impl RankKey {
 
 fn array_rank_keys(a: &Array) -> Result<Vec<RankKey>> {
     a.dtype().numeric("set routines")?;
-    let mut keys = Vec::with_capacity(a.len());
+    let mut keys = crate::memory::room(a.len())?;
     a.for_each_scalar(|_, s| keys.push(RankKey::from_scalar(s).0))?;
     Ok(keys)
 }
 
 fn array_keys_and_scalars(a: &Array) -> Result<(Vec<RankKey>, Vec<Scalar>, bool)> {
     a.dtype().numeric("set routines")?;
+    crate::memory::fits::<(RankKey, Scalar)>(a.len())?;
     let mut keys = Vec::with_capacity(a.len());
     let mut scalars = Vec::with_capacity(a.len());
     let mut has_nan = false;
@@ -2581,6 +2582,7 @@ pub fn lexsort(keys: &[Array], axis: isize) -> Result<Array> {
         perm.push(ax);
         let moved = norm.permute(&perm)?;
         let total_lanes = moved.len() / lane_len;
+        crate::memory::fits::<[RankKey; 2]>(moved.len())?;
         let mut flat = Vec::with_capacity(moved.len());
         moved.for_each_scalar(|_, s| flat.push(RankKey::from_scalar(s).0))?;
         for l in 0..total_lanes {
@@ -2704,12 +2706,12 @@ fn isin_typed(el: &Array, test: &Array, invert: bool) -> Result<Option<Array>> {
 }
 
 /// `el` in C order, so that the result is laid out as NumPy's.
-fn c_order(a: &Array) -> std::borrow::Cow<'_, Array> {
-    if a.is_c_contiguous() {
+fn c_order(a: &Array) -> Result<std::borrow::Cow<'_, Array>> {
+    Ok(if a.is_c_contiguous() {
         std::borrow::Cow::Borrowed(a)
     } else {
-        std::borrow::Cow::Owned(a.copy(Order::C))
-    }
+        std::borrow::Cow::Owned(a.try_copy(Order::C)?)
+    })
 }
 
 fn isin_int<T: crate::dtype::Item + Copy + Send + Sync>(
@@ -2727,7 +2729,7 @@ fn isin_int<T: crate::dtype::Item + Copy + Send + Sync>(
             .map(&wide)
             .collect(),
     };
-    let el = c_order(el);
+    let el = c_order(el)?;
     let (Some(&low), Some(&high)) = (values.iter().min(), values.iter().max()) else {
         return el.map_unary::<T, RawBool>(|_| RawBool::from(invert));
     };
@@ -2764,7 +2766,7 @@ fn isin_float<T: crate::dtype::Item + Float + Send + Sync>(
     sorted.retain(|x| !x.isnan());
     // No NaN is left, so the order is total and -0.0 finds 0.0.
     sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    let el = c_order(el);
+    let el = c_order(el)?;
     el.map_unary::<T, RawBool>(|x| {
         let hit = !x.isnan()
             && sorted
@@ -2898,7 +2900,7 @@ pub fn setdiff1d(a: &Array, b: &Array, assume_unique: bool) -> Result<Array> {
     if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
         // NumPy's order: `unique(a)`, in the dtype of `a`, without what is in `b`.
         let u = match assume_unique {
-            true => a.flatten(Order::C),
+            true => a.try_flatten(Order::C)?,
             false => crate::sort::unique(a, false, false, false)?.values,
         };
         return crate::manip::extract(&isin(&u, b, assume_unique, true, false)?, &u);

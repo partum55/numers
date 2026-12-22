@@ -74,6 +74,7 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   timedelta division, `ComplexWarning` where an imaginary part is dropped, the warnings of the NaN reductions and of
   empty input to `loadtxt` and `genfromtxt`, and NumPy's `DeprecationWarning`s for the names numers has.
 - `astype(casting='same_value')` raises for a value that would change.
+- `dtype` reads `'3S'` as `S3` in a field list, and `linalg.qr` takes the deprecated modes `'full'` and `'economic'`.
 
 ## [1.1.0] - 2026-12-21
 

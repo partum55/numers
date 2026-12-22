@@ -86,7 +86,11 @@ fn matches_numpy() {
                 let mut want = expected(f[2]);
                 // Generated where C's long has 64 bits.
                 if f[3] == "clong" && size_of::<c_long>() == 4 {
-                    want = want.replace("64", "32");
+                    // By name (`int64`), or by size with a byte order (`>i8`).
+                    want = want
+                        .replace("64", "32")
+                        .replace("i8", "i4")
+                        .replace("u8", "u4");
                 }
                 // numers-py warns where NumPy deprecates a spelling; the data holds NumPy's answer
                 // with warnings as errors.

@@ -45,6 +45,7 @@ pub fn _assert(
             "allclose" => testing::assert_allclose(&x, &y, rtol, atol, equal_nan, strict),
             "almost_equal" => testing::assert_almost_equal(&x, &y, decimal),
             "array_less" => testing::assert_array_less(&x, &y, strict),
+            "nulp" => testing::assert_array_almost_equal_nulp(&x, &y, rtol),
             _ => {
                 let d = dtype.filter(|d| !d.is_none()).map(to_dtype).transpose()?;
                 testing::assert_array_max_ulp(&x, &y, rtol, d)
@@ -52,6 +53,26 @@ pub fn _assert(
         }
     };
     Ok(r.err().map(|e| e.to_string()))
+}
+
+/// The places of `assert_array_compare` that pass any comparison (matching NaNs and infinities), or
+/// the text of why the operands fail before it.
+#[pyfunction]
+pub fn _same_locations(
+    x: &Obj<'_>,
+    y: &Obj<'_>,
+    equal_nan: bool,
+    equal_inf: bool,
+    strict: bool,
+) -> PyResult<Py<PyAny>> {
+    let py = x.py();
+    let (a, b) = (arr(x)?, arr(y)?);
+    Ok(
+        match testing::same_locations(&a, &b, equal_nan, equal_inf, strict) {
+            Ok(places) => Py::new(py, PyArray::new(places))?.into_any(),
+            Err(why) => why.to_string().into_pyobject(py)?.into_any().unbind(),
+        },
+    )
 }
 
 /// The text of a number in the given base.

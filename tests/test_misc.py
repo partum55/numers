@@ -276,7 +276,9 @@ def test_array_utils():
     for args in ((-1, 3), (2, 3), (3, 3), (-4, 3, "axis")):
         assert error(lambda: ours.normalize_axis_index(*args)) == error(lambda: theirs.normalize_axis_index(*args))
     assert ours.normalize_axis_tuple((0, -1), 3) == (0, 2) and ours.normalize_axis_tuple(-1, 3) == (2,)
-    for args in (((0, 0), 2), ((0, -2), 2, "axes")):
+    assert ours.normalize_axis_tuple([0, -2], 2, allow_duplicate=True) == (0, 0)
+    assert ours.normalize_axis_tuple((99, -100), 100) == (99, 0)  # not only axes an array can have
+    for args in (((0, 0), 2), ((0, -2), 2, "axes"), ((0, 2), 2, "axes"), (5, 2), (1.5, 2)):
         assert error(lambda: ours.normalize_axis_tuple(*args)) == error(lambda: theirs.normalize_axis_tuple(*args))
 
 
@@ -437,6 +439,88 @@ def test_ctypeslib():
         lib.load_library("nothing", __file__)
 
 
+def test_ctypeslib_unions_scalars_and_chars():
+    import ctypes as c
+
+    class U(c.Union):
+        _fields_ = [("a", c.c_int32), ("b", c.c_float)]
+
+    class S(c.Structure):
+        _fields_ = [("u", U), ("s", c.c_char * 3), ("m", c.c_int16 * 2 * 3)]
+
+    class P(c.Structure):
+        _pack_, _layout_ = 1, "ms"
+        _fields_ = [("a", c.c_int8), ("b", c.c_double)]
+
+    for make in (lambda: (U * 2)(), U, lambda: (S * 2)(), S, lambda: (P * 2)(), P, lambda: c.c_int(3),
+                 lambda: c.c_double(1.5), lambda: c.c_bool(True), lambda: c.c_char(b"x"),
+                 lambda: (c.c_char * 3)(b"a", b"b")):
+        obj = make()
+        got, want = nr.ctypeslib.as_array(obj), np.ctypeslib.as_array(obj)
+        assert got.shape == want.shape and got.tobytes() == want.tobytes()
+        assert got.dtype.names == want.dtype.names and got.dtype.itemsize == want.dtype.itemsize
+        if got.dtype.names is None:
+            assert got.dtype.str == want.dtype.str
+        else:
+            assert [got.dtype.fields[n][1] for n in got.dtype.names] == \
+                   [want.dtype.fields[n][1] for n in want.dtype.names]
+    x = c.c_int(3)
+    nr.ctypeslib.as_array(x)[()] = 5
+    assert x.value == 5
+    p = c.cast((c.c_int * 1)(3), c.POINTER(c.c_int))
+    assert nr.ctypeslib.as_array(p, ()).item() == 3
+    assert nr.ctypeslib.ndpointer("i4", shape=()).from_address(c.addressof(c.c_void_p(c.addressof(x)))).contents == 5
+    # Overlapping fields there and back.
+    d = nr.dtype({"names": ["a", "b"], "formats": ["i4", "f4"], "offsets": [0, 0]})
+    assert nr.ctypeslib.as_array((nr.ctypeslib.as_ctypes_type(d) * 2)()).dtype == d
+
+    class Bits(c.Structure):
+        _fields_ = [("a", c.c_int, 3)]
+
+    with pytest.raises(TypeError, match="bitfields"):
+        nr.asarray(Bits())
+
+
+def test_operators_mixin_in_place_and_out():
+    class M(nr.lib.mixins.NDArrayOperatorsMixin):
+        def __init__(self, value):
+            self.v = value
+
+        def __array_ufunc__(self, ufunc, method, *inputs, out=()):
+            inputs = [x.v if isinstance(x, M) else x for x in inputs]
+            if out:
+                return ufunc(*inputs, out=tuple(x.v if isinstance(x, M) else x for x in out))
+            return M(ufunc(*inputs))
+
+    for op in (operator.iadd, operator.isub, operator.imul, operator.ipow, operator.ior):
+        a = nr.arange(3)
+        assert op(a, M(nr.arange(3))) is a and a.tolist() == op(np.arange(3), np.arange(3)).tolist()
+    a = nr.eye(2)
+    a @= M(nr.full((2, 2), 3.0))
+    assert a.tolist() == [[3.0, 3.0], [3.0, 3.0]]
+    out = nr.zeros((), dtype=int)
+    nr.add(1, 2, out=(M(out),))
+    assert out == 3
+    nr.add(2, 2, out=M(out))
+    assert out == 4
+
+
+def test_compare_needs_nans_and_infinities_in_the_same_places():
+    for comparison, x, y in ((operator.le, [-np.inf], [np.inf]), (operator.ne, [np.nan], [1.0]),
+                             (operator.ne, 1, [np.nan]), (operator.eq, [1.0], [1.0, 2.0])):
+        for m in (nr, np):
+            with pytest.raises(AssertionError, match="mismatch"):  # NumPy's versions word infinities differently
+                m.testing.assert_array_compare(comparison, m.asarray(x), m.asarray(y))
+    nr.testing.assert_array_compare(operator.lt, nr.asarray([np.nan, -np.inf]), nr.asarray([np.nan, -np.inf]))
+    for x, y, nulp in (([1.0], [1.0 + 3 * 2**-52], 1), ([1j], [2j], 2)):
+        errors = []
+        for m in (nr, np):
+            with pytest.raises(AssertionError) as e:
+                m.testing.assert_array_almost_equal_nulp(m.asarray(x), m.asarray(y), nulp)
+            errors.append(str(e.value).strip())
+        assert errors[0] == errors[1]
+
+
 @pytest.mark.filterwarnings("ignore:NumPy warning suppression:DeprecationWarning")
 def test_testing_helpers(tmp_path):
     t = nr.testing
@@ -552,6 +636,16 @@ def test_info():
         out = io.StringIO()
         nr.info(obj, output=out)
         assert text in out.getvalue()
+
+
+def test_info_of_scalar_types():
+    for name in ("generic", "number", "bool_", "int8", "float64", "complex64", "str_", "bytes_", "void", "datetime64",
+                 "timedelta64"):
+        for obj in (getattr(nr, name), name):
+            out = io.StringIO()
+            nr.info(obj, output=out)
+            assert "Methods:" in out.getvalue(), name
+    assert np.dtype(nr.str_) == np.dtype(np.str_) and np.dtype(nr.float32) == np.float32
 
 
 def test_names_left_out_by_design():

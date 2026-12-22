@@ -1,7 +1,8 @@
 """``numpy.lib.Arrayterator``."""
 
 import itertools as _itertools
-import math as _math
+
+from .. import _numers as _n
 
 
 class Arrayterator:
@@ -28,10 +29,8 @@ class Arrayterator:
         for i, s in enumerate(index):
             if isinstance(s, int):
                 s = slice(s, s + 1)
-            start, stop, step = self.start[i], self.stop[i], self.step[i]
-            out.start[i] = start + (s.start or 0)
-            out.step[i] = step * (s.step or 1)
-            out.stop[i] = min(stop, start + (s.stop or stop - start))
+            out.start[i], out.stop[i], out.step[i] = _n._arrayterator_slice(
+                (self.start[i], self.stop[i], self.step[i]), (s.start, s.stop, s.step))
         return out
 
     def _slices(self):
@@ -52,18 +51,12 @@ class Arrayterator:
         return tuple(len(range(*t)) for t in zip(self.start, self.stop, self.step))
 
     def __iter__(self):
-        shape = self.shape
-        if 0 in shape:
-            return
-        # Whole trailing axes while they fit in a block, a run of the axis before them, one of the others.
-        left, runs = self.buf_size or _math.prod(shape), []
-        for n in reversed(shape):
-            runs.append(min(n, max(left, 1)))
-            left //= n
-        runs.reverse()
-        for at in _itertools.product(*(range(0, n, run) for n, run in zip(shape, runs))):
-            yield self.var[tuple(slice(a + i * d, min(z, a + (i + run) * d), d) for a, z, d, i, run in
-                                 zip(self.start, self.stop, self.step, at, runs))]
+        window = list(zip(self.start, self.stop, self.step))
+        for k in _itertools.count():
+            block = _n._arrayterator_block(window, self.buf_size, k)
+            if block is None:
+                return
+            yield self.var[tuple(slice(*t) for t in block)]
 
 
 Arrayterator.__module__ = "numers.lib"

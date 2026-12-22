@@ -508,6 +508,9 @@ fn fast_scalar_power(a: &Bound<'_, PyArray>, b: &Bound<'_, PyAny>) -> Option<Ufu
 }
 
 fn inplace(slf: &Bound<'_, PyArray>, other: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<()> {
+    if crate::ufunc::overridden_inplace(ufunc_name(op), slf.as_any(), other)? {
+        return Ok(());
+    }
     let done = ufunc(slf.py(), op, &[slf.as_any(), other], Some(slf.clone()))?;
     done.map(drop).ok_or_else(|| {
         PyTypeError::new_err(format!(

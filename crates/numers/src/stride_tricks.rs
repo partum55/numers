@@ -1,4 +1,5 @@
-//! Views made from a shape and strides (`numpy.lib.stride_tricks`) and the bytes an array spans.
+//! Views made from a shape and strides (`numpy.lib.stride_tricks`), the bytes an array spans and the
+//! blocks `numpy.lib.Arrayterator` reads.
 
 #![forbid(unsafe_code)]
 
@@ -126,6 +127,75 @@ pub fn byte_bounds(a: &Array) -> (usize, usize) {
     (low, high + a.itemsize())
 }
 
+/// Start, stop and step along one axis of what an `Arrayterator` reads.
+pub type Window = (isize, isize, isize);
+
+/// The window of one axis narrowed by the slice `start:stop:step` (`Arrayterator.__getitem__`). As in
+/// NumPy, a `stop` or `step` of 0 counts as missing.
+pub fn arrayterator_slice(
+    (start, stop, step): Window,
+    (from, to, by): (Option<isize>, Option<isize>, Option<isize>),
+) -> Window {
+    let len = to
+        .filter(|&n| n != 0)
+        .unwrap_or_else(|| stop.saturating_sub(start));
+    (
+        start.saturating_add(from.unwrap_or(0)),
+        stop.min(start.saturating_add(len)),
+        step.saturating_mul(by.filter(|&n| n != 0).unwrap_or(1)),
+    )
+}
+
+/// The `k`-th block of at most `buf_size` elements (all of them without it) of a window: whole trailing
+/// axes while they fit, a run of the axis before them, one element of the others. `None` past the last.
+///
+/// ```
+/// use numers::stride_tricks::arrayterator_block;
+///
+/// let window = [(0, 2, 1), (0, 3, 1)];
+/// assert_eq!(arrayterator_block(&window, Some(2), 1).unwrap(), [(0, 1, 1), (2, 3, 1)]);
+/// assert_eq!(arrayterator_block(&window, Some(2), 4), None);
+/// ```
+pub fn arrayterator_block(
+    window: &[Window],
+    buf_size: Option<usize>,
+    k: usize,
+) -> Option<Vec<Window>> {
+    // The length of Python's `range(start, stop, step)`.
+    let len = |&(a, z, d): &Window| {
+        let span = if d > 0 {
+            z.saturating_sub(a)
+        } else {
+            a.saturating_sub(z)
+        };
+        if span <= 0 || d == 0 {
+            0
+        } else {
+            (span as usize - 1) / d.unsigned_abs() + 1
+        }
+    };
+    let shape: Vec<usize> = window.iter().map(len).collect();
+    if shape.contains(&0) {
+        return None;
+    }
+    let mut left = buf_size
+        .filter(|&n| n != 0)
+        .unwrap_or_else(|| shape.iter().product());
+    let mut block = window.to_vec();
+    let mut k = k;
+    for (w, &n) in block.iter_mut().zip(&shape).rev() {
+        let run = n.min(left.max(1));
+        left /= n;
+        let count = n.div_ceil(run);
+        let i = (k % count) * run;
+        k /= count;
+        let (a, z, d) = *w;
+        let at = |i: usize| a.saturating_add((i as isize).saturating_mul(d));
+        *w = (at(i), z.min(at(i + run)), d);
+    }
+    (k == 0).then_some(block)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +218,29 @@ mod tests {
         ] {
             assert!(sliding_window_view(&a, window, axes).is_err());
         }
+    }
+
+    #[test]
+    fn arrayterator_blocks() {
+        let window = [
+            arrayterator_slice((0, 3, 1), (Some(1), None, None)),
+            arrayterator_slice((0, 5, 1), (None, None, Some(2))),
+        ];
+        assert_eq!(window, [(1, 3, 1), (0, 5, 2)]);
+        let blocks: Vec<_> = (0..)
+            .map_while(|k| arrayterator_block(&window, Some(2), k))
+            .collect();
+        assert_eq!(
+            blocks,
+            [
+                [(1, 2, 1), (0, 4, 2)],
+                [(1, 2, 1), (4, 5, 2)],
+                [(2, 3, 1), (0, 4, 2)],
+                [(2, 3, 1), (4, 5, 2)],
+            ]
+        );
+        assert_eq!(arrayterator_block(&window, None, 0).unwrap(), window);
+        assert_eq!(arrayterator_block(&[(0, 0, 1)], Some(1), 0), None);
     }
 
     #[test]

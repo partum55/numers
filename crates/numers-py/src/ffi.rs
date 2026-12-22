@@ -538,11 +538,25 @@ pub fn from_dlpack_capsule(capsule: &Bound<'_, PyAny>) -> PyResult<Array> {
 
 /// A zero-copy array on the PEP 3118 buffer of `obj`; `None` if it has none.
 pub fn from_buffer(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
+    let mut scalar = None; // the format and item size of a 0-d buffer
+    let mut record = None; // the dtype of ctypes structures and unions
     let buf = match PyUntypedBuffer::get(obj) {
         Ok(buf) => buf,
-        // ctypes objects leave out the strides, which a memoryview fills in.
+        // ctypes objects leave out the strides, which a memoryview fills in. 0-d ones leave out the
+        // shape too, so their one item is read as bytes.
         Err(e) if e.is_instance_of::<PyBufferError>(obj.py()) => {
-            match PyMemoryView::from(obj).and_then(|m| PyUntypedBuffer::get(m.as_any())) {
+            let Ok(mut view) = PyMemoryView::from(obj).map(Bound::into_any) else {
+                return Ok(None);
+            };
+            record = crate::dtype::ctypes_record(obj)?;
+            if view.getattr("ndim")?.extract::<usize>()? == 0 {
+                scalar = Some((
+                    view.getattr("format")?.extract::<String>()?,
+                    view.getattr("itemsize")?.extract::<usize>()?,
+                ));
+                view = view.call_method1("cast", ("B",))?;
+            }
+            match PyUntypedBuffer::get(&view) {
                 Ok(buf) => buf,
                 Err(_) => return Ok(None),
             }
@@ -553,10 +567,19 @@ pub fn from_buffer(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
     if buf.suboffsets().is_some() {
         return Err(unsupported("indirect buffers"));
     }
-    let format = buf.format().to_str().unwrap_or("?");
-    let dtype = from_buffer_format(format, buf.item_size())
-        .ok_or_else(|| unsupported(format!("buffer format '{format}'")))?;
-    let (shape, strides) = (buf.shape().to_vec(), buf.strides().to_vec());
+    let (format, itemsize) = match &scalar {
+        Some((format, size)) => (format.as_str(), *size),
+        None => (buf.format().to_str().unwrap_or("?"), buf.item_size()),
+    };
+    let dtype = match record {
+        Some(d) => d,
+        None => from_buffer_format(format, itemsize)
+            .ok_or_else(|| unsupported(format!("buffer format '{format}'")))?,
+    };
+    let (shape, strides) = match scalar {
+        Some(_) => (Vec::new(), Vec::new()),
+        None => (buf.shape().to_vec(), buf.strides().to_vec()),
+    };
     let (ptr, writeable) = (buf.buf_ptr().cast::<u8>(), !buf.readonly());
     on_memory(
         obj.py(),

@@ -182,32 +182,25 @@ def build_err_msg(arrays, err_msg, header="Items are not equal:", verbose=True, 
 def assert_array_compare(comparison, x, y, err_msg="", verbose=True, header="", precision=6, equal_nan=True,
                          equal_inf=True, *, strict=False, names=("ACTUAL", "DESIRED")):
     """Raises ``AssertionError`` unless ``comparison(x, y)`` holds everywhere; NaNs (and infinities of one
-    sign) in the same places agree."""
-    from . import asanyarray, isinf, isnan, logical_and, logical_or
+    sign) must be in the same places, where they agree."""
+    from . import asanyarray, logical_or
     x, y = asanyarray(x), asanyarray(y)
-    if x.shape != y.shape and (strict or (x.ndim and y.ndim)):
-        raise AssertionError(build_err_msg([x, y], err_msg + f"\n(shapes {x.shape}, {y.shape} mismatch)",
-                                           verbose=verbose, header=header, names=names, precision=precision))
-    ok = asanyarray(comparison(x, y))
-    if x.dtype.kind in "fc" and y.dtype.kind in "fc":
-        if equal_nan:
-            ok = logical_or(ok, logical_and(isnan(x), isnan(y)))
-        if equal_inf:
-            ok = logical_or(ok, logical_and(isinf(x), x == y))
+
+    def fail(why):
+        raise AssertionError(build_err_msg([x, y], f"{err_msg}\n{why}", verbose=verbose, header=header, names=names,
+                                           precision=precision))
+
+    same = _n._same_locations(x, y, equal_nan, equal_inf, strict)
+    if isinstance(same, str):
+        fail(same)
+    ok = logical_or(asanyarray(comparison(x, y)), same)
     if not bool(ok.all()):
-        bad = int(ok.size - ok.sum())
-        raise AssertionError(build_err_msg([x, y], err_msg + f"\nMismatched elements: {bad} / {ok.size}",
-                                           verbose=verbose, header=header, names=names, precision=precision))
+        fail(f"Mismatched elements: {int(ok.size - ok.sum())} / {ok.size}")
 
 
 def assert_array_almost_equal_nulp(x, y, nulp=1):
     """Raises ``AssertionError`` unless ``x`` and ``y`` are within ``nulp`` units in the last place."""
-    from . import abs as _abs
-    from . import asarray, maximum, spacing
-    x, y = asarray(x), asarray(y)
-    ref = nulp * spacing(maximum(_abs(x), _abs(y)))
-    if not bool((_abs(x - y) <= ref).all()):
-        raise AssertionError(f"Arrays are not equal to {nulp} ULP (max is {float((_abs(x - y) / ref).max()) * nulp:g})")
+    _check(_n._assert("nulp", x, y, rtol=float(nulp)), "")
 
 
 def print_assert_equal(test_string, actual, desired):

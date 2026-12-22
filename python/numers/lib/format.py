@@ -20,7 +20,6 @@ __all__ = [
     "header_data_from_array_1_0",
     "isfileobj",
     "magic",
-    "open_memmap",
     "read_array",
     "read_array_header_1_0",
     "read_array_header_2_0",
@@ -197,31 +196,6 @@ def read_array(fp, allow_pickle=False, pickle_kwargs=None, *, max_header_size=_M
                              "fully written?)")
         data += part
     return _n._load_npy(bytes(data))
-
-
-def open_memmap(filename, mode="r+", dtype=None, shape=None, fortran_order=False, version=None, *,
-                max_header_size=_MAX_HEADER_SIZE):
-    """Opens a ``.npy`` file as a ``numers.memmap``, or creates one with a ``w`` mode.
-
-    See https://numpy.org/doc/stable/reference/generated/numpy.lib.format.open_memmap.html"""
-    from .. import memmap
-    if isfileobj(filename):
-        raise ValueError("Filename must be a string or a path-like object.  Memmap cannot use existing file handles.")
-    if "w" in mode:
-        _check_version(version)
-        dtype = _n.dtype(dtype)
-        with open(_os.fspath(filename), mode + "b") as fp:
-            _write_header(fp, {"descr": dtype_to_descr(dtype), "fortran_order": fortran_order, "shape": shape},
-                          version)
-            offset = fp.tell()
-    else:
-        with open(_os.fspath(filename), "rb") as fp:
-            version = read_magic(fp)
-            _check_version(version)
-            shape, fortran_order, dtype = _native_header(fp, version, max_header_size)
-            offset = fp.tell()
-    return memmap(filename, dtype=dtype, shape=shape, order="F" if fortran_order else "C",
-                  mode="r+" if mode == "w+" else mode, offset=offset)
 
 
 def isfileobj(f):

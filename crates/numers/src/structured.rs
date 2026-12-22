@@ -411,7 +411,7 @@ impl StructLayout {
     }
 }
 
-/// The dtype of PEP-3118 buffer items with fields, strings or raw bytes: `5w`, `5s`, `5x`,
+/// The dtype of PEP-3118 buffer items with fields, strings or raw bytes: `5w`, `5s`, `c`, `5x`,
 /// `T{i:a:=d:b:}`. `None` for other formats (plain numbers too) and for other sizes than `size`.
 pub fn from_pep3118(format: &str, size: usize) -> Option<DType> {
     let native = if cfg!(target_endian = "little") {
@@ -424,6 +424,8 @@ pub fn from_pep3118(format: &str, size: usize) -> Option<DType> {
     let d = match &format[digits..] {
         "w" => DType::Str(u32::try_from(size / 4).ok()?),
         "s" => DType::Bytes(u32::try_from(size).ok()?),
+        // One `char`, as `ctypes.c_char` exports it.
+        "c" => DType::Bytes(1),
         "x" => DType::opaque(size, 1).ok()?,
         _ => {
             let body = format.strip_prefix("T{")?;

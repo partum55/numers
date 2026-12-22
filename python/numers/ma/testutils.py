@@ -39,6 +39,8 @@ _ARRAYS = (_np.Array, MaskedArray)
 
 def _is_array(x):
     """Our arrays, and anything else that converts to one (another library's array, say)."""
+    if isinstance(x, (type, _np.dtype)):
+        return False
     return isinstance(x, _ARRAYS) or (hasattr(x, "__array__") and not isinstance(x, (str, bytes)))
 
 

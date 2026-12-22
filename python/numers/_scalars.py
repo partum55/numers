@@ -87,7 +87,7 @@ class _NumpyDType:
         # Classes of flexible length and of times have `dtype` per instance, and `_dtype` for the class.
         dtype = obj.dtype if obj is not None else getattr(cls, "_dtype", getattr(cls, "dtype", None))
         if not isinstance(dtype, _n.dtype):
-            raise AttributeError("__numpy_dtype__")  # an abstract class has no dtype
+            raise AttributeError("__numpy_dtype__")  # noqa: TRY004  (an abstract class has no dtype)
         return dtype.__numpy_dtype__
 
     def __set__(self, obj, value):

@@ -306,7 +306,8 @@ fn compose(a: &Array, m: &Model, key: &[Key]) -> Option<(Array, Model, bool)> {
             Key::Ellipsis => unreachable!(),
         }
     }
-    let scalar = r.shape.is_empty() && (used_int || key.is_empty());
+    // With an ellipsis, one element is an array without axes, as in NumPy.
+    let scalar = r.shape.is_empty() && (used_int || key.is_empty()) && dots == 0;
     Some((v, r, scalar))
 }
 

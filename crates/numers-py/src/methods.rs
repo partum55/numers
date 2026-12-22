@@ -936,15 +936,19 @@ impl PyArray {
     /// An array built from a list of choices, picked by this index array.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.choose.html
-    #[pyo3(signature = (choices, out=None, mode="raise"))]
+    #[pyo3(signature = (*choices, out=None, mode="raise"))]
     fn choose(
         slf: &Bound<'_, Self>,
-        choices: &Obj<'_>,
+        choices: &Bound<'_, pyo3::types::PyTuple>,
         out: Option<Bound<'_, PyArray>>,
         mode: &str,
     ) -> PyResult<Py<PyAny>> {
         let a = index_array(slf.as_any())?;
-        let choices: Vec<Obj<'_>> = choices.try_iter()?.collect::<PyResult<_>>()?;
+        // One sequence of choices, or each as an argument of its own.
+        let choices: Vec<Obj<'_>> = match choices.len() {
+            1 => choices.get_item(0)?.try_iter()?.collect::<PyResult<_>>()?,
+            _ => choices.iter().collect(),
+        };
         let choices = common_arrays(slf.py(), &choices)?;
         let mode = index_mode(mode)?;
         let r = guard(slf.py(), "choose", || {

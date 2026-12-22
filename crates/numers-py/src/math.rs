@@ -288,19 +288,12 @@ pub fn ediff1d(
     )
 }
 
-/// The gradient of an n-D array, by central differences.
-///
-/// See https://numpy.org/doc/stable/reference/generated/numpy.gradient.html
-#[pyfunction]
-#[pyo3(signature = (f, *varargs, axis=None, edge_order=1))]
-pub fn gradient(
-    py: Python<'_>,
-    f: &Obj<'_>,
+/// The axes and the spacing along each of them of a call of `gradient`.
+pub(crate) fn gradient_args(
+    a: &Array,
     varargs: &Bound<'_, PyTuple>,
     axis: Option<&Obj<'_>>,
-    edge_order: usize,
-) -> PyResult<Py<PyAny>> {
-    let a = arr(f)?;
+) -> PyResult<(Vec<isize>, Vec<Spacing>)> {
     let axes: Vec<isize> = match crate::array::axes_of(axis)? {
         Some(v) => v,
         None => (0..a.ndim() as isize).collect(),
@@ -326,6 +319,23 @@ pub fn gradient(
     if spacing.is_empty() {
         spacing = vec![Spacing::Uniform(1.0); axes.len()];
     }
+    Ok((axes, spacing))
+}
+
+/// The gradient of an n-D array, by central differences.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.gradient.html
+#[pyfunction]
+#[pyo3(signature = (f, *varargs, axis=None, edge_order=1))]
+pub fn gradient(
+    py: Python<'_>,
+    f: &Obj<'_>,
+    varargs: &Bound<'_, PyTuple>,
+    axis: Option<&Obj<'_>>,
+    edge_order: usize,
+) -> PyResult<Py<PyAny>> {
+    let a = arr(f)?;
+    let (axes, spacing) = gradient_args(&a, varargs, axis)?;
     let parts = guard(py, "gradient", || {
         math_fn::gradient(&a, &spacing, &axes, edge_order)
     })?;
@@ -360,7 +370,7 @@ pub fn trapezoid(
     )
 }
 
-fn conv_mode(m: &Obj<'_>) -> PyResult<ConvolveMode> {
+pub(crate) fn conv_mode(m: &Obj<'_>) -> PyResult<ConvolveMode> {
     if let Ok(i) = m.extract::<i64>() {
         return match i {
             0 => Ok(ConvolveMode::Valid),

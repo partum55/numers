@@ -91,14 +91,34 @@ def asarray(a, dtype=None, order=None, *, device=None, copy=None):
     return _numers._asarray(a, dtype, copy, order)
 
 
-asanyarray = asarray
+def asanyarray(a, dtype=None, order=None, *, device=None, copy=None):
+    """``a`` as an array: like ``asarray``, but a masked array or a record array stays one."""
+    if device is not None:
+        _check_device(device)
+    if dtype is None and order is None and not copy and isinstance(a, Array):
+        return a
+    if type(a) is Array:
+        return asarray(a, dtype, order, copy=copy)
+    return array(a, dtype, copy=copy, order=order, subok=True)
 
 
-def array(object, dtype=None, *, copy=True, order="K", ndmin=0, ndmax=64):
-    """A new array of ``object`` (a copy, unless ``copy`` is ``None`` or ``False``).
+def array(object, dtype=None, *, copy=True, order="K", subok=False, ndmin=0, ndmax=64):
+    """A new array of ``object`` (a copy, unless ``copy`` is ``None`` or ``False``). With ``subok`` a masked
+    array or a record array stays one.
 
     Nested lists deeper than ``ndmax`` raise ``ValueError``."""
+    if subok and type(object) is not Array and isinstance(object, Array):
+        return _subclass(object, dtype, copy, order, ndmin, ndmax)
     return _numers._asarray(object, dtype, copy, order, ndmin, ndmax)
+
+
+def _subclass(a, dtype, copy, order, ndmin, ndmax):
+    """``array`` for an array of a Python subclass, which it stays."""
+    data = _numers._asarray(a, dtype, copy, order, ndmin, ndmax)
+    if data.dtype == a.dtype and data.shape == a.shape and data.strides == a.strides and shares_memory(data, a):
+        return a
+    through = getattr(type(a), "_numers_array", None)
+    return data.view(type(a)) if through is None else through(a, data)
 
 
 def ascontiguousarray(a, dtype=None):

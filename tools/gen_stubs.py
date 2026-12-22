@@ -19,7 +19,7 @@ import numpy
 ROOT = pathlib.Path(__file__).resolve().parent.parent / "python"
 MODULES = ["numers", "numers.exceptions", "numers.fft", "numers.linalg", "numers.random", "numers.testing",
            "numers.polynomial", "numers.polynomial.polyutils", "numers.strings", "numers.char", "numers.rec",
-           "numers.lib", "numers.lib.recfunctions", "numers.ma",
+           "numers.lib", "numers.lib.recfunctions", "numers.ma", "numers.ma.mrecords",
            "numers.typing", "numers.dtypes", "numers.emath", "numers.ctypeslib", "numers.random.bit_generator",
            "numers.random.mtrand",
            *(f"numers.lib.{m}" for m in ("array_utils", "format", "introspect", "mixins", "npyio", "scimath",

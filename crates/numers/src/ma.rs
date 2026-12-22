@@ -26,14 +26,16 @@ use crate::dtype::{Casting, DType, can_cast};
 use crate::element::Element;
 use crate::err_state::{ErrAction, ErrState, with_errstate};
 use crate::error::{Error, Result};
-use crate::index::{IndexItem, IndexOutput, IndexValue};
+use crate::index::{IndexItem, IndexOutput, IndexValue, take_with};
 use crate::layout::{Order, broadcast_shapes};
-use crate::manip::{copyto, take_along_axis};
-use crate::reduce::{ReduceOptions, Reduction, reduce_with};
+use crate::manip::{self, copyto, take_along_axis};
+use crate::math_fn::{self, ConvolveMode, Spacing};
+use crate::reduce::{NanOp, ReduceOptions, Reduction, reduce_with};
 use crate::shape::{JoinMode, join};
 use crate::sort::SortKind;
+use crate::structured::{self, StructLayout};
 use crate::ufunc::{Input, Ufunc, call_inputs};
-use crate::{Array, Scalar};
+use crate::{Array, CopyOrder, IndexMode, Scalar};
 
 /// Data with a mask. `mask` is `None` for NumPy's `nomask`: no element is masked.
 #[derive(Clone, Debug)]
@@ -75,6 +77,18 @@ fn quiet<R>(f: impl FnOnce() -> R) -> R {
     )
 }
 
+/// The error of a ufunc that has no loop for its operands, as NumPy's `TypeError`.
+fn no_loop(op: Ufunc, args: &[Input<'_>], e: Error) -> Error {
+    if !matches!(e, Error::InvalidValue) || op.types_inputs(args).is_some() {
+        return e;
+    }
+    Error::Type(format!(
+        "ufunc '{}' not supported for the input types, and the inputs could not be safely \
+         coerced to any supported types according to the casting rule ''safe''",
+        op.name().to_str().unwrap_or("?")
+    ))
+}
+
 fn uf(op: Ufunc, args: &[Input<'_>]) -> Result<Array> {
     if !args.iter().any(|a| matches!(a, Input::Array(_))) {
         // Numbers alone: the first as a 0-d array, so the result is one too.
@@ -83,7 +97,8 @@ fn uf(op: Ufunc, args: &[Input<'_>]) -> Result<Array> {
         all.extend_from_slice(&args[1..]);
         return uf(op, &all);
     }
-    let done = quiet(|| call_inputs(op, args, None, None, Casting::SameKind))?;
+    let done = quiet(|| call_inputs(op, args, None, None, Casting::SameKind))
+        .map_err(|e| no_loop(op, args, e))?;
     if done.failed && op == Ufunc::Power {
         return Err(Error::Value(
             "Integers to negative integer powers are not allowed.".into(),
@@ -92,18 +107,82 @@ fn uf(op: Ufunc, args: &[Input<'_>]) -> Result<Array> {
     Ok(done.array)
 }
 
+/// The dtype of the mask of an array of `dtype` (`numpy.ma.make_mask_descr`): `bool`, and for
+/// records a `bool` in place of every element of every field.
+///
+/// ```
+/// use numers::{DType, ma::mask_dtype};
+///
+/// let d = mask_dtype(DType::parse("i4,(2,)f8")?)?;
+/// assert_eq!(d.to_string(), "[('f0', '?'), ('f1', '?', (2,))]");
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn mask_dtype(dtype: DType) -> Result<DType> {
+    let Some(layout) = dtype.fields() else {
+        return Ok(DType::Bool);
+    };
+    let mut fields = layout.fields().to_vec();
+    for f in &mut fields {
+        f.dtype = mask_dtype(f.dtype)?;
+    }
+    StructLayout::packed(fields, false)
+}
+
+/// A mask as plain `bool`s: that of records gets a last axis with one for every element.
+fn bits(mask: &Array) -> Result<Array> {
+    if mask.dtype().fields().is_none() {
+        return Ok(mask.clone());
+    }
+    if let Some(b) = structured::unstructured_view(mask)? {
+        return Ok(b);
+    }
+    let mut shape = mask.shape().to_vec();
+    shape.push(mask.itemsize());
+    Array::zeros(DType::Bool, &shape, Order::C)
+}
+
+/// The mask of `dtype` with these [`bits`].
+fn from_bits(b: Array, dtype: DType) -> Result<Array> {
+    if dtype.fields().is_none() {
+        return Ok(b);
+    }
+    let shape = &b.shape()[..b.ndim() - 1];
+    if b.is_empty() {
+        return Array::zeros(dtype, shape, Order::C);
+    }
+    crate::shape::reshape(&b.copy(Order::C).view_as(dtype)?, shape, Order::C, None)
+}
+
 fn or(a: &Array, b: &Array) -> Result<Array> {
+    let records = [a, b].into_iter().find(|m| m.dtype().fields().is_some());
+    if let Some(d) = records.map(Array::dtype) {
+        let (a, b) = (bits(&a.astype(d)?)?, bits(&b.astype(d)?)?);
+        return from_bits(uf(Ufunc::LogicalOr, &[(&a).into(), (&b).into()])?, d);
+    }
     uf(Ufunc::LogicalOr, &[a.into(), b.into()])
 }
 
 fn not(a: &Array) -> Result<Array> {
-    uf(Ufunc::LogicalNot, &[a.into()])
+    from_bits(
+        uf(Ufunc::LogicalNot, &[(&bits(a)?).into()])?.astype(DType::Bool)?,
+        a.dtype(),
+    )
 }
 
 fn any(a: &Array) -> Result<bool> {
-    Ok(crate::reduce::reduce(a, Reduction::Any, None, false, 0)?
-        .get_scalar(&[])?
-        .to_bool())
+    Ok(
+        crate::reduce::reduce(&bits(a)?, Reduction::Any, None, false, 0)?
+            .get_scalar(&[])?
+            .to_bool(),
+    )
+}
+
+/// Which elements are masked as a whole: records where every field is (`MaskedArray.recordmask`).
+pub fn record_mask(mask: &Array) -> Result<Array> {
+    if mask.dtype().fields().is_none() {
+        return Ok(mask.clone());
+    }
+    crate::reduce::reduce(&bits(mask)?, Reduction::All, Some(&[-1]), false, 0)
 }
 
 /// `x` as an array: a number as a 0-d array of its default dtype.
@@ -128,10 +207,14 @@ fn false_mask(shape: &[usize]) -> Result<Array> {
     Array::zeros(DType::Bool, shape, Order::C)
 }
 
-/// The mask of `data` as a `bool` array of its shape: `mask` cast, reshaped if it has as many
-/// elements, or broadcast if it has one.
-fn fit_mask(mask: &Array, shape: &[usize]) -> Result<Array> {
-    let m = mask.astype(DType::Bool)?;
+/// The mask of an array of `dtype` and `shape`: `mask` cast to [`mask_dtype`], reshaped if it has
+/// as many elements, or broadcast if it has one.
+fn fit_mask(mask: &Array, dtype: DType, shape: &[usize]) -> Result<Array> {
+    let to = mask_dtype(dtype)?;
+    if mask.dtype().fields().is_some() && to == DType::Bool {
+        return Err(Error::Type(format!("cannot cast {} to bool", mask.dtype())));
+    }
+    let m = mask.astype(to)?;
     if m.shape() == shape {
         return Ok(m);
     }
@@ -156,23 +239,23 @@ fn fit_mask(mask: &Array, shape: &[usize]) -> Result<Array> {
 pub fn mask_or(m1: Option<&Array>, m2: Option<&Array>) -> Result<Option<Array>> {
     Ok(match (m1, m2) {
         (None, None) => None,
-        (Some(m), None) | (None, Some(m)) => Some(m.astype(DType::Bool)?.copy(Order::C)),
+        (Some(m), None) | (None, Some(m)) => Some(m.astype(mask_dtype(m.dtype())?)?.copy(Order::C)),
         (Some(a), Some(b)) => Some(or(a, b)?),
     })
 }
 
 /// `m` as a mask (`numpy.ma.make_mask`): cast to `bool`, and `None` if `shrink` and nothing is
-/// masked.
+/// masked. The mask of records keeps its fields, and is never `None`, as in NumPy.
 pub fn make_mask(m: &Array, shrink: bool) -> Result<Option<Array>> {
-    let m = m.astype(DType::Bool)?;
-    if shrink && !any(&m)? {
+    let m = m.astype(mask_dtype(m.dtype())?)?;
+    if shrink && m.dtype() == DType::Bool && !any(&m)? {
         return Ok(None);
     }
     Ok(Some(m))
 }
 
 /// The value masked elements of `dtype` are filled with by default
-/// (`numpy.ma.default_fill_value`): `True`, `999999`, `1e20`, `'N/A'`, `NaT`.
+/// (`numpy.ma.default_fill_value`): `True`, `999999`, `1e20`, `'N/A'`, `NaT`, and a record of these.
 pub fn default_fill_value(dtype: DType) -> Result<Element> {
     Ok(match dtype {
         DType::Bool => Element::Scalar(Scalar::Bool(true)),
@@ -183,13 +266,70 @@ pub fn default_fill_value(dtype: DType) -> Result<Element> {
         d if d.is_integer() => Element::Scalar(Scalar::I64(999_999)),
         d if d.is_float() => Element::Scalar(Scalar::F64(1e20)),
         d if d.is_complex() => Element::Scalar(Scalar::C128(crate::Complex::new(1e20, 0.0))),
-        d => {
-            return Err(Error::NotYet {
-                op: "default fill values",
-                dtype: d,
-            });
-        }
+        d if d.fields().is_some() => Element::Record(record_of(d, &|f| {
+            let e = default_fill_value(f)?;
+            e.to_array(e.dtype())
+        })?),
+        d => Element::Record(Element::Bytes(b"???".to_vec()).to_array(d)?),
     })
+}
+
+/// A record of `dtype` with the value `f` gives for the dtype of every field; `f(dtype)` if it
+/// has none.
+fn record_of(dtype: DType, f: &dyn Fn(DType) -> Result<Array>) -> Result<Array> {
+    let Some(layout) = dtype.fields() else {
+        return f(dtype);
+    };
+    let out = Array::zeros(dtype, &[], Order::C)?;
+    for field in layout.fields() {
+        structured::set_field(&out, &field.name, &record_of(field.dtype, f)?)?;
+    }
+    Ok(out)
+}
+
+/// The value `min` (`largest`) or `max` fills masked elements of `dtype` with, a 0-d array: that
+/// of [`minimum_fill_value`] or [`maximum_fill_value`], or a record of them. Strings, which have
+/// no extremes, give the default fill value.
+pub fn extreme_fill_value(dtype: DType, largest: bool) -> Result<Array> {
+    record_of(dtype, &|d| match d {
+        DType::Str(_) | DType::Bytes(_) => {
+            let e = default_fill_value(d)?;
+            e.to_array(e.dtype())
+        }
+        d => Array::from_scalar(extreme_fill(d, largest)?),
+    })
+}
+
+/// The fill value given for records: one value for every field, or one for each of them (used in
+/// turn if there are fewer).
+#[derive(Clone, Debug)]
+pub enum RecordFill {
+    One(Element),
+    Each(Vec<RecordFill>),
+}
+
+/// `fill` as a record of `dtype` (`numpy.ma.core._check_fill_value` for a structured dtype).
+pub fn record_fill_value(fill: &RecordFill, dtype: DType) -> Result<Array> {
+    match (dtype.fields(), fill) {
+        (None, RecordFill::One(e)) => e.to_array(dtype),
+        // The first of the values for the elements of a field with a shape, as in NumPy.
+        (None, RecordFill::Each(v)) => match v.first() {
+            Some(one) => record_fill_value(one, dtype),
+            None => Err(Error::value("setting an array element with a sequence.")),
+        },
+        (Some(_), RecordFill::Each(v)) if v.is_empty() => Array::zeros(dtype, &[], Order::C),
+        (Some(layout), _) => {
+            let out = Array::zeros(dtype, &[], Order::C)?;
+            for (i, f) in layout.fields().iter().enumerate() {
+                let one = match fill {
+                    RecordFill::Each(v) => &v[i % v.len()],
+                    one => one,
+                };
+                structured::set_field(&out, &f.name, &record_fill_value(one, f.dtype)?)?;
+            }
+            Ok(out)
+        }
+    }
 }
 
 /// The smallest value of `dtype`, which `max` fills masked elements with
@@ -223,8 +363,13 @@ fn extreme_fill(dtype: DType, largest: bool) -> Result<Scalar> {
         }
         d if d.is_float() => Scalar::F64(inf).cast_unsafe(d),
         d if d.is_complex() => Scalar::C128(crate::Complex::new(inf, inf)).cast_unsafe(d),
+        // The counts next to NaT, which NumPy gives as integers too.
+        DType::Datetime(_) | DType::Timedelta(_) => {
+            Ok(Scalar::I64(if largest { i64::MAX } else { i64::MIN + 1 }))
+        }
         d => Err(Error::Type(format!(
-            "Unsuitable type {d} for calculating extremes."
+            "Unsuitable type {d} for calculating {}.",
+            if largest { "minimum" } else { "maximum" }
         ))),
     }
 }
@@ -265,6 +410,22 @@ fn safe_divide_domain(a: Input<'_>, b: Input<'_>) -> Result<Array> {
     uf(Ufunc::GreaterEqual, &[(&scaled).into(), (&ab).into()])
 }
 
+/// Where the operands `args` of `op` are out of its domain, and what NumPy puts there when a plain
+/// ufunc is called with a masked array; `None` for ufuncs that take any number.
+pub fn domain(op: Ufunc, args: &[Input<'_>]) -> Result<Option<(Array, f64)>> {
+    let outside = match *args {
+        [x] => unary_domain(op, x)?,
+        [a, b] if divides(op) => Some(safe_divide_domain(a, b)?),
+        _ => None,
+    };
+    let fill = match op {
+        Ufunc::Log | Ufunc::Log2 | Ufunc::Log10 | Ufunc::Arccosh => 1.0,
+        op if divides(op) => 1.0,
+        _ => 0.0,
+    };
+    Ok(outside.map(|d| (d, fill)))
+}
+
 trait AsInput {
     fn as_input(&self) -> Input<'_>;
 }
@@ -282,12 +443,32 @@ fn put_back(dst: &Array, src: Input<'_>, mask: &Array) {
     }
 }
 
+/// Copies `fill` into `a` where `mask`, field by field for records.
+fn fill_masked(a: &Array, mask: &Array, fill: &Array) -> Result<()> {
+    let Some(layout) = a.dtype().fields() else {
+        return copyto(a, fill, Casting::Unsafe, Some(mask));
+    };
+    let fill = fill.astype(a.dtype())?;
+    for f in layout.fields() {
+        let part = structured::field(a, &f.name)?;
+        let (m, v) = (
+            structured::field(mask, &f.name)?,
+            structured::field(&fill, &f.name)?,
+        );
+        fill_masked(&part, &m, &v)?;
+        if !part.shares_storage(a) {
+            structured::set_field(a, &f.name, &part)?;
+        }
+    }
+    Ok(())
+}
+
 impl MaskedArray {
     /// `data` with `mask`, which is cast to `bool` and fitted to the shape of `data`: reshaped if
     /// it has as many elements, broadcast if it has one.
     pub fn new(data: Array, mask: Option<Array>) -> Result<Self> {
         let mask = match mask {
-            Some(m) => Some(fit_mask(&m, data.shape())?),
+            Some(m) => Some(fit_mask(&m, data.dtype(), data.shape())?),
             None => None,
         };
         Ok(MaskedArray {
@@ -334,7 +515,7 @@ impl MaskedArray {
     pub fn mask_array(&self) -> Result<Array> {
         match &self.mask {
             Some(m) => Ok(m.clone()),
-            None => false_mask(self.shape()),
+            None => Array::zeros(mask_dtype(self.data.dtype())?, self.shape(), Order::C),
         }
     }
 
@@ -346,9 +527,9 @@ impl MaskedArray {
         }
     }
 
-    /// The mask, `None` if nothing is masked (`MaskedArray.shrink_mask`).
+    /// The mask, `None` if nothing is masked (`MaskedArray.shrink_mask`); records keep theirs.
     pub fn shrink_mask(&mut self) -> Result<()> {
-        if !self.is_masked()? {
+        if self.data.dtype().fields().is_none() && !self.is_masked()? {
             self.mask = None;
         }
         Ok(())
@@ -365,19 +546,26 @@ impl MaskedArray {
     /// The data with masked elements replaced by `value`, or by the fill value
     /// (`MaskedArray.filled`). The data itself when nothing is masked.
     pub fn filled(&self, value: Option<&Element>) -> Result<Array> {
-        let Some(mask) = &self.mask else {
+        if !self.is_masked()? {
             return Ok(self.data.clone());
-        };
-        let out = self.data.copy(Order::C);
-        if self.data.is_empty() || !any(mask)? {
-            return Ok(out);
         }
         let fill = match value {
             Some(v) => v.clone(),
             None => self.fill_value()?,
         };
-        let fill = fill.to_array(self.data.dtype())?;
-        copyto(&out, &fill, Casting::Unsafe, Some(mask))?;
+        self.filled_with(&fill.to_array(self.data.dtype())?)
+    }
+
+    /// [`filled`](Self::filled) with the elements of `fill`, broadcast over the array.
+    pub fn filled_with(&self, fill: &Array) -> Result<Array> {
+        let Some(mask) = &self.mask else {
+            return Ok(self.data.clone());
+        };
+        if self.data.is_empty() || !any(mask)? {
+            return Ok(self.data.clone());
+        }
+        let out = self.data.copy_with(CopyOrder::K);
+        fill_masked(&out, mask, fill)?;
         Ok(out)
     }
 
@@ -546,7 +734,8 @@ impl MaskedArray {
                 free.as_ref(),
                 Casting::SameKind,
             )
-        })?;
+        })
+        .map_err(|e| no_loop(op, &args, e))?;
         if done.failed && op == Ufunc::Power {
             return Err(Error::Value(
                 "Integers to negative integer powers are not allowed.".into(),
@@ -574,23 +763,63 @@ impl MaskedArray {
     }
 
     /// `a == b` or `a != b` of masked arrays: masked where either is, and there equal when both
-    /// are masked, unequal when one is (`MaskedArray.__eq__`).
+    /// are masked, unequal when one is (`MaskedArray.__eq__`). Records are equal where the fields
+    /// masked in neither are, and masked where all are.
     pub fn compare(op: Ufunc, a: Operand<'_>, b: Operand<'_>) -> Result<MaskedArray> {
-        let check = uf(op, &[a.data, b.data])?;
-        let Some(mask) = mask_or(a.mask, b.mask)? else {
+        if let (Input::Array(x), Input::Array(y)) = (a.data, b.data)
+            && x.dtype().fields().is_some()
+            && y.dtype().fields().is_some()
+        {
+            return Self::compare_records(op, (x, a.mask), (y, b.mask));
+        }
+        Self::compared(op, uf(op, &[a.data, b.data])?, a.mask, b.mask)
+    }
+
+    /// [`compare`](Self::compare) once `check`, the comparison of the data, is known.
+    pub fn compared(
+        op: Ufunc,
+        check: Array,
+        a: Option<&Array>,
+        b: Option<&Array>,
+    ) -> Result<MaskedArray> {
+        let Some(mask) = mask_or(a, b)? else {
             return MaskedArray::new(check, None);
         };
         let shape = check.shape().to_vec();
         let mask = mask.broadcast_to(&shape)?.copy(Order::C);
         let check = if matches!(op, Ufunc::Equal | Ufunc::NotEqual) {
-            let ma = a.mask.cloned().map_or_else(|| false_mask(&[]), Ok)?;
-            let mb = b.mask.cloned().map_or_else(|| false_mask(&[]), Ok)?;
+            let ma = a.cloned().map_or_else(|| false_mask(&[]), Ok)?;
+            let mb = b.cloned().map_or_else(|| false_mask(&[]), Ok)?;
             let both = uf(op, &[(&ma).into(), (&mb).into()])?;
             mask.where_select(&both, &check)?
         } else {
             check
         };
         MaskedArray::new(check, Some(mask))
+    }
+
+    fn compare_records(
+        op: Ufunc,
+        (x, mx): (&Array, Option<&Array>),
+        (y, my): (&Array, Option<&Array>),
+    ) -> Result<MaskedArray> {
+        let differ = op == Ufunc::NotEqual;
+        let full = |a: &Array, m: Option<&Array>| match m {
+            Some(m) => Ok(m.clone()),
+            None => Array::zeros(mask_dtype(a.dtype())?, a.shape(), Order::C),
+        };
+        let (mx, my) = (full(x, mx)?, full(y, my)?);
+        // Dtypes that cannot be compared are an error before anything else.
+        let check = structured::compare(x, y, differ)?;
+        let mask = or(&mx, &my)?;
+        let same = x.broadcast_to(check.shape())?.copy(Order::C);
+        fill_masked(&same, &mask.broadcast_to(check.shape())?, y)?;
+        let check = structured::compare(&same, y, differ)?;
+        let gone = record_mask(&mask)?
+            .broadcast_to(check.shape())?
+            .copy(Order::C);
+        let both = structured::compare(&mx, &my, differ)?;
+        MaskedArray::new(gone.where_select(&both, &check)?, Some(gone))
     }
 
     /// `what` over `axes` of the unmasked elements; masked where all of them are. `sum` and
@@ -622,41 +851,48 @@ impl MaskedArray {
         let data = match what {
             Mean | Var | Std => {
                 let keep = not(mask)?;
-                let gone = self.all_masked(axes, opts.keepdims)?;
+                // Too few elements for `ddof` mask the variance, as a division by 0 does.
+                let few = self.count(axes, opts.keepdims)?;
+                let ddof = if what == Mean { 0.0 } else { opts.ddof };
+                let gone = uf(Ufunc::LessEqual, &[(&few).into(), Input::Float(ddof)])?;
+                let r = quiet(|| {
+                    reduce_with(
+                        &self.data,
+                        what,
+                        axes,
+                        ReduceOptions {
+                            where_: Some(&keep),
+                            ..opts
+                        },
+                    )
+                })?;
+                let any_gone = any(&gone)?;
+                if any_gone {
+                    let zero = Array::from_scalar(Scalar::Bool(false))?;
+                    copyto(&r, &zero, Casting::Unsafe, Some(&gone))?;
+                }
                 // NumPy's `var` drops a mask with nothing masked; `std`, its square root, does not.
-                let gone = if what == Var && !any(&gone)? {
-                    None
-                } else {
-                    Some(gone)
-                };
-                return Ok(self.with_mask(
-                    quiet(|| {
-                        reduce_with(
-                            &self.data,
-                            what,
-                            axes,
-                            ReduceOptions {
-                                where_: Some(&keep),
-                                ..opts
-                            },
-                        )
-                    })?,
-                    gone,
-                ));
+                let gone = (what != Var || any_gone).then_some(gone);
+                return Ok(self.with_mask(r, gone));
             }
             Sum | BitwiseOr | BitwiseXor | Any | LogicalXor | Norm => {
                 self.filled_scalar(Scalar::Bool(false))?
             }
             Prod | All => self.filled_scalar(Scalar::Bool(true))?,
             BitwiseAnd => self.filled_scalar(Scalar::I64(-1))?,
-            Max | Fmax | Argmax => self.filled_scalar(maximum_fill_value(dtype)?)?,
-            Min | Fmin | Argmin => self.filled_scalar(minimum_fill_value(dtype)?)?,
+            Max | Fmax | Argmax => self.filled_with(&extreme_fill_value(dtype, false)?)?,
+            Min | Fmin | Argmin => self.filled_with(&extreme_fill_value(dtype, true)?)?,
         };
         if matches!(what, Argmax | Argmin) {
             return Ok(MaskedArray::from_data(arg_reduce(&data, what, axes, opts)?));
         }
         let r = quiet(|| reduce_with(&data, what, axes, opts))?;
-        Ok(self.with_mask(r, Some(self.all_masked(axes, opts.keepdims)?)))
+        let gone = self.all_masked(axes, opts.keepdims)?;
+        if matches!(what, Max | Min) && any(&gone)? {
+            let fill = default_fill_value(r.dtype())?.to_array(r.dtype())?;
+            copyto(&r, &fill, Casting::Unsafe, Some(&gone))?;
+        }
+        Ok(self.with_mask(r, Some(gone)))
     }
 
     /// Where all elements along `axes` are masked.
@@ -764,36 +1000,42 @@ impl MaskedArray {
     }
 
     /// The indices that sort the array along `axis` (flat when `None`), masked elements last, or
-    /// first when not `endwith`; `fill` sorts them as that value instead.
+    /// first when not `endwith`; `fill` sorts them as that value instead. Records compare by the
+    /// fields of `order` first.
     pub fn argsort(
         &self,
         axis: Option<isize>,
         kind: SortKind,
         endwith: bool,
-        fill: Option<&Element>,
+        fill: Option<&Array>,
+        order: &[&str],
     ) -> Result<Array> {
-        let filled = match fill {
-            Some(f) => self.filled(Some(f))?,
+        let filled = match (&self.mask, fill) {
+            (None, _) => self.data.clone(),
+            (_, Some(f)) => self.filled_with(f)?,
             // NaN sorts after +inf, so masked elements go after unmasked NaN as in NumPy.
-            None if endwith && self.data.dtype().is_float() => {
+            _ if endwith && self.data.dtype().is_float() => {
                 self.filled_scalar(Scalar::F64(f64::NAN))?
             }
-            None if endwith => self.filled_scalar(minimum_fill_value(self.data.dtype())?)?,
-            None => self.filled_scalar(maximum_fill_value(self.data.dtype())?)?,
+            _ => self.filled_with(&extreme_fill_value(self.data.dtype(), endwith)?)?,
+        };
+        let filled = match order {
+            [] => filled,
+            names => structured::order_fields(&filled, names)?,
         };
         crate::sort::argsort(&filled, axis, kind)
     }
 
-    /// A sorted copy along `axis` (flat when `None`), masked elements last, or first when not
-    /// `endwith`.
+    /// A sorted copy along `axis` (flat when `None`), as [`argsort`](Self::argsort) orders it.
     pub fn sort(
         &self,
         axis: Option<isize>,
         kind: SortKind,
         endwith: bool,
-        fill: Option<&Element>,
+        fill: Option<&Array>,
+        order: &[&str],
     ) -> Result<MaskedArray> {
-        let idx = self.argsort(axis, kind, endwith, fill)?;
+        let idx = self.argsort(axis, kind, endwith, fill, order)?;
         let flat;
         let src = match axis {
             None => {
@@ -878,91 +1120,156 @@ impl MaskedArray {
         Ok(out)
     }
 
-    /// The weighted average along `axis` of the unmasked elements (`numpy.ma.average`), and
-    /// the sum of their weights. `weights` has the shape of the data, or is 1-d along `axis`.
+    /// The weighted average over `axes` of the unmasked elements (`numpy.ma.average`), and the sum
+    /// of their weights. `weights` has the shape of the data, or that of `axes`; elements masked in
+    /// it do not count either.
     pub fn average(
         &self,
-        axis: Option<isize>,
-        weights: Option<&Array>,
+        axes: Option<&[isize]>,
+        weights: Option<&MaskedArray>,
         keepdims: bool,
-    ) -> Result<(MaskedArray, Array)> {
-        let shape = self.shape().to_vec();
-        let w = match weights {
-            None => Array::ones(DType::F64, &shape, Order::C)?,
-            Some(w) if w.shape() == shape.as_slice() => w.clone(),
-            Some(w) => {
-                let ax = axis.ok_or_else(|| {
-                    Error::Type(
-                        "Axis must be specified when shapes of a and weights differ.".into(),
-                    )
-                })?;
-                let ax = crate::layout::resolve_axis(ax, shape.len())?;
-                if w.ndim() != 1 || w.len() != shape[ax] {
-                    return Err(Error::Value(
-                        "Length of weights not compatible with specified axis.".into(),
-                    ));
-                }
-                let mut along = vec![1; shape.len()];
-                along[ax] = w.len();
-                crate::shape::reshape(w, &along, Order::C, None)?
-                    .broadcast_to(&shape)?
-                    .copy(Order::C)
-            }
-        };
-        let axes = axis.map(|a| [a]);
-        let axes = axes.as_ref().map(|a| a.as_slice());
-        let keep = not(&self.mask_array()?)?;
-        let wm = uf(Ufunc::Multiply, &[(&w).into(), (&keep).into()])?;
-        let x = self.filled_scalar(Scalar::Bool(false))?;
+    ) -> Result<(MaskedArray, MaskedArray)> {
         let opts = ReduceOptions {
             keepdims,
             ..Default::default()
         };
-        let num = reduce_with(
-            &uf(Ufunc::Multiply, &[(&x).into(), (&wm).into()])?,
-            Reduction::Sum,
-            axes,
-            opts,
-        )?;
-        let den = reduce_with(&wm, Reduction::Sum, axes, opts)?;
-        let avg = uf(Ufunc::Divide, &[(&num).into(), (&den).into()])?;
-        let avg = if avg.dtype().is_float() || avg.dtype().is_complex() {
-            avg
-        } else {
-            avg.astype(DType::F64)?
+        let Some(w) = weights else {
+            let avg = self.reduce(Reduction::Mean, axes, opts)?;
+            let n = self.count(axes, keepdims)?.astype(avg.data.dtype())?;
+            return Ok((
+                MaskedArray::new(avg.data, avg.mask)?,
+                MaskedArray::from_data(n),
+            ));
         };
-        let mask = match &self.mask {
-            Some(_) => Some(self.all_masked(axes, keepdims)?),
+        let (dx, dw) = (self.data.dtype(), w.data.dtype());
+        let mut dtype = crate::dtype::promote_types(dx, dw)?;
+        if dx.is_integer() || dx.is_bool() {
+            dtype = crate::dtype::promote_types(dtype, DType::F64)?;
+        }
+        let shape = self.shape();
+        let w = if w.shape() == shape {
+            w.clone()
+        } else {
+            let axes = axes.ok_or_else(|| {
+                Error::Type("Axis must be specified when shapes of a and weights differ.".into())
+            })?;
+            let axes = crate::layout::normalize_axes(axes, shape.len())?.to_vec();
+            if w.shape() != axes.iter().map(|&ax| shape[ax]).collect::<Vec<_>>() {
+                return Err(Error::Value(
+                    "Shape of weights must be consistent with shape of a along specified axis."
+                        .into(),
+                ));
+            }
+            let mut order: Vec<usize> = (0..axes.len()).collect();
+            order.sort_by_key(|&i| axes[i]);
+            let along: Vec<usize> = (0..shape.len())
+                .map(|ax| if axes.contains(&ax) { shape[ax] } else { 1 })
+                .collect();
+            w.map(|a| {
+                crate::shape::reshape(&a.permute(&order)?, &along, Order::C, None)?
+                    .broadcast_to(shape)
+            })?
+        };
+        let mask = mask_or(self.mask.as_ref(), w.mask.as_ref())?;
+        let zero = Scalar::Bool(false);
+        let part = |a: &Array| MaskedArray::new(a.clone(), mask.clone())?.filled_scalar(zero);
+        let (x, wm) = (part(&self.data)?, part(&w.data)?);
+        let opts = ReduceOptions {
+            dtype: Some(dtype),
+            ..opts
+        };
+        let xw = uf(
+            Ufunc::Multiply,
+            &[(&x.astype(dtype)?).into(), (&wm.astype(dtype)?).into()],
+        )?;
+        let num = reduce_with(&xw, Reduction::Sum, axes, opts)?;
+        let den = reduce_with(&wm, Reduction::Sum, axes, opts)?;
+        let avg = MaskedArray::binary(
+            Ufunc::Divide,
+            Input::Array(&num).into(),
+            Input::Array(&den).into(),
+        )?;
+        let gone = match mask {
+            Some(_) => Some(MaskedArray::new(x, mask)?.all_masked(axes, keepdims)?),
             None => None,
         };
-        let den = if den.dtype() == avg.dtype() || avg.dtype().is_complex() {
-            den
-        } else {
-            den.astype(avg.dtype())?
-        };
-        Ok((MaskedArray::new(avg, mask)?, den))
+        let mask = mask_or(avg.mask.as_ref(), gone.as_ref())?;
+        Ok((
+            MaskedArray::new(avg.data, mask)?,
+            MaskedArray::new(den, gone)?,
+        ))
     }
 
-    /// The median along `axis` (all elements when `None`) of the unmasked elements
-    /// (`numpy.ma.median`); masked where all are.
-    pub fn median(&self, axis: Option<isize>, keepdims: bool) -> Result<MaskedArray> {
-        let dtype = if self.data.dtype().is_float() {
-            self.data.dtype()
-        } else {
-            DType::F64
+    /// The median over `axes` (all when `None`) of the unmasked elements (`numpy.ma.median`):
+    /// masked where all are, NaN where an unmasked one is.
+    pub fn median(&self, axes: Option<&[isize]>, keepdims: bool) -> Result<MaskedArray> {
+        let nd = self.data.ndim();
+        let axes: Vec<usize> = match axes {
+            Some(a) => crate::layout::normalize_axes(a, nd)?.to_vec(),
+            None => (0..nd).collect(),
         };
-        // ponytail: masked elements become NaN for nanmedian, so an unmasked NaN is skipped too;
-        // NumPy keeps it. Sort the unmasked elements of each lane if that matters.
-        let mut x = MaskedArray::new(self.data.astype(dtype)?, self.mask.clone())?;
-        x.fill_value = None;
-        let filled = x.filled_scalar(Scalar::F64(f64::NAN))?;
-        let med = quiet(|| crate::reduce::nan_median(&filled, axis, keepdims))?;
-        let axes = axis.map(|a| [a]);
+        let kept: Vec<usize> = (0..nd).filter(|ax| !axes.contains(ax)).collect();
+        let perm: Vec<usize> = kept.iter().chain(&axes).copied().collect();
+        let shape: Vec<usize> = if keepdims {
+            (0..nd)
+                .map(|ax| {
+                    if axes.contains(&ax) {
+                        1
+                    } else {
+                        self.shape()[ax]
+                    }
+                })
+                .collect()
+        } else {
+            kept.iter().map(|&ax| self.shape()[ax]).collect()
+        };
+        let lanes: usize = shape.iter().product();
+        let len: usize = axes.iter().map(|&ax| self.shape()[ax]).product();
         let mask = match &self.mask {
-            Some(_) => Some(self.all_masked(axes.as_ref().map(|a| a.as_slice()), keepdims)?),
+            Some(m) => Some(
+                m.permute(&perm)?
+                    .astype(DType::U8)?
+                    .copy(Order::C)
+                    .to_vec::<u8>()
+                    .ok_or(Error::InvalidValue)?,
+            ),
             None => None,
         };
-        MaskedArray::new(med, mask)
+        let free = |lane: usize, i: usize| mask.as_ref().is_none_or(|m| m[lane * len + i] == 0);
+        let dtype = self.data.dtype();
+        let lanes_of = |to: DType| -> Result<Array> {
+            Ok(self.data.permute(&perm)?.astype(to)?.copy(Order::C))
+        };
+        let (data, gone): (Array, Vec<u8>) = if dtype.is_complex() {
+            use crate::Complex;
+            let v = lanes_of(DType::C128)?
+                .to_vec::<Complex<f64>>()
+                .ok_or(Error::InvalidValue)?;
+            let mid = medians(&v, lanes, len, free, |z| z.re.is_nan() || z.im.is_nan(), {
+                |a, b| a.re.total_cmp(&b.re).then(a.im.total_cmp(&b.im))
+            });
+            let two = |(a, b): (Complex<f64>, Complex<f64>)| {
+                Complex::new((a.re + b.re) / 2.0, (a.im + b.im) / 2.0)
+            };
+            let out: Vec<_> = mid
+                .iter()
+                .map(|m| m.map_or(Complex::new(0.0, 0.0), two))
+                .collect();
+            let gone = mid.iter().map(|m| u8::from(m.is_none())).collect();
+            (Array::from_vec(out, &shape)?.astype(dtype)?, gone)
+        } else {
+            let to = if dtype.is_float() { dtype } else { DType::F64 };
+            let v = lanes_of(DType::F64)?
+                .to_vec::<f64>()
+                .ok_or(Error::InvalidValue)?;
+            let mid = medians(&v, lanes, len, free, |x| x.is_nan(), f64::total_cmp);
+            let two = |(a, b): (f64, f64)| if a == b { a } else { (a + b) / 2.0 };
+            let out: Vec<_> = mid.iter().map(|m| m.map_or(0.0, two)).collect();
+            let gone = mid.iter().map(|m| u8::from(m.is_none())).collect();
+            (Array::from_vec(out, &shape)?.astype(to)?, gone)
+        };
+        let gone = Array::from_vec(gone, &shape)?.astype(DType::Bool)?;
+        MaskedArray::new(data, self.mask.is_some().then_some(gone))
     }
 
     /// Removes the indices along each of `axes` (all when `None`) where any element is masked
@@ -1013,6 +1320,42 @@ impl MaskedArray {
         }
         Ok(self.with_mask(self.data.clone(), Some(m)))
     }
+}
+
+/// The two middle elements of the unmasked ones (`free`) in each of `lanes` lanes of `len`: twice
+/// the NaN if there is one, twice the same for an odd number, `None` if there are none.
+fn medians<T: Copy>(
+    v: &[T],
+    lanes: usize,
+    len: usize,
+    free: impl Fn(usize, usize) -> bool,
+    nan: impl Fn(&T) -> bool,
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Vec<Option<(T, T)>> {
+    let mut lane = Vec::with_capacity(len);
+    let mut one = |k: usize| {
+        lane.clear();
+        let all = &v[k * len..(k + 1) * len];
+        lane.extend((0..len).filter(|&i| free(k, i)).map(|i| all[i]));
+        if let Some(&x) = lane.iter().find(|x| nan(x)) {
+            return Some((x, x));
+        }
+        let n = lane.len();
+        if n == 0 {
+            return None;
+        }
+        let (below, &mut hi, _) = lane.select_nth_unstable_by(n / 2, &cmp);
+        let lo = if n % 2 == 1 {
+            hi
+        } else {
+            *below
+                .iter()
+                .max_by(|a, b| cmp(a, b))
+                .expect("n is 2 or more")
+        };
+        Some((lo, hi))
+    };
+    (0..lanes).map(&mut one).collect()
 }
 
 /// `numpy.ma.cov`: the covariance of the rows (`rowvar`) or columns of `x`, and of `y`, over the
@@ -1119,11 +1462,13 @@ fn arg_reduce(
 /// must have the shape of the data, or be one value. `nomask` when nothing ends up masked.
 pub fn masked_where(cond: &Array, a: &MaskedArray) -> Result<MaskedArray> {
     if cond.ndim() > 0 && cond.shape() != a.shape() {
-        return Err(Error::Index(
-            "Inconsistent shape between the condition and the input".into(),
-        ));
+        return Err(Error::Index(format!(
+            "Inconsistent shape between the condition and the input (got {} and {})",
+            structured::tuple_text(cond.shape()),
+            structured::tuple_text(a.shape())
+        )));
     }
-    let cond = fit_mask(cond, a.shape())?;
+    let cond = fit_mask(cond, DType::Bool, a.shape())?;
     let mask = mask_or(Some(&cond), a.mask.as_ref())?;
     let mut r = a.with_mask(a.data.clone(), mask);
     r.shrink_mask()?;
@@ -1177,6 +1522,940 @@ pub fn runs(mask: &Array, value: bool) -> Result<Vec<(usize, usize)>> {
         out.push((s, v.len()));
     }
     Ok(out)
+}
+
+/// The [`runs`] of unmasked elements in every lane of a 2-d mask along `axis`
+/// (`numpy.ma.notmasked_contiguous`).
+pub fn lane_runs(mask: &Array, axis: isize) -> Result<Vec<Vec<(usize, usize)>>> {
+    let ax = crate::layout::resolve_axis(axis, mask.ndim())?;
+    if mask.ndim() != 2 {
+        return Err(Error::NotImplemented(
+            "Currently limited to at most 2D array.",
+        ));
+    }
+    let lanes = if ax == 1 { mask.clone() } else { mask.t() };
+    (0..lanes.shape()[0])
+        .map(|i| runs(&lanes.slice(0, i, 1, 1)?, false))
+        .collect()
+}
+
+/// The indices of the first and of the last unmasked element of every lane of `mask` along `axis`
+/// that has one, an array for each dimension (`numpy.ma.notmasked_edges`).
+pub fn edges(mask: &Array, axis: isize) -> Result<[Vec<Array>; 2]> {
+    let nd = mask.ndim();
+    let ax = crate::layout::resolve_axis(axis, nd)?;
+    let shape: Vec<usize> = (0..nd)
+        .filter(|&i| i != ax)
+        .map(|i| mask.shape()[i])
+        .collect();
+    let perm: Vec<usize> = (0..nd).filter(|&i| i != ax).chain([ax]).collect();
+    let len = mask.shape()[ax];
+    let m = mask.permute(&perm)?.astype(DType::U8)?.copy(Order::C);
+    let m = m.to_vec::<u8>().ok_or(Error::InvalidValue)?;
+    let mut found = [vec![Vec::new(); nd], vec![Vec::new(); nd]];
+    for lane in 0..shape.iter().product() {
+        let at = &m[lane * len..(lane + 1) * len];
+        let ends = [
+            at.iter().position(|&b| b == 0),
+            at.iter().rposition(|&b| b == 0),
+        ];
+        for (out, end) in found.iter_mut().zip(ends) {
+            let Some(end) = end else { continue };
+            let mut rest = lane;
+            for (&d, &n) in perm[..nd - 1].iter().zip(&shape).rev() {
+                out[d].push((rest % n) as i64);
+                rest /= n;
+            }
+            out[ax].push(end as i64);
+        }
+    }
+    let arrays = |v: Vec<Vec<i64>>| {
+        v.into_iter()
+            .map(|v| {
+                let n = v.len();
+                Array::from_vec(v, &[n])
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let [first, last] = found;
+    Ok([arrays(first)?, arrays(last)?])
+}
+
+/// The points of a least-squares fit that are masked neither in `x` nor in `y` (in any column) nor
+/// in the weights `w` (`numpy.ma.polyfit`).
+pub fn fit_points(
+    x: &MaskedArray,
+    y: &MaskedArray,
+    w: Option<&MaskedArray>,
+) -> Result<(Array, Array, Option<Array>)> {
+    let mut mask = x.mask.clone();
+    let rows = match (y.data.ndim(), &y.mask) {
+        (1, m) => m.clone(),
+        (2, Some(m)) => Some(reduce_with(
+            m,
+            Reduction::Any,
+            Some(&[1]),
+            Default::default(),
+        )?),
+        (2, None) => None,
+        _ => return Err(Error::Type("Expected a 1D or 2D array for y!".into())),
+    };
+    mask = mask_or(mask.as_ref(), rows.as_ref())?;
+    if let Some(w) = w {
+        if w.data.ndim() != 1 {
+            return Err(Error::Type("expected a 1-d array for weights".into()));
+        }
+        if w.shape()[0] != y.shape()[0] {
+            return Err(Error::Type(
+                "expected w and y to have the same length".into(),
+            ));
+        }
+        mask = mask_or(mask.as_ref(), w.mask.as_ref())?;
+    }
+    let keep = mask.as_ref().map(not).transpose()?;
+    let pick = |a: &MaskedArray| match &keep {
+        Some(k) => crate::manip::compress(k, &a.data, Some(0)),
+        None => Ok(a.data.clone()),
+    };
+    Ok((pick(x)?, pick(y)?, w.map(pick).transpose()?))
+}
+
+// Set operations: masked elements count as one value, the last.
+
+fn flat(a: &MaskedArray) -> Result<MaskedArray> {
+    a.map(|d| d.ravel(Order::C))
+}
+
+fn chain(a: &MaskedArray, b: &MaskedArray) -> Result<MaskedArray> {
+    MaskedArray::join(&[&flat(a)?, &flat(b)?], JoinMode::Concatenate(Some(0)))
+}
+
+fn pick(a: &MaskedArray, at: &Array) -> Result<MaskedArray> {
+    a.map(|d| match at.dtype() {
+        DType::Bool => crate::manip::compress(at, d, Some(0)),
+        _ => d.take(at, Some(0)),
+    })
+}
+
+/// Whether each element of the flat `a` but the first differs from the one before it (`op`
+/// `NotEqual`) or equals it (`Equal`).
+fn against_previous(a: &MaskedArray, op: Ufunc) -> Result<MaskedArray> {
+    let n = a.data.len().saturating_sub(1);
+    let next = a.map(|d| d.slice(0, d.len() - n, 1, n))?;
+    let prev = a.map(|d| d.slice(0, 0, 1, n))?;
+    MaskedArray::compare(op, next.operand(), prev.operand())
+}
+
+/// `flags` with `true` before them.
+fn after_true(flags: &Array) -> Result<Array> {
+    let one = Array::full(DType::Bool, &[1], Scalar::Bool(true), Order::C)?;
+    join(&[&one, flags], JoinMode::Concatenate(Some(0)))
+}
+
+/// The sorted elements of `a`, each once, all masked elements as one at the end
+/// (`numpy.ma.unique`); where each was first, and where each element of `a` went.
+///
+/// ```
+/// use numers::ma::{MaskedArray, unique};
+/// use numers::Array;
+///
+/// let mask = Array::from_vec(vec![0u8, 1, 0, 1], &[4])?;
+/// let x = MaskedArray::new(Array::from_vec(vec![3i64, 1, 3, 2], &[4])?, Some(mask))?;
+/// let (values, first, inverse) = unique(&x)?;
+/// assert_eq!(values.compressed()?.to_vec::<i64>(), Some(vec![3]));
+/// assert_eq!(first.to_vec::<i64>(), Some(vec![0, 1]));
+/// assert_eq!(inverse.to_vec::<i64>(), Some(vec![0, 1, 0, 1]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn unique(a: &MaskedArray) -> Result<(MaskedArray, Array, Array)> {
+    let shape = a.shape().to_vec();
+    let a = flat(a)?;
+    let order = a.argsort(Some(0), SortKind::Stable, true, None, &[])?;
+    let sorted = pick(&a, &order)?;
+    if a.data.is_empty() {
+        return Ok((sorted, order.clone(), order));
+    }
+    let new = after_true(&against_previous(&sorted, Ufunc::NotEqual)?.data)?;
+    let rank = crate::reduce::cumsum(&new, Some(0), None, None)?;
+    let rank = uf(Ufunc::Subtract, &[(&rank).into(), Input::Int(1)])?;
+    let inverse = Array::zeros(DType::I64, a.shape(), Order::C)?;
+    inverse.set(
+        &[IndexItem::IntArray(order.clone())],
+        IndexValue::Array(&rank),
+    )?;
+    let first = crate::manip::compress(&new, &order, Some(0))?;
+    let inverse = crate::shape::reshape(&inverse, &shape, Order::C, None)?;
+    Ok((pick(&sorted, &new)?, first, inverse))
+}
+
+/// The sorted elements in both `a` and `b`, which hold each element once if `assume_unique`
+/// (`numpy.ma.intersect1d`).
+pub fn intersect1d(a: &MaskedArray, b: &MaskedArray, assume_unique: bool) -> Result<MaskedArray> {
+    let all = match assume_unique {
+        true => chain(a, b)?,
+        false => chain(&unique(a)?.0, &unique(b)?.0)?,
+    };
+    let all = all.sort(Some(0), SortKind::Quicksort, true, None, &[])?;
+    let n = all.data.len().saturating_sub(1);
+    let twice = against_previous(&all, Ufunc::Equal)?.data;
+    pick(&all.map(|d| d.slice(0, 0, 1, n))?, &twice)
+}
+
+/// The sorted elements in exactly one of `a` and `b` (`numpy.ma.setxor1d`).
+pub fn setxor1d(a: &MaskedArray, b: &MaskedArray, assume_unique: bool) -> Result<MaskedArray> {
+    let all = match assume_unique {
+        true => chain(a, b)?,
+        false => chain(&unique(a)?.0, &unique(b)?.0)?,
+    };
+    if all.data.is_empty() {
+        return Ok(all);
+    }
+    let all = all.sort(Some(0), SortKind::Quicksort, true, None, &[])?;
+    let filled = MaskedArray::from_data(all.filled(None)?);
+    let new = after_true(&against_previous(&filled, Ufunc::NotEqual)?.data)?;
+    let n = all.data.len();
+    // An element is alone if it differs from the one before it and from the one after it.
+    let next = join(
+        &[
+            &new.slice(0, 1, 1, n - 1)?,
+            &Array::full(DType::Bool, &[1], Scalar::Bool(true), Order::C)?,
+        ],
+        JoinMode::Concatenate(Some(0)),
+    )?;
+    let alone = uf(Ufunc::LogicalAnd, &[(&new).into(), (&next).into()])?;
+    pick(&all, &alone)
+}
+
+/// Whether each element of the flat `a` is in `b`, or is not with `invert` (`numpy.ma.in1d`).
+pub fn in1d(
+    a: &MaskedArray,
+    b: &MaskedArray,
+    assume_unique: bool,
+    invert: bool,
+) -> Result<MaskedArray> {
+    let (a, b, back) = match assume_unique {
+        true => (flat(a)?, flat(b)?, None),
+        false => {
+            let (values, _, inverse) = unique(a)?;
+            (values, unique(b)?.0, Some(inverse))
+        }
+    };
+    let n = a.data.len();
+    let all = chain(&a, &b)?;
+    let order = all.argsort(Some(0), SortKind::Stable, true, None, &[])?;
+    let op = if invert {
+        Ufunc::NotEqual
+    } else {
+        Ufunc::Equal
+    };
+    let next = against_previous(&pick(&all, &order)?, op)?;
+    let last = Array::full(DType::Bool, &[1], Scalar::Bool(invert), Order::C)?;
+    let flags = MaskedArray::join(
+        &[&next, &MaskedArray::from_data(last)],
+        JoinMode::Concatenate(Some(0)),
+    )?;
+    let rank = crate::sort::argsort(&order, Some(0), SortKind::Stable)?;
+    let flags = pick(&flags, &rank.slice(0, 0, 1, n)?)?;
+    match back {
+        Some(back) => pick(&flags, &back.ravel(Order::C)?),
+        None => Ok(flags),
+    }
+}
+
+/// The sorted elements of `a` that are not in `b`, each once (`numpy.ma.setdiff1d`).
+pub fn setdiff1d(a: &MaskedArray, b: &MaskedArray, assume_unique: bool) -> Result<MaskedArray> {
+    let (a, b) = match assume_unique {
+        true => (flat(a)?, flat(b)?),
+        false => (unique(a)?.0, unique(b)?.0),
+    };
+    pick(&a, &in1d(&a, &b, true, true)?.data)
+}
+
+/// The sorted elements in either (`numpy.ma.union1d`).
+pub fn union1d(a: &MaskedArray, b: &MaskedArray) -> Result<MaskedArray> {
+    Ok(unique(&chain(a, b)?)?.0)
+}
+
+/// The differences of consecutive elements of the flat `a`, after `begin` and before `end`
+/// (`numpy.ma.ediff1d`).
+pub fn ediff1d(
+    a: &MaskedArray,
+    end: Option<&MaskedArray>,
+    begin: Option<&MaskedArray>,
+) -> Result<MaskedArray> {
+    let a = flat(a)?;
+    let n = a.data.len().saturating_sub(1);
+    let next = a.map(|d| d.slice(0, d.len() - n, 1, n))?;
+    let prev = a.map(|d| d.slice(0, 0, 1, n))?;
+    let d = MaskedArray::binary(Ufunc::Subtract, next.operand(), prev.operand())?;
+    let parts = [begin.map(flat), Some(Ok(d)), end.map(flat)];
+    let parts = parts.into_iter().flatten().collect::<Result<Vec<_>>>()?;
+    let refs: Vec<&MaskedArray> = parts.iter().collect();
+    MaskedArray::join(&refs, JoinMode::Concatenate(Some(0)))
+}
+
+/// `a` as `numpy.array2string` prints a masked array: the elements as `word` gives them, `shown`
+/// (`--`) for masked ones, for each field of a record too. More than `width` elements along an
+/// axis are cut to the `width / 2` at each end first.
+pub fn to_string(
+    a: &MaskedArray,
+    o: &crate::print::PrintOptions,
+    separator: &str,
+    prefix: &str,
+    shown: &str,
+    word: &dyn Fn(Element) -> String,
+) -> Result<String> {
+    let mask = a.mask_array()?;
+    let one = |index: &[usize]| -> Result<String> {
+        masked_word(
+            &a.data.view(a.data.layout().offset_of(index)?, &[], &[])?,
+            &mask.view(mask.layout().offset_of(index)?, &[], &[])?,
+            shown,
+            word,
+        )
+    };
+    crate::print::layout_words(a.shape(), o, separator, prefix, one)
+}
+
+/// One element, or a field of a record with its shape, of a masked array.
+fn masked_word(
+    a: &Array,
+    mask: &Array,
+    shown: &str,
+    word: &dyn Fn(Element) -> String,
+) -> Result<String> {
+    if a.ndim() > 0 {
+        let parts = (0..a.shape()[0])
+            .map(|i| {
+                let at = |x: &Array| {
+                    x.view(
+                        i as isize * x.strides()[0],
+                        &x.shape()[1..],
+                        &x.strides()[1..],
+                    )
+                };
+                masked_word(&at(a)?, &at(mask)?, shown, word)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(format!("[{}]", parts.join(", ")));
+    }
+    let Some(layout) = a.dtype().fields() else {
+        return if any(mask)? {
+            Ok(shown.into())
+        } else {
+            Ok(word(a.element(&[])?))
+        };
+    };
+    let parts = layout
+        .fields()
+        .iter()
+        .map(|f| {
+            masked_word(
+                &structured::field(a, &f.name)?,
+                &structured::field(mask, &f.name)?,
+                shown,
+                word,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let comma = if parts.len() == 1 { "," } else { "" };
+    Ok(format!("({}{comma})", parts.join(", ")))
+}
+
+// The functions of `numpy.ma` and of NumPy itself that take masked arrays ----------------------
+
+fn full_bool(shape: &[usize], value: bool) -> Result<Array> {
+    Array::full(DType::Bool, shape, Scalar::Bool(value), Order::C)
+}
+
+/// `numpy.ma.where(cond, x, y)`; `None` for `x` or `y` is `numpy.ma.masked`. Masked where the
+/// chosen element is, or where `cond` is; `nomask` if nowhere.
+///
+/// ```
+/// use numers::{Array, ma::{MaskedArray, select}};
+///
+/// let cond = MaskedArray::from_data(Array::from_vec(vec![1i64, 0], &[2])?);
+/// let x = MaskedArray::from_data(Array::from_vec(vec![5i64, 6], &[2])?);
+/// let r = select(&cond, Some(&x), None)?;
+/// assert_eq!(r.compressed()?.to_vec::<i64>(), Some(vec![5]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn select(
+    cond: &MaskedArray,
+    x: Option<&MaskedArray>,
+    y: Option<&MaskedArray>,
+) -> Result<MaskedArray> {
+    let picked = cond
+        .filled_scalar(Scalar::Bool(false))?
+        .astype(DType::Bool)?;
+    // The data and mask of a side; `masked` takes the dtype of the other one.
+    let side = |a: Option<&MaskedArray>, other: Option<&MaskedArray>| -> Result<(Array, Array)> {
+        if let Some(a) = a {
+            return Ok((a.data.clone(), a.mask_array()?));
+        }
+        let dtype = other.map_or(DType::F64, |o| o.data.dtype());
+        let all = not(&Array::zeros(mask_dtype(dtype)?, &[], Order::C)?)?;
+        Ok((Array::zeros(dtype, &[], Order::C)?, all))
+    };
+    let ((xd, xm), (yd, ym)) = (side(x, y)?, side(y, x)?);
+    let mut mask = picked.where_select(&xm, &ym)?;
+    if let Some(cm) = &cond.mask {
+        mask = or(&mask, cm)?;
+    }
+    let data = picked.where_select(&xd, &yd)?;
+    MaskedArray::new(data, make_mask(&mask, true)?)
+}
+
+/// `numpy.ma.choose`: masked where the chosen element or the index is. `None` in `choices` is
+/// `numpy.ma.masked`; the data of the others is what goes into the result, filled or not.
+pub fn choose(
+    indices: &MaskedArray,
+    choices: &[Option<MaskedArray>],
+    mode: IndexMode,
+) -> Result<MaskedArray> {
+    let at = indices.filled_scalar(Scalar::I64(0))?;
+    let (mut data, mut masks) = (Vec::new(), Vec::new());
+    for c in choices {
+        match c {
+            Some(c) => {
+                data.push(c.data.clone());
+                masks.push(c.mask_array()?);
+            }
+            None => {
+                data.push(full_bool(&[], true)?);
+                masks.push(full_bool(&[], true)?);
+            }
+        }
+    }
+    let chosen = manip::choose(&at, &masks, mode)?;
+    let mask = mask_or(Some(&chosen), indices.mask.as_ref())?;
+    let mask = match mask {
+        Some(m) => make_mask(&m, true)?,
+        None => None,
+    };
+    MaskedArray::new(manip::choose(&at, &data, mode)?, mask)
+}
+
+/// `numpy.ma.convolve`, or `numpy.ma.correlate` with `correlate`: masked where a masked element
+/// went into the result, or without `propagate` where only masked ones did.
+pub fn convolve(
+    a: &MaskedArray,
+    v: &MaskedArray,
+    mode: ConvolveMode,
+    correlate: bool,
+    propagate: bool,
+) -> Result<MaskedArray> {
+    let f = if correlate {
+        math_fn::correlate
+    } else {
+        math_fn::convolve
+    };
+    let count = |m: &MaskedArray| m.mask_array()?.astype(DType::I64);
+    let (am, vm) = (count(a)?, count(v)?);
+    let ones = |x: &Array| Array::full(DType::I64, x.shape(), Scalar::I64(1), Order::C);
+    let (data, mask) = if propagate {
+        let left = f(&am, &ones(&vm)?, mode)?;
+        let right = f(&ones(&am)?, &vm, mode)?;
+        let hit = uf(Ufunc::Add, &[(&left).into(), (&right).into()])?;
+        let mask = uf(Ufunc::Greater, &[(&hit).into(), Input::Int(0)])?;
+        (f(&a.data, &v.data, mode)?, mask)
+    } else {
+        let kept = |m: &Array| uf(Ufunc::Subtract, &[Input::Int(1), m.into()]);
+        let hit = f(&kept(&am)?, &kept(&vm)?, mode)?;
+        let mask = uf(Ufunc::Equal, &[(&hit).into(), Input::Int(0)])?;
+        let zero = Scalar::Bool(false);
+        let d = f(&a.filled_scalar(zero)?, &v.filled_scalar(zero)?, mode)?;
+        (d, mask)
+    };
+    MaskedArray::new(data, Some(mask))
+}
+
+/// `numpy.ma.diff`: the `n`-th differences along `axis`, masked where an element that went in
+/// is; `prepend` and `append` keep their masks. Booleans are compared with `not_equal`.
+pub fn diff(
+    a: &MaskedArray,
+    n: usize,
+    axis: isize,
+    prepend: Option<&MaskedArray>,
+    append: Option<&MaskedArray>,
+) -> Result<MaskedArray> {
+    let nd = a.data.ndim();
+    if nd == 0 {
+        return Err(Error::Value(
+            "diff requires input that is at least one dimensional".into(),
+        ));
+    }
+    let ax = crate::layout::resolve_axis(axis, nd)?;
+    let mut edge = a.shape().to_vec();
+    edge[ax] = 1;
+    let end = |e: &MaskedArray| match e.data.ndim() {
+        0 => e.map(|x| Ok(x.broadcast_to(&edge)?.copy(Order::C))),
+        _ => Ok(e.clone()),
+    };
+    let (first, last) = (prepend.map(end).transpose()?, append.map(end).transpose()?);
+    let mut cur = match (&first, &last) {
+        (None, None) => a.clone(),
+        _ => {
+            let parts: Vec<&MaskedArray> = first
+                .iter()
+                .chain(std::iter::once(a))
+                .chain(last.iter())
+                .collect();
+            MaskedArray::join(&parts, JoinMode::Concatenate(Some(ax as isize)))?
+        }
+    };
+    let step = if cur.data.dtype() == DType::Bool {
+        Ufunc::NotEqual
+    } else {
+        Ufunc::Subtract
+    };
+    for _ in 0..n {
+        let len = cur.shape()[ax].saturating_sub(1);
+        let hi = cur.map(|x| x.slice(ax, len.min(1), 1, len))?;
+        let lo = cur.map(|x| x.slice(ax, 0, 1, len))?;
+        cur = MaskedArray::binary(step, hi.operand(), lo.operand())?;
+    }
+    Ok(cur)
+}
+
+/// `numpy.ma.allclose`: whether the unmasked elements of `a` and `b` are equal within the
+/// tolerances; masked ones count as `masked_equal`. Infinities are close to equal ones only. The
+/// tolerances keep their types, so times compare with an integer or `timedelta64` `atol`.
+pub fn allclose(
+    a: &MaskedArray,
+    b: &MaskedArray,
+    masked_equal: bool,
+    rtol: Input<'_>,
+    atol: Input<'_>,
+) -> Result<bool> {
+    // As `y * 1.0`: integers and booleans become floats.
+    let mut y = b.data.clone();
+    if y.dtype().is_integer() || y.dtype().is_bool() {
+        y = y.astype(DType::F64)?;
+    }
+    let x = &a.data;
+    let mask = mask_or(a.mask.as_ref(), b.mask.as_ref())?;
+    let not_masked = |m: Option<&Array>, v: Array| -> Result<Array> {
+        match m {
+            Some(m) => uf(Ufunc::LogicalAnd, &[(&v).into(), (&not(m)?).into()]),
+            None => Ok(v),
+        }
+    };
+    let xinf = not_masked(mask.as_ref(), uf(Ufunc::Isinf, &[x.into()])?)?;
+    let yinf = not_masked(b.mask.as_ref(), uf(Ufunc::Isinf, &[(&y).into()])?)?;
+    let same = uf(Ufunc::Equal, &[(&xinf).into(), (&yinf).into()])?;
+    let all = |v: &Array| -> Result<bool> {
+        Ok(crate::reduce::reduce(v, Reduction::All, None, false, 0)?
+            .get_scalar(&[])?
+            .to_bool())
+    };
+    if !all(&same)? {
+        return Ok(false);
+    }
+    let abs = |v: &Array| uf(Ufunc::Absolute, &[v.into()]);
+    let diff = abs(&uf(Ufunc::Subtract, &[x.into(), (&y).into()])?)?;
+    let scaled = uf(Ufunc::Multiply, &[rtol, (&abs(&y)?).into()])?;
+    let limit = uf(Ufunc::Add, &[atol, (&scaled).into()])?;
+    let near = uf(Ufunc::LessEqual, &[(&diff).into(), (&limit).into()])?;
+    let equal = uf(Ufunc::Equal, &[x.into(), (&y).into()])?;
+    let mut close = xinf.where_select(&equal, &near)?;
+    if let Some(m) = &mask {
+        let held = full_bool(&[], masked_equal)?;
+        close = m.where_select(&held, &close)?;
+    }
+    all(&close)
+}
+
+/// What NumPy does with the masks of a `numers` ufunc called on masked arrays, once the result
+/// of the data is known: the mask is that of any operand, and for a ufunc of one result with a
+/// domain also where the operands are out of it, where `result` then gets the value NumPy puts
+/// there. `None` if nothing is masked.
+pub fn wrap_ufunc(
+    op: Option<Ufunc>,
+    result: Option<&Array>,
+    ops: &[Input<'_>],
+    masks: &[Array],
+) -> Result<Option<Array>> {
+    let mut mask: Option<Array> = None;
+    for m in masks {
+        mask = mask_or(mask.as_ref(), Some(m))?;
+    }
+    if let (Some(op), Some(result)) = (op, result)
+        && let Some((outside, value)) = domain(op, ops)?
+        && any(&outside)?
+    {
+        let value = Array::from_scalar(Scalar::F64(value))?;
+        copyto(result, &value, Casting::Unsafe, Some(&outside))?;
+        mask = mask_or(mask.as_ref(), Some(&outside))?;
+    }
+    match mask {
+        Some(m) => make_mask(&m, true),
+        None => Ok(None),
+    }
+}
+
+/// A column of [`from_text`] per name of the first line.
+pub struct TextColumns {
+    pub names: Vec<String>,
+    pub columns: Vec<MaskedArray>,
+    /// The dtypes given did not match the number of columns, so they were guessed.
+    pub ignored_dtypes: bool,
+}
+
+/// `numpy.ma.mrecords.fromtextfile` of the contents of the file: the first line with two words or
+/// more names the fields, lines that start with `comment` are skipped and fields equal to
+/// `missing` are masked. Without `dtypes`, a column is an integer, float or complex one if its
+/// first element reads as one, and text otherwise.
+///
+/// ```
+/// let t = numers::ma::from_text("a b\n1 x\nN y\n2 z\n", None, "#", "N", None)?;
+/// assert_eq!(t.names, ["a", "b"]);
+/// assert_eq!(t.columns[0].compressed()?.to_vec::<i64>(), Some(vec![1, 2]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn from_text(
+    text: &str,
+    delimiter: Option<&str>,
+    comment: &str,
+    missing: &str,
+    dtypes: Option<&[DType]>,
+) -> Result<TextColumns> {
+    if delimiter == Some("") {
+        return Err(Error::Value("empty separator".into()));
+    }
+    let split = |s: &str| -> Vec<String> {
+        match delimiter {
+            Some(d) => s.trim().split(d).map(String::from).collect(),
+            None => s.split_whitespace().map(String::from).collect(),
+        }
+    };
+    let mut lines = text.split_inclusive('\n');
+    let mut names = Vec::new();
+    while names.len() < 2 {
+        let Some(line) = lines.next() else {
+            return Err(Error::Value(
+                "no line with the names of the fields in the file".into(),
+            ));
+        };
+        // NumPy cuts at the comment, or, with `find` giving -1, the last character.
+        let end = line
+            .find(comment)
+            .unwrap_or_else(|| line.char_indices().next_back().map_or(0, |(i, _)| i));
+        names = split(&line[..end]);
+    }
+    let rows: Vec<Vec<String>> = lines
+        .filter(|l| {
+            l.chars().count() > 1 && l.chars().next().map(String::from).as_deref() != Some(comment)
+        })
+        .map(split)
+        .collect();
+    let width = rows.first().map_or(0, Vec::len);
+    if width == 0 || rows.iter().any(|r| r.len() != width) {
+        return Err(Error::Value(
+            "the lines of the file must have the same number of fields".into(),
+        ));
+    }
+    let ignored_dtypes = dtypes.is_some_and(|t| t.len() != width);
+    let types = match dtypes {
+        Some(t) if !ignored_dtypes => t.to_vec(),
+        _ => {
+            let longest = rows.iter().flatten().map(|s| s.chars().count()).max();
+            let text = DType::Str(
+                longest
+                    .unwrap_or(0)
+                    .max(1)
+                    .try_into()
+                    .map_err(|_| Error::Overflow)?,
+            );
+            rows[0]
+                .iter()
+                .map(|cell| {
+                    let one = Array::from_strs(&[cell], &[])?;
+                    let numbers = [DType::I64, DType::F64, DType::C128];
+                    Ok(numbers
+                        .into_iter()
+                        .find(|&t| one.astype(t).is_ok())
+                        .unwrap_or(text))
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+    };
+    let n = rows.len();
+    let columns = types
+        .iter()
+        .enumerate()
+        .map(|(j, &t)| {
+            let gone: Vec<bool> = rows.iter().map(|r| r[j] == missing).collect();
+            let string = matches!(t, DType::Str(_) | DType::Bytes(_));
+            let cells: Vec<&str> = rows
+                .iter()
+                .zip(&gone)
+                .map(|(r, &g)| if g && !string { "0" } else { r[j].as_str() })
+                .collect();
+            let data = Array::from_strs(&cells, &[n])?.astype(t)?;
+            let gone: Vec<u8> = gone.into_iter().map(u8::from).collect();
+            let mask = Array::from_vec(gone, &[n])?.astype(DType::Bool)?;
+            MaskedArray::new(data, Some(mask))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(TextColumns {
+        names,
+        columns,
+        ignored_dtypes,
+    })
+}
+
+impl MaskedArray {
+    /// `self[cond] = values` as `numpy.ma.putmask`: `values` repeats, its mask goes along, and
+    /// a hard mask keeps masked elements as they are.
+    pub fn putmask(&mut self, cond: &MaskedArray, values: &MaskedArray) -> Result<()> {
+        let mut cond = cond
+            .filled_scalar(Scalar::Bool(false))?
+            .astype(DType::Bool)?;
+        if let Some(m) = &self.mask
+            && self.hard_mask
+        {
+            cond = uf(Ufunc::LogicalAnd, &[(&cond).into(), (&not(m)?).into()])?;
+        }
+        manip::putmask(&self.data, &cond, &values.data)?;
+        if self.mask.is_none() && values.mask.is_none() {
+            return Ok(());
+        }
+        let mask = self.own_mask()?;
+        manip::putmask(&mask, &cond, &values.mask_array()?)
+    }
+
+    /// `numpy.ma.take`: the elements at `indices`, masked where they or the indices are.
+    pub fn take(
+        &self,
+        indices: &MaskedArray,
+        axis: Option<isize>,
+        mode: IndexMode,
+    ) -> Result<MaskedArray> {
+        let at = indices.filled_scalar(Scalar::I64(0))?;
+        let data = take_with(&self.data, &at, axis, mode)?;
+        let mut mask = match &self.mask {
+            Some(m) => Some(take_with(m, &at, axis, mode)?),
+            None => None,
+        };
+        if let Some(mi) = &indices.mask {
+            mask = mask_or(mask.as_ref(), Some(mi))?;
+        }
+        MaskedArray::new(data, mask)
+    }
+
+    /// The indices of the unmasked elements that are not zero, one row per element
+    /// (`numpy.argwhere` of a masked array).
+    pub fn argwhere(&self) -> Result<Array> {
+        let mut truth = self.data.astype(DType::Bool)?;
+        if let Some(m) = &self.mask {
+            truth = uf(Ufunc::LogicalAnd, &[(&truth).into(), (&not(m)?).into()])?;
+        }
+        manip::argwhere(&truth)
+    }
+
+    /// Where the data is NaN and not masked, `None` if nowhere.
+    fn loose_nans(&self) -> Result<Option<Array>> {
+        let dtype = self.data.dtype();
+        if !dtype.is_float() && !dtype.is_complex() {
+            return Ok(None);
+        }
+        let mut nan = uf(Ufunc::Isnan, &[(&self.data).into()])?;
+        if let Some(m) = &self.mask {
+            nan = uf(Ufunc::LogicalAnd, &[(&nan).into(), (&not(m)?).into()])?;
+        }
+        Ok(any(&nan)?.then_some(nan))
+    }
+
+    /// The array with `value` where `nan` is true, in the dtype it has.
+    fn replaced(&self, nan: &Array, value: f64) -> Result<MaskedArray> {
+        let data = nan.where_select(Input::Float(value), &self.data)?;
+        Ok(self.with_mask(data.astype(self.data.dtype())?, self.mask.clone()))
+    }
+
+    /// Where the elements along `axes` hold a NaN and nothing but NaNs and masked elements.
+    fn only_nans(&self, nan: &Array, axes: Option<&[isize]>, keepdims: bool) -> Result<Array> {
+        let opts = ReduceOptions {
+            keepdims,
+            ..Default::default()
+        };
+        let hidden = or(&self.mask_array()?, nan)?;
+        let some = reduce_with(nan, Reduction::Any, axes, opts)?;
+        let all = reduce_with(&hidden, Reduction::All, axes, opts)?;
+        uf(Ufunc::LogicalAnd, &[(&some).into(), (&all).into()])
+    }
+
+    /// `numpy.nansum`, `nanmax`, `nanmean` and the like of a masked array: NaNs and masked
+    /// elements are both left out. A slice of NaNs and masked elements only sums to 0, and its
+    /// `max`, `min`, `mean`, `var` and `std` are NaN; the flag says there was such a slice.
+    /// `NanOp::Ptp` is no NaN function and is an error.
+    pub fn nan_reduce(
+        &self,
+        what: NanOp,
+        axes: Option<&[isize]>,
+        opts: ReduceOptions<'_>,
+    ) -> Result<(MaskedArray, bool)> {
+        let kind = match what {
+            NanOp::Sum => Reduction::Sum,
+            NanOp::Prod => Reduction::Prod,
+            NanOp::Min => Reduction::Min,
+            NanOp::Max => Reduction::Max,
+            NanOp::Mean => Reduction::Mean,
+            NanOp::Var => Reduction::Var,
+            NanOp::Std => Reduction::Std,
+            NanOp::Ptp => return Err(Error::InvalidValue),
+        };
+        let Some(nan) = self.loose_nans()? else {
+            return Ok((self.reduce(kind, axes, opts)?, false));
+        };
+        if matches!(what, NanOp::Sum | NanOp::Prod) {
+            let neutral = f64::from(u8::from(what == NanOp::Prod));
+            let r = self.replaced(&nan, neutral)?.reduce(kind, axes, opts)?;
+            return Ok((r, false));
+        }
+        let hidden = or(&self.mask_array()?, &nan)?;
+        let mut r = self
+            .with_mask(self.data.clone(), Some(hidden))
+            .reduce(kind, axes, opts)?;
+        let only = self.only_nans(&nan, axes, opts.keepdims)?;
+        if !any(&only)? {
+            return Ok((r, false));
+        }
+        let v = Array::from_scalar(Scalar::F64(f64::NAN))?;
+        copyto(&r.data, &v, Casting::Unsafe, Some(&only))?;
+        if let Some(m) = &r.mask {
+            let m = uf(Ufunc::LogicalAnd, &[m.into(), (&not(&only)?).into()])?;
+            r.mask = Some(m);
+        }
+        Ok((r, true))
+    }
+
+    /// `numpy.nanargmax` (`largest`) or `nanargmin` of a masked array; a slice of NaNs and
+    /// masked elements only, with a NaN, is an error.
+    pub fn nan_arg(&self, largest: bool, axis: Option<isize>, keepdims: bool) -> Result<Array> {
+        let axes = axis.map(|a| [a]);
+        let axes = axes.as_ref().map(<[isize; 1]>::as_slice);
+        let kind = if largest {
+            Reduction::Argmax
+        } else {
+            Reduction::Argmin
+        };
+        let opts = ReduceOptions {
+            keepdims,
+            ..Default::default()
+        };
+        let Some(nan) = self.loose_nans()? else {
+            return Ok(self.reduce(kind, axes, opts)?.data);
+        };
+        if any(&self.only_nans(&nan, axes, keepdims)?)? {
+            return Err(Error::Value("All-NaN slice encountered".into()));
+        }
+        let worst = if largest {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+        Ok(self.replaced(&nan, worst)?.reduce(kind, axes, opts)?.data)
+    }
+
+    /// `numpy.nancumsum` or `nancumprod` of a masked array: NaNs as 0 or 1, the mask kept.
+    pub fn nan_cumulate(&self, axis: Option<isize>, multiply: bool) -> Result<MaskedArray> {
+        match self.loose_nans()? {
+            Some(nan) => self
+                .replaced(&nan, f64::from(u8::from(multiply)))?
+                .cumulate(axis, multiply),
+            None => self.cumulate(axis, multiply),
+        }
+    }
+
+    /// `numpy.average` of a masked array, and the sum of the weights. Unlike
+    /// [`average`](Self::average), which is `numpy.ma.average`, the weights of masked elements
+    /// count in the sum, and without weights that sum is the size over the number of results.
+    pub fn plain_average(
+        &self,
+        weights: Option<&MaskedArray>,
+        axes: Option<&[isize]>,
+        keepdims: bool,
+    ) -> Result<(MaskedArray, Array)> {
+        let Some(w) = weights else {
+            let opts = ReduceOptions {
+                keepdims,
+                ..Default::default()
+            };
+            let avg = self.reduce(Reduction::Mean, axes, opts)?;
+            let each = self.data.len() as f64 / avg.data.len().max(1) as f64;
+            let sum = Array::full(
+                avg.data.dtype(),
+                avg.data.shape(),
+                Scalar::F64(each),
+                Order::C,
+            )?;
+            return Ok((avg, sum));
+        };
+        let zero = Scalar::Bool(false);
+        let w_data = w.filled_scalar(zero)?;
+        let aligned = match axes {
+            Some(axes) if w_data.shape() != self.shape() => {
+                math_fn::weights_along(&w_data, &self.data, axes)?
+            }
+            _ => None,
+        };
+        let aligned = aligned.map(|a| a.broadcast_to(self.shape())).transpose()?;
+        let mask = mask_or(self.mask.as_ref(), w.mask.as_ref())?;
+        let x = self.with_mask(self.data.clone(), mask.clone());
+        let (avg, sum) = crate::reduce::average(
+            &x.filled_scalar(zero)?,
+            Some(aligned.as_ref().unwrap_or(&w_data)),
+            axes,
+            keepdims,
+        )?;
+        let gone = match mask {
+            Some(_) => Some(x.all_masked(axes, keepdims)?),
+            None => None,
+        };
+        Ok((MaskedArray::new(avg, gone)?, sum))
+    }
+
+    /// `numpy.kron` of masked arrays: masked where either factor of the product is.
+    pub fn kron(a: &MaskedArray, b: &MaskedArray) -> Result<MaskedArray> {
+        let data = crate::linalg::kron(&a.data, &b.data)?;
+        if a.mask.is_none() && b.mask.is_none() {
+            return MaskedArray::new(data, None);
+        }
+        let left = crate::linalg::kron(&a.mask_array()?, &full_bool(b.shape(), true)?)?;
+        let right = crate::linalg::kron(&full_bool(a.shape(), true)?, &b.mask_array()?)?;
+        MaskedArray::new(data, Some(or(&left, &right)?))
+    }
+
+    /// `numpy.gradient` of a masked array: masked where a masked element is part of the
+    /// difference.
+    pub fn gradient(
+        &self,
+        spacing: &[Spacing],
+        axes: &[isize],
+        edge_order: usize,
+    ) -> Result<Vec<MaskedArray>> {
+        let data = math_fn::gradient(&self.data, spacing, axes, edge_order)?;
+        // NaN where the masked elements are and 0 elsewhere: NaN where a difference takes one.
+        let marks = match &self.mask {
+            Some(m) => {
+                let zero = Array::zeros(DType::F64, &[], Order::C)?;
+                let poisoned = m.where_select(Input::Float(f64::NAN), &zero)?;
+                Some(math_fn::gradient(&poisoned, spacing, axes, edge_order)?)
+            }
+            None => None,
+        };
+        data.into_iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let mask = match &marks {
+                    Some(p) => Some(uf(Ufunc::Isnan, &[(&p[i]).into()])?),
+                    None => None,
+                };
+                MaskedArray::new(d, mask)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1344,7 +2623,9 @@ mod tests {
             mask(&r.map(|a| a.ravel(Order::C)).unwrap()),
             [false, false, false, true]
         );
-        let s = x.sort(Some(0), SortKind::Quicksort, true, None).unwrap();
+        let s = x
+            .sort(Some(0), SortKind::Quicksort, true, None, &[])
+            .unwrap();
         assert_eq!(s.data.to_vec::<f64>().unwrap(), [1.0, 2.0, 3.0, 0.0]);
         assert_eq!(mask(&s), [false, false, false, true]);
         let j = MaskedArray::join(
@@ -1369,7 +2650,9 @@ mod tests {
             vec![3.0, f64::NAN, 1.0, 2.0],
             vec![false, false, false, true],
         );
-        let s = x.sort(Some(0), SortKind::Quicksort, true, None).unwrap();
+        let s = x
+            .sort(Some(0), SortKind::Quicksort, true, None, &[])
+            .unwrap();
         let d = s.data.to_vec::<f64>().unwrap();
         assert_eq!(d[..2], [1.0, 3.0]);
         assert!(d[2].is_nan());
@@ -1465,5 +2748,221 @@ mod tests {
             .average(None, None, false)
             .unwrap();
         assert_eq!(avg.data.get_scalar(&[]).unwrap(), Scalar::F64(1.5));
+    }
+
+    fn records() -> MaskedArray {
+        // Fields a: i8 and b: f8, of two records; b of the first and a of the second are masked.
+        let d = DType::parse("i8,f8").unwrap();
+        let data = Array::zeros(d, &[2], Order::C).unwrap();
+        structured::set_field(&data, "f0", &Array::from_vec(vec![1i64, 2], &[2]).unwrap()).unwrap();
+        structured::set_field(&data, "f1", &Array::from_vec(vec![0.5, 1.5], &[2]).unwrap())
+            .unwrap();
+        let mask = Array::zeros(mask_dtype(d).unwrap(), &[2], Order::C).unwrap();
+        structured::set_field(&mask, "f0", &bools(vec![false, true], &[2])).unwrap();
+        structured::set_field(&mask, "f1", &bools(vec![true, false], &[2])).unwrap();
+        MaskedArray::new(data, Some(mask)).unwrap()
+    }
+
+    #[test]
+    fn masks_of_records() {
+        let r = records();
+        let m = r.mask.clone().unwrap();
+        assert!(any(&m).unwrap());
+        assert!(!any(&record_mask(&m).unwrap()).unwrap());
+        let all = or(&m, &not(&m).unwrap()).unwrap();
+        assert_eq!(all.dtype(), m.dtype());
+        let whole = record_mask(&all).unwrap().astype(DType::U8).unwrap();
+        assert_eq!(whole.to_vec::<u8>().unwrap(), [1, 1]);
+        // A plain mask masks every field.
+        let one = MaskedArray::new(r.data.clone(), Some(bools(vec![true, false], &[2]))).unwrap();
+        let whole = record_mask(one.mask.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            whole.astype(DType::U8).unwrap().to_vec::<u8>().unwrap(),
+            [1, 0]
+        );
+    }
+
+    #[test]
+    fn filling_and_comparing_records() {
+        let r = records();
+        let f = r.filled(None).unwrap();
+        assert_eq!(f.element(&[0]).unwrap().text().unwrap(), "(1, 1e+20)");
+        assert_eq!(f.element(&[1]).unwrap().text().unwrap(), "(999999, 1.5)");
+        // The data itself is not touched.
+        assert_eq!(r.data.element(&[0]).unwrap().text().unwrap(), "(1, 0.5)");
+        let other = MaskedArray::from_data(f);
+        let same = MaskedArray::compare(Ufunc::Equal, r.operand(), other.operand()).unwrap();
+        let held = same.data.astype(DType::U8).unwrap();
+        assert_eq!(held.to_vec::<u8>().unwrap(), [1, 1]);
+        assert_eq!(mask(&same), [false, false]);
+    }
+
+    #[test]
+    fn fill_values_of_records() {
+        let d = DType::parse("i1,(2,)f4,U3").unwrap();
+        let text = |a: &Array| a.element(&[]).unwrap().text().unwrap();
+        let Element::Record(r) = default_fill_value(d).unwrap() else {
+            panic!("a record")
+        };
+        assert_eq!(text(&r), "(63, [1e+20, 1e+20], 'N/A')");
+        let e = |v: i64| RecordFill::One(Element::Scalar(Scalar::I64(v)));
+        let r = record_fill_value(&RecordFill::Each(vec![e(1), e(2)]), d).unwrap();
+        assert_eq!(text(&r), "(1, [2.0, 2.0], '1')");
+        assert_eq!(
+            text(&record_fill_value(&e(7), d).unwrap()),
+            "(7, [7.0, 7.0], '7')"
+        );
+        let low = extreme_fill_value(DType::parse("i1,f4").unwrap(), false).unwrap();
+        assert_eq!(text(&low), "(-128, -inf)");
+    }
+
+    #[test]
+    fn medians_of_lanes() {
+        let x = ma(
+            vec![3.0, 1.0, 2.0, 9.0, f64::NAN, 1.0],
+            vec![false, false, false, true, false, false],
+        )
+        .map(|a| crate::shape::reshape(a, &[2, 3], Order::C, None))
+        .unwrap();
+        let m = x.median(Some(&[1]), false).unwrap();
+        let v = m.data.to_vec::<f64>().unwrap();
+        assert_eq!(v[0], 2.0);
+        assert!(v[1].is_nan());
+        let all = ma(vec![1.0, 2.0], vec![true, true]);
+        assert_eq!(mask(&all.median(None, false).unwrap()), [true]);
+        let ints = MaskedArray::from_data(Array::from_vec(vec![1i64, 4], &[2]).unwrap());
+        let m = ints.median(None, true).unwrap();
+        assert_eq!(m.data.to_vec::<f64>().unwrap(), [2.5]);
+        assert_eq!(m.shape(), &[1]);
+    }
+
+    #[test]
+    fn averages_with_masked_weights() {
+        let x = ma(vec![1.0, 2.0, 5.0], vec![false; 3]);
+        let w = ma(vec![1.0, 100.0, 3.0], vec![false, true, false]);
+        let (avg, sum) = x.average(None, Some(&w), false).unwrap();
+        assert_eq!(avg.data.get_scalar(&[]).unwrap(), Scalar::F64(4.0));
+        assert_eq!(sum.data.get_scalar(&[]).unwrap(), Scalar::F64(4.0));
+        let short = ma(vec![1.0], vec![false]);
+        assert!(x.average(None, Some(&short), false).is_err());
+        assert!(x.average(Some(&[0]), Some(&short), false).is_err());
+    }
+
+    #[test]
+    fn too_few_for_ddof() {
+        let x = ma(vec![1.0, 2.0, 4.0], vec![false, false, true]);
+        let var = |ddof| {
+            let opts = ReduceOptions {
+                ddof,
+                ..Default::default()
+            };
+            x.reduce(Reduction::Var, None, opts).unwrap()
+        };
+        assert_eq!(var(1.0).data.get_scalar(&[]).unwrap(), Scalar::F64(0.5));
+        assert_eq!(mask(&var(2.0)), [true]);
+    }
+
+    #[test]
+    fn unmasked_edges_and_lanes() {
+        let m = bools(vec![false, true, true, true, true, true], &[2, 3]);
+        let [first, last] = edges(&m, 1).unwrap();
+        let v = |a: &[Array]| {
+            a.iter()
+                .map(|a| a.to_vec::<i64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(v(&first), [vec![0], vec![0]]);
+        assert_eq!(v(&last), [vec![0], vec![0]]);
+        assert_eq!(lane_runs(&m, 1).unwrap(), [vec![(0, 1)], vec![]]);
+        assert_eq!(lane_runs(&m, 0).unwrap()[0], [(0, 1)]);
+    }
+
+    #[test]
+    fn set_operations() {
+        let a = ma(
+            vec![3.0, 1.0, 3.0, 7.0, 8.0],
+            vec![false, false, false, true, true],
+        );
+        let b = ma(vec![1.0, 9.0, 5.0], vec![false, false, true]);
+        let kept = |x: MaskedArray| {
+            let n = mask(&x).iter().filter(|&&m| m).count();
+            (x.compressed().unwrap().to_vec::<f64>().unwrap(), n)
+        };
+        assert_eq!(kept(unique(&a).unwrap().0), (vec![1.0, 3.0], 1));
+        assert_eq!(kept(intersect1d(&a, &b, false).unwrap()), (vec![1.0], 1));
+        assert_eq!(kept(setdiff1d(&a, &b, false).unwrap()), (vec![3.0], 0));
+        assert_eq!(kept(union1d(&a, &b).unwrap()), (vec![1.0, 3.0, 9.0], 1));
+        let inside = in1d(&a, &b, false, false).unwrap().data;
+        assert_eq!(
+            inside.astype(DType::U8).unwrap().to_vec::<u8>().unwrap(),
+            [0, 1, 0, 1, 1]
+        );
+        let d = ediff1d(&a, None, Some(&b)).unwrap();
+        assert_eq!(mask(&d), [false, false, true, false, false, true, true]);
+        let none = MaskedArray::from_data(Array::from_vec(Vec::<f64>::new(), &[0]).unwrap());
+        assert_eq!(unique(&none).unwrap().0.shape(), &[0]);
+        assert_eq!(ediff1d(&none, None, None).unwrap().shape(), &[0]);
+        assert_eq!(setxor1d(&none, &none, false).unwrap().shape(), &[0]);
+    }
+
+    #[test]
+    fn fits_without_masked_points() {
+        let x = ma(vec![0.0, 1.0, 2.0], vec![false, true, false]);
+        let y = ma(vec![5.0, 6.0, 7.0], vec![false, false, true]);
+        let (px, py, w) = fit_points(&x, &y, None).unwrap();
+        assert_eq!(px.to_vec::<f64>().unwrap(), [0.0]);
+        assert_eq!(py.to_vec::<f64>().unwrap(), [5.0]);
+        assert!(w.is_none());
+        assert!(fit_points(&x, &y, Some(&ma(vec![1.0], vec![false]))).is_err());
+    }
+
+    #[test]
+    fn printing() {
+        let o = crate::print::PrintOptions::default();
+        let word = |e: Element| e.text().unwrap();
+        let show = |x: &MaskedArray| to_string(x, &o, " ", "", "--", &word).unwrap();
+        assert_eq!(show(&ma(vec![1.0, 2.0], vec![false, true])), "[1.0 --]");
+        assert_eq!(show(&records()), "[(1, --) (--, 1.5)]");
+        let many = ma(vec![0.0; 2000], vec![true; 2000]);
+        assert_eq!(show(&many), "[-- -- -- ... -- -- --]");
+    }
+
+    #[test]
+    fn domains_for_plain_ufuncs() {
+        let x = Array::from_vec(vec![-1.0, 4.0], &[2]).unwrap();
+        let (d, fill) = domain(Ufunc::Log, &[(&x).into()]).unwrap().unwrap();
+        assert_eq!(d.astype(DType::U8).unwrap().to_vec::<u8>().unwrap(), [1, 0]);
+        assert_eq!(fill, 1.0);
+        assert!(
+            domain(Ufunc::Add, &[(&x).into(), (&x).into()])
+                .unwrap()
+                .is_none()
+        );
+        let z = MaskedArray::from_data(
+            Array::from_vec(vec![crate::Complex::new(1.0, 0.0)], &[1]).unwrap(),
+        );
+        let e = MaskedArray::binary(Ufunc::FloorDivide, z.operand(), z.operand());
+        assert!(matches!(e, Err(Error::Type(_))));
+    }
+
+    #[test]
+    fn numpy_functions_keep_the_mask() {
+        let x = ma(vec![1.0, 4.0, 9.0, 16.0], vec![false, false, true, false]);
+        let d = diff(&x, 1, -1, None, None).unwrap();
+        assert_eq!(mask(&d), [false, true, true]);
+        let g = x.gradient(&[Spacing::Uniform(1.0)], &[0], 1).unwrap();
+        assert_eq!(mask(&g[0]), [false, true, false, true]);
+        let (avg, sum) = x.plain_average(None, None, false).unwrap();
+        assert_eq!(avg.data.get_scalar(&[]).unwrap().to_f64(), Some(7.0));
+        assert_eq!(sum.get_scalar(&[]).unwrap().to_f64(), Some(4.0));
+        assert_eq!(x.argwhere().unwrap().shape(), &[3, 1]);
+        let y = ma(vec![f64::NAN, 2.0, 9.0], vec![false, false, true]);
+        let (top, warn) = y
+            .nan_reduce(NanOp::Max, None, ReduceOptions::default())
+            .unwrap();
+        assert_eq!(top.data.get_scalar(&[]).unwrap().to_f64(), Some(2.0));
+        assert!(!warn);
+        let one = y.map(|a| a.slice(0, 0, 1, 1)).unwrap();
+        assert!(!allclose(&x, &one, true, Input::Float(0.0), Input::Float(0.0)).unwrap());
     }
 }

@@ -1,10 +1,15 @@
 """Set routines, searching and indexing helpers."""
 
 from . import _numers as _n
-from ._numers import (argwhere, copyto, fill_diagonal, intersect1d, isin, ix_, lexsort, packbits, ravel_multi_index,
+from ._methods import _masked_aware
+from ._numers import (copyto, fill_diagonal, intersect1d, isin, ix_, lexsort, packbits, ravel_multi_index,
                       select, unpackbits, unravel_index)
 
 
+argwhere = _masked_aware(_n.argwhere)
+
+
+@_masked_aware
 def unique(ar, return_index=False, return_inverse=False, return_counts=False, axis=None, *, equal_nan=True,
            sorted=True):
     values, index, inverse, counts = _n._unique(ar, return_index, return_inverse, return_counts, equal_nan, axis)
@@ -28,21 +33,21 @@ class _Result(tuple):
 
 
 def unique_all(x):
-    return _Result(("values", "indices", "inverse_indices", "counts"), _n._unique(x, True, True, True, False))
+    return _Result(("values", "indices", "inverse_indices", "counts"), unique(x, True, True, True, equal_nan=False))
 
 
 def unique_counts(x):
-    values, _, _, counts = _n._unique(x, False, False, True, False)
+    values, counts = unique(x, return_counts=True, equal_nan=False)
     return _Result(("values", "counts"), (values, counts))
 
 
 def unique_inverse(x):
-    values, _, inverse, _ = _n._unique(x, False, True, False, False)
+    values, inverse = unique(x, return_inverse=True, equal_nan=False)
     return _Result(("values", "inverse_indices"), (values, inverse))
 
 
 def unique_values(x):
-    return _n._unique(x, False, False, False, False)[0]
+    return unique(x, equal_nan=False)
 
 
 def union1d(ar1, ar2):

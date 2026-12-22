@@ -1,8 +1,28 @@
 """Joining, splitting and rearranging arrays."""
 
+import functools as _functools
+
 from . import _numers as _n
-from ._numers import (append, block, broadcast_arrays, broadcast_shapes, broadcast_to, delete, expand_dims, flip, insert, moveaxis, resize,
-                      roll, rollaxis, rot90, tile, unstack)
+from ._methods import _masked_aware
+from ._numers import (append, block, broadcast_arrays, broadcast_shapes, broadcast_to, delete, insert, resize,
+                      unstack)
+
+
+def _with_mask(f):
+    """``f``, which moves the elements of one array, moving the mask of a masked array too."""
+    @_functools.wraps(f)
+    def g(*args, **kwargs):
+        if args and type(args[0]) is not _n.Array:
+            through = getattr(type(args[0]), "_map", None)
+            if through is not None:
+                return through(args[0], lambda x: f(x, *args[1:], **kwargs))
+        return f(*args, **kwargs)
+    return g
+
+
+expand_dims, flip, moveaxis, roll, rollaxis, rot90, tile = map(_with_mask, (
+    _n.expand_dims, _n.flip, _n.moveaxis, _n.roll, _n.rollaxis, _n.rot90, _n.tile))
+_one_atleast = _with_mask(_n._atleast)
 
 
 def concatenate(arrays, /, axis=0, out=None, *, dtype=None, casting="same_kind"):
@@ -32,25 +52,27 @@ def column_stack(tup):
     return _n._join(tup, "column_stack")
 
 
+@_masked_aware
 def split(ary, indices_or_sections, axis=0):
     return _n._split(ary, indices_or_sections, axis, False)
 
 
+@_masked_aware
 def array_split(ary, indices_or_sections, axis=0):
     return _n._split(ary, indices_or_sections, axis, True)
 
 
 def _nd_split(ary, sections, axis, need):
-    from . import asarray
-    a = asarray(ary)
+    from . import asanyarray
+    a = asanyarray(ary)
     if a.ndim < need:
         raise ValueError(f"{'hvd'[axis if need < 3 else 2]}split only works on arrays of {need} or more dimensions")
     return split(a, sections, axis)
 
 
 def hsplit(ary, indices_or_sections):
-    from . import asarray
-    a = asarray(ary)
+    from . import asanyarray
+    a = asanyarray(ary)
     if a.ndim == 0:
         raise ValueError("hsplit only works on arrays of 1 or more dimensions")
     return split(a, indices_or_sections, 1 if a.ndim > 1 else 0)
@@ -65,7 +87,7 @@ def dsplit(ary, indices_or_sections):
 
 
 def _atleast(arys, n):
-    out = tuple(_n._atleast(a, n) for a in arys)
+    out = tuple(_one_atleast(a, n) for a in arys)
     return out[0] if len(out) == 1 else out
 
 

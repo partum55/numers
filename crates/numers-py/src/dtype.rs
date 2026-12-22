@@ -1,12 +1,15 @@
 //! `numers.dtype`: the one place that maps Python names, types and field lists to [`DType`] and back.
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Mutex;
 
 use pyo3::exceptions::{
     PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
 use pyo3::types::{
     PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyGenericAlias, PyInt, PyList, PyMappingProxy,
     PyMemoryView, PySequence, PyString, PyTuple, PyType,
@@ -20,6 +23,19 @@ use crate::error::repr;
 /// (empty for every dtype an array can have).
 #[pyclass(name = "dtype", module = "numers", frozen, mapping, subclass)]
 pub struct PyDType(pub DType, Option<Py<PyDict>>, Vec<usize>);
+
+/// The one object for `dtype` that arrays give as their dtype: `a.dtype is b.dtype`, as in NumPy.
+pub fn shared(py: Python<'_>, dtype: DType) -> PyResult<Py<PyDType>> {
+    static MADE: Mutex<Option<HashMap<DType, Py<PyDType>>>> = Mutex::new(None);
+    let mut made = MADE.lock_py_attached(py).unwrap_or_else(|e| e.into_inner());
+    let made = made.get_or_insert_default();
+    if let Some(d) = made.get(&dtype) {
+        return Ok(d.clone_ref(py));
+    }
+    let d = Py::new(py, PyDType::from(dtype))?;
+    made.insert(dtype, d.clone_ref(py));
+    Ok(d)
+}
 
 impl From<DType> for PyDType {
     fn from(dtype: DType) -> Self {

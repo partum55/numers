@@ -181,8 +181,8 @@ int64, NumPy's int32) and the legacy `multivariate_normal` (another SVD sign). E
 
 ## Roadmap
 
-- **Data types:** the rest of dates and times (`diff`, `median`, `percentile`, time zones), structured masked
-  arrays, `memmap`.
+- **Data types:** the rest of dates and times (`diff`, `median`, `percentile`, time zones), masked results
+  of `numers.lib.recfunctions`, `memmap`.
 - **Speed:** short arrays, float sorts, date and time arithmetic, transcendental functions below 1M elements, matrix
   products and decompositions.
 

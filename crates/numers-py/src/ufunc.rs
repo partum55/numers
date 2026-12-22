@@ -39,11 +39,33 @@ fn overridden<'py>(
     out: Option<&Obj<'py>>,
     kw: &Bound<'py, PyDict>,
 ) -> PyResult<Option<Py<PyAny>>> {
-    let Some(h) = args
-        .iter()
-        .find_map(hook)
-        .or_else(|| out.and_then(out_hook))
-    else {
+    let outs = outputs(out);
+    let all_of = || args.iter().chain(&outs);
+    // NEP 13: an object of another library, before the masked arrays it may be computed with.
+    let others = || all_of().filter(|o| !o.is_instance_of::<PyArray>());
+    // `NDArrayOperatorsMixin` has the hook, which orders several of them and raises NumPy's error;
+    // a bare `__array_ufunc__` is called as it is.
+    let foreign = others().find_map(|o| {
+        let u = o.get_type().getattr("__array_ufunc__").ok()?;
+        u.is_instance_of::<pyo3::types::PyFunction>()
+            .then_some((u, o))
+    });
+    if others().find_map(hook).is_none()
+        && let Some((u, o)) = foreign
+    {
+        if !outs.is_empty() {
+            kw.set_item("out", PyTuple::new(py, &outs)?)?;
+        }
+        let mut all = vec![
+            o.clone(),
+            py.import("numers")?.getattr(name)?,
+            PyString::new(py, "__call__").into_any(),
+        ];
+        all.extend(args.iter().cloned());
+        let r = u.call(PyTuple::new(py, all)?, Some(kw))?;
+        return Ok((!r.is(py.NotImplemented())).then(|| r.unbind()));
+    }
+    let Some(h) = others().find_map(hook).or_else(|| all_of().find_map(hook)) else {
         return Ok(None);
     };
     if let Some(o) = out {
@@ -53,17 +75,20 @@ fn overridden<'py>(
     Ok((!r.is(py.NotImplemented())).then(|| r.unbind()))
 }
 
-/// The [`hook`] of `out=`, one object or a tuple of them.
-fn out_hook<'py>(out: &Obj<'py>) -> Option<Obj<'py>> {
-    match out.cast::<PyTuple>() {
-        Ok(t) => t.iter().find_map(|o| hook(&o)),
-        Err(_) => hook(out),
+/// The objects of `out=`, one or a tuple of them; NumPy hands them to an override as a tuple.
+fn outputs<'py>(out: Option<&Obj<'py>>) -> Vec<Obj<'py>> {
+    match out {
+        Some(o) => match o.cast::<PyTuple>() {
+            Ok(t) => t.iter().collect(),
+            Err(_) => vec![o.clone()],
+        },
+        None => Vec::new(),
     }
 }
 
 /// `a += b` where `b` overrides ufuncs (NEP 13): the ufunc with `out=a`, as NumPy calls it. `false`
-/// if it does not, or has `__array_ufunc__ = None` (a masked array), which in-place operators refuse.
-/// The result of the call is dropped: `a` stays `a`.
+/// if it does not, or has `__array_ufunc__ = None`, which in-place operators refuse. The result of
+/// the call is dropped: `a` stays `a`.
 pub fn overridden_inplace<'py>(name: &str, slf: &Obj<'py>, other: &Obj<'py>) -> PyResult<bool> {
     if hook(other).is_none() || other.getattr("__array_ufunc__").is_ok_and(|f| f.is_none()) {
         return Ok(false);
@@ -73,9 +98,9 @@ pub fn overridden_inplace<'py>(name: &str, slf: &Obj<'py>, other: &Obj<'py>) -> 
     Ok(overridden(name, py, &args, Some(slf), &PyDict::new(py))?.is_some())
 }
 
-/// The `__numers_ufunc__` of the type of `o`, for objects that are not arrays or numbers.
-fn hook<'py>(o: &Obj<'py>) -> Option<Obj<'py>> {
-    if o.is_instance_of::<PyArray>()
+/// The `__numers_ufunc__` of the type of `o`, for objects that are not plain arrays or numbers.
+pub fn hook<'py>(o: &Obj<'py>) -> Option<Obj<'py>> {
+    if o.is_exact_instance_of::<PyArray>()
         || o.is_none()
         || o.is_exact_instance_of::<PyFloat>()
         || o.is_exact_instance_of::<PyInt>()
@@ -868,7 +893,11 @@ impl PyUfunc {
                 PyTuple::new(py, given)?.into_any()
             });
         }
-        if args.iter().any(|a| hook(a).is_some()) || out.given().and_then(out_hook).is_some() {
+        if args
+            .iter()
+            .chain(&outputs(out.given()))
+            .any(|a| hook(a).is_some())
+        {
             let kw = match kwargs {
                 Some(k) => k.copy()?,
                 None => PyDict::new(py),
@@ -1098,6 +1127,24 @@ impl PyUfunc {
         }
         if args.len() != 2 {
             return Err(PyTypeError::new_err("exactly two arguments expected"));
+        }
+        // Arrays with their own ufuncs, masked ones, keep their masks through the call below.
+        if args.iter().any(|a| hook(&a).is_some()) {
+            let asanyarray = py.import("numers")?.getattr("asanyarray")?;
+            let a = asanyarray.call1((args.get_item(0)?,))?;
+            let b = asanyarray.call1((args.get_item(1)?,))?;
+            let mut shape: Vec<usize> = a.getattr("shape")?.extract()?;
+            let ndim: usize = b.getattr("ndim")?.extract()?;
+            shape.resize(shape.len() + ndim, 1);
+            let a = a.call_method1("reshape", (PyTuple::new(py, shape)?,))?;
+            let kwargs = match kwargs {
+                Some(k) => k.copy()?,
+                None => PyDict::new(py),
+            };
+            if let OutArg::Given(o) = out {
+                kwargs.set_item("out", o)?;
+            }
+            return Ok(slf.call((a, b), Some(&kwargs))?.unbind());
         }
         let name = this.__name__();
         let (x, y) = (

@@ -2,7 +2,6 @@
 
 import io as _io
 import math as _math
-import os as _os
 import warnings as _warnings
 
 from .. import _numers as _n

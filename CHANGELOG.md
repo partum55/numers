@@ -26,6 +26,31 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 ### Fixed
 
 - `save` writes field names that are not ASCII as NumPy does: Latin-1 in `.npy` format 1.0, else format 3.0.
+- `numers.ma` works with records: masks with a `bool` for every field, `mvoid`, `make_mask_descr`, `recordmask`,
+  `toflex`/`fromflex`, `flatten_structured_array`, fill values and comparisons field by field, and
+  `numers.ma.mrecords`. Reductions, `cumsum`, `round` and `clip` of masked arrays take `out=`, `ma.average` and
+  `ma.median` several axes, and `ma.mr_` string directives.
+- `array(subok=True)`; `asanyarray` keeps masked and record arrays, and `asarray` makes plain arrays of them;
+  `Array.view(cls)` calls `__array_finalize__`; `Array.choose` takes the choices one by one; `Array.flags` has `fnc`,
+  `forc`, `behaved`, `carray` and `farray`.
+
+### Changed
+- `numers.ma.MaskedArray` is a subclass of `numers.Array` (as in NumPy), and `ma.masked_array` is the class itself.
+  `numers.sum(a)`, `sort`, `zeros_like`, `flip`, `tile` and the like keep or use the mask of `a`.
+- `a[0, ...]` is an array without axes that shares memory with `a`, where it was a scalar.
+
+### Fixed
+- A read-only masked array can no longer be written to; `clip` of a 0-d masked array works and keeps the dtype of the
+  data; `@=` works; `numers.copy` returns a plain array unless `subok`; `byteswap` keeps the mask; `asanyarray` checks
+  `device`; `ma.apply_along_axis` and `ma.apply_over_axes` raise `AxisError` for an axis that is not there.
+- `split`, `diff`, `unique`, `average`, `fix`, `kron`, `gradient`, `diag`, `argwhere`, `ufunc.outer` and the `nan*`
+  reductions, given a masked array, use its mask as NumPy does.
+- Many differences of `numers.ma` from NumPy that NumPy's own tests found: how masked arrays print, what becomes of the
+  fill value, masks shared with the source, `argsort`, `median` with NaN, `allclose` with infinities, the masks of set
+  operations, assigning `ma.masked` to a plain array, pickling and copying, and the warnings NumPy gives.
+- `numers.save` of a masked array raises instead of dropping the mask. A ufunc called with an object that has its own
+  `__array_ufunc__` leaves the call to it.
+- `a.dtype` is one object for each dtype, so `a.dtype is b.dtype` holds as in NumPy.
 
 ## [1.1.0] - 2026-12-21
 

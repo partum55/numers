@@ -183,7 +183,7 @@ def assert_array_compare(comparison, x, y, err_msg="", verbose=True, header="", 
                          equal_inf=True, *, strict=False, names=("ACTUAL", "DESIRED")):
     """Raises ``AssertionError`` unless ``comparison(x, y)`` holds everywhere; NaNs (and infinities of one
     sign) must be in the same places, where they agree."""
-    from . import asanyarray, logical_or
+    from . import asanyarray, isnat, logical_and, logical_or
     x, y = asanyarray(x), asanyarray(y)
 
     def fail(why):
@@ -193,7 +193,12 @@ def assert_array_compare(comparison, x, y, err_msg="", verbose=True, header="", 
     same = _n._same_locations(x, y, equal_nan, equal_inf, strict)
     if isinstance(same, str):
         fail(same)
-    ok = logical_or(asanyarray(comparison(x, y)), same)
+    ok = asanyarray(comparison(x, y))
+    if ok.shape != same.shape and ok.size == same.size:
+        ok = ok.reshape(same.shape)
+    if equal_nan and x.dtype.kind in "mM" and x.dtype.kind == y.dtype.kind:
+        ok = logical_or(ok, logical_and(isnat(x), isnat(y)))
+    ok = logical_or(ok, same)
     if not bool(ok.all()):
         fail(f"Mismatched elements: {int(ok.size - ok.sum())} / {ok.size}")
 

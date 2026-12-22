@@ -508,6 +508,14 @@ fn fast_scalar_power(a: &Bound<'_, PyArray>, b: &Bound<'_, PyAny>) -> Option<Ufu
 }
 
 fn inplace(slf: &Bound<'_, PyArray>, other: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<()> {
+    // The data of a masked array: the result stays in the memory of `slf`, which has no mask.
+    let plain = match other.cast::<PyArray>() {
+        Ok(a) if !other.is_exact_instance_of::<PyArray>() => {
+            Some(Bound::new(slf.py(), PyArray::new(a.borrow().inner.clone()))?.into_any())
+        }
+        _ => None,
+    };
+    let other = plain.as_ref().unwrap_or(other);
     if crate::ufunc::overridden_inplace(ufunc_name(op), slf.as_any(), other)? {
         return Ok(());
     }
@@ -1043,8 +1051,8 @@ impl PyArray {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dtype.html
     #[getter]
-    fn dtype(&self) -> PyDType {
-        self.inner.dtype().into()
+    fn dtype(&self, py: Python<'_>) -> PyResult<Py<PyDType>> {
+        crate::dtype::shared(py, self.inner.dtype())
     }
 
     /// The length of one element in bytes.
@@ -1431,8 +1439,21 @@ impl PyArray {
         me.inner = view.inner.clone();
         me.base = view.base.as_ref().map(|b| b.clone_ref(py));
         drop(me);
+        // A subclass written in Python takes over what it needs from `slf`.
+        let hook = pyo3::intern!(py, "__array_finalize__");
+        if !kind
+            .getattr(hook)?
+            .is(&py.get_type::<PyArray>().getattr(hook)?)
+        {
+            out.call_method1(hook, (slf,))?;
+        }
         Ok(out.unbind())
     }
+
+    /// Called on a new array of a subclass with the array it was made from; does nothing here.
+    ///
+    /// See https://numpy.org/doc/stable/user/basics.subclassing.html
+    fn __array_finalize__(&self, _obj: Option<&Bound<'_, PyAny>>) {}
 
     /// The single elements of the records as a new last axis, a view; `None` where they cannot
     /// be one.
@@ -1707,8 +1728,14 @@ impl Flags {
     }
 
     #[setter]
+    /// As in NumPy, the flag is set through `setflags`, which a subclass may override.
     fn set_writeable(&self, py: Python<'_>, on: bool) -> PyResult<()> {
-        self.0.borrow_mut(py).set_writeable(py, on)
+        let a = self.0.bind(py);
+        if a.is_exact_instance_of::<PyArray>() {
+            return a.borrow_mut().set_writeable(py, on);
+        }
+        a.call_method1(pyo3::intern!(py, "setflags"), (on,))?;
+        Ok(())
     }
 
     #[getter]
@@ -1783,6 +1810,11 @@ impl Flags {
             "ALIGNED" | "A" => self.aligned(py),
             "OWNDATA" | "O" => self.owndata(py),
             "WRITEBACKIFCOPY" | "X" => false,
+            "FNC" => self.fnc(py),
+            "FORC" => self.forc(py),
+            "BEHAVED" | "B" => self.behaved(py),
+            "CARRAY" | "CA" => self.carray(py),
+            "FARRAY" | "FA" => self.farray(py),
             _ => return Err(PyKeyError::new_err(format!("Unknown flag {key}"))),
         })
     }

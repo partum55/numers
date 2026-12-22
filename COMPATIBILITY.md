@@ -136,7 +136,8 @@ files, and `numers.ma`. What is still missing raises `NotImplementedError` (or `
   date strings; `savetxt` of times. `"today"` is the date in UTC, where NumPy takes the local one;
 - `numers.char.split`, `rsplit` and `splitlines` (they need object arrays), and `encode`/`decode` with encodings other
   than UTF-8, ASCII and Latin-1;
-- `numers.ma`: structured masked arrays, `out=` in masked reductions, and `mr_` with a string directive;
+- subclasses of `numers.Array` other than `ma.MaskedArray`: indexing and ufuncs give plain arrays (there is no
+  `__array_wrap__`), so a masked array of such a subclass has plain data after them;
 - `memmap` and `load(mmap_mode=...)`, and `nditer`.
 
 The object dtype, `StringDType` and non-native byte order are not planned. `numpy.object_`, `f2py`, `core`,

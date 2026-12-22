@@ -1,27 +1,42 @@
 """Statistics and the ``nan*`` functions."""
 
 from . import _numers as _n
-from ._numers import average
+from ._methods import _masked_aware
+
+average = _masked_aware(_n.average)
+
+
+def _through_mask(f, name):
+    """``f`` of the Rust core, whose second argument is the array for ``_nan`` and the first for the others."""
+    at = 1 if name == "_nan" else 0
+
+    def g(*args):
+        own = getattr(type(args[at]), "_numers_functions", None)
+        return f(*args) if own is None else own[name](*args)
+    return g
+
+
+_nan, _nanarg, _nancum = (_through_mask(getattr(_n, name), name) for name in ("_nan", "_nanarg", "_nancum"))
 
 
 def nansum(a, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=None):
-    return _n._nan("nansum", a, axis, keepdims, 0, dtype, out, initial, where)
+    return _nan("nansum", a, axis, keepdims, 0, dtype, out, initial, where)
 
 
 def nanprod(a, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=None):
-    return _n._nan("nanprod", a, axis, keepdims, 0, dtype, out, initial, where)
+    return _nan("nanprod", a, axis, keepdims, 0, dtype, out, initial, where)
 
 
 def nanmean(a, axis=None, dtype=None, out=None, keepdims=False, *, where=None):
-    return _n._nan("nanmean", a, axis, keepdims, 0, dtype, out, None, where)
+    return _nan("nanmean", a, axis, keepdims, 0, dtype, out, None, where)
 
 
 def nanmin(a, axis=None, out=None, keepdims=False, initial=None, where=None):
-    return _n._nan("nanmin", a, axis, keepdims, 0, None, out, initial, where)
+    return _nan("nanmin", a, axis, keepdims, 0, None, out, initial, where)
 
 
 def nanmax(a, axis=None, out=None, keepdims=False, initial=None, where=None):
-    return _n._nan("nanmax", a, axis, keepdims, 0, None, out, initial, where)
+    return _nan("nanmax", a, axis, keepdims, 0, None, out, initial, where)
 
 
 def _spread(name):
@@ -32,7 +47,7 @@ def _spread(name):
             if ddof != 0:
                 raise ValueError("ddof and correction can't be provided simultaneously.")
             ddof = correction
-        return _n._nan(name, a, axis, keepdims, ddof, dtype, out, None, where)
+        return _nan(name, a, axis, keepdims, ddof, dtype, out, None, where)
     f.__name__ = f.__qualname__ = name
     return f
 
@@ -45,19 +60,19 @@ def ptp(a, axis=None, out=None, keepdims=False):
 
 
 def nanargmin(a, axis=None, out=None, *, keepdims=False):
-    return _n._nanarg(a, axis, keepdims, False, out)
+    return _nanarg(a, axis, keepdims, False, out)
 
 
 def nanargmax(a, axis=None, out=None, *, keepdims=False):
-    return _n._nanarg(a, axis, keepdims, True, out)
+    return _nanarg(a, axis, keepdims, True, out)
 
 
 def nancumsum(a, axis=None, dtype=None, out=None):
-    return _n._nancum(a, axis, False, dtype, out)
+    return _nancum(a, axis, False, dtype, out)
 
 
 def nancumprod(a, axis=None, dtype=None, out=None):
-    return _n._nancum(a, axis, True, dtype, out)
+    return _nancum(a, axis, True, dtype, out)
 
 
 def cumulative_sum(x, /, *, axis=None, dtype=None, out=None, include_initial=False):

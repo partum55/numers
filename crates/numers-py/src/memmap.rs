@@ -4,7 +4,7 @@
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
-use numers::memmap::MapMode;
+use numers::memmap::{MapMode, NewNpy};
 use numers::{Array, CopyOrder, DType, Order};
 
 use crate::array::PyArray;
@@ -100,12 +100,16 @@ impl Memmap {
             _ => Order::C,
         };
         let shape = shape.filter(|s| !s.is_none()).map(shape_of).transpose()?;
-        // Before the file is opened, which empties it.
-        if mode == MapMode::Create && shape.is_none() {
-            return Err(PyValueError::new_err("shape must be given if mode == 'w+'"));
-        }
         let offset = u64::try_from(offset)
             .map_err(|_| PyValueError::new_err("memory mapped offset must be positive"))?;
+        // Before the file is opened, which empties it for `w+`.
+        if mode == MapMode::Create {
+            let Some(shape) = &shape else {
+                return Err(PyValueError::new_err("shape must be given if mode == 'w+'"));
+            };
+            numers::memmap::check_extent(dtype, offset, shape)
+                .map_err(|e| to_py(py, e, "memmap"))?;
+        }
         with_file(filename, mode, |file| {
             // Also writes out what a file object still buffers.
             file.call_method1("seek", (0, 2))?;
@@ -167,8 +171,9 @@ pub fn _open_memmap<'py>(
     let mode = parse_mode(py, mode)?;
     let new = match (mode, shape) {
         (MapMode::Create, Some(s)) => {
-            let dtype = dtype.map_or(Ok(DType::F64), to_dtype)?;
-            Some((dtype, shape_of(s)?, fortran_order, version))
+            let dtype = dtype.map(to_dtype).transpose()?;
+            let new = NewNpy::new(dtype, shape_of(s)?, fortran_order, version);
+            Some(new.map_err(|e| to_py(py, e, "memmap"))?)
         }
         (MapMode::Create, None) => {
             return Err(PyTypeError::new_err("shape must be given for a new file"));
@@ -180,10 +185,7 @@ pub fn _open_memmap<'py>(
         let me = Memmap {
             filename: name_of(filename, file)?,
             offset,
-            mode: match mode {
-                MapMode::Create => MapMode::ReadWrite,
-                m => m,
-            },
+            mode: mode.reopened(),
         };
         Bound::new(
             py,

@@ -54,6 +54,14 @@ impl MapMode {
         }
     }
 
+    /// The mode an array has whose file was just made: it is not to be emptied again.
+    pub fn reopened(self) -> Self {
+        match self {
+            MapMode::Create => MapMode::ReadWrite,
+            m => m,
+        }
+    }
+
     /// The mode to open the file with, as C and Python spell it.
     pub fn open_mode(self) -> &'static str {
         match self {
@@ -62,6 +70,28 @@ impl MapMode {
             MapMode::Create => "w+b",
         }
     }
+}
+
+/// The bytes of an array of `shape` at `offset` and where they end, or why none can be there
+/// whatever the file holds. Opening a file for `w+` empties it, so a caller asks this first.
+pub fn check_extent(dtype: DType, offset: u64, shape: &[usize]) -> Result<(usize, u64)> {
+    check_offset(dtype, offset)?;
+    let too_big = || Error::value("array is too big");
+    let bytes = checked_count(shape)
+        .and_then(|n| n.checked_mul(dtype.size()))
+        .filter(|&b| isize::try_from(b).is_ok())
+        .ok_or_else(too_big)?;
+    let end = offset.checked_add(bytes as u64).ok_or_else(too_big)?;
+    Ok((bytes, end))
+}
+
+fn check_offset(dtype: DType, offset: u64) -> Result<()> {
+    if !offset.is_multiple_of(dtype.align().max(1) as u64) {
+        return Err(Error::NotImplemented(
+            "memmap from an offset that is not aligned for the dtype",
+        ));
+    }
+    Ok(())
 }
 
 /// An array on the bytes of `file` from byte `offset`: as many elements as the file holds, or
@@ -79,11 +109,7 @@ pub unsafe fn map_file(
     order: Order,
 ) -> Result<Array> {
     let size = dtype.size() as u64;
-    if !offset.is_multiple_of(dtype.align().max(1) as u64) {
-        return Err(Error::NotImplemented(
-            "memmap from an offset that is not aligned for the dtype",
-        ));
-    }
+    check_offset(dtype, offset)?;
     let mut on_disk = file.metadata().map_err(io_err)?.len();
     let rest;
     let shape = match shape {
@@ -102,13 +128,7 @@ pub unsafe fn map_file(
             &rest
         }
     };
-    let bytes = checked_count(shape)
-        .and_then(|n| n.checked_mul(dtype.size()))
-        .filter(|&b| isize::try_from(b).is_ok())
-        .ok_or_else(|| Error::value("array is too big"))?;
-    let end = offset
-        .checked_add(bytes as u64)
-        .ok_or_else(|| Error::value("array is too big"))?;
+    let (bytes, end) = check_extent(dtype, offset, shape)?;
     if matches!(mode, MapMode::ReadWrite | MapMode::Create) && on_disk < end.max(1) {
         on_disk = end.max(1);
         file.set_len(on_disk).map_err(io_err)?;
@@ -160,30 +180,55 @@ pub unsafe fn map_npy(file: &mut File, mode: MapMode) -> Result<(Array, u64)> {
     Ok((a, offset))
 }
 
-/// Writes the header of a new `.npy` file to `file` and maps zeros behind it; also gives the offset
-/// of the elements.
+/// A new `.npy` file that is yet to be written.
+#[derive(Clone, Debug)]
+pub struct NewNpy {
+    header: Vec<u8>,
+    dtype: DType,
+    shape: Vec<usize>,
+    order: Order,
+}
+
+impl NewNpy {
+    /// Checks all of a new file's description, before the file is opened and so emptied. The dtype
+    /// is `float64` if none is given.
+    pub fn new(
+        dtype: Option<DType>,
+        shape: Vec<usize>,
+        fortran: bool,
+        version: Option<(u8, u8)>,
+    ) -> Result<Self> {
+        let dtype = dtype.unwrap_or(DType::F64);
+        if let Some((major, minor)) = version.filter(|v| ![(1, 0), (2, 0), (3, 0)].contains(v)) {
+            return Err(Error::value(format!(
+                "we only support format version (1,0), (2,0), and (3,0), not ({major}, {minor})"
+            )));
+        }
+        let header =
+            npy_header(dtype, &shape, fortran, version).map_err(|e| Error::value(e.to_string()))?;
+        check_extent(dtype, header.len() as u64, &shape)?;
+        let order = if fortran { Order::F } else { Order::C };
+        Ok(NewNpy {
+            header,
+            dtype,
+            shape,
+            order,
+        })
+    }
+}
+
+/// Writes the header of `new` to `file` and maps zeros behind it; also gives the offset of the
+/// elements.
 ///
 /// # Safety
 /// As for [`map_file`].
-pub unsafe fn create_npy(
-    file: &mut File,
-    dtype: DType,
-    shape: &[usize],
-    fortran: bool,
-    version: Option<(u8, u8)>,
-) -> Result<(Array, u64)> {
-    if let Some((major, minor)) = version.filter(|v| ![(1, 0), (2, 0), (3, 0)].contains(v)) {
-        return Err(Error::value(format!(
-            "we only support format version (1,0), (2,0), and (3,0), not ({major}, {minor})"
-        )));
-    }
-    let header =
-        npy_header(dtype, shape, fortran, version).map_err(|e| Error::value(e.to_string()))?;
-    file.write_all(&header).map_err(io_err)?;
-    let offset = header.len() as u64;
-    let order = if fortran { Order::F } else { Order::C };
+pub unsafe fn create_npy(file: &mut File, new: &NewNpy) -> Result<(Array, u64)> {
+    file.write_all(&new.header).map_err(io_err)?;
+    let offset = new.header.len() as u64;
+    let shape = Some(&new.shape[..]);
+    let mode = MapMode::ReadWrite;
     // SAFETY: passed on to the caller.
-    let a = unsafe { map_file(file, dtype, MapMode::ReadWrite, offset, Some(shape), order) }?;
+    let a = unsafe { map_file(file, new.dtype, mode, offset, shape, new.order) }?;
     Ok((a, offset))
 }
 
@@ -242,9 +287,11 @@ mod tests {
     #[test]
     fn npy_files_round_trip() {
         let (path, mut file) = scratch("npy");
+        assert!(NewNpy::new(None, vec![2], false, Some((4, 0))).is_err());
+        assert!(check_extent(DType::I32, 2, &[2]).is_err());
+        let new = NewNpy::new(None, vec![2, 3], true, None).unwrap();
         // SAFETY: as above.
-        let (a, offset) =
-            unsafe { create_npy(&mut file, DType::F64, &[2, 3], true, None) }.unwrap();
+        let (a, offset) = unsafe { create_npy(&mut file, &new) }.unwrap();
         assert!(a.is_f_contiguous() && offset == 128);
         a.set_scalar(&[1, 2], Scalar::F64(2.5)).unwrap();
         file.rewind().unwrap();

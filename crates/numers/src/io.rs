@@ -83,6 +83,33 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+/// What a file holds, as `numpy.load` tells by its first bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Npy,
+    /// A zip archive of `.npy` files.
+    Npz,
+    /// For NumPy, a pickle.
+    Other,
+}
+
+/// The kind of the file that starts with `start`; 6 bytes are enough.
+///
+/// ```
+/// use numers::io::{FileKind, file_kind};
+///
+/// assert_eq!(file_kind(b"PK\x03\x04"), FileKind::Npz);
+/// ```
+pub fn file_kind(start: &[u8]) -> FileKind {
+    if start.starts_with(MAGIC) {
+        FileKind::Npy
+    } else if start.starts_with(b"PK\x03\x04") || start.starts_with(b"PK\x05\x06") {
+        FileKind::Npz
+    } else {
+        FileKind::Other
+    }
+}
+
 /// The start of a `.npy` file up to the elements, in the oldest format that can hold it unless
 /// `version` names one.
 pub fn npy_header(

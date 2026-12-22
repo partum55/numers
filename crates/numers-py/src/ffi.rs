@@ -13,6 +13,7 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList};
 
+use numers::memmap::NewNpy;
 use numers::{Array, DType, MapMode, Order, Storage};
 
 use crate::array::PyArray;
@@ -714,7 +715,7 @@ pub fn map_file(
 }
 
 /// The array of an open `.npy` file, and the offset of its elements; of a file that is written
-/// here if `new` gives the dtype, shape, Fortran order and format version.
+/// here if `new` describes one.
 pub fn map_npy(
     file: &Bound<'_, PyAny>,
     mode: MapMode,
@@ -725,14 +726,9 @@ pub fn map_npy(
         // SAFETY: as in `map_file`.
         unsafe {
             match new {
-                Some((dtype, shape, fortran, version)) => {
-                    numers::memmap::create_npy(&mut handle, dtype, &shape, fortran, version)
-                }
+                Some(new) => numers::memmap::create_npy(&mut handle, &new),
                 None => numers::memmap::map_npy(&mut handle, mode),
             }
         }
     })
 }
-
-/// The dtype, shape, Fortran order and format version of a new `.npy` file.
-pub type NewNpy = (DType, Vec<usize>, bool, Option<(u8, u8)>);

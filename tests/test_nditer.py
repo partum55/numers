@@ -331,3 +331,50 @@ def test_past_the_end_and_closed():
             pass
         with pytest.raises(ValueError):
             it.operands
+
+
+@pytest.mark.parametrize("flags", [[], ["external_loop"]])
+@pytest.mark.parametrize("buffersize", [0, 1, 3, 5])
+@pytest.mark.parametrize("out", [(2, 1, 1), (1, 3, 1), (1, 1, 2), (2, 1, 2), (1, 1, 1)])
+def test_ranged_buffered_reduction(out, buffersize, flags):
+    """Every range, against NumPy without buffers."""
+    def run(mod, start, end, extra, **kw):
+        o = mod.zeros(out, "i8")
+        it = mod.nditer([mod.arange(12).reshape(2, 3, 2), o], ["reduce_ok", "ranged", *extra],
+                        [["readonly"], ["readwrite"]], **kw)
+        it.iterrange = (start, end)
+        for x, y in it:
+            if y.ndim:
+                for i in range(len(y)):  # one element at a time: the chunk repeats an output
+                    y[i] += x[i]
+            else:
+                y[...] += x
+        it.close()
+        return o.tolist()
+
+    for start in range(12):
+        for end in range(start + 1, 13):
+            want = run(np, start, end, [], order="C")
+            got = run(nm, start, end, ["buffered", *flags], buffersize=buffersize, order="C")
+            assert got == want, (start, end)
+
+
+@pytest.mark.parametrize("flags", [[], ["delay_bufalloc"]])
+def test_remove_multi_index_of_a_buffered_iterator(flags):
+    def script(mod):
+        a = arange(mod, 2, 3)
+        it = mod.nditer(a, flags=["buffered", "multi_index", *flags], op_dtypes="f8", casting="safe")
+        it.reset()
+        it.remove_multi_index()
+        return it.ndim, it.shape, [float(x) for x in it]
+
+    same(script)
+
+
+def test_closed_inner_level():
+    i, j = nm.nested_iters(nm.arange(6).reshape(2, 3), [[0], [1]])
+    j.close()
+    with pytest.raises(ValueError, match="invalid"):
+        j.value
+    with pytest.raises(ValueError, match="invalid"):
+        i.iternext()

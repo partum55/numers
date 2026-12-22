@@ -329,7 +329,7 @@ impl PyArray {
             && std::sync::Arc::strong_count(me.inner.storage()) == 1
             && me.inner.storage().exports() == 0;
         let resizes = shape.iter().product::<usize>() != me.inner.len();
-        if resizes && me.base.is_some() && single {
+        if resizes && (me.base.is_some() || me.inner.storage().is_mapped()) && single {
             return Err(PyValueError::new_err(
                 "cannot resize this array: it does not own its data",
             ));

@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyList, PySlice, PyString, PyTuple};
 
 use numers::index::IndexItem;
-use numers::nditer::{self, IterOptions, NdIter, OpSpec, flag};
+use numers::nditer::{self, IterOptions, NdIter, Nested, OpSpec, flag};
 use numers::{Array, Casting, DType};
 
 use crate::array::PyArray;
@@ -16,27 +16,22 @@ use crate::error::{guard, to_py};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
+/// The levels that the iterators of one `nested_iters` share; `nditer` has one.
+#[pyclass]
+struct Levels(Nested);
+
 /// Iterates over the elements of several arrays broadcast together, in the order of their memory.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.nditer.html
 #[pyclass(name = "nditer", module = "numers")]
 pub struct PyNdIter {
-    /// `None` once closed.
-    it: Option<NdIter>,
+    levels: Py<Levels>,
+    level: usize,
     ops: Vec<Py<PyArray>>,
-    /// Whether `__next__` has handed out the first value.
-    started: bool,
-    finished: bool,
-    /// The next level of `nested_iters`.
-    nested: Option<Py<PyNdIter>>,
 }
 
 fn err(py: Python<'_>, e: numers::Error) -> PyErr {
     to_py(py, e, "nditer")
-}
-
-fn past_the_end() -> PyErr {
-    PyValueError::new_err("Iterator is past the end")
 }
 
 fn is_list(obj: &Obj<'_>) -> bool {
@@ -134,28 +129,23 @@ fn parse<'py>(
     let dtypes = per_op_dtypes(op_dtypes, nop)?;
     let mut specs = Vec::with_capacity(nop);
     for ((obj, own), dtype) in objects.iter().zip(per_op).zip(dtypes) {
-        let own = own.unwrap_or(match obj.is_none() {
-            true => flag::WRITEONLY | flag::ALLOCATE,
-            false => flag::READONLY,
-        });
-        let array = if obj.is_none() {
-            None
-        } else {
-            let (array, owner) = to_array(obj, None)?;
-            if owner.is_none() && own & (flag::READWRITE | flag::WRITEONLY) != 0 {
-                return Err(PyTypeError::new_err(
-                    "Iterator operand is flagged as writeable, but is an object which cannot be \
-                     written back to via WRITEBACKIFCOPY",
-                ));
+        let (array, owner) = match obj.is_none() {
+            true => (None, None),
+            false => {
+                let (array, owner) = to_array(obj, None)?;
+                (Some(array), Some(owner))
             }
-            Some(array)
         };
-        specs.push(OpSpec {
-            array,
-            flags: own,
-            dtype,
-            axes: None,
-        });
+        let mut spec = OpSpec::new(array);
+        spec.flags = own.unwrap_or(spec.flags);
+        spec.dtype = dtype;
+        if matches!(owner, Some(None)) && spec.flags & (flag::READWRITE | flag::WRITEONLY) != 0 {
+            return Err(PyTypeError::new_err(
+                "Iterator operand is flagged as writeable, but is an object which cannot be \
+                 written back to via WRITEBACKIFCOPY",
+            ));
+        }
+        specs.push(spec);
     }
     let casting = Casting::parse(casting).map_err(|_| {
         PyValueError::new_err(
@@ -210,82 +200,47 @@ fn operands(py: Python<'_>, it: &NdIter, given: &[Obj<'_>]) -> PyResult<Vec<Py<P
 }
 
 impl PyNdIter {
-    fn wrap(it: NdIter, ops: Vec<Py<PyArray>>) -> Self {
-        let (start, end) = it.range();
-        PyNdIter {
-            finished: start >= end,
-            it: Some(it),
-            ops,
-            started: false,
-            nested: None,
-        }
+    /// Reads the iterator of this level, unless it is closed.
+    fn read<T>(&self, py: Python<'_>, f: impl FnOnce(&NdIter) -> numers::Result<T>) -> PyResult<T> {
+        let levels = self.levels.try_borrow(py)?;
+        levels
+            .0
+            .level(self.level)
+            .and_then(f)
+            .map_err(|e| err(py, e))
     }
 
-    fn open(&self) -> PyResult<&NdIter> {
-        self.it
-            .as_ref()
-            .ok_or_else(|| PyValueError::new_err("Iterator is invalid"))
+    fn write<T>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut Nested, usize) -> numers::Result<T>,
+    ) -> PyResult<T> {
+        let mut levels = self.levels.try_borrow_mut(py)?;
+        f(&mut levels.0, self.level).map_err(|e| err(py, e))
     }
 
-    fn open_mut(&mut self) -> PyResult<&mut NdIter> {
-        self.it
-            .as_mut()
-            .ok_or_else(|| PyValueError::new_err("Iterator is invalid"))
+    /// A reset or a jump, which the inner levels of `nested_iters` follow.
+    fn moved(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut NdIter) -> numers::Result<()>,
+    ) -> PyResult<()> {
+        self.write(py, |all, k| all.moved(k, f))
     }
 
-    /// The iterator, if it stands at an element.
-    fn current(&self) -> PyResult<&NdIter> {
-        let it = self.open()?;
-        if self.finished {
-            return Err(past_the_end());
-        }
-        Ok(it)
-    }
-
-    /// Starts the inner levels of `nested_iters` again, at this one's element.
-    fn sync(&self, py: Python<'_>) -> PyResult<()> {
-        let Some(child) = &self.nested else {
-            return Ok(());
-        };
-        let places = self.open()?.places();
-        let mut child = child.bind(py).borrow_mut();
-        let it = child.open_mut()?;
-        it.reset_at(places).map_err(|e| err(py, e))?;
-        let (start, end) = it.range();
-        child.started = false;
-        child.finished = start >= end;
-        child.sync(py)
-    }
-
-    /// After a jump: nothing handed out yet at the new place.
-    fn restart(&mut self, py: Python<'_>) -> PyResult<()> {
-        let (start, end) = self.open()?.range();
-        self.started = false;
-        self.finished = start >= end;
-        self.sync(py)
-    }
-
-    fn step(&mut self, py: Python<'_>) -> PyResult<bool> {
-        let finished = self.finished;
-        let it = self.open_mut()?;
-        if finished || !it.advance().map_err(|e| err(py, e))? {
-            self.finished = true;
-            return Ok(false);
-        }
-        self.sync(py)?;
-        Ok(true)
+    fn count(&self, py: Python<'_>) -> PyResult<usize> {
+        self.read(py, |it| Ok(it.nop()))
     }
 
     /// The current value of an operand: a view of it, or of its buffer.
     fn element(&mut self, py: Python<'_>, i: usize) -> PyResult<Py<PyArray>> {
-        self.current()?;
-        let value = self.open_mut()?.value(i).map_err(|e| err(py, e))?;
+        let value = self.write(py, |all, k| all.level_mut(k)?.value(i))?;
         PyArray::wrap_view(self.ops[i].bind(py), value)
     }
 
     /// The values of all operands: one array, or a tuple of them.
     fn values(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let nop = self.open()?.nop();
+        let nop = self.count(py)?;
         if nop == 1 {
             return Ok(self.element(py, 0)?.into_any());
         }
@@ -295,8 +250,8 @@ impl PyNdIter {
         Ok(PyTuple::new(py, all)?.into_any().unbind())
     }
 
-    fn operand_index(&self, i: isize) -> PyResult<usize> {
-        let nop = self.open()?.nop() as isize;
+    fn operand_index(&self, py: Python<'_>, i: isize) -> PyResult<usize> {
+        let nop = self.count(py)? as isize;
         let at = if i < 0 { i + nop } else { i };
         usize::try_from(at)
             .ok()
@@ -307,7 +262,8 @@ impl PyNdIter {
     }
 
     fn assign(&mut self, py: Python<'_>, i: usize, value: &Obj<'_>) -> PyResult<()> {
-        if !self.current()?.is_writeable(i) {
+        let writeable = self.read(py, |it| it.check_current().map(|()| it.is_writeable(i)))?;
+        if !writeable {
             return Err(PyRuntimeError::new_err(format!(
                 "Iterator operand {i} is not writeable"
             )));
@@ -318,8 +274,9 @@ impl PyNdIter {
 
     /// The operands that `key` (an int or a slice) names, and whether it is a slice.
     fn keyed(&self, key: &Obj<'_>) -> PyResult<(Vec<usize>, bool)> {
+        let py = key.py();
         if let Ok(slice) = key.cast::<PySlice>() {
-            let found = slice.indices(self.open()?.nop() as isize)?;
+            let found = slice.indices(self.count(py)? as isize)?;
             if found.step != 1 {
                 return Err(PyValueError::new_err(
                     "Iterator slicing only supports a step of 1",
@@ -328,7 +285,7 @@ impl PyNdIter {
             let start = found.start as usize;
             return Ok(((start..start + found.slicelength).collect(), true));
         }
-        Ok((vec![self.operand_index(key.extract()?)?], false))
+        Ok((vec![self.operand_index(py, key.extract()?)?], false))
     }
 }
 
@@ -368,7 +325,12 @@ impl PyNdIter {
         options.shape = itershape.map(axis_list).transpose()?;
         let it = guard(py, "nditer", move || NdIter::new(specs, &options))?;
         let ops = operands(py, &it, &objects)?;
-        Ok(PyNdIter::wrap(it, ops))
+        let levels = Py::new(py, Levels(it.into()))?;
+        Ok(PyNdIter {
+            levels,
+            level: 0,
+            ops,
+        })
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -376,11 +338,9 @@ impl PyNdIter {
     }
 
     fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        self.open()?;
-        if self.finished || (self.started && !self.step(py)?) {
+        if !self.write(py, Nested::next)? {
             return Ok(None);
         }
-        self.started = true;
         self.values(py).map(Some)
     }
 
@@ -388,28 +348,25 @@ impl PyNdIter {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.nditer.iternext.html
     fn iternext(&mut self, py: Python<'_>) -> PyResult<bool> {
-        self.step(py)
+        self.write(py, Nested::advance)
     }
 
     /// Goes back to the first element.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.nditer.reset.html
     fn reset(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.open_mut()?.reset().map_err(|e| err(py, e))?;
-        self.restart(py)
+        self.moved(py, NdIter::reset)
     }
 
     /// Another iterator at the same place.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.nditer.copy.html
     fn copy(&self, py: Python<'_>) -> PyResult<Self> {
-        let it = self.open()?.copy().map_err(|e| err(py, e))?;
+        let it = self.read(py, NdIter::copy)?;
         Ok(PyNdIter {
-            it: Some(it),
+            levels: Py::new(py, Levels(it.into()))?,
+            level: 0,
             ops: self.ops.iter().map(|o| o.clone_ref(py)).collect(),
-            started: self.started,
-            finished: self.finished,
-            nested: None,
         })
     }
 
@@ -421,14 +378,13 @@ impl PyNdIter {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.nditer.close.html
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
-        if let Some(mut it) = self.it.take() {
-            guard(py, "nditer", move || it.close())?;
-        }
-        Ok(())
+        let mut levels = self.levels.try_borrow_mut(py)?;
+        let (all, k) = (&mut levels.0, self.level);
+        guard(py, "nditer", move || all.close(k))
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
-        slf.open()?;
+        slf.read(slf.py(), |_| Ok(()))?;
         Ok(slf)
     }
 
@@ -441,32 +397,25 @@ impl PyNdIter {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.nditer.enable_external_loop.html
     fn enable_external_loop(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.open_mut()?
-            .enable_external_loop()
-            .map_err(|e| err(py, e))?;
-        self.restart(py)
+        self.moved(py, NdIter::enable_external_loop)
     }
 
     /// Stops iterating over an axis; needs a multi-index.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.nditer.remove_axis.html
     fn remove_axis(&mut self, py: Python<'_>, i: isize) -> PyResult<()> {
-        self.open_mut()?.remove_axis(i).map_err(|e| err(py, e))?;
-        self.restart(py)
+        self.moved(py, |it| it.remove_axis(i))
     }
 
     /// Stops tracking the multi-index, which lets axes be joined.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.nditer.remove_multi_index.html
     fn remove_multi_index(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.open_mut()?
-            .remove_multi_index()
-            .map_err(|e| err(py, e))?;
-        self.restart(py)
+        self.moved(py, NdIter::remove_multi_index)
     }
 
-    fn __len__(&self) -> PyResult<usize> {
-        Ok(self.open()?.nop())
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        self.count(py)
     }
 
     fn __getitem__(&mut self, py: Python<'_>, key: &Obj<'_>) -> PyResult<Py<PyAny>> {
@@ -504,126 +453,116 @@ impl PyNdIter {
 
     #[getter]
     fn operands<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        self.open()?;
+        self.read(py, |_| Ok(()))?;
         PyTuple::new(py, &self.ops)
     }
 
     #[getter]
     fn itviews<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let it = self.open()?;
-        let views = (0..it.nop())
-            .map(|i| {
-                let view = it.view(i).map_err(|e| err(py, e))?;
-                PyArray::wrap_view(self.ops[i].bind(py), view)
-            })
+        let views = self.read(py, |it| {
+            (0..it.nop())
+                .map(|i| it.view(i))
+                .collect::<numers::Result<Vec<_>>>()
+        })?;
+        let views = views
+            .into_iter()
+            .zip(&self.ops)
+            .map(|(view, op)| PyArray::wrap_view(op.bind(py), view))
             .collect::<PyResult<Vec<_>>>()?;
         PyTuple::new(py, views)
     }
 
     #[getter]
     fn dtypes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let it = self.open()?;
-        let dtypes = (0..it.nop())
-            .map(|i| Py::new(py, PyDType::from(it.dtype(i))))
+        let dtypes = self.read(py, |it| {
+            Ok((0..it.nop()).map(|i| it.dtype(i)).collect::<Vec<_>>())
+        })?;
+        let dtypes = dtypes
+            .into_iter()
+            .map(|d| Py::new(py, PyDType::from(d)))
             .collect::<PyResult<Vec<_>>>()?;
         PyTuple::new(py, dtypes)
     }
 
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.current()?.shape())
+        let shape = self.read(py, |it| it.check_current().map(|()| it.shape()))?;
+        PyTuple::new(py, shape)
     }
 
     #[getter]
-    fn ndim(&self) -> PyResult<usize> {
-        Ok(self.open()?.ndim())
+    fn ndim(&self, py: Python<'_>) -> PyResult<usize> {
+        self.read(py, |it| Ok(it.ndim()))
     }
 
     #[getter]
-    fn nop(&self) -> PyResult<usize> {
-        Ok(self.open()?.nop())
+    fn nop(&self, py: Python<'_>) -> PyResult<usize> {
+        self.count(py)
     }
 
     #[getter]
-    fn itersize(&self) -> PyResult<usize> {
-        Ok(self.open()?.size())
+    fn itersize(&self, py: Python<'_>) -> PyResult<usize> {
+        self.read(py, |it| Ok(it.size()))
     }
 
     #[getter]
-    fn finished(&self) -> PyResult<bool> {
-        self.open()?;
-        Ok(self.finished)
+    fn finished(&self, py: Python<'_>) -> PyResult<bool> {
+        self.read(py, |it| Ok(it.is_finished()))
     }
 
     #[getter]
-    fn has_delayed_bufalloc(&self) -> PyResult<bool> {
-        Ok(self.open()?.is_delayed())
+    fn has_delayed_bufalloc(&self, py: Python<'_>) -> PyResult<bool> {
+        self.read(py, |it| Ok(it.is_delayed()))
     }
 
     #[getter]
-    fn has_index(&self) -> PyResult<bool> {
-        Ok(self.open()?.has_index())
+    fn has_index(&self, py: Python<'_>) -> PyResult<bool> {
+        self.read(py, |it| Ok(it.has_index()))
     }
 
     #[getter]
-    fn has_multi_index(&self) -> PyResult<bool> {
-        Ok(self.open()?.has_multi_index())
+    fn has_multi_index(&self, py: Python<'_>) -> PyResult<bool> {
+        self.read(py, |it| Ok(it.has_multi_index()))
     }
 
     #[getter]
-    fn iterindex(&self) -> PyResult<usize> {
-        Ok(self.current()?.iter_index())
+    fn iterindex(&self, py: Python<'_>) -> PyResult<usize> {
+        self.read(py, |it| it.check_current().map(|()| it.iter_index()))
     }
 
     #[setter]
     fn set_iterindex(&mut self, py: Python<'_>, i: isize) -> PyResult<()> {
-        self.open_mut()?.set_iter_index(i).map_err(|e| err(py, e))?;
-        self.restart(py)
+        self.moved(py, |it| it.set_iter_index(i))
     }
 
     #[getter]
-    fn iterrange(&self) -> PyResult<(usize, usize)> {
-        Ok(self.open()?.range())
+    fn iterrange(&self, py: Python<'_>) -> PyResult<(usize, usize)> {
+        self.read(py, |it| Ok(it.range()))
     }
 
     #[setter]
     fn set_iterrange(&mut self, py: Python<'_>, range: (isize, isize)) -> PyResult<()> {
-        self.open_mut()?
-            .set_range(range.0, range.1)
-            .map_err(|e| err(py, e))?;
-        self.restart(py)
+        self.moved(py, |it| it.set_range(range.0, range.1))
     }
 
     #[getter]
     fn index(&self, py: Python<'_>) -> PyResult<isize> {
-        let it = self.open()?;
-        if it.has_index() && self.finished {
-            return Err(past_the_end());
-        }
-        it.index().map_err(|e| err(py, e))
+        self.read(py, NdIter::index)
     }
 
     #[setter]
     fn set_index(&mut self, py: Python<'_>, i: isize) -> PyResult<()> {
-        self.open_mut()?.set_index(i).map_err(|e| err(py, e))?;
-        self.restart(py)
+        self.moved(py, |it| it.set_index(i))
     }
 
     #[getter]
     fn multi_index<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let it = self.open()?;
-        if it.has_multi_index() && self.finished {
-            return Err(past_the_end());
-        }
-        PyTuple::new(py, it.multi_index().map_err(|e| err(py, e))?)
+        PyTuple::new(py, self.read(py, NdIter::multi_index)?)
     }
 
     #[setter]
     fn set_multi_index(&mut self, py: Python<'_>, index: Vec<isize>) -> PyResult<()> {
-        self.open_mut()?
-            .set_multi_index(&index)
-            .map_err(|e| err(py, e))?;
-        self.restart(py)
+        self.moved(py, |it| it.set_multi_index(&index))
     }
 }
 
@@ -653,17 +592,18 @@ pub fn nested_iters<'py>(
         specs,
         options,
     } = parse(op, flags, op_flags, op_dtypes, order, casting, buffersize)?;
-    let iters = guard(py, "nested_iters", move || {
+    let all = guard(py, "nested_iters", move || {
         nditer::nested(specs, &axes, &options)
     })?;
-    let ops = operands(py, &iters[0], &objects)?;
-    let mut levels: Vec<Py<PyNdIter>> = Vec::with_capacity(iters.len());
-    for it in iters.into_iter().rev() {
-        let ops = ops.iter().map(|o| o.clone_ref(py)).collect();
-        let mut level = PyNdIter::wrap(it, ops);
-        level.nested = levels.last().map(|l| l.clone_ref(py));
-        levels.push(Py::new(py, level)?);
-    }
-    levels.reverse();
-    PyTuple::new(py, levels)
+    let ops = operands(py, all.level(0).map_err(|e| err(py, e))?, &objects)?;
+    let depth = all.depth();
+    let levels = Py::new(py, Levels(all))?;
+    let iters = (0..depth)
+        .map(|level| {
+            let ops = ops.iter().map(|o| o.clone_ref(py)).collect();
+            let levels = levels.clone_ref(py);
+            Py::new(py, PyNdIter { levels, level, ops })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(py, iters)
 }

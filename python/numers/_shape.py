@@ -41,16 +41,14 @@ def array_split(ary, indices_or_sections, axis=0):
 
 
 def _nd_split(ary, sections, axis, need):
-    from . import asarray
-    a = asarray(ary)
+    a = _n._asarray(ary)
     if a.ndim < need:
         raise ValueError(f"{'hvd'[axis if need < 3 else 2]}split only works on arrays of {need} or more dimensions")
     return split(a, sections, axis)
 
 
 def hsplit(ary, indices_or_sections):
-    from . import asarray
-    a = asarray(ary)
+    a = _n._asarray(ary)
     if a.ndim == 0:
         raise ValueError("hsplit only works on arrays of 1 or more dimensions")
     return split(a, indices_or_sections, 1 if a.ndim > 1 else 0)

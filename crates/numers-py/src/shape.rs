@@ -20,13 +20,18 @@ type Obj<'py> = Bound<'py, PyAny>;
 /// `obj` as a `numers.Array` object (itself if it is one), so views can keep it as `base`.
 pub fn arr<'py>(obj: &Obj<'py>) -> PyResult<Bound<'py, PyArray>> {
     Ok(
-        crate::convert::_asarray(obj, None, None, None, 0, numers::MAX_NDIM as isize)?
+        crate::convert::_asarray(obj, None, None, None, 0, numers::MAX_NDIM as isize, true)?
             .cast_into()?,
     )
 }
 
 fn view(parent: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
     Ok(PyArray::wrap_view(parent, a)?.into_any())
+}
+
+/// A view that drops the subclass of `parent`, as NumPy's broadcasting functions do.
+fn plain_view(parent: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
+    Ok(Py::new(parent.py(), PyArray::derived(parent, a))?.into_any())
 }
 
 fn arrays(seq: &Obj<'_>) -> PyResult<Vec<Array>> {
@@ -327,7 +332,7 @@ pub fn broadcast_to(array: &Obj<'_>, shape: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let (x, shape) = (p.borrow().inner.clone(), sizes(shape)?);
     let mut r = guard(array.py(), "broadcast_to", || x.broadcast_to(&shape))?;
     r.set_read_only();
-    view(&p, r)
+    plain_view(&p, r)
 }
 
 /// The shape that `shapes` (ints or sequences of ints) broadcast to.
@@ -436,7 +441,7 @@ pub fn broadcast_arrays<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, 
     let items = parents
         .iter()
         .zip(out)
-        .map(|(p, a)| view(p, a))
+        .map(|(p, a)| plain_view(p, a))
         .collect::<PyResult<Vec<_>>>()?;
     PyTuple::new(py, items)
 }

@@ -11,6 +11,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `numers.memmap`, arrays on memory-mapped files (modes `r`, `r+`, `w+` and `c`), `numers.load(..., mmap_mode=)` and
   `numers.lib._format_impl.open_memmap`. Slices and views stay memory-mapped.
 - `numers.nditer` and `numers.nested_iters`, with buffering, external loops, reductions and allocated operands.
+- `numers.asanyarray` keeps a `memmap`; `asarray`, `array`, `ascontiguousarray`, `broadcast_to` and the like give a
+  plain `Array` of it, and `resize` refuses it, as NumPy does.
 
 ## [1.1.0] - 2026-12-21
 

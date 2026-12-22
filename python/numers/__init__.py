@@ -83,22 +83,28 @@ def asarray(a, dtype=None, order=None, *, device=None, copy=None):
     """``a`` as an array: ``a`` itself if it is one already, no copy of buffer-protocol data."""
     if device is not None:
         _check_device(device)
+    return _numers._asarray(a, dtype, copy, order, subok=False)
+
+
+def asanyarray(a, dtype=None, order=None, *, device=None, copy=None):
+    """``asarray(a)``, but a subclass of ``Array`` (a ``memmap``) is kept.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.asanyarray.html"""
+    if device is not None:
+        _check_device(device)
     return _numers._asarray(a, dtype, copy, order)
-
-
-asanyarray = asarray
 
 
 def array(object, dtype=None, *, copy=True, order="K", ndmin=0, ndmax=64):
     """A new array of ``object`` (a copy, unless ``copy`` is ``None`` or ``False``).
 
     Nested lists deeper than ``ndmax`` raise ``ValueError``."""
-    return _numers._asarray(object, dtype, copy, order, ndmin, ndmax)
+    return _numers._asarray(object, dtype, copy, order, ndmin, ndmax, False)
 
 
 def ascontiguousarray(a, dtype=None):
     """``a`` as a C-contiguous array of at least one dimension."""
-    out = _numers._asarray(a, dtype, None, "C")
+    out = _numers._asarray(a, dtype, None, "C", subok=False)
     return out.reshape(1) if out.ndim == 0 else out
 
 

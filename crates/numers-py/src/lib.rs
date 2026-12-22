@@ -232,6 +232,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ma::register(m)?;
     m.add_class::<memmap::Memmap>()?;
     m.add_function(wrap_pyfunction!(memmap::_open_memmap, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_file_kind, m)?)?;
     m.add_class::<nditer::PyNdIter>()?;
     m.add_function(wrap_pyfunction!(nditer::nested_iters, m)?)?;
     Ok(())

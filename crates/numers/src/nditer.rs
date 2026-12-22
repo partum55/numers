@@ -119,6 +119,22 @@ pub struct OpSpec {
     pub axes: Option<Vec<isize>>,
 }
 
+impl OpSpec {
+    /// `array` with NumPy's default flags: read it, or allocate and write one if there is none.
+    pub fn new(array: Option<Array>) -> Self {
+        let flags = match array {
+            Some(_) => READONLY,
+            None => WRITEONLY | ALLOCATE,
+        };
+        OpSpec {
+            array,
+            flags,
+            dtype: None,
+            axes: None,
+        }
+    }
+}
+
 /// How to iterate: the other arguments of `numpy.nditer`.
 #[derive(Clone, Debug)]
 pub struct IterOptions {
@@ -245,7 +261,12 @@ pub struct NdIter {
     range: (usize, usize),
     pos: usize,
     buffers: Option<Buffers>,
+    /// The buffer size asked for.
+    buffersize: usize,
     delayed: bool,
+    /// Whether the iteration is over, and whether [`Nested::next`] has reached an element.
+    finished: bool,
+    started: bool,
 }
 
 fn shape_words(dims: &[isize]) -> String {
@@ -856,7 +877,10 @@ impl NdIter {
             range: (0, size),
             pos: 0,
             buffers: None,
+            buffersize: options.buffersize,
             delayed: false,
+            finished: size == 0,
+            started: false,
         };
         for (iop, d) in drafts.into_iter().enumerate() {
             let op = it.place(iop, d)?;
@@ -1238,14 +1262,14 @@ impl NdIter {
         .min(end - pos);
         b.outer_at = 0;
         b.used = false;
-        b.outer_len = match b.reduce {
-            true => (b.transfer / b.core).max(1),
-            false => 1,
-        };
+        b.outer_len = 1;
         b.chunk = b.transfer;
-        if b.outer_len > 1 {
-            b.chunk = b.core;
-            b.transfer = b.core * b.outer_len;
+        if b.reduce {
+            // A reduced operand's buffer covers the core once, so no chunk may be longer; what is
+            // left of a range past whole cores goes with the next piece.
+            b.outer_len = (b.transfer / b.core).max(1);
+            b.chunk = b.transfer.min(b.core);
+            b.transfer = b.chunk * b.outer_len;
         }
         b.chunk_end = pos + b.chunk;
         for (k, b) in b.ops.iter_mut().enumerate() {
@@ -1375,6 +1399,11 @@ impl NdIter {
 
     /// Goes on to the next element, or chunk with an external loop. `false` at the end.
     pub fn advance(&mut self) -> Result<bool> {
+        self.finished = self.finished || !self.step()?;
+        Ok(!self.finished)
+    }
+
+    fn step(&mut self) -> Result<bool> {
         let chunks = self.flags & EXTERNAL_LOOP != 0;
         let Some(b) = &mut self.buffers else {
             self.pos += if chunks { self.axes[0].len } else { 1 };
@@ -1424,9 +1453,29 @@ impl NdIter {
         }
     }
 
+    /// Whether the iteration is over: there is no current element.
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// An error if the iteration is over.
+    pub fn check_current(&self) -> Result<()> {
+        if self.finished {
+            return Err(Error::value("Iterator is past the end"));
+        }
+        Ok(())
+    }
+
+    /// After a jump: an element is here unless the range is empty, and none was handed out.
+    fn jumped(&mut self) {
+        self.finished = self.range.0 >= self.range.1;
+        self.started = false;
+    }
+
     /// The current element of an operand as a 0-d array, or the current chunk as a 1-d one: a view
     /// of the operand or of its buffer.
     pub fn value(&mut self, iop: usize) -> Result<Array> {
+        self.check_current()?;
         self.check_delayed()?;
         if let Some(b) = &mut self.buffers {
             b.used = true;
@@ -1467,6 +1516,7 @@ impl NdIter {
 
     /// Back to the first element (of the range).
     pub fn reset(&mut self) -> Result<()> {
+        self.jumped();
         if std::mem::take(&mut self.delayed) {
             self.allocate_buffers()?;
         } else if let Some(b) = &self.buffers {
@@ -1482,6 +1532,7 @@ impl NdIter {
 
     /// Starts again with the operands at other places: those of an outer iterator, see [`nested`].
     pub fn reset_at(&mut self, places: &[isize]) -> Result<()> {
+        self.jumped();
         if std::mem::take(&mut self.delayed) {
             self.allocate_buffers()?;
         } else {
@@ -1548,6 +1599,7 @@ impl NdIter {
             ));
         };
         self.store()?;
+        self.jumped();
         self.seek(pos);
         self.fill()
     }
@@ -1557,6 +1609,7 @@ impl NdIter {
         if !self.has_multi_index() {
             return Err(Error::value("Iterator is not tracking a multi-index"));
         }
+        self.check_current()?;
         self.check_delayed()?;
         let mut index = vec![0; self.ndim];
         let mut rest = self.pos;
@@ -1599,6 +1652,7 @@ impl NdIter {
                  range",
             ));
         }
+        self.jumped();
         self.seek(pos);
         Ok(())
     }
@@ -1608,6 +1662,7 @@ impl NdIter {
         if !self.has_index() {
             return Err(Error::value("Iterator does not have an index"));
         }
+        self.check_current()?;
         let mut rest = self.pos;
         Ok(self.axes.iter().fold(self.index_start, |sum, axis| {
             let at = rest % axis.len;
@@ -1649,6 +1704,7 @@ impl NdIter {
                 "Iterator GotoIndex called with an index outside the restricted iteration range.",
             ));
         }
+        self.jumped();
         self.seek(pos);
         Ok(())
     }
@@ -1706,8 +1762,15 @@ impl NdIter {
         self.reset()?;
         if self.has_multi_index() {
             self.flags &= !MULTI_INDEX;
-            // The axes that buffering counts on stay.
-            if self.buffers.is_none() {
+            if self.buffers.is_some() {
+                // The buffers are laid out for the axes, so they are set up again.
+                self.store()?;
+                self.coalesce();
+                self.set_up_buffers(self.buffersize);
+                self.allocate_buffers()?;
+                self.seek(self.range.0);
+                self.fill()?;
+            } else {
                 self.coalesce();
                 self.seek(self.range.0);
             }
@@ -1873,13 +1936,114 @@ fn mark_overlaps(drafts: &mut [Draft]) {
     }
 }
 
+/// Iterators for nested loops, the outermost first. Whenever one moves, those inside it start
+/// again at its element. A single iterator, as `nditer` gives, is one level.
+///
+/// ```
+/// use numers::Array;
+/// use numers::nditer::{IterOptions, OpSpec, nested};
+///
+/// let a = Array::from_vec(vec![1_i64, 2, 3, 4], &[2, 2])?;
+/// let specs = vec![OpSpec::new(Some(a))];
+/// let mut its = nested(specs, &[vec![0], vec![1]], &IterOptions::default())?;
+/// let mut seen = Vec::new();
+/// while its.next(0)? {
+///     while its.next(1)? {
+///         let v = its.level_mut(1)?.value(0)?;
+///         seen.push(v.get_scalar(&[])?.to_f64().unwrap());
+///     }
+/// }
+/// assert_eq!(seen, [1.0, 2.0, 3.0, 4.0]);
+/// # Ok::<(), numers::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct Nested {
+    /// `None` once closed.
+    levels: Vec<Option<NdIter>>,
+}
+
+fn closed() -> Error {
+    Error::value("Iterator is invalid")
+}
+
+impl From<NdIter> for Nested {
+    fn from(it: NdIter) -> Self {
+        Nested {
+            levels: vec![Some(it)],
+        }
+    }
+}
+
+impl Nested {
+    /// The number of levels.
+    pub fn depth(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// The iterator of a level, unless it is closed.
+    pub fn level(&self, k: usize) -> Result<&NdIter> {
+        self.levels
+            .get(k)
+            .and_then(Option::as_ref)
+            .ok_or_else(closed)
+    }
+
+    /// As [`Nested::level`]. Moves made through this leave the inner levels where they are: use
+    /// [`Nested::moved`] for those.
+    pub fn level_mut(&mut self, k: usize) -> Result<&mut NdIter> {
+        self.levels
+            .get_mut(k)
+            .and_then(Option::as_mut)
+            .ok_or_else(closed)
+    }
+
+    /// Lets `f` move the level `k` (a reset or a jump), and starts the levels inside it again.
+    pub fn moved<T>(&mut self, k: usize, f: impl FnOnce(&mut NdIter) -> Result<T>) -> Result<T> {
+        let out = f(self.level_mut(k)?)?;
+        self.restart_inside(k)?;
+        Ok(out)
+    }
+
+    fn restart_inside(&mut self, k: usize) -> Result<()> {
+        for inner in k + 1..self.levels.len() {
+            let places = self.level(inner - 1)?.places().to_vec();
+            self.level_mut(inner)?.reset_at(&places)?;
+        }
+        Ok(())
+    }
+
+    /// [`NdIter::advance`] of the level `k`; the inner levels start again at the new element.
+    pub fn advance(&mut self, k: usize) -> Result<bool> {
+        let more = self.level_mut(k)?.advance()?;
+        if more {
+            self.restart_inside(k)?;
+        }
+        Ok(more)
+    }
+
+    /// For a `while` loop over the level `k`: the first call after a start stays at the first
+    /// element, later ones advance. `false` once there is none.
+    pub fn next(&mut self, k: usize) -> Result<bool> {
+        let it = self.level(k)?;
+        if it.finished || it.started && !self.advance(k)? {
+            return Ok(false);
+        }
+        self.level_mut(k)?.started = true;
+        Ok(true)
+    }
+
+    /// [`NdIter::close`] of the level `k`, which is then gone; nothing if it was already.
+    pub fn close(&mut self, k: usize) -> Result<()> {
+        match self.levels.get_mut(k).and_then(Option::take) {
+            Some(mut it) => it.close(),
+            None => Ok(()),
+        }
+    }
+}
+
 /// `numpy.nested_iters`: iterators for nested loops, outermost first, each over the axes of the
-/// operands in one of `axes`. When one moves on, the next must start at its [`NdIter::places`].
-pub fn nested(
-    specs: Vec<OpSpec>,
-    axes: &[Vec<isize>],
-    options: &IterOptions,
-) -> Result<Vec<NdIter>> {
+/// operands in one of `axes`.
+pub fn nested(specs: Vec<OpSpec>, axes: &[Vec<isize>], options: &IterOptions) -> Result<Nested> {
     if axes.len() < 2 {
         return Err(Error::value(
             "axes must have at least 2 entries for nested iteration",
@@ -1914,7 +2078,7 @@ pub fn nested(
         shape: None,
         ..options.clone()
     };
-    let mut iters: Vec<NdIter> = Vec::with_capacity(axes.len());
+    let mut iters: Vec<Option<NdIter>> = Vec::with_capacity(axes.len());
     for (level, own) in axes.iter().enumerate() {
         let last = level + 1 == axes.len();
         if last {
@@ -1948,12 +2112,12 @@ pub fn nested(
             }
             opts.flags &= !COMMON_DTYPE;
         }
-        if let Some(parent) = iters.last() {
+        if let Some(Some(parent)) = iters.last() {
             it.reset_at(parent.places())?;
         }
-        iters.push(it);
+        iters.push(Some(it));
     }
-    Ok(iters)
+    Ok(Nested { levels: iters })
 }
 
 #[cfg(test)]
@@ -2176,9 +2340,79 @@ mod tests {
         let x = arange(&[2, 3, 2]);
         let spec = vec![op(Some(x), READONLY, None)];
         let mut its = nested(spec, &[vec![1], vec![2, 0]], &options(0)).unwrap();
-        its[0].advance().unwrap();
-        let places = its[0].places().to_vec();
-        its[1].reset_at(&places).unwrap();
-        assert_eq!(collect(&mut its[1]).concat(), [2.0, 3.0, 8.0, 9.0]);
+        its.advance(0).unwrap();
+        let inner = its.level_mut(1).unwrap();
+        assert_eq!(collect(inner).concat(), [2.0, 3.0, 8.0, 9.0]);
+        assert!(inner.is_finished() && !inner.advance().unwrap());
+        assert!(inner.value(0).is_err());
+        its.moved(0, NdIter::reset).unwrap();
+        assert!(its.next(1).unwrap());
+        its.close(1).unwrap();
+        assert!(its.level(1).is_err());
+    }
+
+    #[test]
+    fn default_op_flags_and_a_buffered_remove_multi_index() {
+        let specs = vec![OpSpec::new(Some(arange(&[2, 3]))), OpSpec::new(None)];
+        let flags = options(BUFFERED | DELAY_BUFALLOC | MULTI_INDEX);
+        let mut it = NdIter::new(specs, &flags).unwrap();
+        assert!(!it.is_writeable(0) && it.is_writeable(1));
+        it.reset().unwrap();
+        it.remove_multi_index().unwrap();
+        assert_eq!((it.ndim(), it.shape()), (1, vec![6]));
+        assert_eq!(collect(&mut it).concat(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+    }
+
+    /// A range that ends past whole cores of a reduction, but not on one.
+    #[test]
+    fn reduces_over_any_range() {
+        let a = arange(&[2, 3, 2]);
+        for axis in 0..3_usize {
+            let mut dims = a.shape().to_vec();
+            dims[axis] = 1;
+            for (start, end, buffersize) in (0..12)
+                .flat_map(|s| (s + 1..=12).map(move |e| (s, e)))
+                .flat_map(|(s, e)| [0, 1, 3, 5].map(|b| (s, e, b)))
+            {
+                for extra in [0, EXTERNAL_LOOP] {
+                    let sum = Array::zeros(DType::I64, &dims, Order::C).unwrap();
+                    let opts = IterOptions {
+                        buffersize,
+                        ..options(BUFFERED | REDUCE_OK | RANGED | extra)
+                    };
+                    let out = op(Some(sum.clone()), READWRITE, None);
+                    let specs = vec![op(Some(a.clone()), READONLY, None), out];
+                    let mut it = NdIter::new(specs, &opts).unwrap();
+                    it.set_range(start, end).unwrap();
+                    loop {
+                        let (x, y) = (it.value(0).unwrap(), it.value(1).unwrap());
+                        let step = |v: &Array| v.strides().first().copied().unwrap_or(0);
+                        for i in 0..x.len() as isize {
+                            let x = x.view(i * step(&x), &[], &[]).unwrap();
+                            let y = y.view(i * step(&y), &[], &[]).unwrap();
+                            let get = |v: &Array| v.get_scalar(&[]).unwrap().to_f64().unwrap();
+                            let total = (get(&x) + get(&y)) as i64;
+                            y.set_scalar(&[], Scalar::I64(total)).unwrap();
+                        }
+                        if !it.advance().unwrap() {
+                            break;
+                        }
+                    }
+                    it.close().unwrap();
+                    // In C order the range is positions start..end of `a`, which is its values.
+                    let step: usize = a.shape()[axis + 1..].iter().product();
+                    let mut want = vec![0; 12 / a.shape()[axis]];
+                    for v in start as usize..end as usize {
+                        let outer = v / (step * a.shape()[axis]);
+                        want[outer * step + v % step] += v as i64;
+                    }
+                    assert_eq!(
+                        sum.to_vec::<i64>().unwrap(),
+                        want,
+                        "axis {axis}, range {start}..{end}, buffersize {buffersize}"
+                    );
+                }
+            }
+        }
     }
 }

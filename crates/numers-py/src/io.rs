@@ -10,6 +10,7 @@ use pyo3::exceptions::{PyNotImplementedError, PyOSError, PyTypeError, PyValueErr
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
+use numers::io::FileKind;
 use numers::io_text::{self, Converter, Encoding, Fmt, GenFromTxt, LoadTxt, SaveTxt};
 use numers::{Array, DType, Error, Scalar, io_binary, io_npz};
 
@@ -41,6 +42,16 @@ fn encoding(e: Option<&str>) -> PyResult<Encoding> {
 
 fn count(c: i64) -> Option<usize> {
     usize::try_from(c).ok()
+}
+
+/// `"npy"`, `"npz"` or `"pickle"`: what a file that starts with `start` holds.
+#[pyfunction]
+pub fn _file_kind(start: &[u8]) -> &'static str {
+    match numers::io::file_kind(start) {
+        FileKind::Npy => "npy",
+        FileKind::Npz => "npz",
+        FileKind::Other => "pickle",
+    }
 }
 
 #[pyfunction]

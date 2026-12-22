@@ -156,3 +156,59 @@ def test_open_memmap_errors(tmp_path):
     with pytest.raises(ValueError):
         open_memmap(tmp_path / "c.npy", mode="r")
     assert isinstance(pathlib.Path(open_memmap(tmp_path / "d.npy", "w+", "f8", (2,)).filename), pathlib.Path)
+
+
+@pytest.mark.parametrize("call", [
+    lambda m, a: m.asarray(a),
+    lambda m, a: m.asanyarray(a),
+    lambda m, a: m.array(a, copy=False),
+    lambda m, a: m.ascontiguousarray(a),
+    lambda m, a: m.asfortranarray(a.T),
+    lambda m, a: m.asarray_chkfinite(a),
+    lambda m, a: m.require(a, requirements="C"),
+    lambda m, a: m.require(a, requirements="E"),
+    lambda m, a: m.broadcast_to(a, (2, 6)),
+    lambda m, a: m.broadcast_arrays(a, a)[0],
+    lambda m, a: m.ravel(a),
+    lambda m, a: m.atleast_2d(a),
+    lambda m, a: m.hsplit(a, 2)[0],
+])
+def test_keeps_or_drops_the_class_as_numpy(tmp_path, call):
+    seen = []
+    for mod, name in ((nm, "ours"), (np, "theirs")):
+        a = mod.memmap(data(tmp_path, name, 6), dtype="i4", mode="r+")
+        out = call(mod, a)
+        seen.append((isinstance(out, mod.memmap), out is a, out.tolist()))
+    assert seen[0] == seen[1]
+
+
+@pytest.mark.parametrize("mode", ["r+", "r", "c"])
+def test_resize_is_refused(tmp_path, mode):
+    path = data(tmp_path, n=4, dtype="i8")
+    before = path.read_bytes()
+    m = nm.memmap(path, dtype="i8", mode=mode, shape=(2, 2))
+    alias = m
+    for refcheck in (True, False):
+        with pytest.raises(ValueError, match="does not own its data"):
+            alias.resize((3, 3), refcheck=refcheck)
+    m.resize(4)  # the same size only changes the shape
+    assert (m.shape, m.tolist(), path.read_bytes()) == ((4,), [0, 1, 2, 3], before)
+
+
+@pytest.mark.parametrize("make, error", [
+    (lambda p: open_memmap(p, "w+", "i4", (2,), version=(4, 0)), ValueError),
+    (lambda p: open_memmap(p, "w+", "i4", (10**6,) * 2000, version=(1, 0)), ValueError),
+    (lambda p: nm.memmap(p, "i4", "w+", offset=2, shape=2), NotImplementedError),
+    (lambda p: nm.memmap(p, "i8", "w+", shape=(2**40, 2**40)), ValueError),
+])
+def test_a_refused_new_file_leaves_the_old_one(tmp_path, make, error):
+    path = tmp_path / "keep.bin"
+    path.write_bytes(b"x" * 100)
+    with pytest.raises(error):
+        make(path)
+    assert path.read_bytes() == b"x" * 100
+
+
+def test_array_repr_keeps_the_class():
+    r = nm.rec.array([(1, 2)], dtype="i4,i4")
+    assert nm.array_repr(r) == repr(r)

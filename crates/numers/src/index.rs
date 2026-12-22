@@ -545,7 +545,7 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
 
 /// `src` as a value assigned to a target of `shape`: leading axes of length 1 that the target does
 /// not have are dropped, the rest broadcasts.
-fn broadcast_value(src: &Array, shape: &[usize]) -> Result<Array> {
+pub(crate) fn broadcast_value(src: &Array, shape: &[usize]) -> Result<Array> {
     let extra = src.ndim().saturating_sub(shape.len());
     if extra > 0 && src.shape()[..extra].iter().all(|&n| n == 1) {
         return src

@@ -1114,6 +1114,8 @@ class MaskedArray(np.Array):
         if type is None and isinstance(dtype, _b.type) and issubclass(dtype, np.Array):
             dtype, type = None, dtype
         d = _bare(self) if dtype is None else _view(_bare(self), dtype)
+        if not isinstance(d, np.Array):  # a class of NumPy's, see ``register_as_ndarray``
+            return d
         if type is not None and not issubclass(type, MaskedArray):
             return _view(d, type)
         m = self._mask
@@ -1129,6 +1131,20 @@ class MaskedArray(np.Array):
             r._fill_value = None
             if d.dtype.names is not None:
                 r._records()
+        return r
+
+    def getfield(self, dtype, offset=0):
+        """The values of ``dtype`` at byte ``offset`` of every element of the data, with the same mask.
+
+        See https://numpy.org/doc/stable/reference/generated/numpy.ma.MaskedArray.html"""
+        d = np.Array.getfield(self._data, dtype, offset)
+        m = self._mask
+        if m is not nomask:
+            mtype = make_mask_descr(d.dtype)
+            # A mask of records has a ``bool`` for every field, so theirs is made anew.
+            m = m.view() if m.dtype == mtype == MaskType else self.recordmask.astype(mtype)
+        r = _new(d, m, self)
+        r._sharedmask = True
         return r
 
     def byteswap(self, inplace=False):
@@ -1748,7 +1764,7 @@ class mvoid(MaskedArray):
     def view(self, dtype=None, type=None, fill_value=None):
         """The record as another dtype or class of array."""
         r = self._plain().view(dtype, type, fill_value)
-        if r.__class__ is MaskedArray and MaskedArray not in (dtype, type) and r.dtype.names is not None:
+        if type(r) is MaskedArray and MaskedArray not in (dtype, type) and r.dtype.names is not None:
             return mvoid(r._data[()], mask=r._mask[()], hardmask=self._hardmask)
         return r
 

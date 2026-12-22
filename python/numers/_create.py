@@ -1,5 +1,6 @@
 """Array creation beyond ``zeros``/``ones``/``full``/``arange``."""
 
+from . import _interop
 from . import _numers as _n
 from ._array_api import _check_device
 from ._methods import _masked_aware
@@ -83,8 +84,10 @@ def kaiser(M, beta):
     return _n._window("kaiser", M, beta)
 
 
-def asfortranarray(a, dtype=None):
+def asfortranarray(a, dtype=None, *, like=None):
     """``a`` as an array in Fortran (column-major) order."""
+    if like is not None:
+        return _interop._like(asfortranarray, like, (a,), {"dtype": dtype})
     return _n._asarray(a, dtype, None, "F", 1, subok=False)
 
 
@@ -92,8 +95,10 @@ _REQUIRE = {"C": "C", "C_CONTIGUOUS": "C", "CONTIGUOUS": "C", "F": "F", "F_CONTI
             "ALIGNED": "A", "W": "W", "WRITEABLE": "W", "O": "O", "OWNDATA": "O", "E": "E", "ENSUREARRAY": "E"}
 
 
-def require(a, dtype=None, requirements=None):
+def require(a, dtype=None, requirements=None, *, like=None):
     """``a`` as an array with the given flags (``'C'``, ``'F'``, ``'A'``, ``'W'``, ``'O'``), copied if it lacks one."""
+    if like is not None:
+        return _interop._like(require, like, (a,), {"dtype": dtype, "requirements": requirements})
     from . import asanyarray, asarray
     flags = {_REQUIRE[r.upper()] for r in requirements or ()}
     need = flags - {"E"}
@@ -127,13 +132,17 @@ def mask_indices(n, mask_func, k=0):
     return (mask_func(_n.ones((n, n), int), k) != 0).nonzero()
 
 
-def fromfunction(function, shape, *, dtype=float, **kwargs):
+def fromfunction(function, shape, *, dtype=float, like=None, **kwargs):
     """``function(*indices)`` over a grid of ``shape``."""
+    if like is not None:
+        return _interop._like(fromfunction, like, (function, shape), {"dtype": dtype, **kwargs})
     return function(*indices(shape, dtype=dtype), **kwargs)
 
 
-def fromiter(iter, dtype, count=-1):
+def fromiter(iter, dtype, count=-1, *, like=None):
     """A 1-d array of the first ``count`` items of ``iter`` (all if ``count`` is -1)."""
+    if like is not None:
+        return _interop._like(fromiter, like, (iter, dtype), {"count": count})
     import itertools
     from . import array
     if type(iter) is list and (count < 0 or count == len(iter)):

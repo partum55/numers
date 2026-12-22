@@ -6,8 +6,11 @@ Python's ``float`` and ``complex``, as in NumPy.
 """
 
 import builtins as _b
+import inspect as _inspect
 import numbers as _numbers
 import operator as _operator
+import os as _os
+import pickle as _pickle
 import types as _types
 
 from . import _numers as _n
@@ -217,6 +220,64 @@ class generic:
 
     def __invert__(self):
         return _n._ufunc("invert", self)
+
+
+def dump(self, /, file, protocol=2):
+    """Pickles to ``file``, a path or a binary file object.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dump.html"""
+    if hasattr(file, "write"):
+        _pickle.dump(self, file, protocol=protocol)
+    else:  # ``fspath``: ``open`` takes a number for a file descriptor
+        with open(_os.fspath(file), "wb") as f:
+            _pickle.dump(self, f, protocol=protocol)
+
+
+def dumps(self, /, protocol=2):
+    """The pickle of the array, as bytes.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dumps.html"""
+    return _pickle.dumps(self, protocol=protocol)
+
+
+def _scalar_dump(self, /, file):
+    """Pickles to ``file``, a path or a binary file object.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.dump.html"""
+    dump(self, file)
+
+
+def _scalar_dumps(self, /):
+    """The pickle of the scalar, as bytes.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.dumps.html"""
+    return dumps(self)
+
+
+_scalar_dump.__name__, _scalar_dumps.__name__ = "dump", "dumps"
+# NumPy's signatures name no ``protocol``, though its arrays (not its scalars) take one.
+dump.__signature__, dumps.__signature__ = _inspect.signature(_scalar_dump), _inspect.signature(_scalar_dumps)
+_n.Array.dump, generic.dump = dump, _scalar_dump
+_n.Array.dumps, generic.dumps = dumps, _scalar_dumps
+
+
+def getfield(self, /, dtype, offset=0):
+    """The value of ``dtype`` at byte ``offset``.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.getfield.html"""
+    return _scalar(_frozen(self).getfield(dtype, offset))
+
+
+def setfield(self, val, /, dtype, offset=0):
+    """Writes a field of a ``void`` scalar; the other scalars cannot change.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.setfield.html"""
+    if not isinstance(self, void):
+        raise TypeError("Can't set fields in a non-void array scalar.")
+    self._a.setfield(val, dtype, offset)
+
+
+generic.getfield, generic.setfield = getfield, setfield
 
 
 # What NumPy's scalars do not have stays with arrays.

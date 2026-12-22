@@ -87,7 +87,7 @@ impl PyArray {
 
     /// Copies a field that `a['x']` copied, or the one this array is a view of, back into its
     /// records.
-    fn write_back(&self, py: Python<'_>) -> PyResult<()> {
+    pub(crate) fn write_back(&self, py: Python<'_>) -> PyResult<()> {
         let base = self
             .base
             .as_ref()
@@ -182,6 +182,33 @@ fn interface_writable(obj: &Bound<'_, PyAny>) -> bool {
             .extract()
     };
     readonly().is_ok_and(|ro| !ro)
+}
+
+/// NumPy, if one of `classes` is a subclass of `numpy.ndarray`; `None` without NumPy loaded, which
+/// numers does not import for this.
+fn numpy_for<'py>(
+    py: Python<'py>,
+    classes: &[&Bound<'py, PyAny>],
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    for class in classes {
+        let Ok(class) = class.cast::<pyo3::types::PyType>() else {
+            continue;
+        };
+        if class.is_subclass_of::<PyArray>()? {
+            continue; // the common `view(numers class)`
+        }
+        let modules = py.import("sys")?.getattr("modules")?;
+        let numpy = modules.cast_into::<PyDict>()?.get_item("numpy")?;
+        // `None` is how Python marks a module that cannot be imported.
+        let Some(numpy) = numpy.filter(|m| !m.is_none()) else {
+            return Ok(None);
+        };
+        let ndarray = numpy.getattr("ndarray")?;
+        if class.is_subclass(&ndarray)? {
+            return Ok(Some(numpy));
+        }
+    }
+    Ok(None)
 }
 
 /// A new array, as Python sees it: `out` if one was given, a numers scalar if 0-d, else an Array.
@@ -972,8 +999,8 @@ impl PyArray {
         strides: Option<Vec<isize>>,
         order: &str,
     ) -> PyResult<Self> {
-        let a = crate::convert::empty(py, shape, dtype, order, None)?;
-        let a = a.borrow(py).inner.clone();
+        let a = crate::convert::empty(py, shape, dtype, order, None, None)?;
+        let a = a.bind(py).cast::<PyArray>()?.borrow().inner.clone();
         let Some(buffer) = buffer.filter(|b| !b.is_none()) else {
             return Ok(PyArray::new(a));
         };
@@ -1428,6 +1455,15 @@ impl PyArray {
             t.cast::<pyo3::types::PyType>()
                 .is_ok_and(|t| t.is_subclass_of::<PyArray>().unwrap_or(false))
         };
+        // A class of NumPy's (NumPy's own code asks for one where it takes `slf` for an `ndarray`,
+        // see `register_as_ndarray`) is NumPy's view of the same memory.
+        let given: Vec<_> = [dtype, r#type].into_iter().flatten().collect();
+        if let Some(numpy) = numpy_for(py, &given)? {
+            let array = numpy.call_method1("asarray", (slf,))?;
+            return Ok(array
+                .call_method1("view", PyTuple::new(py, given)?)?
+                .unbind());
+        }
         let (dtype, kind) = match dtype {
             Some(d) if is_type(d) => (None, Some(d)),
             d => (d, r#type),

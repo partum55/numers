@@ -996,17 +996,25 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Cpu {
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.zeros.html
 #[pyfunction]
-#[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
+#[pyo3(signature = (shape, dtype=None, order="C", *, device=None, like=None))]
 pub fn zeros(
     py: Python<'_>,
     shape: &Bound<'_, PyAny>,
     dtype: Option<&Bound<'_, PyAny>>,
     order: &str,
     device: Option<Cpu>,
-) -> PyResult<Py<PyArray>> {
+    like: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    if let Some(like) = other_like(like) {
+        let kw = PyDict::new(py);
+        kw.set_item("dtype", dtype)?;
+        kw.set_item("order", (order != "C").then_some(order))?;
+        kw.set_item("device", device.map(|_| "cpu"))?;
+        return like_call("zeros", like, (shape,), &kw);
+    }
     let _ = device;
     let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
-    new_array(
+    any_array(
         py,
         guard_sized(py, "zeros", size_of(&shape), || {
             Array::zeros(dtype, &shape, order)
@@ -1018,17 +1026,25 @@ pub fn zeros(
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.ones.html
 #[pyfunction]
-#[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
+#[pyo3(signature = (shape, dtype=None, order="C", *, device=None, like=None))]
 pub fn ones(
     py: Python<'_>,
     shape: &Bound<'_, PyAny>,
     dtype: Option<&Bound<'_, PyAny>>,
     order: &str,
     device: Option<Cpu>,
-) -> PyResult<Py<PyArray>> {
+    like: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    if let Some(like) = other_like(like) {
+        let kw = PyDict::new(py);
+        kw.set_item("dtype", dtype)?;
+        kw.set_item("order", (order != "C").then_some(order))?;
+        kw.set_item("device", device.map(|_| "cpu"))?;
+        return like_call("ones", like, (shape,), &kw);
+    }
     let _ = device;
     let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
-    new_array(
+    any_array(
         py,
         guard_sized(py, "ones", size_of(&shape), || {
             Array::ones(dtype, &shape, order)
@@ -1040,22 +1056,59 @@ pub fn ones(
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.empty.html
 #[pyfunction]
-#[pyo3(signature = (shape, dtype=None, order="C", *, device=None))]
+#[pyo3(signature = (shape, dtype=None, order="C", *, device=None, like=None))]
 pub fn empty(
     py: Python<'_>,
     shape: &Bound<'_, PyAny>,
     dtype: Option<&Bound<'_, PyAny>>,
     order: &str,
     device: Option<Cpu>,
-) -> PyResult<Py<PyArray>> {
+    like: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    if let Some(like) = other_like(like) {
+        let kw = PyDict::new(py);
+        kw.set_item("dtype", dtype)?;
+        kw.set_item("order", (order != "C").then_some(order))?;
+        kw.set_item("device", device.map(|_| "cpu"))?;
+        return like_call("empty", like, (shape,), &kw);
+    }
     let _ = device;
     let (shape, dtype, order) = (shape_of(shape)?, dtype_or_float(dtype)?, layout(order)?);
-    new_array(
+    any_array(
         py,
         guard_sized(py, "empty", size_of(&shape), || {
             Array::empty(dtype, &shape, order)
         })?,
     )
+}
+
+/// A `like=` argument that is not a plain array, which has its say in what is made (NEP 35).
+pub fn other_like<'a, 'py>(like: Option<&'a Bound<'py, PyAny>>) -> Option<&'a Bound<'py, PyAny>> {
+    like.filter(|l| !l.is_exact_instance_of::<PyArray>())
+}
+
+/// The call of the creation function `name` handed to `like`; keywords that are `None` were not
+/// passed. Python runs the protocol (`numers._interop._like`).
+pub fn like_call<'py>(
+    name: &str,
+    like: &Bound<'py, PyAny>,
+    args: impl IntoPyObject<'py, Target = PyTuple, Output = Bound<'py, PyTuple>>,
+    kwargs: &Bound<'py, PyDict>,
+) -> PyResult<Py<PyAny>> {
+    let py = like.py();
+    for (key, value) in kwargs.copy()? {
+        if value.is_none() {
+            kwargs.del_item(key)?;
+        }
+    }
+    let func = py.import("numers")?.getattr(name)?;
+    let dispatch = py.import("numers._interop")?.getattr("_like")?;
+    let args = args.into_pyobject(py).map_err(Into::into)?;
+    Ok(dispatch.call1((func, like, args, kwargs))?.unbind())
+}
+
+fn any_array(py: Python<'_>, a: Array) -> PyResult<Py<PyAny>> {
+    Ok(new_array(py, a)?.into_any())
 }
 
 fn dtype_or_float(dtype: Option<&Bound<'_, PyAny>>) -> PyResult<DType> {
@@ -1066,7 +1119,7 @@ fn dtype_or_float(dtype: Option<&Bound<'_, PyAny>>) -> PyResult<DType> {
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.full.html
 #[pyfunction]
-#[pyo3(signature = (shape, fill_value, dtype=None, order="C", *, device=None))]
+#[pyo3(signature = (shape, fill_value, dtype=None, order="C", *, device=None, like=None))]
 pub fn full(
     py: Python<'_>,
     shape: &Bound<'_, PyAny>,
@@ -1074,7 +1127,15 @@ pub fn full(
     dtype: Option<&Bound<'_, PyAny>>,
     order: &str,
     device: Option<Cpu>,
-) -> PyResult<Py<PyArray>> {
+    like: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    if let Some(like) = other_like(like) {
+        let kw = PyDict::new(py);
+        kw.set_item("dtype", dtype)?;
+        kw.set_item("order", (order != "C").then_some(order))?;
+        kw.set_item("device", device.map(|_| "cpu"))?;
+        return like_call("full", like, (shape, fill_value), &kw);
+    }
     let _ = device;
     let (shape, order) = (shape_of(shape)?, layout(order)?);
     let dtype = match dtype {
@@ -1086,11 +1147,11 @@ pub fn full(
         let out = guard_sized(py, "full", size_of(&shape), || {
             Array::full(dtype, &shape, value, order)
         })?;
-        return new_array(py, out);
+        return any_array(py, out);
     }
     let out = guard(py, "full", || Array::empty(dtype, &shape, order))?;
     set(py, &out, &[IndexItem::Ellipsis], fill_value)?;
-    new_array(py, out)
+    any_array(py, out)
 }
 
 /// `a[key] = value` on the core array.
@@ -1098,16 +1159,30 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
     use numers::index::IndexValue;
     let held = masked_element(value, Some(a.dtype()))?;
     let value = held.as_ref().unwrap_or(value);
-    let record = a.dtype().fields().is_some();
     if a.dtype().is_numeric() && is_number(value)? {
         let s = coerce(value, a.dtype())?;
         return guard_sized(py, "setitem", a.len(), || a.set(key, IndexValue::Scalar(s)));
     }
+    let v = assigned(py, a, key, value, a.dtype())?;
+    guard(py, "setitem", || a.set(key, IndexValue::Array(&v)))
+}
+
+/// `value` as `a[key] = value` converts it to `dtype`, at its own shape.
+pub fn assigned(
+    py: Python<'_>,
+    a: &Array,
+    key: &[IndexItem],
+    value: &Bound<'_, PyAny>,
+    dtype: DType,
+) -> PyResult<Array> {
+    let held = masked_element(value, Some(dtype))?;
+    let value = held.as_ref().unwrap_or(value);
+    let record = dtype.fields().is_some();
     let element = key.len() == a.ndim() && key.iter().all(|k| matches!(k, IndexItem::Int(_)));
     let nested = !element
         && (value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() && !record);
     let check = |depth| guard(py, "setitem", || a.check_sequence_assignment(key, depth));
-    let v = match to_array(value, Some(a.dtype())) {
+    let v = match to_array(value, Some(dtype)) {
         Ok(v) => v.0,
         Err(e) => {
             if nested {
@@ -1124,7 +1199,7 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
     if nested {
         check(v.ndim())?;
     }
-    guard(py, "setitem", || a.set(key, IndexValue::Array(&v)))
+    Ok(v)
 }
 
 /// How many axes nested lists and tuples reach, counting those of arrays inside them: deeper
@@ -1152,7 +1227,7 @@ pub fn axis_index(py: Python<'_>, axis: isize, ndim: usize) -> PyResult<usize> {
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.arange.html
 #[pyfunction]
-#[pyo3(signature = (start=None, stop=None, step=None, dtype=None, *, device=None))]
+#[pyo3(signature = (start=None, stop=None, step=None, dtype=None, *, device=None, like=None))]
 pub fn arange(
     py: Python<'_>,
     start: Option<&Bound<'_, PyAny>>,
@@ -1160,7 +1235,24 @@ pub fn arange(
     step: Option<&Bound<'_, PyAny>>,
     dtype: Option<&Bound<'_, PyAny>>,
     device: Option<Cpu>,
-) -> PyResult<Py<PyArray>> {
+    like: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    if let Some(like) = other_like(like) {
+        // `arange(stop)` is passed on as it was called.
+        let args = PyTuple::new(
+            py,
+            [start, stop, step]
+                .into_iter()
+                .map_while(|x| x)
+                .collect::<Vec<_>>(),
+        )?;
+        let kw = PyDict::new(py);
+        kw.set_item("stop", stop.filter(|_| start.is_none()))?;
+        kw.set_item("step", step.filter(|_| start.is_none() || stop.is_none()))?;
+        kw.set_item("dtype", dtype)?;
+        kw.set_item("device", device.map(|_| "cpu"))?;
+        return like_call("arange", like, args, &kw);
+    }
     let _ = device;
     let dtype = dtype.map(to_dtype).transpose()?;
     let number = |o: &Bound<'_, PyAny>, dated: bool| {
@@ -1196,7 +1288,7 @@ pub fn arange(
         }
     };
     let step = step.map_or(Ok(Scalar::I64(1)), |s| number(s, false))?;
-    new_array(
+    any_array(
         py,
         crate::error::run(py, "arange", || match start {
             Some(start) => numers::create::arange(start, stop, step, dtype),

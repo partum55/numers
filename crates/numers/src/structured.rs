@@ -24,6 +24,7 @@ use crate::datetime::NAT;
 use crate::dtype::{Casting, DType, promote_types};
 use crate::element::{self, Element};
 use crate::error::{Error, Result};
+use crate::index::broadcast_value;
 use crate::kernels::shape::copy_into;
 use crate::layout::{Order, broadcast_many, checked_count, contiguous_strides};
 use crate::math_fn::RankKey;
@@ -836,6 +837,52 @@ fn field_of(a: &Array, f: &Field) -> Result<Array> {
     Ok(out)
 }
 
+/// The `dtype` values `offset` bytes into every element of `a` (`a.getfield(dtype, offset)`): a
+/// view with the shape of `a`. Values the kernels cannot reach where they lie (unaligned) come as
+/// a read-only copy, so that no write is lost; [`setfield`] writes them.
+///
+/// ```
+/// use numers::{Array, DType, Order, structured};
+///
+/// let a = Array::zeros(DType::parse("i4")?, &[3], Order::C)?;
+/// assert_eq!(structured::getfield(&a, DType::I16, 2)?.strides(), &[4]);
+/// assert!(structured::getfield(&a, DType::I16, 3).is_err());
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn getfield(a: &Array, dtype: DType, offset: isize) -> Result<Array> {
+    let mut out = field_of(a, &field_at(a, dtype, offset)?)?;
+    if !out.shares_storage(a) {
+        out.set_read_only();
+    }
+    Ok(out)
+}
+
+/// Writes `values`, broadcast and cast to `dtype`, `offset` bytes into every element of `a`
+/// (`a.setfield(values, dtype, offset)`).
+pub fn setfield(a: &Array, values: &Array, dtype: DType, offset: isize) -> Result<()> {
+    if !a.is_writeable() {
+        return Err(Error::ReadOnly); // before the field is looked at, as NumPy does
+    }
+    put(a, &field_at(a, dtype, offset)?, values)
+}
+
+/// A `dtype` at `offset` of the elements of `a` as a field without a name.
+fn field_at(a: &Array, dtype: DType, offset: isize) -> Result<Field> {
+    let (new, old) = (dtype.size(), a.itemsize());
+    if new > old {
+        return Err(Error::value("new type is larger than original type"));
+    }
+    let offset = usize::try_from(offset).map_err(|_| Error::value("offset is negative"))?;
+    if offset > old - new {
+        return Err(Error::value(
+            "new type plus offset is larger than original type",
+        ));
+    }
+    let mut field = Field::new("", dtype);
+    field.offset = offset;
+    Ok(field)
+}
+
 /// Writes `value`, broadcast and cast, into the field `name` of every record of `a`
 /// (`a['x'] = value`).
 pub fn set_field(a: &Array, name: &str, value: &Array) -> Result<()> {
@@ -848,9 +895,16 @@ fn put(a: &Array, f: &Field, value: &Array) -> Result<()> {
     }
     let mut shape = a.shape().to_vec();
     shape.extend_from_slice(&f.shape);
-    let v = value.astype(f.dtype)?.broadcast_to(&shape)?;
+    // Cast at the value's own shape, then broadcast.
+    let v = broadcast_value(&value.astype(f.dtype)?, &shape)
+        .map_err(|_| Error::no_broadcast(value.shape(), &shape))?;
     let raw = raw_field(a, f)?;
-    let v = Array::from_bytes(raw.dtype(), a.shape(), &v.element_bytes().concat())?;
+    let v = if f.shape.is_empty() {
+        // A view: nothing as large as `a` is built for a value that is broadcast.
+        v.view_with_dtype(raw.dtype(), 0, a.shape(), v.strides())?
+    } else {
+        Array::from_bytes(raw.dtype(), a.shape(), &v.element_bytes().concat())?
+    };
     copy_into(&v, &raw)
 }
 

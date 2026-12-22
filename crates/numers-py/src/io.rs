@@ -15,7 +15,7 @@ use numers::io_text::{self, Converter, Encoding, Fmt, GenFromTxt, LoadTxt, SaveT
 use numers::{Array, DType, Error, Scalar, io_binary, io_npz};
 
 use crate::array::PyArray;
-use crate::convert::to_array;
+use crate::convert::{like_call, other_like, to_array};
 use crate::dtype::to_dtype;
 use crate::error::guard;
 use crate::scalar::{coerce, infer};
@@ -377,14 +377,22 @@ pub fn _savetxt<'py>(
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.fromstring.html
 #[pyfunction]
-#[pyo3(signature = (string, dtype=None, count=-1, sep=" "))]
+#[pyo3(signature = (string, dtype=None, count=-1, sep=" ", *, like=None))]
 pub fn fromstring(
     py: Python<'_>,
     string: &str,
     dtype: Option<&Obj<'_>>,
     count: i64,
     sep: &str,
+    like: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    if let Some(like) = other_like(like) {
+        let kw = PyDict::new(py);
+        kw.set_item("dtype", dtype)?;
+        kw.set_item("count", (count != -1).then_some(count))?;
+        kw.set_item("sep", (sep != " ").then_some(sep))?;
+        return like_call("fromstring", like, (string,), &kw);
+    }
     if sep.is_empty() {
         return Err(PyValueError::new_err(
             "The binary mode of fromstring is removed, use frombuffer instead",
@@ -420,14 +428,22 @@ pub fn _fromfile(
 
 /// `frombuffer`: a view of `buffer`'s memory (read-only if the buffer is), `base` set to it.
 #[pyfunction]
-#[pyo3(signature = (buffer, dtype=None, count=-1, offset=0))]
+#[pyo3(signature = (buffer, dtype=None, count=-1, offset=0, *, like=None))]
 pub fn frombuffer(
     py: Python<'_>,
     buffer: &Obj<'_>,
     dtype: Option<&Obj<'_>>,
     count: i64,
     offset: usize,
+    like: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    if let Some(like) = other_like(like) {
+        let kw = PyDict::new(py);
+        kw.set_item("dtype", dtype)?;
+        kw.set_item("count", (count != -1).then_some(count))?;
+        kw.set_item("offset", (offset != 0).then_some(offset))?;
+        return like_call("frombuffer", like, (buffer,), &kw);
+    }
     let d = dtype_or_f64(dtype)?;
     let raw = crate::ffi::from_buffer(buffer)?
         .ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("a bytes-like object is required"))?;

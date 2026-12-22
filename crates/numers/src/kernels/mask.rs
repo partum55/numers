@@ -66,6 +66,7 @@ fn bits(run: &[RawBool]) -> u64 {
 
 /// For the positions `i` in `0..m.len()` where `m` is true, in order, `one(i)` (when `block` is
 /// 1) or `many(i, ..)` writes the next `block` values of `out`, which holds exactly that many.
+/// Another thread may write `m` after it was counted: what no longer fits is dropped.
 #[inline(always)]
 fn compact<T: Copy>(
     m: &[RawBool],
@@ -82,7 +83,8 @@ fn compact<T: Copy>(
             // The set bits one by one: the loop ends where the run's true elements do, which
             // the processor predicts far better than a branch per element.
             while b != 0 {
-                out[k] = one(base + b.trailing_zeros() as usize);
+                let Some(slot) = out.get_mut(k) else { return };
+                *slot = one(base + b.trailing_zeros() as usize);
                 k += 1;
                 b &= b - 1;
             }
@@ -91,7 +93,10 @@ fn compact<T: Copy>(
     }
     for (i, &b) in m.iter().enumerate() {
         if b.0 != 0 {
-            many(i, &mut out[k..k + block]);
+            let Some(part) = out.get_mut(k..k + block) else {
+                return;
+            };
+            many(i, part);
             k += block;
         }
     }

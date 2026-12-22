@@ -76,12 +76,12 @@ pub fn _nan(
     });
     if r.is_ok() {
         // An invalid value here is a slice with nothing in it, which NumPy words by function.
-        if let Some(msg) = what.empty_slice_warning() {
-            if events.iter().any(|e| e.op == kind) {
-                events.retain(|e| e.flags != numers::FpFlags::INVALID);
-                let msg = std::ffi::CString::new(msg).expect("no NUL in a message");
-                PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 1)?;
-            }
+        if let Some(msg) = what.empty_slice_warning()
+            && events.iter().any(|e| e.op == kind)
+        {
+            events.retain(|e| e.flags != numers::FpFlags::INVALID);
+            let msg = std::ffi::CString::new(msg).expect("no NUL in a message");
+            PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 1)?;
         }
         signal(py, what.ufunc_name(), events)?;
     }

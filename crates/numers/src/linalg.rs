@@ -882,7 +882,7 @@ pub fn cross_axes(
         .chain([ndim - 1])
         .chain(out_ax..ndim - 1)
         .collect();
-    Ok(moved.permute(&perm)?.try_copy(Order::C)?)
+    moved.permute(&perm)?.try_copy(Order::C)
 }
 
 /// `numpy.linalg.matvec`: matrix-vector product `(..., m, n) @ (..., n) -> (..., m)`.
@@ -1861,7 +1861,7 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
     if batch.contains(&0) {
         return Array::zeros(real_dt, &out_shape, Order::C);
     }
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     if m == 0 || n == 0 {
         return Array::zeros(real_dt, &out_shape, Order::C);
     }
@@ -2134,7 +2134,7 @@ pub fn cond(x: &Array, p: Option<MatrixNormOrd>) -> Result<Array> {
     if batch.contains(&0) {
         return Array::zeros(real_dt, batch, Order::C);
     }
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     if !crate::manip::all_finite(x) {
         // NumPy: NaN for a matrix with a NaN, and infinity where the result is NaN otherwise.
         let all = reshape_c(x, &[batch_count, m, n])?;
@@ -2223,7 +2223,7 @@ fn identity_stack(dtype: DType, batch: &[usize], m: usize) -> Result<Array> {
     if out.is_empty() {
         return Ok(out);
     }
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let one = Scalar::one(dtype)?;
     let mat_len = m * m;
     let total_elems = batch_count * mat_len;
@@ -2262,7 +2262,7 @@ pub fn matrix_power(a: &Array, n: impl Into<i128>) -> Result<Array> {
         return identity_stack(base.dtype(), batch, m);
     }
     if exp == 1 {
-        return Ok(c_copy_if_needed(&base)?);
+        return c_copy_if_needed(&base);
     }
     let mut acc: Option<Array> = None;
     while exp > 0 {
@@ -2336,7 +2336,7 @@ pub fn matrix_rank_with(a: &Array, tol: Option<Tolerance<'_>>, hermitian: bool) 
     if batch.contains(&0) {
         return Array::zeros(INTP, batch, Order::C);
     }
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let k = m.min(n);
     if k == 0 {
         return Array::zeros(INTP, batch, Order::C);
@@ -2956,7 +2956,7 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
             Array::zeros(real_dt, batch, Order::C)?,
         ));
     }
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     if m == 0 {
         let ones = vec![1.0f64; batch_count];
         let zeros = vec![0.0f64; batch_count];
@@ -3168,7 +3168,7 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
         };
         return Ok((q, Array::zeros(work_dt, &r_shape, Order::C)?));
     }
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3366,7 +3366,7 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
         return Ok((u, Array::zeros(real_dt, &s_shape, Order::C)?, vh));
     }
 
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3474,7 +3474,7 @@ pub fn svdvals(a: &Array) -> Result<Array> {
         return Array::zeros(real_dt, &s_shape, Order::C);
     }
 
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3533,7 +3533,7 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
         ));
     }
 
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3618,7 +3618,7 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
         return Array::zeros(real_dt, &w_shape, Order::C);
     }
 
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3677,7 +3677,7 @@ pub fn eig(a: &Array) -> Result<Eig> {
         });
     }
 
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -3773,7 +3773,7 @@ pub(crate) fn real_or_complex_eigvals(a: &Array) -> Result<EigVals> {
         return Array::zeros(work_dt, &val_shape, Order::C);
     }
 
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
     let big = a.len() >= 1 << 20;
 
@@ -4013,7 +4013,7 @@ pub fn pinv_with(a: &Array, rcond: Option<&Array>, hermitian: bool) -> Result<Ar
     if a.is_empty() {
         return Array::zeros(work_dt, &out_shape, Order::C);
     }
-    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let rconds = match rcond {
         None => vec![m.max(n) as f64 * eps; batch_count],
         Some(r) => array_to_c_vec::<f64>(&cast_array(r, DType::F64)?.broadcast_to(batch)?)?,

@@ -540,7 +540,7 @@ impl Array {
             return Err(Error::TooManyDims(ndim));
         }
         if ndim == 0 {
-            return Ok(self.try_copy(Order::C)?);
+            return self.try_copy(Order::C);
         }
         let mut out_shape = vec![1usize; ndim];
         let a_lead = ndim - self.ndim();

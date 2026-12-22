@@ -506,7 +506,7 @@ fn shift_impl(a: &Array, axes: Option<&[isize]>, inverse: bool) -> Result<Array>
         return Array::alloc_k_order(a.dtype(), a.shape(), &[a]);
     }
     if ndim == 0 || resolved_axes.is_empty() {
-        return Ok(a.try_copy_with(CopyOrder::K)?);
+        return a.try_copy_with(CopyOrder::K);
     }
     let shifts: Vec<isize> = resolved_axes
         .iter()

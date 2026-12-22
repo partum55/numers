@@ -64,8 +64,8 @@ fn bits(run: &[RawBool]) -> u64 {
     b
 }
 
-/// For the positions `i` in `0..m.len()` where `m` is true, in order, `one(i)` (when `block` is
-/// 1) or `many(i, ..)` writes the next `block` values of `out`, which holds exactly that many.
+/// Writes the next `block` values of `out` for each position `i` where `m` is true, in order: with
+/// `one(i)` when `block` is one, else with `many(i, ..)`. `out` holds exactly that many.
 /// Another thread may write `m` after it was counted: what no longer fits is dropped.
 #[inline(always)]
 fn compact<T: Copy>(

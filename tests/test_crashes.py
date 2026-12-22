@@ -112,7 +112,7 @@ KINDS = {
         "int(next(iter(big(M))))",
         "list(big(M))",
         "np.concatenate(big())",
-        "np.column_stack(big())",
+        ("np.column_stack(big())", "MemoryError"),
         "np.digitize(big(M), big(M))",
         "np.ediff1d(big(M), big(M))",
         "np.asarray([big(M)])",
@@ -248,13 +248,26 @@ ENDLESS = [
     "np.busday_count([big(M)], np.arange(3))",
 ]
 
+# NumPy itself takes all memory on these under Python 3.14, so only numers is run.
+NUMPY_TAKES_ALL = [
+    "np.column_stack(big())",
+    "np.unstack(big(M))",
+    "np.broadcast_to(np.arange(3), range(M))",
+    "np.indices(range(M))",
+    "np.outer(big(2**31), big(2**31))",
+]
+
 RUN = """
 import numpy, numers
 KINDS = (MemoryError, RecursionError, OverflowError, ValueError, TypeError, RuntimeError)
 out = []
-for case in json.loads(sys.stdin.read()):
+cases, numers_only = json.loads(sys.stdin.read())
+for case in cases:
     raised = []
     for module in (numpy, numers):
+        if module is numpy and case in numers_only:
+            raised.append(None)
+            continue
         try:
             globals()["np"] = module
             exec(case, dict(globals()))
@@ -276,7 +289,7 @@ def run(code, stdin=""):
 @pytest.mark.parametrize("kind", KINDS)
 def test_raises_and_does_not_crash(kind):
     cases = [c if isinstance(c, tuple) else (c, None) for c in KINDS[kind]]
-    got = json.loads(run(PRELUDE + RUN, json.dumps([c for c, _ in cases])).splitlines()[-1])
+    got = json.loads(run(PRELUDE + RUN, json.dumps([[c for c, _ in cases], NUMPY_TAKES_ALL])).splitlines()[-1])
     wrong = {
         case: {"numpy": numpy, "numers": numers}
         for (case, instead), (numpy, numers) in zip(cases, got)

@@ -344,7 +344,7 @@ pub fn astype_with(
         return Ok(a.clone());
     }
     if a.dtype() == dtype {
-        return Ok(a.try_copy_with(order)?);
+        return a.try_copy_with(order);
     }
     let out = empty_like(a, Some(dtype), order, None)?;
     cast_into_array(a, &out, casting == Casting::Unsafe)?;
@@ -965,7 +965,7 @@ fn number_bytes(a: &Array) -> Result<Array> {
 /// ```
 pub fn byteswap(a: &Array) -> Result<Array> {
     if matches!(a.dtype(), DType::Bytes(_) | DType::Opaque { .. }) {
-        return Ok(a.try_copy_with(CopyOrder::K)?); // single bytes have no order
+        return a.try_copy_with(CopyOrder::K); // single bytes have no order
     }
     if a.dtype().fields().is_some() {
         // Every field, whatever its byte order.
@@ -1455,7 +1455,7 @@ fn put_cyclic(
 /// `vals` cast to the dtype of `a`, flat in C order, apart from any memory of `a`.
 fn flat_values(a: &Array, vals: &Array) -> Result<Array> {
     let safe = detach_if_shares(a, vals)?;
-    Ok(c_order(&ravel_c(&cast_checked_array(&safe, a.dtype())?)?)?)
+    c_order(&ravel_c(&cast_checked_array(&safe, a.dtype())?)?)
 }
 
 fn values_for(a: &Array, vals: &Array) -> Result<Vec<Scalar>> {

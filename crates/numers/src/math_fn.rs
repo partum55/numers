@@ -87,7 +87,7 @@ fn to_f64_vec(a: &Array) -> Result<Vec<f64>> {
         return Err(Error::InvalidValue);
     }
     let f = cast_checked_array(a, DType::F64)?;
-    Ok(f.values::<f64>()?)
+    f.values::<f64>()
 }
 
 fn to_c128_vec(a: &Array) -> Result<Vec<Complex<f64>>> {
@@ -113,7 +113,7 @@ fn rounded(a: &Array, decimals: i32) -> Result<Array> {
     // Past the range of the dtype the factor is infinite and, as in NumPy, the result NaN. Integers
     // round through f64 and wrap back.
     if dtype == DType::Bool || (decimals >= 0 && dtype.is_integer()) {
-        return Ok(a.try_copy_with(CopyOrder::K)?);
+        return a.try_copy_with(CopyOrder::K);
     }
     let factor = 10f64.powf(f64::from(decimals).abs());
     match dtype {
@@ -654,7 +654,7 @@ fn diff_compute(a: &Array, n: usize, ax: usize) -> Result<Array> {
         Ufunc::Subtract
     };
     if n == 0 {
-        return Ok(a.try_copy_with(CopyOrder::K)?);
+        return a.try_copy_with(CopyOrder::K);
     }
     let mut cur = a.clone();
     for _ in 0..n {

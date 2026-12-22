@@ -228,11 +228,11 @@ fn fit_mask(mask: &Array, dtype: DType, shape: &[usize]) -> Result<Array> {
         return crate::shape::reshape(&m, shape, Order::C, None);
     }
     if m.len() == 1 {
-        return Ok(m
+        return m
             .reshape(&[])
             .unwrap_or(m)
             .broadcast_to(shape)?
-            .try_copy(Order::C)?);
+            .try_copy(Order::C);
     }
     Err(Error::Value(format!(
         "Mask and data not compatible: data size is {n}, mask size is {}.",
@@ -586,7 +586,7 @@ impl MaskedArray {
     pub fn compressed(&self) -> Result<Array> {
         let flat = self.data.ravel(Order::C)?;
         let Some(mask) = &self.mask else {
-            return Ok(flat.try_copy(Order::C)?);
+            return flat.try_copy(Order::C);
         };
         let keep = not(&mask.ravel(Order::C)?)?;
         match flat.get(&[IndexItem::BoolMask(keep)])? {
@@ -1096,7 +1096,7 @@ impl MaskedArray {
                     ..Default::default()
                 };
                 let hit = reduce_with(m, Reduction::Any, Some(&[axis as isize]), keep)?;
-                Ok(hit.broadcast_to(m.shape())?.try_copy(Order::C)?)
+                hit.broadcast_to(m.shape())?.try_copy(Order::C)
             };
             am = spread(&am, am.ndim() - 1)?;
             bm = spread(&bm, bm.ndim().saturating_sub(2))?;
@@ -1246,7 +1246,7 @@ impl MaskedArray {
         let free = |lane: usize, i: usize| mask.as_ref().is_none_or(|m| m[lane * len + i] == 0);
         let dtype = self.data.dtype();
         let lanes_of = |to: DType| -> Result<Array> {
-            Ok(self.data.permute(&perm)?.astype(to)?.try_copy(Order::C)?)
+            self.data.permute(&perm)?.astype(to)?.try_copy(Order::C)
         };
         let (data, gone): (Array, Vec<u8>) = if dtype.is_complex() {
             use crate::Complex;
@@ -1991,7 +1991,7 @@ pub fn diff(
     let mut edge = a.shape().to_vec();
     edge[ax] = 1;
     let end = |e: &MaskedArray| match e.data.ndim() {
-        0 => e.map(|x| Ok(x.broadcast_to(&edge)?.try_copy(Order::C)?)),
+        0 => e.map(|x| x.broadcast_to(&edge)?.try_copy(Order::C)),
         _ => Ok(e.clone()),
     };
     let (first, last) = (prepend.map(end).transpose()?, append.map(end).transpose()?);

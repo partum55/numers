@@ -85,8 +85,8 @@ impl Narrowing {
                     16 => small && f16::from_f64(x).to_f64() != x,
                     _ => small & (f64::from(x as f32) != x),
                 };
-                u8::from((m >= over) & (m < f64::INFINITY)) * FpFlags::OVER.bits()
-                    | u8::from(under) * FpFlags::UNDER.bits()
+                (u8::from((m >= over) & (m < f64::INFINITY)) * FpFlags::OVER.bits())
+                    | (u8::from(under) * FpFlags::UNDER.bits())
             }
         }
     }

@@ -42,7 +42,9 @@ _PLAIN = (dict, str, bytes, type, type(None), _n.dtype)  # compared as a whole, 
 
 
 def _is_array(x):
-    """Whether ``x`` is an array, of numers or of another library."""
+    """Whether ``x`` is an array, of numers or of another library (and not a class of arrays)."""
+    if isinstance(x, type):
+        return False
     return isinstance(x, _n.Array) or (hasattr(x, "__array__") and getattr(x, "ndim", 0) > 0)
 
 

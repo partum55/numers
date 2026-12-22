@@ -1,6 +1,7 @@
 """Small utilities: callables over arrays (``vectorize``, ``apply_along_axis``), dtype queries."""
 
 import builtins as _b
+import numbers as _numbers
 from types import GenericAlias as _GenericAlias
 
 from . import _numers as _n
@@ -18,7 +19,7 @@ def isfortran(a):
 
 
 def isscalar(element):
-    return isinstance(element, (_s.generic, int, float, complex, str, bytes))
+    return isinstance(element, (_s.generic, _numbers.Number, str, bytes, memoryview))
 
 
 def iterable(y):

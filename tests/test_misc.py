@@ -1,5 +1,7 @@
 """numers.testing and small utilities (expected values checked against NumPy 2.x)."""
 
+import decimal
+import fractions
 import gzip
 import io
 import operator
@@ -655,3 +657,13 @@ def test_names_left_out_by_design():
     with pytest.raises(AttributeError, match="numers has no C API"):
         nr.get_include
     assert type(nr.zeros(2).flat) is nr.flatiter
+
+
+def test_assert_equal_of_classes_and_of_scalars_of_other_libraries():
+    nr.testing.assert_equal(nr.ndarray, nr.Array)
+    with pytest.raises(AssertionError):
+        nr.testing.assert_equal(nr.Array, nr.float64)
+    for actual, desired in ((np.int32(7), nr.int32(7)), (np.int64(1), 1), (np.float16(1.5), 1.5)):
+        nr.testing.assert_equal(actual, desired)
+    for x in (np.int32(7), np.float16(1), fractions.Fraction(1, 2), decimal.Decimal(1), [1], nr.arange(1)):
+        assert nr.isscalar(x) == np.isscalar(x if not isinstance(x, nr.Array) else np.arange(1)), x

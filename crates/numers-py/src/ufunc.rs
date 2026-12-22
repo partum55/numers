@@ -39,7 +39,11 @@ fn overridden<'py>(
     out: Option<&Obj<'py>>,
     kw: &Bound<'py, PyDict>,
 ) -> PyResult<Option<Py<PyAny>>> {
-    let Some(h) = args.iter().chain(out).find_map(hook) else {
+    let Some(h) = args
+        .iter()
+        .find_map(hook)
+        .or_else(|| out.and_then(out_hook))
+    else {
         return Ok(None);
     };
     if let Some(o) = out {
@@ -47,6 +51,26 @@ fn overridden<'py>(
     }
     let r = h.call1((name, PyTuple::new(py, args)?, kw))?;
     Ok((!r.is(py.NotImplemented())).then(|| r.unbind()))
+}
+
+/// The [`hook`] of `out=`, one object or a tuple of them.
+fn out_hook<'py>(out: &Obj<'py>) -> Option<Obj<'py>> {
+    match out.cast::<PyTuple>() {
+        Ok(t) => t.iter().find_map(|o| hook(&o)),
+        Err(_) => hook(out),
+    }
+}
+
+/// `a += b` where `b` overrides ufuncs (NEP 13): the ufunc with `out=a`, as NumPy calls it. `false`
+/// if it does not, or has `__array_ufunc__ = None` (a masked array), which in-place operators refuse.
+/// The result of the call is dropped: `a` stays `a`.
+pub fn overridden_inplace<'py>(name: &str, slf: &Obj<'py>, other: &Obj<'py>) -> PyResult<bool> {
+    if hook(other).is_none() || other.getattr("__array_ufunc__").is_ok_and(|f| f.is_none()) {
+        return Ok(false);
+    }
+    let py = slf.py();
+    let args = [slf.clone(), other.clone()];
+    Ok(overridden(name, py, &args, Some(slf), &PyDict::new(py))?.is_some())
 }
 
 /// The `__numers_ufunc__` of the type of `o`, for objects that are not arrays or numbers.
@@ -844,7 +868,7 @@ impl PyUfunc {
                 PyTuple::new(py, given)?.into_any()
             });
         }
-        if args.iter().chain(out.given()).any(|a| hook(a).is_some()) {
+        if args.iter().any(|a| hook(a).is_some()) || out.given().and_then(out_hook).is_some() {
             let kw = match kwargs {
                 Some(k) => k.copy()?,
                 None => PyDict::new(py),

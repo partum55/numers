@@ -84,7 +84,15 @@ class _NumpyDType:
     """Lets NumPy take a scalar type or a scalar as a dtype: ``numpy.zeros(3, dtype=numers.float32)``."""
 
     def __get__(self, obj, cls):
-        return cls.dtype.__numpy_dtype__
+        # Classes of flexible length and of times have `dtype` per instance, and `_dtype` for the class.
+        dtype = obj.dtype if obj is not None else getattr(cls, "_dtype", getattr(cls, "dtype", None))
+        if not isinstance(dtype, _n.dtype):
+            raise AttributeError("__numpy_dtype__")  # an abstract class has no dtype
+        return dtype.__numpy_dtype__
+
+    def __set__(self, obj, value):
+        # A data descriptor, so that `pydoc` does not take it for a method of the abstract classes.
+        raise AttributeError("__numpy_dtype__ is read-only")
 
 
 class generic:

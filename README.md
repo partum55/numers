@@ -82,7 +82,7 @@ np.random.default_rng(42).normal(size=3)
 - For dates and times: `diff`, `clip`, `histogram`, `median`, `percentile` and the `nan*` functions, and time zones
   in date strings.
 - Structured masked arrays, and `numpy.char.split`, `rsplit` and `splitlines`, which need object arrays.
-- `memmap` and `load(mmap_mode=...)`, `nditer` and `longdouble`.
+- `memmap` and `load(mmap_mode=...)`, and `nditer`. `longdouble` is `float64`.
 - The object dtype, `StringDType` and non-native byte order are not planned.
 
 The full list is in [COMPATIBILITY.md](https://github.com/partum55/numers/blob/main/COMPATIBILITY.md#not-yet-implemented).

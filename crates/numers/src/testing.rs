@@ -70,53 +70,53 @@ pub struct AssertionDiff {
     pub operands: Vec<(&'static str, String)>,
 }
 
-impl fmt::Display for AssertionDiff {
+impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let num = |x: Scalar| {
             let a = Array::from_scalar(x).expect("a scalar");
             array2string(&a, &get_printoptions(), " ", "")
         };
+        match self {
+            Reason::Shapes(a, b) => write!(f, "(shapes {}, {} mismatch)", tuple(a), tuple(b)),
+            Reason::DTypes(a, b) => write!(f, "(dtypes {}, {} mismatch)", a.name(), b.name()),
+            Reason::Location(what) => write!(f, "{what} location mismatch:"),
+            Reason::Invalid(e) => write!(f, "{e}"),
+            Reason::Mismatch(m) => {
+                let pct = 100.0 * m.mismatched as f64 / m.total as f64;
+                let pct = format_printf("%.3g", &[Scalar::F64(pct)]).map_err(|_| fmt::Error)?;
+                write!(
+                    f,
+                    "Mismatched elements: {} / {} ({pct}%)",
+                    m.mismatched, m.total
+                )?;
+                if let Some(abs) = m.max_abs {
+                    write!(
+                        f,
+                        "\nMax absolute difference among violations: {}",
+                        num(abs)
+                    )?;
+                }
+                if let Some(rel) = m.max_rel {
+                    write!(
+                        f,
+                        "\nMax relative difference among violations: {}",
+                        num(Scalar::F64(rel))
+                    )?;
+                }
+                Ok(())
+            }
+            // The header says it all.
+            Reason::Ulp { .. } | Reason::Digits => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for AssertionDiff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &*self.reason {
             Reason::Ulp { .. } => return write!(f, "{}", self.header),
             Reason::Digits => write!(f, "\n{}", self.header)?,
-            reason => {
-                write!(f, "\n{}\n\n", self.header)?;
-                match reason {
-                    Reason::Shapes(a, b) => {
-                        write!(f, "(shapes {}, {} mismatch)", tuple(a), tuple(b))?
-                    }
-                    Reason::DTypes(a, b) => {
-                        write!(f, "(dtypes {}, {} mismatch)", a.name(), b.name())?
-                    }
-                    Reason::Location(what) => write!(f, "{what} location mismatch:")?,
-                    Reason::Invalid(e) => write!(f, "{e}")?,
-                    Reason::Mismatch(m) => {
-                        let pct = 100.0 * m.mismatched as f64 / m.total as f64;
-                        let pct =
-                            format_printf("%.3g", &[Scalar::F64(pct)]).map_err(|_| fmt::Error)?;
-                        write!(
-                            f,
-                            "Mismatched elements: {} / {} ({pct}%)",
-                            m.mismatched, m.total
-                        )?;
-                        if let Some(abs) = m.max_abs {
-                            write!(
-                                f,
-                                "\nMax absolute difference among violations: {}",
-                                num(abs)
-                            )?;
-                        }
-                        if let Some(rel) = m.max_rel {
-                            write!(
-                                f,
-                                "\nMax relative difference among violations: {}",
-                                num(Scalar::F64(rel))
-                            )?;
-                        }
-                    }
-                    Reason::Ulp { .. } | Reason::Digits => unreachable!("handled above"),
-                }
-            }
+            reason => write!(f, "\n{}\n\n{reason}", self.header)?,
         }
         for (name, repr) in &self.operands {
             write!(f, "\n {name}: {repr}")?;
@@ -230,6 +230,97 @@ fn passes(test: Test, x: V, y: V) -> bool {
     }
 }
 
+/// The operands of `assert_array_compare` have one shape, or one of them is 0-d; with `strict`, one shape
+/// and one dtype.
+fn comparable(x: &Array, y: &Array, strict: bool) -> Result<(), Reason> {
+    let same_shape = x.shape() == y.shape();
+    if strict && !(same_shape && x.dtype() == y.dtype())
+        || !strict && !(same_shape || x.ndim() == 0 || y.ndim() == 0)
+    {
+        return Err(if same_shape {
+            Reason::DTypes(x.dtype(), y.dtype())
+        } else {
+            Reason::Shapes(x.shape().to_vec(), y.shape().to_vec())
+        });
+    }
+    Ok(())
+}
+
+/// The shape of a comparison and its elements side by side, a 0-d operand repeated.
+#[allow(clippy::type_complexity)]
+fn pairs(x: &Array, y: &Array, mode: Mode) -> Result<(Vec<usize>, Vec<(V, V)>), Error> {
+    let shape = if x.ndim() == 0 { y.shape() } else { x.shape() }.to_vec();
+    let (x, y) = (x.broadcast_to(&shape)?, y.broadcast_to(&shape)?);
+    let pairs = (0..x.len())
+        .map(|i| Ok((value(x.item_flat(i)?, mode), value(y.item_flat(i)?, mode))))
+        .collect::<Result<_, Error>>()?;
+    Ok((shape, pairs))
+}
+
+/// Where both operands have a NaN (`equal_nan`) or the same infinity (`equal_inf`); the error names
+/// the one that is at different places.
+fn same_places(
+    pairs: &[(V, V)],
+    equal_nan: bool,
+    equal_inf: bool,
+) -> Result<Vec<bool>, &'static str> {
+    let mut flagged = vec![false; pairs.len()];
+    let mut locate = |what: &'static str, test: &dyn Fn(V) -> bool| {
+        for (i, &(a, b)) in pairs.iter().enumerate() {
+            match (test(a), test(b)) {
+                (true, true) => flagged[i] = true,
+                (false, false) => {}
+                _ => return Err(what),
+            }
+        }
+        Ok(())
+    };
+    if equal_nan {
+        locate("nan", &|v| v.is_nan())?;
+    }
+    if equal_inf {
+        locate("+inf", &|v| v.equals(f64::INFINITY))?;
+        locate("-inf", &|v| v.equals(f64::NEG_INFINITY))?;
+    }
+    Ok(flagged)
+}
+
+/// What `assert_array_compare` checks before a comparison given by the caller: the shapes (and, with
+/// `strict`, dtypes), and that NaNs and infinities of numbers are at the same places. Returns those
+/// places as a boolean array; they pass whatever the comparison says.
+///
+/// ```
+/// use numers::Array;
+/// use numers::testing::{Reason, same_locations};
+///
+/// let x = Array::from_vec(vec![f64::NAN, 1.0], &[2])?;
+/// let y = Array::from_vec(vec![1.0, 1.0], &[2])?;
+/// assert_eq!(same_locations(&x, &y, true, true, false).unwrap_err(), Reason::Location("nan"));
+/// let same = same_locations(&x, &x, true, true, false).unwrap();
+/// assert_eq!(same.shape(), [2]);
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn same_locations(
+    x: &Array,
+    y: &Array,
+    equal_nan: bool,
+    equal_inf: bool,
+    strict: bool,
+) -> Result<Array, Reason> {
+    comparable(x, y, strict)?;
+    let shape = if x.ndim() == 0 { y.shape() } else { x.shape() };
+    let flagged = if x.dtype().is_numeric() && y.dtype().is_numeric() {
+        let complex = x.dtype().is_complex() || y.dtype().is_complex();
+        let mode = if complex { Mode::Complex } else { Mode::Float };
+        let (_, pairs) = pairs(x, y, mode).map_err(Reason::Invalid)?;
+        same_places(&pairs, equal_nan, equal_inf).map_err(Reason::Location)?
+    } else {
+        vec![false; shape.iter().product()]
+    };
+    let flagged: Vec<RawBool> = flagged.into_iter().map(RawBool::from).collect();
+    Array::from_vec(flagged, shape).map_err(Reason::Invalid)
+}
+
 struct Check<'a> {
     header: String,
     names: [&'static str; 2],
@@ -267,7 +358,12 @@ impl Check<'_> {
         };
         let invalid = |e| self.fail(Reason::Invalid(e));
         let args = [Arg::Array(self.x), Arg::Array(self.y)];
-        let held = crate::ufunc::call(op, &args, None).map_err(invalid)?.array;
+        let records = self.x.dtype().kind_char() == 'V' && self.y.dtype().kind_char() == 'V';
+        let held = if records && op == Ufunc::Equal {
+            crate::structured::compare(self.x, self.y, false).map_err(invalid)?
+        } else {
+            crate::ufunc::call(op, &args, None).map_err(invalid)?.array
+        };
         let held: Vec<RawBool> = held.to_vec().ok_or_else(|| invalid(Error::InvalidValue))?;
         let failing: Vec<usize> = (0..held.len()).filter(|&i| !bool::from(held[i])).collect();
         let Some(&first) = failing.first() else {
@@ -296,16 +392,7 @@ impl Check<'_> {
     /// NumPy's `assert_array_compare`.
     fn run(&self) -> Result<(), AssertionDiff> {
         let (x, y) = (self.x, self.y);
-        let same_shape = x.shape() == y.shape();
-        if self.strict && !(same_shape && x.dtype() == y.dtype())
-            || !self.strict && !(same_shape || x.ndim() == 0 || y.ndim() == 0)
-        {
-            return Err(self.fail(if same_shape {
-                Reason::DTypes(x.dtype(), y.dtype())
-            } else {
-                Reason::Shapes(x.shape().to_vec(), y.shape().to_vec())
-            }));
-        }
+        comparable(x, y, self.strict).map_err(|r| self.fail(r))?;
         if !x.dtype().is_numeric() || !y.dtype().is_numeric() {
             return self.run_elements();
         }
@@ -321,44 +408,10 @@ impl Check<'_> {
                 "ordering complex numbers",
             ))));
         }
-        let shape = if x.ndim() == 0 { y.shape() } else { x.shape() }.to_vec();
-        let broadcast = |a: &Array| {
-            a.broadcast_to(&shape)
-                .map_err(|e| self.fail(Reason::Invalid(e)))
-        };
-        let (bx, by) = (broadcast(x)?, broadcast(y)?);
-        let read = |a: &Array, i| {
-            a.item_flat(i)
-                .map(|s| value(s, mode))
-                .map_err(|e| self.fail(Reason::Invalid(e)))
-        };
-        let n = bx.len();
-        let mut pairs = Vec::with_capacity(n);
-        for i in 0..n {
-            pairs.push((read(&bx, i)?, read(&by, i)?));
-        }
-
-        let mut flagged = vec![false; n];
-        let mut locate = |what: &'static str, test: &dyn Fn(V) -> bool| {
-            for (i, &(a, b)) in pairs.iter().enumerate() {
-                match (test(a), test(b)) {
-                    (true, true) => flagged[i] = true,
-                    (false, false) => {}
-                    _ => return Err(what),
-                }
-            }
-            Ok(())
-        };
-        let mut found = Ok(());
-        if self.equal_nan {
-            found = found.and_then(|()| locate("nan", &|v| v.is_nan()));
-        }
-        if self.equal_inf {
-            found = found
-                .and_then(|()| locate("+inf", &|v| v.equals(f64::INFINITY)))
-                .and_then(|()| locate("-inf", &|v| v.equals(f64::NEG_INFINITY)));
-        }
-        found.map_err(|what| self.fail(Reason::Location(what)))?;
+        let (shape, pairs) = pairs(x, y, mode).map_err(|e| self.fail(Reason::Invalid(e)))?;
+        let n = pairs.len();
+        let flagged = same_places(&pairs, self.equal_nan, self.equal_inf)
+            .map_err(|what| self.fail(Reason::Location(what)))?;
 
         let failing: Vec<usize> = (0..n)
             .filter(|&i| !flagged[i] && !passes(self.test, pairs[i].0, pairs[i].1))
@@ -553,12 +606,14 @@ pub fn assert_array_max_ulp(
             x.to_vec::<f32>()
                 .expect("F32")
                 .iter()
+                .map(|v| if v.is_nan() { f32::NAN } else { *v }) // all NaNs are one
                 .map(|v| ordered(i64::from(v.to_bits() as i32), i64::from(i32::MIN)))
                 .collect()
         } else {
             x.to_vec::<f64>()
                 .expect("F64")
                 .iter()
+                .map(|v| if v.is_nan() { f64::NAN } else { *v })
                 .map(|v| ordered(v.to_bits() as i64, i64::MIN))
                 .collect()
         })
@@ -584,9 +639,55 @@ pub fn assert_array_max_ulp(
     })
 }
 
+/// `numpy.testing.assert_array_almost_equal_nulp`: `|x - y| <= nulp * spacing(max(|x|, |y|))`.
+pub fn assert_array_almost_equal_nulp(
+    x: &Array,
+    y: &Array,
+    nulp: f64,
+) -> Result<(), AssertionDiff> {
+    let fail = |header: String, reason: Reason| AssertionDiff {
+        header,
+        reason: Box::new(reason),
+        operands: Vec::new(),
+    };
+    let invalid = |e: Error| {
+        fail(
+            "Arrays cannot be compared in ULP".into(),
+            Reason::Invalid(e),
+        )
+    };
+    let run = |op, args: &[&Array]| -> Result<Array, AssertionDiff> {
+        let args: Vec<Arg> = args.iter().map(|a| Arg::Array(a)).collect();
+        Ok(crate::ufunc::call(op, &args, None).map_err(invalid)?.array)
+    };
+    let (ax, ay) = (run(Ufunc::Absolute, &[x])?, run(Ufunc::Absolute, &[y])?);
+    let gap = run(Ufunc::Spacing, &[&run(Ufunc::Maximum, &[&ax, &ay])?])?;
+    let diff = run(Ufunc::Absolute, &[&run(Ufunc::Subtract, &[x, y])?])?;
+    let floats = |a: &Array| -> Result<Vec<f64>, AssertionDiff> {
+        let a = a.astype(DType::F64).map_err(invalid)?;
+        Ok(a.to_vec().expect("F64"))
+    };
+    let (gap, diff) = (floats(&gap)?, floats(&diff)?);
+    if diff.iter().zip(&gap).all(|(d, s)| *d <= nulp * s) {
+        return Ok(());
+    }
+    let g = |v: f64| format_printf("%g", &[Scalar::F64(v)]).unwrap_or_else(|_| v.to_string());
+    let max = diff
+        .iter()
+        .zip(&gap)
+        .map(|(d, s)| d / s)
+        .fold(0.0, |m: f64, r| if r > m || r.is_nan() { r } else { m });
+    let mut header = format!("Arrays are not equal to {} ULP", g(nulp));
+    if !x.dtype().is_complex() && !y.dtype().is_complex() {
+        header += &format!(" (max is {})", g(max));
+    }
+    Err(fail(header, Reason::Ulp { maxulp: nulp, max }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Order;
 
     fn arr(v: &[f64]) -> Array {
         Array::from_vec(v.to_vec(), &[v.len()]).unwrap()
@@ -618,5 +719,35 @@ mod tests {
         assert!(assert_approx_equal(1.2341, 1.2342, 4).is_ok());
         assert!(assert_array_max_ulp(&arr(&[1.0]), &arr(&[1.0 + f64::EPSILON]), 1.0, None).is_ok());
         assert!(assert_array_max_ulp(&arr(&[-0.0]), &arr(&[0.0]), 0.0, None).is_ok());
+        let nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        assert!(assert_array_max_ulp(&arr(&[nan]), &arr(&[-f64::NAN]), 0.0, None).is_ok());
+        let d = DType::parse("i4,f8").unwrap();
+        let (a, b) = (
+            Array::zeros(d, &[2], Order::C).unwrap(),
+            Array::ones(DType::I32, &[2], Order::C).unwrap(),
+        );
+        assert!(assert_array_equal(&a, &a, true).is_ok());
+        let c = a.copy(Order::C);
+        crate::structured::set_field(&c, "f0", &b).unwrap();
+        assert!(assert_array_equal(&a, &c, true).is_err());
+    }
+
+    #[test]
+    fn locations_must_match() {
+        let inf = f64::INFINITY;
+        let places =
+            |a: f64, b: f64| same_locations(&arr(&[a]), &arr(&[b]), true, true, false).map(drop);
+        assert_eq!(places(-inf, inf), Err(Reason::Location("+inf")));
+        assert_eq!(places(f64::NAN, 1.0), Err(Reason::Location("nan")));
+        assert_eq!(places(-inf, -inf), Ok(()));
+    }
+
+    #[test]
+    fn nulp() {
+        let near = |b: f64, n| assert_array_almost_equal_nulp(&arr(&[1.0]), &arr(&[b]), n);
+        assert!(near(1.0 + f64::EPSILON, 1.0).is_ok());
+        let e = near(1.0 + 3.0 * f64::EPSILON, 1.0).unwrap_err();
+        assert_eq!(e.to_string(), "Arrays are not equal to 1 ULP (max is 3)");
+        assert!(near(f64::NAN, 1.0).is_err());
     }
 }

@@ -8,6 +8,7 @@ mod create;
 mod datetime;
 mod dtype;
 mod error;
+mod extras;
 #[allow(unsafe_code)]
 mod ffi;
 mod fft;
@@ -153,6 +154,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(indexing::unpackbits, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::_pad, m)?)?;
     m.add_function(wrap_pyfunction!(misc::_assert, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::_same_locations, m)?)?;
     m.add_function(wrap_pyfunction!(misc::base_repr, m)?)?;
     m.add_function(wrap_pyfunction!(misc::binary_repr, m)?)?;
     m.add_function(wrap_pyfunction!(misc::format_float_positional, m)?)?;
@@ -228,5 +230,6 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(datetime::busday_count, m)?)?;
     m.add_function(wrap_pyfunction!(datetime::is_busday, m)?)?;
     ma::register(m)?;
+    extras::register(m)?;
     Ok(())
 }

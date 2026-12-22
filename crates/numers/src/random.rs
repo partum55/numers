@@ -18,6 +18,7 @@ use crate::{
     broadcast_shapes, resolve_axis,
 };
 
+pub use crate::random_bitgen::{Pcg64Dxsm, Philox, Sfc64};
 pub use crate::random_legacy::RandomState;
 pub use crate::random_mt19937::Mt19937;
 
@@ -2716,9 +2717,9 @@ const MIX_MULT_R: u32 = 0x4973_f715;
 const XSHIFT: u32 = 16;
 const DEFAULT_POOL_SIZE: usize = 4;
 
-const PCG_MULT: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
+pub(crate) const PCG_MULT: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
 /// NumPy's `PCG64.jumped` step: about `2**128` times the golden ratio.
-const PCG_JUMP: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
+pub(crate) const PCG_JUMP: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
 
 fn hashmix(value: u32, hash_const: &mut u32) -> u32 {
     let mut v = value ^ *hash_const;
@@ -2888,6 +2889,22 @@ pub struct BitBuffer {
     left: u32,
 }
 
+/// The state of a 128-bit LCG `delta` steps ahead, in `O(log delta)` time.
+pub(crate) fn pcg_advance(state: u128, inc: u128, mult: u128, mut delta: u128) -> u128 {
+    let (mut cur_mult, mut cur_plus) = (mult, inc);
+    let (mut acc_mult, mut acc_plus) = (1u128, 0u128);
+    while delta > 0 {
+        if delta & 1 != 0 {
+            acc_mult = acc_mult.wrapping_mul(cur_mult);
+            acc_plus = acc_plus.wrapping_mul(cur_mult).wrapping_add(cur_plus);
+        }
+        cur_plus = cur_mult.wrapping_add(1).wrapping_mul(cur_plus);
+        cur_mult = cur_mult.wrapping_mul(cur_mult);
+        delta >>= 1;
+    }
+    acc_mult.wrapping_mul(state).wrapping_add(acc_plus)
+}
+
 /// Exact NumPy `PCG64` (`PCG-XSL-RR-128/64`) bit generator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pcg64 {
@@ -2963,21 +2980,8 @@ impl Pcg64 {
     }
 
     /// Advances the internal 128-bit LCG state by `delta` steps in `O(log delta)` time.
-    pub fn advance(&mut self, mut delta: u128) {
-        let mut cur_mult = PCG_MULT;
-        let mut cur_plus = self.inc;
-        let mut acc_mult = 1u128;
-        let mut acc_plus = 0u128;
-        while delta > 0 {
-            if delta & 1 != 0 {
-                acc_mult = acc_mult.wrapping_mul(cur_mult);
-                acc_plus = acc_plus.wrapping_mul(cur_mult).wrapping_add(cur_plus);
-            }
-            cur_plus = cur_mult.wrapping_add(1).wrapping_mul(cur_plus);
-            cur_mult = cur_mult.wrapping_mul(cur_mult);
-            delta >>= 1;
-        }
-        self.state = acc_mult.wrapping_mul(self.state).wrapping_add(acc_plus);
+    pub fn advance(&mut self, delta: u128) {
+        self.state = pcg_advance(self.state, self.inc, PCG_MULT, delta);
         self.has_uint32 = false;
         self.uinteger = 0;
     }
@@ -3004,6 +3008,22 @@ impl Pcg64 {
 pub enum BitGenerator {
     Pcg64(Pcg64),
     Mt19937(Box<Mt19937>),
+    Pcg64Dxsm(Pcg64Dxsm),
+    Philox(Box<Philox>),
+    Sfc64(Sfc64),
+}
+
+/// The same expression for whichever bit generator it is.
+macro_rules! each {
+    ($rng:expr, $r:ident => $e:expr) => {
+        match $rng {
+            BitGenerator::Pcg64($r) => $e,
+            BitGenerator::Mt19937($r) => $e,
+            BitGenerator::Pcg64Dxsm($r) => $e,
+            BitGenerator::Philox($r) => $e,
+            BitGenerator::Sfc64($r) => $e,
+        }
+    };
 }
 
 impl From<Pcg64> for BitGenerator {
@@ -3018,40 +3038,46 @@ impl From<Mt19937> for BitGenerator {
     }
 }
 
+impl From<Pcg64Dxsm> for BitGenerator {
+    fn from(rng: Pcg64Dxsm) -> Self {
+        Self::Pcg64Dxsm(rng)
+    }
+}
+
+impl From<Philox> for BitGenerator {
+    fn from(rng: Philox) -> Self {
+        Self::Philox(Box::new(rng))
+    }
+}
+
+impl From<Sfc64> for BitGenerator {
+    fn from(rng: Sfc64) -> Self {
+        Self::Sfc64(rng)
+    }
+}
+
 impl BitGenerator {
     /// The next 64 random bits.
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
-        match self {
-            Self::Pcg64(r) => r.next_u64(),
-            Self::Mt19937(r) => r.next_u64(),
-        }
+        each!(self, r => r.next_u64())
     }
 
     /// The next 32 random bits; of every 64 the low half comes first.
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
-        match self {
-            Self::Pcg64(r) => r.next_u32(),
-            Self::Mt19937(r) => r.next_u32(),
-        }
+        each!(self, r => r.next_u32())
     }
 
     /// `[0.0, 1.0)` with 53 bits.
     #[inline]
     pub fn next_f64(&mut self) -> f64 {
-        match self {
-            Self::Pcg64(r) => r.next_f64(),
-            Self::Mt19937(r) => r.next_f64(),
-        }
+        each!(self, r => r.next_f64())
     }
 
     #[inline]
     fn next_raw(&mut self) -> u64 {
-        match self {
-            Self::Pcg64(r) => r.next_raw(),
-            Self::Mt19937(r) => r.next_raw(),
-        }
+        each!(self, r => r.next_raw())
     }
 
     /// `buffered_bounded` by masked rejection, as the legacy `randint` draws.
@@ -3068,11 +3094,14 @@ impl BitGenerator {
         }
     }
 
-    /// What it was seeded from; `None` after legacy seeding.
+    /// What it was seeded from; `None` after legacy seeding or for a [`Philox`] made of a key.
     pub fn seed_seq(&self) -> Option<&SeedSequence> {
         match self {
             Self::Pcg64(r) => Some(&r.seed_seq),
+            Self::Pcg64Dxsm(r) => Some(&r.seed_seq),
+            Self::Sfc64(r) => Some(&r.seed_seq),
             Self::Mt19937(r) => r.seed_seq.as_ref(),
+            Self::Philox(r) => r.seed_seq.as_ref(),
         }
     }
 }
@@ -3230,7 +3259,7 @@ macro_rules! bit_draws {
     )*};
 }
 
-bit_draws!(Pcg64, Mt19937, BitGenerator);
+bit_draws!(Pcg64, Mt19937, Pcg64Dxsm, Philox, Sfc64, BitGenerator);
 
 /// Strategy for decomposing covariance matrix in [`Generator::multivariate_normal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3833,16 +3862,29 @@ impl Generator {
     /// # Panics
     /// After legacy seeding ([`Mt19937::from_seed`]), which leaves no `SeedSequence` to spawn from.
     pub fn spawn(&mut self, n_children: usize) -> Vec<Generator> {
+        fn kids<R: Into<BitGenerator>>(
+            seq: &mut SeedSequence,
+            n: usize,
+            make: fn(SeedSequence) -> R,
+        ) -> Vec<Generator> {
+            let kids = seq.spawn(n).into_iter();
+            kids.map(|ss| Generator::new(make(ss))).collect()
+        }
+        let (n, none) = (n_children, "a SeedSequence to spawn from");
         match &mut self.rng {
-            BitGenerator::Pcg64(r) => (r.seed_seq.spawn(n_children).into_iter())
-                .map(|ss| Generator::new(Pcg64::from_seed_sequence(ss)))
-                .collect(),
-            BitGenerator::Mt19937(r) => (r.seed_seq.as_mut())
-                .expect("a SeedSequence to spawn from")
-                .spawn(n_children)
-                .into_iter()
-                .map(|ss| Generator::new(Mt19937::from_seed_sequence(ss)))
-                .collect(),
+            BitGenerator::Pcg64(r) => kids(&mut r.seed_seq, n, Pcg64::from_seed_sequence),
+            BitGenerator::Pcg64Dxsm(r) => kids(&mut r.seed_seq, n, Pcg64Dxsm::from_seed_sequence),
+            BitGenerator::Sfc64(r) => kids(&mut r.seed_seq, n, Sfc64::from_seed_sequence),
+            BitGenerator::Mt19937(r) => kids(
+                r.seed_seq.as_mut().expect(none),
+                n,
+                Mt19937::from_seed_sequence,
+            ),
+            BitGenerator::Philox(r) => kids(
+                r.seed_seq.as_mut().expect(none),
+                n,
+                Philox::from_seed_sequence,
+            ),
         }
     }
 

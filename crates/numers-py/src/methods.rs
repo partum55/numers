@@ -1054,6 +1054,9 @@ impl PyArray {
     }
 
     fn __imatmul__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<()> {
+        if crate::ufunc::overridden_inplace("matmul", slf.as_any(), other)? {
+            return Ok(());
+        }
         let r = crate::array::_matmul(slf.as_any(), other)?;
         let r = r.bind(slf.py());
         let r = to_array(r, None)?.0;

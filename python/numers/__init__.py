@@ -46,7 +46,10 @@ from ._scalars import (bool, bytes_, character, complex64, complex128, complexfl
                        signedinteger, str_, timedelta64, uint8, uint16, uint32, uint64, unsignedinteger, void)
 from ._datetime import (busday_count, busday_offset, busdaycalendar, datetime_as_string, datetime_data, is_busday,
                         isnat)
+from ._info import info
+from ._numers import flatiter
 from . import lib, rec
+from . import ctypeslib, dtypes, emath, typing
 from .rec import recarray, record
 
 ndarray = Array
@@ -61,6 +64,9 @@ intp, uintp = int64, uint64
 int_, uint = intp, uintp
 half, single, double = float16, float32, float64
 csingle, cdouble = complex64, complex128
+# numers has no extended precision: its long doubles are doubles.
+longdouble = float128 = float64
+clongdouble = complex256 = complex128
 
 globals().update(_numers._ufuncs())
 abs, conj, bitwise_not, mod = absolute, conjugate, invert, remainder

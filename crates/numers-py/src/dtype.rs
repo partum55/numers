@@ -8,8 +8,8 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyMappingProxy, PySequence,
-    PyString, PyTuple, PyType,
+    PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyGenericAlias, PyInt, PyList, PyMappingProxy,
+    PyMemoryView, PySequence, PyString, PyTuple, PyType,
 };
 
 use numers::{DType, Field, INTP, StructLayout};
@@ -18,7 +18,7 @@ use crate::error::repr;
 
 /// A dtype, its `metadata`, and the shape that a field of several elements has in each record
 /// (empty for every dtype an array can have).
-#[pyclass(name = "dtype", module = "numers", frozen, mapping)]
+#[pyclass(name = "dtype", module = "numers", frozen, mapping, subclass)]
 pub struct PyDType(pub DType, Option<Py<PyDict>>, Vec<usize>);
 
 impl From<DType> for PyDType {
@@ -438,6 +438,70 @@ pub fn from_buffer_format(format: &str, itemsize: usize) -> Option<DType> {
     DType::parse(&format!("{kind}{itemsize}")).ok()
 }
 
+/// The dtype of the elements of a ctypes object (or array of them) that are structures or unions,
+/// whose buffer format says too little: a union exports plain bytes. `None` for other elements.
+pub fn ctypes_record(obj: &Bound<'_, PyAny>) -> PyResult<Option<DType>> {
+    let mut t = obj.get_type().into_any();
+    while t.hasattr("_length_")? {
+        t = t.getattr("_type_")?;
+    }
+    if !t.hasattr("_fields_")? {
+        return Ok(None);
+    }
+    to_dtype(&ctypes_spec(&t)?).map(Some)
+}
+
+/// What `numers.dtype` takes for the ctypes type `t` (NumPy's `_dtype_from_ctypes_type`).
+fn ctypes_spec<'py>(t: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let py = t.py();
+    let mut base = t.clone();
+    let mut shape: Vec<usize> = Vec::new();
+    while base.hasattr("_length_")? {
+        shape.push(base.getattr("_length_")?.extract()?);
+        base = base.getattr("_type_")?;
+    }
+    if !shape.is_empty() {
+        let shape = PyTuple::new(py, shape)?;
+        return Ok((ctypes_spec(&base)?, shape).into_pyobject(py)?.into_any());
+    }
+    let size: usize = py
+        .import("ctypes")?
+        .call_method1("sizeof", (t,))?
+        .extract()?;
+    let Ok(fields) = t.getattr("_fields_") else {
+        let format: String = PyMemoryView::from(&t.call0()?)?
+            .getattr("format")?
+            .extract()?;
+        let d = from_buffer_format(&format, size).ok_or_else(|| {
+            PyTypeError::new_err(format!("ctypes type of format '{format}' has no dtype"))
+        })?;
+        return Ok(Bound::new(py, PyDType::from(d))?.into_any());
+    };
+    let (names, formats, offsets) = (PyList::empty(py), PyList::empty(py), PyList::empty(py));
+    for field in fields.try_iter()? {
+        let field = field?.cast_into::<PyTuple>()?;
+        if field.len() > 2 {
+            return Err(PyTypeError::new_err(
+                "ctypes bitfields have no dtype equivalent",
+            ));
+        }
+        let name: String = field.get_item(0)?.extract()?;
+        // Padding, as `as_ctypes_type` writes it.
+        if name.is_empty() {
+            continue;
+        }
+        offsets.append(t.getattr(name.as_str())?.getattr("offset")?)?;
+        formats.append(ctypes_spec(&field.get_item(1)?)?)?;
+        names.append(name)?;
+    }
+    let spec = PyDict::new(py);
+    spec.set_item("names", names)?;
+    spec.set_item("formats", formats)?;
+    spec.set_item("offsets", offsets)?;
+    spec.set_item("itemsize", size)?;
+    Ok(spec.into_any())
+}
+
 #[pymethods]
 impl PyDType {
     /// `align` places the fields of a structured dtype as in C; `copy` changes nothing.
@@ -470,6 +534,15 @@ impl PyDType {
             return Err(subarray());
         }
         Bound::new(py, PyDType(d, metadata, shape))
+    }
+
+    /// `dtype[float64]` in annotations.
+    #[classmethod]
+    fn __class_getitem__<'py>(
+        cls: &Bound<'py, PyType>,
+        item: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyGenericAlias>> {
+        PyGenericAlias::new(cls.py(), cls.as_any(), item)
     }
 
     #[getter]

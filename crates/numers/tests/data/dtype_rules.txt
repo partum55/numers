@@ -39,7 +39,7 @@ parse	<F2	error
 parse	<F3	error	
 parse	<F4	error	
 parse	<F8	error	
-parse	<G	error	
+parse	<G	complex128	
 parse	<G1	error	
 parse	<G16	error	
 parse	<G2	error	
@@ -177,7 +177,7 @@ parse	<float128	error
 parse	<float16	error	
 parse	<float32	error	
 parse	<float64	error	
-parse	<g	error	
+parse	<g	float64	
 parse	<g1	error	
 parse	<g16	error	
 parse	<g2	error	
@@ -300,7 +300,7 @@ parse	=F2	error
 parse	=F3	error	
 parse	=F4	error	
 parse	=F8	error	
-parse	=G	error	
+parse	=G	complex128	
 parse	=G1	error	
 parse	=G16	error	
 parse	=G2	error	
@@ -437,7 +437,7 @@ parse	=float128	error
 parse	=float16	error	
 parse	=float32	error	
 parse	=float64	error	
-parse	=g	error	
+parse	=g	float64	
 parse	=g1	error	
 parse	=g16	error	
 parse	=g2	error	
@@ -819,7 +819,7 @@ parse	F2	error
 parse	F3	error	
 parse	F4	error	
 parse	F8	error	
-parse	G	error	
+parse	G	complex128	
 parse	G1	error	
 parse	G16	error	
 parse	G2	error	
@@ -966,10 +966,10 @@ parse	c3	error
 parse	c4	error	
 parse	c8	complex64	
 parse	cdouble	complex128	
-parse	clongdouble	error	
+parse	clongdouble	complex128	
 parse	complex	complex128	
 parse	complex128	complex128	
-parse	complex256	error	
+parse	complex256	complex128	
 parse	complex64	complex64	
 parse	csingle	complex64	
 parse	d	float64	
@@ -1001,11 +1001,11 @@ parse	f8	float64
 parse	f8 	error	
 parse	float	float64	
 parse	float 64	error	
-parse	float128	error	
+parse	float128	float64	
 parse	float16	float16	
 parse	float32	float32	
 parse	float64	float64	
-parse	g	error	
+parse	g	float64	
 parse	g1	error	
 parse	g16	error	
 parse	g2	error	
@@ -1076,7 +1076,7 @@ parse	l3	error
 parse	l4	error	
 parse	l8	error	
 parse	long	int64	clong
-parse	longdouble	error	
+parse	longdouble	float64	
 parse	longlong	int64	
 parse	m	<m8	
 parse	m1	error	
@@ -1164,7 +1164,7 @@ parse	|F2	error
 parse	|F3	error	
 parse	|F4	error	
 parse	|F8	error	
-parse	|G	error	
+parse	|G	complex128	
 parse	|G1	error	
 parse	|G16	error	
 parse	|G2	error	
@@ -1302,7 +1302,7 @@ parse	|float128	error
 parse	|float16	error	
 parse	|float32	error	
 parse	|float64	error	
-parse	|g	error	
+parse	|g	float64	
 parse	|g1	error	
 parse	|g16	error	
 parse	|g2	error	

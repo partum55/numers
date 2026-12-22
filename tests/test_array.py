@@ -385,8 +385,8 @@ def test_creation():
         nr.not_a_numpy_function
     with pytest.raises(AttributeError, match="^module 'numers.linalg' has no attribute 'nrom'$"):
         nr.linalg.nrom
-    with pytest.raises(AttributeError, match="numers.random.Philox is not implemented yet"):
-        nr.random.Philox
+    with pytest.raises(AttributeError, match="numers.random.test is not in numers by design"):
+        nr.random.test
     assert nr.ndarray is nr.Array and nr.Array.__name__ == "Array" and isinstance(nr.zeros(2), nr.ndarray)
 
 

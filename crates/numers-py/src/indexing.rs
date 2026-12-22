@@ -11,7 +11,7 @@ use numers::sort::UniqueOptions;
 use numers::{Array, BitOrder, Casting, DType, IndexMode, PadMode, manip, math_fn};
 
 use crate::array::{PyArray, result};
-use crate::convert::to_array;
+use crate::convert::{to_array, to_array_kept};
 use crate::error::{cast_error, check_imaginary, guard, guard_casts};
 use crate::methods::{common_arrays, index_mode};
 use crate::scalar::{coerce, is_number};
@@ -20,6 +20,11 @@ type Obj<'py> = Bound<'py, PyAny>;
 
 fn arr(o: &Obj<'_>) -> PyResult<Array> {
     Ok(to_array(o, None)?.0)
+}
+
+/// `o` as an array in the byte order it has, for what keeps it.
+fn kept(o: &Obj<'_>) -> PyResult<Array> {
+    Ok(to_array_kept(o, None)?.0)
 }
 
 fn arrays(seq: &Obj<'_>) -> PyResult<Vec<Array>> {
@@ -156,7 +161,8 @@ pub fn _setop(
     ar2: &Obj<'_>,
     assume_unique: bool,
 ) -> PyResult<Py<PyAny>> {
-    let (a, b) = (arr(ar1)?, arr(ar2)?);
+    let first = if kind == "setdiff1d" { kept } else { arr };
+    let (a, b) = (first(ar1)?, arr(ar2)?);
     let r = guard(py, kind, || match kind {
         "union1d" => math_fn::union1d(&a, &b),
         "setdiff1d" => math_fn::setdiff1d(&a, &b, assume_unique),
@@ -237,7 +243,7 @@ pub fn _bincount(
 
 #[pyfunction]
 pub fn extract(py: Python<'_>, condition: &Obj<'_>, arr_: &Obj<'_>) -> PyResult<Py<PyAny>> {
-    let (c, a) = (arr(condition)?, arr(arr_)?);
+    let (c, a) = (arr(condition)?, kept(arr_)?);
     new(py, guard(py, "extract", || manip::extract(&c, &a))?)
 }
 
@@ -302,7 +308,7 @@ pub fn take_along_axis(
     indices: &Obj<'_>,
     axis: Option<isize>,
 ) -> PyResult<Py<PyAny>> {
-    let (a, i) = (arr(arr_)?, arr(indices)?);
+    let (a, i) = (kept(arr_)?, arr(indices)?);
     new(
         py,
         guard(py, "take_along_axis", || {
@@ -415,7 +421,7 @@ pub fn unravel_index(
 #[pyo3(name = "ix_", signature = (*args))]
 pub fn ix(py: Python<'_>, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
     let index = |x: Obj<'_>| {
-        let a = arr(&x)?;
+        let a = kept(&x)?;
         match a.is_empty() && !x.is_instance_of::<PyArray>() {
             true => guard(py, "ix_", || a.astype(numers::INTP)), // `[]` is no float array here
             false => Ok(a),
@@ -543,7 +549,7 @@ pub fn _pad(
     stat_length: Option<Vec<(Option<usize>, Option<usize>)>>,
     odd: bool,
 ) -> PyResult<Py<PyAny>> {
-    let a = arr(array)?;
+    let a = kept(array)?;
     let mode = match mode {
         "constant" => PadMode::Constant,
         "edge" => PadMode::Edge,

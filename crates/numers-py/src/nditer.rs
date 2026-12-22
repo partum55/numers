@@ -10,7 +10,7 @@ use numers::nditer::{self, IterOptions, NdIter, Nested, OpSpec, flag};
 use numers::{Array, Casting, DType};
 
 use crate::array::PyArray;
-use crate::convert::{parse_order, to_array};
+use crate::convert::{parse_order, to_array_kept};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::{guard, to_py};
 
@@ -132,7 +132,7 @@ fn parse<'py>(
         let (array, owner) = match obj.is_none() {
             true => (None, None),
             false => {
-                let (array, owner) = to_array(obj, None)?;
+                let (array, owner) = to_array_kept(obj, None)?;
                 (Some(array), Some(owner))
             }
         };
@@ -188,8 +188,8 @@ fn operands(py: Python<'_>, it: &NdIter, given: &[Obj<'_>]) -> PyResult<Vec<Py<P
             }
             // Memory of another library stays alive through its object.
             let base = (!obj.is_none() && !obj.is_instance_of::<PyArray>()).then_some(obj);
-            let base =
-                base.filter(|o| to_array(o, None).is_ok_and(|(a, _)| a.as_ptr() == used.as_ptr()));
+            let base = base
+                .filter(|o| to_array_kept(o, None).is_ok_and(|(a, _)| a.as_ptr() == used.as_ptr()));
             let array = PyArray {
                 base: base.map(|o| o.clone().unbind()),
                 ..PyArray::new(used.clone())

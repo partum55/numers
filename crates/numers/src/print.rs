@@ -229,9 +229,34 @@ pub fn array_str(a: &Array, o: &PrintOptions) -> String {
 fn format_array(a: &Array, o: &PrintOptions, sep: &str, prefix: &str, width: isize) -> String {
     assert!(!o.legacy, "NumPy's legacy printing modes are not ported");
     laid_out(a.shape(), o, sep, prefix, width, |shown| {
-        Ok(words(a, shown, o))
+        if a.dtype().is_native() {
+            return Ok(words(a, shown, o));
+        }
+        let small = shown_native(a, shown)?;
+        let all: Vec<Vec<usize>> = small.shape().iter().map(|&n| (0..n).collect()).collect();
+        Ok(words(&small, &all, o))
     })
-    .expect("the words are there")
+    // Only the copy of the shown elements can fail: print them as the error then.
+    .unwrap_or_else(|e| format!("<{e}>"))
+}
+
+/// The elements of `a` that are shown, in native byte order. Only those are read, so a summary of
+/// a huge array takes no memory the size of it.
+fn shown_native(a: &Array, shown: &[Vec<usize>]) -> Result<Array> {
+    let mut all = vec![Vec::with_capacity(a.ndim())];
+    for list in shown {
+        all = all
+            .iter()
+            .flat_map(|at| list.iter().map(move |&i| [at.as_slice(), &[i]].concat()))
+            .collect();
+    }
+    let mut bytes = Vec::with_capacity(all.len() * a.dtype().size());
+    for at in &all {
+        let one = a.view(a.layout().offset_of(at)?, &[], &[])?;
+        bytes.extend_from_slice(one.element_bytes()[0]);
+    }
+    let shape: Vec<usize> = shown.iter().map(Vec::len).collect();
+    Array::from_bytes(a.dtype(), &shape, &bytes)?.to_native()
 }
 
 /// The words of `word(index)` in brackets, in an array of `shape`, laid out and cut short as

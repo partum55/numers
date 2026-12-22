@@ -135,7 +135,7 @@ def write_array_header_2_0(fp, d):
 
 
 def _read_header(fp, version, max_header_size):
-    """``(shape, fortran_order, dtype, native)`` and the bytes read."""
+    """``(shape, fortran_order, dtype)`` and the bytes read."""
     length = _read_bytes(fp, 2 if version == (1, 0) else 4, "array header length")
     header = _read_bytes(fp, int.from_bytes(length, "little"), "array header")
     text = header.decode("utf-8" if version == (3, 0) else "latin1")
@@ -147,25 +147,18 @@ def _read_header(fp, version, max_header_size):
     return _n._parse_npy_header(text), length + header
 
 
-def _native_header(fp, version, max_header_size):
-    (shape, fortran, dtype, native), _ = _read_header(fp, version, max_header_size)
-    if not native:
-        raise NotImplementedError("dtypes in non-native byte order are not supported")
-    return shape, fortran, dtype
-
-
 def read_array_header_1_0(fp, max_header_size=_MAX_HEADER_SIZE):
     """Reads a header in format 1.0, after the magic string: ``(shape, fortran_order, dtype)``.
 
     See https://numpy.org/doc/stable/reference/generated/numpy.lib.format.read_array_header_1_0.html"""
-    return _native_header(fp, (1, 0), max_header_size)
+    return _read_header(fp, (1, 0), max_header_size)[0]
 
 
 def read_array_header_2_0(fp, max_header_size=_MAX_HEADER_SIZE):
     """Reads a header in format 2.0, after the magic string: ``(shape, fortran_order, dtype)``.
 
     See https://numpy.org/doc/stable/reference/generated/numpy.lib.format.read_array_header_2_0.html"""
-    return _native_header(fp, (2, 0), max_header_size)
+    return _read_header(fp, (2, 0), max_header_size)[0]
 
 
 def write_array(fp, array, version=None, allow_pickle=True, pickle_kwargs=None):
@@ -184,7 +177,7 @@ def read_array(fp, allow_pickle=False, pickle_kwargs=None, *, max_header_size=_M
     See https://numpy.org/doc/stable/reference/generated/numpy.lib.format.read_array.html"""
     version = read_magic(fp)
     _check_version(version)
-    (shape, _, dtype, _), header = _read_header(fp, version, 2**64 if allow_pickle else max_header_size)
+    (shape, _, dtype), header = _read_header(fp, version, 2**64 if allow_pickle else max_header_size)
     size = _math.prod(shape) * dtype.itemsize
     data = bytearray(magic(*version) + header)
     end = len(data) + size

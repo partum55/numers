@@ -4171,6 +4171,12 @@ impl Generator {
         endpoint: bool,
         masked: bool,
     ) -> Result<Array> {
+        if !dtype.is_native() {
+            return value_error(
+                "Providing a dtype with a non-native byteorder is not supported. If you require \
+                 platform-independent byteorder, call byteswap when required.",
+            );
+        }
         let (lo_param, hi_param) = match high {
             Some(hi) => (low, hi),
             None => (IntParam::Scalar(0), low),
@@ -4429,6 +4435,15 @@ impl Generator {
         let front = a.permute(&perm)?;
         let n = front.shape()[0];
         let row_elems = a.len() / n;
+        // Strings, records and the other byte order: move whole rows by their shuffled numbers.
+        if !a.dtype().is_numeric() {
+            let mut order: Vec<i64> = (0..n as i64).collect();
+            for i in (1..n).rev() {
+                order.swap(i, self.rng.random_interval(i as u64) as usize);
+            }
+            let rows = front.take(&Array::from_vec(order, &[n])?, Some(0))?;
+            return crate::ufunc::assign(&front, &rows);
+        }
         dispatch_item!(a.dtype(), |T| {
             let mut buf = to_vec_req::<T>(&front)?;
             for i in (1..n).rev() {
@@ -4464,7 +4479,7 @@ impl Generator {
                 if !o.is_writeable() {
                     return Err(Error::ReadOnly);
                 }
-                if o.dtype() != a.dtype() {
+                if o.dtype().native() != a.dtype().native() {
                     return Err(Error::IncompatibleDType {
                         expected: a.dtype(),
                         got: o.dtype(),
@@ -4481,6 +4496,21 @@ impl Generator {
             None => Array::alloc_k_order(a.dtype(), a.shape(), &[a])?,
         };
         if a.is_empty() {
+            return Ok(target);
+        }
+        // Strings, records and the other byte order: shuffle the positions, then take those.
+        if !a.dtype().is_numeric() || !target.dtype().is_native() {
+            let at = Array::from_vec((0..a.len() as i64).collect(), &[a.len()])?;
+            let at = self.permuted(
+                &crate::shape::reshape(&at, a.shape(), Order::C, None)?,
+                axis,
+                None,
+            )?;
+            let taken = a.ravel(Order::C)?.take(&at, None)?;
+            if out.is_none() {
+                return Ok(taken);
+            }
+            crate::ufunc::assign(&target, &taken)?;
             return Ok(target);
         }
         dispatch_item!(a.dtype(), |T| {
@@ -4559,24 +4589,9 @@ impl Generator {
         let k: usize = size.iter().product();
         let idxs = self.choice_indices(n, k, replace, p_vec.as_deref(), shuffle_result)?;
 
-        let outer: usize = a.shape()[..ax].iter().product();
-        let inner: usize = a.shape()[ax + 1..].iter().product();
-        let mut out_shape = Vec::with_capacity(a.ndim() - 1 + size.len());
-        out_shape.extend_from_slice(&a.shape()[..ax]);
-        out_shape.extend_from_slice(size);
-        out_shape.extend_from_slice(&a.shape()[ax + 1..]);
-
-        dispatch_item!(a.dtype(), |T| {
-            let src = to_vec_req::<T>(a)?;
-            let mut out = Vec::with_capacity(outer * k * inner);
-            for o in 0..outer {
-                for &idx in &idxs {
-                    let start = (o * n + idx) * inner;
-                    out.extend_from_slice(&src[start..start + inner]);
-                }
-            }
-            Array::from_vec(out, &out_shape)
-        })
+        let idxs: Vec<i64> = idxs.into_iter().map(|i| i as i64).collect();
+        // `take` moves elements of any dtype and keeps their byte order.
+        a.take(&Array::from_vec(idxs, size)?, Some(ax as isize))
     }
 
     /// `Generator.choice(n, size, replace, p, shuffle)`: random sample from `0..n` into `INTP`.

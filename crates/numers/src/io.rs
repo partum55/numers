@@ -198,7 +198,7 @@ fn header(
     }
 }
 
-/// Writes `a` as `numpy.save` does, byte for byte: format 1.0 if it can hold the header, in native byte order. A C- or
+/// Writes `a` as `numpy.save` does, byte for byte: format 1.0 if it can hold the header, in the byte order of its dtype. A C- or
 /// F-contiguous array is written as it lies; any other is copied to C order first.
 pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
     let descr = descr(a.dtype()).ok_or_else(overlapping)?;
@@ -257,12 +257,11 @@ pub(crate) fn read_header(r: &mut impl Read) -> Result<NpyHeader, NpyError> {
     parse_npy_header(&header)
 }
 
-/// Reads a `.npy` file of format 1.0, 2.0 or 3.0. Big-endian data is swapped to native order;
-/// a Fortran-ordered file gives an F-ordered array. Reads exactly the file's bytes, no further.
+/// Reads a `.npy` file of format 1.0, 2.0 or 3.0. The elements keep their byte order, in the
+/// dtype; a Fortran-ordered file gives an F-ordered array. Reads exactly the file's bytes, no further.
 pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
     let NpyHeader {
         dtype,
-        swap,
         fortran,
         shape,
     } = read_header(r)?;
@@ -287,16 +286,6 @@ pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
             unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), done + n) };
         r.read_exact(&mut bytes[done..])?;
         done += n;
-    }
-    if !swap.is_empty() && size > 0 {
-        // SAFETY: as above, `nbytes` initialized bytes.
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), nbytes) };
-        for element in bytes.chunks_exact_mut(size) {
-            for &(at, unit) in &swap {
-                element[at..at + unit].reverse();
-            }
-        }
     }
     let order = if fortran { Order::F } else { Order::C };
     let strides = contiguous_strides(&shape, size, order).map_err(NpyError::Array)?;
@@ -339,8 +328,7 @@ fn descr(dtype: DType) -> Option<String> {
 }
 
 /// The fields of a `descr` list, the `[` already read; fields named `''` of raw bytes are padding.
-/// Adds to `swap` the bytes of each record that are in the other byte order, as in [`Swaps`].
-fn parse_fields(p: &mut Parser<'_>, swap: &mut Swaps) -> Option<DType> {
+fn parse_fields(p: &mut Parser<'_>) -> Option<DType> {
     let (mut fields, mut at) = (Vec::new(), 0usize);
     while !p.eat(b']') {
         p.expect(b'(')?;
@@ -354,18 +342,13 @@ fn parse_fields(p: &mut Parser<'_>, swap: &mut Swaps) -> Option<DType> {
             (None, p.string()?.to_string())
         };
         p.expect(b',')?;
-        let (dtype, part, inner) = parse_field_descr(p)?;
+        let (dtype, part) = parse_field_descr(p)?;
         let mut shape = if p.eat(b',') && p.peek() == Some(b'(') {
             p.tuple_any()?
         } else {
             Vec::new()
         };
         shape.extend(part);
-        let count: usize = shape.iter().product();
-        for k in 0..if inner.is_empty() { 0 } else { count } {
-            let base = at + k * dtype.size();
-            swap.extend(inner.iter().map(|&(o, u)| (base + o, u)));
-        }
         p.expect(b')')?;
         let f = crate::structured::Field {
             name,
@@ -390,74 +373,25 @@ fn parse_fields(p: &mut Parser<'_>, swap: &mut Swaps) -> Option<DType> {
 }
 
 /// The descr of a field: a dtype, or `(dtype, shape)` for several elements of it.
-fn parse_field_descr(p: &mut Parser<'_>) -> Option<(DType, Vec<usize>, Swaps)> {
+fn parse_field_descr(p: &mut Parser<'_>) -> Option<(DType, Vec<usize>)> {
     if p.eat(b'[') {
-        let mut swap = Vec::new();
-        return parse_fields(p, &mut swap).map(|d| (d, Vec::new(), swap));
+        return parse_fields(p).map(|d| (d, Vec::new()));
     }
     if p.eat(b'(') {
-        let (dtype, inner, swap) = parse_field_descr(p)?;
+        let (dtype, inner) = parse_field_descr(p)?;
         p.expect(b',')?;
         let mut shape = p.tuple_any()?;
         shape.extend(inner);
         p.expect(b')')?;
-        return Some((dtype, shape, swap));
+        return Some((dtype, shape));
     }
-    let (dtype, swap) = parse_descr(p.string()?)?;
-    Some((dtype, Vec::new(), swap))
-}
-
-/// The bytes of an element to reverse to make it native, as (offset, length) pairs: none for an
-/// element in native order.
-type Swaps = Vec<(usize, usize)>;
-
-/// The dtype of a descr string, and which of its bytes need swapping to native order.
-fn parse_descr(descr: &str) -> Option<(DType, Swaps)> {
-    let (order, code) = descr.split_at_checked(1)?;
-    let dtype = match code {
-        "b1" => DType::Bool,
-        "i1" => DType::I8,
-        "u1" => DType::U8,
-        "i2" => DType::I16,
-        "u2" => DType::U16,
-        "i4" => DType::I32,
-        "u4" => DType::U32,
-        "i8" => DType::I64,
-        "u8" => DType::U64,
-        "f2" => DType::F16,
-        "f4" => DType::F32,
-        "f8" => DType::F64,
-        "c8" => DType::C64,
-        "c16" => DType::C128,
-        // Strings, raw bytes and times, in native order only.
-        _ => return DType::parse(descr).ok().map(|d| (d, Vec::new())),
-    };
-    let foreign = if cfg!(target_endian = "little") {
-        ">"
-    } else {
-        "<"
-    };
-    let size = dtype.size();
-    match order {
-        "|" | "=" => Some((dtype, Vec::new())),
-        "<" | ">" if order == foreign && size > 1 => Some((
-            dtype,
-            // Complex numbers swap each part, not the pair.
-            match dtype {
-                DType::C64 | DType::C128 => vec![(0, size / 2), (size / 2, size / 2)],
-                _ => vec![(0, size)],
-            },
-        )),
-        "<" | ">" => Some((dtype, Vec::new())),
-        _ => None,
-    }
+    Some((DType::parse(p.string()?).ok()?, Vec::new()))
 }
 
 /// What the header of a `.npy` file says of the array.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpyHeader {
     pub dtype: DType,
-    swap: Swaps,
     pub fortran: bool,
     pub shape: Vec<usize>,
 }
@@ -465,13 +399,12 @@ pub struct NpyHeader {
 impl NpyHeader {
     /// Whether the data is in the byte order of this machine.
     pub fn is_native(&self) -> bool {
-        self.swap.is_empty()
+        self.dtype.is_native()
     }
 }
 
 /// The dtype of a `descr`, the Python literal that describes the elements in a header: `'<f8'` or a
-/// list of fields, those named `''` of raw bytes being padding. `None` if it is none, or in the
-/// other byte order.
+/// list of fields, those named `''` of raw bytes being padding. `None` if it is none.
 ///
 /// ```
 /// use numers::{DType, io::parse_npy_descr};
@@ -482,8 +415,8 @@ impl NpyHeader {
 /// ```
 pub fn parse_npy_descr(text: &str) -> Option<DType> {
     let mut p = Parser(text.as_bytes());
-    let (dtype, swap) = p.descr().ok()?;
-    (swap.is_empty() && p.peek().is_none()).then_some(dtype)
+    let dtype = p.descr().ok()?;
+    p.peek().is_none().then_some(dtype)
 }
 
 /// Reads the dict of a `.npy` header, the text after its length. Only the literals NumPy writes are
@@ -513,9 +446,8 @@ pub fn parse_npy_header(text: &str) -> Result<NpyHeader, NpyError> {
         return Err(bad());
     }
     match (descr, fortran, shape) {
-        (Some((dtype, swap)), Some(fortran), Some(shape)) => Ok(NpyHeader {
+        (Some(dtype), Some(fortran), Some(shape)) => Ok(NpyHeader {
             dtype,
-            swap,
             fortran,
             shape,
         }),
@@ -538,18 +470,15 @@ impl<'a> Parser<'a> {
     }
 
     /// `'<f8'` or a list of fields.
-    fn descr(&mut self) -> Result<(DType, Swaps), NpyError> {
+    fn descr(&mut self) -> Result<DType, NpyError> {
         if self.eat(b'[') {
-            let mut swap = Vec::new();
-            return match parse_fields(self, &mut swap) {
-                Some(d) => Ok((d, swap)),
-                None => Err(NpyError::UnsupportedDtype("this list of fields".into())),
-            };
+            return parse_fields(self)
+                .ok_or_else(|| NpyError::UnsupportedDtype("this list of fields".into()));
         }
         let s = self
             .string()
             .ok_or_else(|| NpyError::BadHeader("no dtype".into()))?;
-        parse_descr(s).ok_or_else(|| NpyError::UnsupportedDtype(s.into()))
+        DType::parse(s).map_err(|_| NpyError::UnsupportedDtype(s.into()))
     }
 
     fn eat(&mut self, b: u8) -> bool {

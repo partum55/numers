@@ -418,6 +418,10 @@ pub fn loadtxt_with(
     o: &LoadTxt,
     converters: &mut [(Option<isize>, Converter<'_>)],
 ) -> Result<Array> {
+    if let DType::Swapped(&dtype) = o.dtype {
+        let native = LoadTxt { dtype, ..o.clone() };
+        return loadtxt_with(r, &native, converters)?.in_order_of(o.dtype);
+    }
     if o.dtype.fields().is_none() {
         o.dtype.numeric("reading text files")?;
     }
@@ -667,6 +671,13 @@ pub fn genfromtxt_with(
     o: &GenFromTxt,
     converters: &mut [(Option<isize>, Converter<'_>)],
 ) -> Result<Array> {
+    if let Some(d @ DType::Swapped(&dtype)) = o.dtype {
+        let native = GenFromTxt {
+            dtype: Some(dtype),
+            ..o.clone()
+        };
+        return genfromtxt_with(r, &native, converters)?.in_order_of(d);
+    }
     let text = read_text(r, o.encoding)?;
     let comments = [o.comments.clone()];
     let (skip, mut names) = match o.names_from_header {
@@ -1008,6 +1019,9 @@ fn infer_table(
 pub fn fromstring(text: &str, dtype: DType, count: Option<usize>, sep: &str) -> Result<Array> {
     if sep.is_empty() {
         return Err(Error::InvalidValue);
+    }
+    if let DType::Swapped(&native) = dtype {
+        return fromstring(text, native, count, sep)?.in_order_of(dtype);
     }
     dtype.numeric("reading text")?;
     let sep = sep.trim();

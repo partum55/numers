@@ -34,7 +34,7 @@ use crate::kernels::extreme;
 use crate::kernels::reduce::NUMPY_BUFFER;
 use crate::layout::{MAX_NDIM, Order, axis_order, normalize_axes, resolve_axis};
 use crate::signals::reporting_arithmetic;
-use crate::ufunc::assign;
+use crate::ufunc::{assign, through_native};
 use crate::{Array, Scalar};
 
 /// What [`reduce`] computes.
@@ -387,6 +387,15 @@ pub fn reduce_with(
     axes: Option<&[isize]>,
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
+    if let Some(out) = opts.out.filter(|o| !o.dtype().is_native()) {
+        return through_native(out, |out| {
+            let out = Some(out);
+            reduce_with(a, what, axes, ReduceOptions { out, ..opts })
+        });
+    }
+    if !a.dtype().is_native() {
+        return reduce_with(&a.to_native()?, what, axes, opts);
+    }
     if !a.dtype().is_numeric() {
         return crate::element::reduce(a, what, axes, opts);
     }
@@ -2660,7 +2669,7 @@ pub fn nan_cumulate_with(
     out: Option<&Array>,
 ) -> Result<Array> {
     // NaN is replaced before the cast: integers have none.
-    let a = nan_replaced(a, Scalar::I64(i64::from(multiply)))?;
+    let a = nan_replaced(&a.to_native()?, Scalar::I64(i64::from(multiply)))?;
     cumulate_impl(&a, axis, multiply, false, dtype, out, false)
 }
 
@@ -2683,6 +2692,16 @@ fn cumulate_impl(
     out: Option<&Array>,
     skip_nan: bool,
 ) -> Result<Array> {
+    if let Some(out) = out.filter(|o| !o.dtype().is_native()) {
+        return through_native(out, |out| {
+            let out = Some(out);
+            cumulate_impl(a, axis, multiply, include_initial, dtype, out, skip_nan)
+        });
+    }
+    if !a.dtype().is_native() {
+        let a = a.to_native()?;
+        return cumulate_impl(&a, axis, multiply, include_initial, dtype, out, skip_nan);
+    }
     if !a.dtype().is_numeric() {
         if multiply || include_initial || skip_nan {
             return Err(Error::NotYet {

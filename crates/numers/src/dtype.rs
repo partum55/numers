@@ -47,6 +47,10 @@ pub enum DType {
     Timedelta(TimeUnit),
     /// Records with named fields.
     Struct(StructId),
+    /// A number, string or time whose bytes are in the other byte order (`>f8` on a
+    /// little-endian machine). Made by [`DType::swapped`]. No kernel reads such elements:
+    /// [`Array::to_native`](crate::Array::to_native) converts them first.
+    Swapped(&'static DType),
 }
 
 // Every array holds a dtype and kernels pass it around by value.
@@ -61,6 +65,7 @@ macro_rules! not_numeric {
             | $crate::DType::Datetime(_)
             | $crate::DType::Timedelta(_)
             | $crate::DType::Struct(_)
+            | $crate::DType::Swapped(_)
     };
 }
 pub(crate) use not_numeric;
@@ -95,6 +100,7 @@ impl DType {
             DType::Bytes(n) => n as usize,
             DType::Datetime(_) | DType::Timedelta(_) => 8,
             DType::Struct(s) => s.size(),
+            DType::Swapped(d) => d.size(),
         }
     }
 
@@ -107,6 +113,7 @@ impl DType {
             DType::Str(_) => 4,
             DType::Bytes(_) => 1,
             DType::Struct(s) => s.align(),
+            DType::Swapped(d) => d.align(),
             other => other.size(),
         }
     }
@@ -133,6 +140,7 @@ impl DType {
             DType::Bytes(_) => "bytes",
             DType::Datetime(_) => "datetime64",
             DType::Timedelta(_) => "timedelta64",
+            DType::Swapped(d) => d.name(),
         }
     }
 
@@ -149,6 +157,7 @@ impl DType {
             DType::Bytes(_) => 'S',
             DType::Datetime(_) => 'M',
             DType::Timedelta(_) => 'm',
+            DType::Swapped(d) => d.kind_char(),
         }
     }
 
@@ -181,6 +190,7 @@ impl DType {
             DType::F64 => 'd',
             DType::C64 => 'F',
             DType::C128 => 'D',
+            DType::Swapped(d) => d.char_code(),
             _ => self.kind_char(),
         }
     }
@@ -196,6 +206,9 @@ impl DType {
             DType::Opaque { .. } | DType::Struct(_) => format!("|V{}", self.size()),
             DType::Bytes(n) => format!("|S{n}"),
             DType::Str(n) => format!("{}U{n}", if le { '<' } else { '>' }),
+            DType::Swapped(d) => {
+                format!("{}{}", if le { '>' } else { '<' }, &d.typestr()[1..])
+            }
             DType::Datetime(u) | DType::Timedelta(u) => {
                 format!("{}{}8{u}", if le { '<' } else { '>' }, self.kind_char())
             }
@@ -210,6 +223,7 @@ impl DType {
     pub fn full_name(self) -> String {
         match self {
             DType::Datetime(u) | DType::Timedelta(u) => format!("{}{u}", self.name()),
+            DType::Swapped(d) => d.full_name(),
             d if d.is_numeric() || d.size() == 0 => d.name().to_string(),
             d => format!("{}{}", d.name(), 8 * d.size()),
         }
@@ -231,6 +245,7 @@ impl DType {
         match self {
             DType::Bool => "'?'".into(),
             DType::Struct(s) => s.layout().text(false),
+            DType::Swapped(&DType::Str(0)) => format!("'{}'", self.typestr().trim_end_matches('0')),
             DType::Str(0) | DType::Bytes(0) | DType::Opaque { size: 0, .. } => {
                 format!(
                     "'{}'",
@@ -249,35 +264,36 @@ impl DType {
     }
 
     /// This dtype in another byte order (`numpy.dtype.newbyteorder`), read from the first letter of
-    /// `order`: `S`wap, `<` or `L`ittle, `>` or `B`ig, `=` or `N`ative, `|` or `I`gnore. Arrays hold
-    /// native elements only, so an order that differs from the host's is an error for elements of
-    /// several bytes.
+    /// `order`: `S`wap, `<` or `L`ittle, `>` or `B`ig, `=` or `N`ative, `|` or `I`gnore (no change).
+    /// Elements of single bytes have no order.
     ///
     /// ```
     /// use numers::DType;
     ///
     /// assert_eq!(DType::F64.newbyteorder("="), Ok(DType::F64));
     /// assert_eq!(DType::I8.newbyteorder("S"), Ok(DType::I8));
-    /// assert!(DType::F64.newbyteorder("S").is_err());
+    /// assert!(!DType::F64.newbyteorder("S")?.is_native());
+    /// # Ok::<(), numers::Error>(())
     /// ```
     pub fn newbyteorder(self, order: &str) -> Result<Self> {
         let little = cfg!(target_endian = "little");
         let native = match order.bytes().next().map(|b| b.to_ascii_uppercase()) {
-            Some(b'=' | b'N' | b'|' | b'I') => true,
+            Some(b'=' | b'N') => true,
             Some(b'<' | b'L') => little,
             Some(b'>' | b'B') => !little,
-            Some(b'S') => false,
+            Some(b'|' | b'I') => return Ok(self),
+            Some(b'S') => return Ok(self.swapped()),
             _ => {
                 return Err(Error::Value(format!(
                     "byteorder not recognized (got '{order}')"
                 )));
             }
         };
-        if native || self.size() == 1 || matches!(self, DType::Bytes(_) | DType::Opaque { .. }) {
-            Ok(self)
+        Ok(if native {
+            self.native()
         } else {
-            Err(Error::NotImplemented("dtypes in non-native byte order"))
-        }
+            self.native().swapped()
+        })
     }
 
     /// PEP-3118 buffer-protocol format string of a number (`None` for other dtypes, whose
@@ -325,6 +341,20 @@ impl DType {
             DType::Bytes(n) => Ok(format!("{n}s")),
             DType::Opaque { size, .. } => Ok(format!("{size}x")),
             DType::Struct(s) => s.layout().pep3118(),
+            DType::Swapped(d) => {
+                let order = if cfg!(target_endian = "little") {
+                    '>'
+                } else {
+                    '<'
+                };
+                // With a byte order the `struct` sizes are the standard ones: `l` is 4 bytes.
+                let code = match d {
+                    DType::I64 => "q".to_string(),
+                    DType::U64 => "Q".to_string(),
+                    d => d.pep3118()?,
+                };
+                Ok(format!("{order}{code}"))
+            }
             _ => Err(Error::Value(format!(
                 "cannot include dtype '{}' in a buffer",
                 self.kind_char()
@@ -455,23 +485,14 @@ impl DType {
         }
         match crate::datetime::parse_dtype(s)? {
             Some(d) => Ok(d),
-            None => coded(s).ok_or_else(|| {
-                let swapped = if cfg!(target_endian = "little") {
-                    '>'
-                } else {
-                    '<'
-                };
-                match s.strip_prefix(swapped).map(coded) {
-                    Some(Some(_)) => Error::NotImplemented("dtypes in non-native byte order"),
-                    _ => Error::Type(format!("data type '{s}' not understood")),
-                }
-            }),
+            None => coded(s).ok_or_else(|| Error::Type(format!("data type '{s}' not understood"))),
         }
     }
 
     /// The dtype that an array gets for `self`: `U` and `S` without a width hold one character.
-    pub(crate) const fn allocated(self) -> Self {
+    pub(crate) fn allocated(self) -> Self {
         match self {
+            DType::Swapped(&DType::Str(0)) => DType::Str(1).swapped(),
             DType::Str(0) => DType::Str(1),
             DType::Bytes(0) => DType::Bytes(1),
             d => d,
@@ -484,7 +505,9 @@ impl std::fmt::Display for DType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DType::Struct(s) => f.write_str(&s.layout().text(true)),
-            DType::Str(_) | DType::Bytes(_) | DType::Opaque { .. } => f.write_str(&self.typestr()),
+            DType::Str(_) | DType::Bytes(_) | DType::Opaque { .. } | DType::Swapped(_) => {
+                f.write_str(&self.typestr())
+            }
             _ => f.write_str(&self.full_name()),
         }
     }
@@ -609,8 +632,11 @@ fn coded(s: &str) -> Option<DType> {
     } else {
         b'<'
     };
-    let no_order = dtype.size() == 1 || matches!(dtype, DType::Bytes(_) | DType::Opaque { .. });
-    (order != swapped || no_order).then_some(dtype)
+    Some(if order == swapped {
+        dtype.swapped()
+    } else {
+        dtype
+    })
 }
 
 /// How much [`can_cast`] lets a cast change values, matching NumPy's `casting` argument.
@@ -684,6 +710,8 @@ fn wider(a: DType, b: DType) -> DType {
 
 /// Smallest type to which both `a` and `b` cast safely (`numpy.promote_types`).
 pub fn promote_types(a: DType, b: DType) -> Result<DType> {
+    // Results are in native byte order.
+    let (a, b) = (a.native(), b.native());
     if a == b && a.fields().is_none() {
         return Ok(a);
     }
@@ -730,6 +758,11 @@ pub fn can_cast(from: DType, to: DType, casting: Casting) -> bool {
     if from == to {
         return true;
     }
+    if !from.is_native() || !to.is_native() {
+        // Another byte order only is `equiv`, not `no`.
+        let (a, b) = (from.native(), to.native());
+        return casting != Casting::No && (a == b || can_cast(a, b, casting));
+    }
     let (Ok(kf), Ok(kt)) = (kind(from), kind(to)) else {
         return crate::element::cast_safety(from, to).is_some_and(|needs| needs <= casting);
     };
@@ -759,6 +792,7 @@ fn fits(v: i128, d: DType) -> bool {
         | DType::Bytes(_)
         | DType::Datetime(_)
         | DType::Struct(_) => false,
+        DType::Swapped(d) => fits(v, *d),
     }
 }
 
@@ -768,7 +802,7 @@ pub fn result_type(args: &[Operand]) -> Result<DType> {
     let mut weak: Option<Kind> = None;
     for &arg in args {
         let d = match arg {
-            Operand::Array(d) => d,
+            Operand::Array(d) => d.native(),
             Operand::Bool => DType::Bool,
             Operand::Int(_) => {
                 weak = weak.max(Some(Kind::Signed));
@@ -888,6 +922,7 @@ pub fn min_scalar_type_of(value: crate::Scalar) -> DType {
 pub fn common_type(dtypes: &[DType]) -> Result<DType> {
     let mut out: Option<DType> = None;
     for &d in dtypes {
+        let d = d.native();
         let d = match kind(d)? {
             Kind::Bool => return Err(Error::InvalidValue),
             Kind::Unsigned | Kind::Signed => DType::F64,
@@ -918,7 +953,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(DType::Bool.typestr(), "|b1");
-        assert!(DType::parse(">i4").is_err() || cfg!(target_endian = "big"));
+        assert!(!DType::parse(">i4").unwrap().is_native() || cfg!(target_endian = "big"));
     }
 
     #[test]
@@ -966,10 +1001,9 @@ mod tests {
         assert!(matches!(DType::parse("a5"), Err(Error::Type(_))));
         if cfg!(target_endian = "little") {
             for swapped in [">U5", ">i4", ">M8[s]"] {
-                assert!(matches!(
-                    DType::parse(swapped),
-                    Err(Error::NotImplemented(_))
-                ));
+                let d = DType::parse(swapped).unwrap();
+                assert!(!d.is_native() && !d.is_numeric());
+                assert_eq!(d.typestr(), swapped);
             }
         }
     }
@@ -985,7 +1019,7 @@ mod tests {
             assert_eq!(DType::C64.newbyteorder(order), Ok(DType::C64));
         }
         for order in other {
-            assert!(DType::I16.newbyteorder(order).is_err());
+            assert_eq!(DType::I16.newbyteorder(order), Ok(DType::I16.swapped()));
             assert_eq!(DType::Bool.newbyteorder(order), Ok(DType::Bool));
         }
         assert!(matches!(DType::U8.newbyteorder("x"), Err(Error::Value(_))));

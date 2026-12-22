@@ -171,11 +171,6 @@ pub unsafe fn map_npy(file: &mut File, mode: MapMode) -> Result<(Array, u64)> {
     })?;
     let offset = file.stream_position().map_err(io_err)?;
     let dtype = header.dtype;
-    if !header.is_native() {
-        return Err(Error::NotImplemented(
-            "a memory map of elements in non-native byte order",
-        ));
-    }
     let order = if header.fortran { Order::F } else { Order::C };
     // SAFETY: passed on to the caller.
     let a = unsafe { map_file(file, dtype, mode, offset, Some(&header.shape), order) }?;

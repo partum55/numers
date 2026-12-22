@@ -33,11 +33,13 @@ out = sys.stdout
 
 def name(d):
     """`d` as the Rust tests write it: its name if it is a plain number, else its `str()`."""
-    if d.name in TYPES:
-        return d.name if d.isnative else "error"
-    if d.char in "gG" and d.isnative:
-        return "float64" if d.char == "g" else "complex128"  # numers has no extended precision
-    if d.kind in "OT" or not d.isnative or d.subdtype or d.hasobject:
+    if d.name in TYPES and d.isnative:
+        return d.name
+    if d.char in "gG":
+        # numers has no extended precision
+        d = np.dtype("f8" if d.char == "g" else "c16").newbyteorder("=" if d.isnative else "S")
+        return d.name if d.isnative else d.str
+    if d.kind in "OT" or d.subdtype or d.hasobject:
         return "error"
     return d.str if d.names is None else str(d)
 

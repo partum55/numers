@@ -652,6 +652,9 @@ const MAX_ARANGE_LEN: usize = 1 << 30;
 /// As in NumPy, the first two elements are `start` and `start + step` cast to the dtype, and the
 /// others continue with their difference: `arange(0, 3, 0.5)` of an integer dtype is all 0.
 pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Array> {
+    if let Some(d) = dtype.filter(|d| !d.is_native()) {
+        return arange(start, stop, step, Some(d.native()))?.in_order_of(d);
+    }
     if dtype.is_some_and(DType::is_time) || [start, stop, step].iter().any(|s| s.dtype().is_time())
     {
         return crate::datetime::arange(Some(start), stop, step, dtype);
@@ -802,6 +805,10 @@ pub fn linspace_with(
     endpoint: bool,
     dtype: Option<DType>,
 ) -> Result<(Array, Scalar)> {
+    if let Some(d) = dtype.filter(|d| !d.is_native()) {
+        let (a, step) = linspace_with(start, stop, num, endpoint, Some(d.native()))?;
+        return Ok((a.in_order_of(d)?, step));
+    }
     if !start.is_finite() || !stop.is_finite() {
         return Err(Error::InvalidValue);
     }
@@ -879,6 +886,9 @@ pub fn logspace(
     base: Scalar,
     dtype: Option<DType>,
 ) -> Result<Array> {
+    if let Some(d) = dtype.filter(|d| !d.is_native()) {
+        return logspace(start, stop, num, endpoint, base, Some(d.native()))?.in_order_of(d);
+    }
     if !start.is_finite() || !stop.is_finite() || !base.is_finite() {
         return Err(Error::InvalidValue);
     }
@@ -951,6 +961,9 @@ pub fn geomspace(
     endpoint: bool,
     dtype: Option<DType>,
 ) -> Result<Array> {
+    if let Some(d) = dtype.filter(|d| !d.is_native()) {
+        return geomspace(start, stop, num, endpoint, Some(d.native()))?.in_order_of(d);
+    }
     if !start.is_finite() || !stop.is_finite() {
         return Err(Error::InvalidValue);
     }
@@ -1217,6 +1230,9 @@ pub fn geomspace_arrays(start: &Array, stop: &Array, space: Space) -> Result<Arr
 
 /// 2-D array with ones on the `k`-th diagonal and zeros elsewhere (`numpy.eye`).
 pub fn eye(n: usize, m: Option<usize>, k: isize, dtype: DType, order: Order) -> Result<Array> {
+    if !dtype.is_native() {
+        return eye(n, m, k, dtype.native(), order)?.in_order_of(dtype);
+    }
     dtype.numeric("eye")?;
     let m = m.unwrap_or(n);
     let out = Array::zeros(dtype, &[n, m], order)?;
@@ -1265,6 +1281,9 @@ pub fn float_tri(m: f64, k: f64) -> Result<(usize, isize)> {
 
 /// 2-D array with ones at and below the `k`-th diagonal and zeros above (`numpy.tri`).
 pub fn tri(n: usize, m: Option<usize>, k: isize, dtype: DType) -> Result<Array> {
+    if !dtype.is_native() {
+        return tri(n, m, k, dtype.native())?.in_order_of(dtype);
+    }
     dtype.numeric("tri")?;
     let m = m.unwrap_or(n);
     let out = Array::zeros(dtype, &[n, m], Order::C)?;
@@ -1523,6 +1542,9 @@ pub fn meshgrid(xs: &[&Array], indexing: Indexing, sparse: bool) -> Result<Vec<A
 
 /// Dense coordinate grid of shape `[dims.len(), dims...]` (`numpy.indices(..., sparse=False)`).
 pub fn indices(dims: &[usize], dtype: DType) -> Result<Array> {
+    if !dtype.is_native() {
+        return indices(dims, dtype.native())?.in_order_of(dtype);
+    }
     let ndim = dims.len();
     if ndim + 1 > MAX_NDIM {
         return Err(Error::TooManyDims(ndim + 1));
@@ -1554,6 +1576,10 @@ pub fn indices(dims: &[usize], dtype: DType) -> Result<Array> {
 
 /// Sparse coordinate grid (`numpy.indices(..., sparse=True)`), up to `MAX_NDIM = 64`.
 pub fn indices_sparse(dims: &[usize], dtype: DType) -> Result<Vec<Array>> {
+    if !dtype.is_native() {
+        let native = indices_sparse(dims, dtype.native())?;
+        return native.into_iter().map(|a| a.in_order_of(dtype)).collect();
+    }
     let ndim = dims.len();
     if ndim > MAX_NDIM {
         return Err(Error::TooManyDims(ndim));

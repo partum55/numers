@@ -258,6 +258,7 @@ pub fn make_mask(m: &Array, shrink: bool) -> Result<Option<Array>> {
 /// (`numpy.ma.default_fill_value`): `True`, `999999`, `1e20`, `'N/A'`, `NaT`, and a record of these.
 pub fn default_fill_value(dtype: DType) -> Result<Element> {
     Ok(match dtype {
+        DType::Swapped(&d) => default_fill_value(d)?,
         DType::Bool => Element::Scalar(Scalar::Bool(true)),
         DType::Str(_) => Element::Str("N/A".into()),
         DType::Bytes(_) => Element::Bytes(b"N/A".to_vec()),
@@ -351,6 +352,7 @@ fn extreme_fill(dtype: DType, largest: bool) -> Result<Scalar> {
         f64::NEG_INFINITY
     };
     match dtype {
+        DType::Swapped(&d) => extreme_fill(d, largest),
         DType::Bool => Ok(Scalar::Bool(largest)),
         d if d.is_integer() => {
             let i = d.iinfo()?;
@@ -1484,7 +1486,8 @@ pub fn masked_invalid(a: &MaskedArray) -> Result<MaskedArray> {
 /// `a` masked where its data is about `value` (equal for integers), with `value` as its fill
 /// value (`numpy.ma.masked_values`).
 pub fn masked_values(a: &MaskedArray, value: Scalar, rtol: f64, atol: f64) -> Result<MaskedArray> {
-    let cond = if a.data.dtype().is_float() || a.data.dtype().is_complex() {
+    let held = a.data.dtype().native();
+    let cond = if held.is_float() || held.is_complex() {
         let v = Array::from_scalar(value)?;
         crate::math_fn::isclose(&a.data, &v, rtol, atol, false)?
     } else {

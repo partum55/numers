@@ -92,7 +92,13 @@ where
 
 /// Zero-copy view of the real (`at = 0`) or imaginary (`at = 1`) part of a complex array.
 fn complex_part(a: &Array, at: usize) -> Result<Array> {
-    let real_dt = real_dtype(a.dtype()).ok_or(Error::InvalidValue)?;
+    let real_dt = real_dtype(a.dtype().native()).ok_or(Error::InvalidValue)?;
+    // The parts of a complex number are in its byte order.
+    let real_dt = if a.dtype().is_native() {
+        real_dt
+    } else {
+        real_dt.swapped()
+    };
     // On an empty complex array `storage.len()` may be 0, so a non-zero offset would exceed bounds.
     let delta = if a.is_empty() {
         0
@@ -104,8 +110,8 @@ fn complex_part(a: &Array, at: usize) -> Result<Array> {
 
 /// `numpy.real`: returns a zero-copy view of the real part for complex arrays, or a view/clone for real arrays.
 pub fn real(a: &Array) -> Result<Array> {
-    a.dtype().numeric("real")?;
-    match real_dtype(a.dtype()) {
+    a.dtype().native().numeric("real")?;
+    match real_dtype(a.dtype().native()) {
         Some(_) => complex_part(a, 0),
         None => Ok(a.clone()),
     }
@@ -113,8 +119,8 @@ pub fn real(a: &Array) -> Result<Array> {
 
 /// `numpy.imag`: returns a zero-copy view of the imaginary part for complex arrays, or read-only zeros for real arrays.
 pub fn imag(a: &Array) -> Result<Array> {
-    a.dtype().numeric("imag")?;
-    match real_dtype(a.dtype()) {
+    a.dtype().native().numeric("imag")?;
+    match real_dtype(a.dtype().native()) {
         Some(_) => complex_part(a, 1),
         None => {
             let mut z = Array::alloc_k_order(a.dtype(), a.shape(), &[a])?;
@@ -128,6 +134,10 @@ pub fn imag(a: &Array) -> Result<Array> {
 /// within `tol` (in units of machine epsilon when `tol > 1`), or `None` otherwise.
 pub fn real_if_close(a: &Array, tol: f64) -> Result<Option<Array>> {
     let d = a.dtype();
+    if !d.is_native() {
+        let real = real_if_close(&a.to_native()?, tol)?;
+        return real.map(|r| r.in_order_of(d)).transpose();
+    }
     d.numeric("real_if_close")?;
     if real_dtype(d).is_none() {
         return Ok(None);

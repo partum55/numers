@@ -24,6 +24,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `dump` and `dumps` of arrays take `protocol`.
 - `a.view(numpy.matrix)` and other NumPy array classes give NumPy's view of the same memory, so that NumPy code
   works on registered arrays.
+- The other byte order (`dtype(">f8")`, `newbyteorder`, `DType::Swapped` in Rust): buffers, `.npy` files and memory
+  maps keep it, `astype` converts both ways, rearrangements keep it too, and computations give native results.
 
 ### Changed
 
@@ -33,6 +35,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 - `a['x'] = value` drops leading axes of length 1 of `value`, and builds nothing as large as `a` for a value that
   is broadcast.
+- `numers.testing.assert_array_equal` takes NaT as equal to NaT, `shuffle` works on strings and records, `byteswap`
+  on records, and `a.flags` compare by value.
 - `save` writes field names that are not ASCII as NumPy does: Latin-1 in `.npy` format 1.0, else format 3.0.
 - `numers.ma` works with records: masks with a `bool` for every field, `mvoid`, `make_mask_descr`, `recordmask`,
   `toflex`/`fromflex`, `flatten_structured_array`, fill values and comparisons field by field, and

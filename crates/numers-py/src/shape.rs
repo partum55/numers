@@ -10,7 +10,7 @@ use numers::shape::{Block, JoinMode};
 use numers::{Array, Casting, Error};
 
 use crate::array::{PyArray, axes_of, result};
-use crate::convert::to_array;
+use crate::convert::{to_array, to_array_kept};
 use crate::error::{
     broadcast_error, cast_error, check_imaginary, deprecated, guard, guard_sized, run,
 };
@@ -497,7 +497,7 @@ pub fn broadcast_arrays<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, 
 #[pyfunction]
 #[pyo3(signature = (a, shift, axis=None))]
 pub fn roll(a: &Obj<'_>, shift: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
-    let (x, axes) = (to_array(a, None)?.0, axes_of(axis)?);
+    let (x, axes) = (to_array_kept(a, None)?.0, axes_of(axis)?);
     let shift = match ints(shift) {
         Ok(s) => s,
         // An integer past `isize` shifts by its remainder; any length divides that of the array.
@@ -520,7 +520,7 @@ pub fn roll(a: &Obj<'_>, shift: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py
 #[pyfunction]
 #[pyo3(name = "tile")]
 pub fn tile(a: &Obj<'_>, reps: &Obj<'_>) -> PyResult<Py<PyAny>> {
-    let (x, reps) = (to_array(a, None)?.0, sizes(reps)?);
+    let (x, reps) = (to_array_kept(a, None)?.0, sizes(reps)?);
     let r = guard(a.py(), "tile", || x.tile(&reps))?;
     result(a.py(), r, None)
 }
@@ -580,7 +580,7 @@ fn axis_len(py: Python<'_>, a: &Array, axis: Option<isize>) -> PyResult<(isize, 
 #[pyfunction]
 #[pyo3(signature = (arr, obj, axis=None))]
 pub fn delete(arr: &Obj<'_>, obj: &Obj<'_>, axis: Option<isize>) -> PyResult<Py<PyAny>> {
-    let a = to_array(arr, None)?.0;
+    let a = to_array_kept(arr, None)?.0;
     let len = axis_len(arr.py(), &a, axis)?;
     let drop = index_list(obj, len, "delete")?.0;
     let r = guard(arr.py(), "delete", || {
@@ -669,7 +669,7 @@ pub fn insert(
     values: &Obj<'_>,
     axis: Option<isize>,
 ) -> PyResult<Py<PyAny>> {
-    let a = to_array(arr, None)?.0;
+    let a = to_array_kept(arr, None)?.0;
     let v = to_array(values, Some(a.dtype()))?.0;
     let len = axis_len(arr.py(), &a, axis)?;
     let (at, one) = index_list(obj, len, "insert")?;

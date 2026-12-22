@@ -75,6 +75,9 @@ impl DType {
     /// # Errors
     /// [`Error::UnsupportedDType`] for other dtypes.
     pub fn finfo(self) -> Result<FloatInfo> {
+        if let DType::Swapped(&d) = self {
+            return d.finfo();
+        }
         let (dtype, nmant, maxexp, resolution, precision) = match self {
             DType::F16 => (DType::F16, 10, 16, 1e-3, 3),
             DType::F32 | DType::C64 => (DType::F32, 23, 128, 1e-6, 6),
@@ -112,6 +115,9 @@ impl DType {
     /// # Errors
     /// [`Error::UnsupportedDType`] for other dtypes, `Bool` included.
     pub fn iinfo(self) -> Result<IntInfo> {
+        if let DType::Swapped(&d) = self {
+            return d.iinfo();
+        }
         let bits = self.size() as i32 * 8;
         let (min, max) = if self.is_signed() {
             (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)

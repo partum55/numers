@@ -43,16 +43,12 @@ def test_newbyteorder(order):
                 nr.dtype(code).newbyteorder(order)
             assert str(ours.value) == str(e)
             continue
-        if want.isnative:
-            assert nr.dtype(code).newbyteorder(order) == nr.dtype(code)
-        else:
-            with pytest.raises(NotImplementedError):
-                nr.dtype(code).newbyteorder(order)
+        got = nr.dtype(code).newbyteorder(order)
+        assert got.str == want.str and (got == nr.dtype(code)) == want.isnative
 
 
 def test_newbyteorder_arguments():
-    with pytest.raises(NotImplementedError):
-        nr.dtype("f8").newbyteorder()
+    assert nr.dtype("f8").newbyteorder().str == np.dtype("f8").newbyteorder().str
     assert nr.dtype("i1").newbyteorder() == nr.int8 and nr.dtype("f8").newbyteorder(sys.byteorder) == nr.float64
     assert nr.dtype("f8", metadata={"a": 1}).newbyteorder("=").metadata == {"a": 1}
     for bad in (1, None):

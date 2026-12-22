@@ -13,7 +13,7 @@ use numers::ufunc::Ufunc;
 use numers::{Array, DType, Element, Scalar};
 
 use crate::array::{PyArray, axes_of, result};
-use crate::convert::{index_key, to_array};
+use crate::convert::{index_key, to_array, to_array_kept};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::guard;
 use crate::math::conv_mode;
@@ -26,6 +26,18 @@ type Pair = (Py<PyAny>, Py<PyAny>);
 
 fn array(obj: &Obj<'_>) -> PyResult<Array> {
     Ok(to_array(obj, None)?.0)
+}
+
+/// The data itself, in the byte order it has: for what writes into it or gives it back.
+fn kept(obj: &Obj<'_>) -> PyResult<Array> {
+    Ok(to_array_kept(obj, None)?.0)
+}
+
+/// [`masked`] on the data itself (see [`kept`]).
+fn masked_kept(data: &Obj<'_>, m: Option<&Obj<'_>>) -> PyResult<MaskedArray> {
+    let py = data.py();
+    let (d, m) = (kept(data)?, mask(m)?);
+    guard(py, "masked_array", || MaskedArray::new(d, m))
 }
 
 /// An optional array argument: a mask, a fill value.
@@ -79,7 +91,7 @@ fn ufunc_of(name: &str) -> PyResult<Ufunc> {
 #[pyfunction]
 #[pyo3(signature = (data, mask=None))]
 pub fn _ma_new(py: Python<'_>, data: &Obj<'_>, mask: Option<&Obj<'_>>) -> PyResult<Pair> {
-    pair(py, masked(data, mask)?)
+    pair(py, masked_kept(data, mask)?)
 }
 
 /// The dtype of the mask of an array of `dtype`: `bool` for every element of every field.
@@ -178,7 +190,7 @@ pub fn _ma_wrap_ufunc(
         .iter()
         .copied()
         .find(|u| u.name().to_str() == Ok(name) && u.inputs() == ops.len());
-    let result = result.map(array).transpose()?;
+    let result = result.map(kept).transpose()?;
     let masks = masks.iter().map(array).collect::<PyResult<Vec<_>>>()?;
     let ops = match op {
         Some(_) => ops
@@ -205,7 +217,7 @@ pub fn _ma_inplace(
     other: (Obj<'_>, Obj<'_>),
 ) -> PyResult<Py<PyAny>> {
     let op = ufunc_of(name)?;
-    let mut x = masked(data, mask)?;
+    let mut x = masked_kept(data, mask)?;
     let d = Operand::of(&other.0)?
         .ok_or_else(|| PyTypeError::new_err(format!("{name}: unsupported operand")))?;
     let om = self::mask(Some(&other.1))?;
@@ -293,7 +305,7 @@ pub fn _ma_filled(
     mask: Option<&Obj<'_>>,
     fill: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let x = masked(data, mask)?;
+    let x = masked_kept(data, mask)?;
     let fill = self::mask(fill)?;
     let r = guard(py, "filled", || match &fill {
         Some(f) => x.filled_with(f),
@@ -335,7 +347,7 @@ pub fn _ma_getitem(
     mask: Option<&Obj<'_>>,
     key: &Obj<'_>,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>, bool)> {
-    let x = masked(data.as_any(), mask)?;
+    let x = masked_kept(data.as_any(), mask)?;
     let key = index_key(key)?;
     let (r, item) = guard(py, "getitem", || x.get(&key))?;
     let d = Py::new(py, PyArray::derived(data, r.data))?.into_any();
@@ -360,7 +372,7 @@ pub fn _ma_setitem(
     hard: bool,
     masked_key: bool,
 ) -> PyResult<Py<PyAny>> {
-    let mut x = masked(data, mask)?;
+    let mut x = masked_kept(data, mask)?;
     x.hard_mask = hard;
     let key = index_key(key)?;
     let v = match value {
@@ -582,7 +594,7 @@ pub fn _ma_masked_where(
     rtol: f64,
     atol: f64,
 ) -> PyResult<Pair> {
-    let x = masked(data, mask)?;
+    let x = masked_kept(data, mask)?;
     if let Some(v) = value {
         let v = crate::scalar::infer(v)?
             .ok_or_else(|| PyTypeError::new_err("masked_values takes a number"))?;
@@ -993,7 +1005,7 @@ pub fn _ma_putmask(
     condition: Operands<'_>,
     values: Operands<'_>,
 ) -> PyResult<Py<PyAny>> {
-    let mut x = masked(data, mask)?;
+    let mut x = masked_kept(data, mask)?;
     x.hard_mask = hard;
     let (cond, values) = (operand_of(&condition)?, operand_of(&values)?);
     guard(py, "putmask", || x.putmask(&cond, &values))?;

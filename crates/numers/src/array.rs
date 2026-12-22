@@ -91,6 +91,9 @@ impl Array {
 
     /// Array of `dtype` and `shape` filled with `value`.
     pub fn full(dtype: DType, shape: &[usize], value: Scalar, order: Order) -> Result<Self> {
+        if !dtype.is_native() {
+            return Self::full(dtype.native(), shape, value, order)?.in_order_of(dtype);
+        }
         let val = value.cast_checked(dtype)?;
         // Larger arrays are filled below, on threads. Up to this size the allocator reuses memory,
         // which one thread fills faster than several can touch new pages.
@@ -627,6 +630,13 @@ impl Array {
             return Err(Error::ReadOnly);
         }
         let off = self.layout.offset_of(index)?;
+        if !self.dtype.is_native() {
+            let v = Array::from_scalar(value.cast_checked(self.dtype.native())?)?;
+            return crate::kernels::shape::copy_into(
+                &v.in_order_of(self.dtype)?,
+                &self.view(off, &[], &[])?,
+            );
+        }
         let val = value.cast_checked(self.dtype)?;
         // SAFETY: `self.writeable` and `offset_of` bounds validated.
         unsafe { val.write_to(self.as_ptr().offset(off)) };

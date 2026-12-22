@@ -90,6 +90,12 @@ impl Element {
     /// `a[i] = value`: strings are cut to the width, ISO dates read, numbers written as text.
     pub fn write(&self, to: DType, out: &mut Vec<u8>) -> Result<()> {
         match to {
+            DType::Swapped(_) => {
+                let at = out.len();
+                self.write(to.native(), out)?;
+                crate::byteorder::swap_bytes(to, &mut out[at..]);
+                Ok(())
+            }
             DType::Struct(_) | DType::Opaque { .. } => structured::write(self, to, out),
             DType::Str(_) | DType::Bytes(_) => strings::write(self, to, out),
             DType::Datetime(_) | DType::Timedelta(_) => {
@@ -138,6 +144,7 @@ impl Array {
     pub fn element(&self, index: &[usize]) -> Result<Element> {
         let view = self.view(self.layout().offset_of(index)?, &[], &[])?;
         Ok(match self.dtype() {
+            DType::Swapped(_) => view.to_native()?.element(&[])?,
             DType::Str(_) => Element::Str(strings::decode(view.element_bytes()[0])?),
             DType::Bytes(_) => Element::Bytes(strings::trimmed(view.element_bytes()[0]).to_vec()),
             DType::Struct(_) | DType::Opaque { .. } => Element::Record(view.copy(Order::C)),
@@ -186,6 +193,10 @@ macro_rules! family {
 pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
     if src.dtype() == to {
         return Ok(src.clone());
+    }
+    if !(src.dtype().is_native() && to.is_native()) {
+        let out = src.to_native()?.astype(to.native())?;
+        return out.in_order_of(to);
     }
     family!([src.dtype(), to], cast(src, to))
 }
@@ -446,9 +457,12 @@ pub(crate) fn words(a: &Array, o: &PrintOptions) -> Result<Vec<String>> {
 /// Whether [`crate::array_repr`] and the like can print `a`: an error for strings that are no
 /// Unicode, and for datetimes without a unit, which NumPy cannot print either.
 pub fn printable(a: &Array) -> Result<()> {
-    if a.dtype().is_numeric() {
+    // Numbers and times with a unit always print, so no copy of a huge array is made for them.
+    let d = a.dtype().native();
+    if d.is_numeric() || d.is_time() && !matches!(d, DType::Datetime(u) if u.is_generic()) {
         return Ok(());
     }
+    let a = &a.to_native()?;
     if a.dtype().is_time() {
         return datetime::printable(a);
     }

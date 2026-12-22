@@ -419,6 +419,9 @@ pub fn pad_with(
     opts: PadOptions<'_>,
 ) -> Result<Array> {
     let (ndim, dt) = (a.ndim(), a.dtype());
+    if !dt.is_native() {
+        return pad_with(&a.to_native()?, pad_width, mode, opts)?.in_order_of(dt);
+    }
     dt.numeric("pad")?;
     let fits = |len: usize| len == ndim || len == 0;
     if pad_width.len() != ndim || !fits(opts.values.len()) || !fits(opts.stat_length.len()) {
@@ -934,14 +937,8 @@ pub fn resize(a: &Array, shape: &[usize]) -> Result<Array> {
 /// The bytes of `a` with two new last axes: the numbers in an element (2 for complex) and the
 /// bytes of each.
 fn number_bytes(a: &Array) -> Result<Array> {
-    let parts = match a.dtype() {
+    let parts = match a.dtype().native() {
         DType::Str(n) => n as usize,
-        d @ DType::Struct(_) => {
-            return Err(Error::NotYet {
-                op: "byteswap",
-                dtype: d,
-            });
-        }
         d if d.is_complex() => 2,
         _ => 1,
     };
@@ -969,6 +966,12 @@ fn number_bytes(a: &Array) -> Result<Array> {
 pub fn byteswap(a: &Array) -> Result<Array> {
     if matches!(a.dtype(), DType::Bytes(_) | DType::Opaque { .. }) {
         return Ok(a.copy_with(CopyOrder::K)); // single bytes have no order
+    }
+    if a.dtype().fields().is_some() {
+        // Every field, whatever its byte order.
+        let mut bytes = a.element_bytes().concat();
+        crate::byteorder::swap_bytes(a.dtype().native().swapped(), &mut bytes);
+        return Array::from_bytes(a.dtype(), a.shape(), &bytes);
     }
     let out = Array::alloc_k_order(a.dtype(), a.shape(), &[a])?;
     let size = number_bytes(a)?.shape().last().copied().unwrap_or(1);
@@ -1039,6 +1042,7 @@ fn any_truthy(a: &Array) -> Result<bool> {
     if a.is_empty() {
         return Ok(false);
     }
+    let a = &a.to_native()?;
     let mut found = false;
     match a.dtype() {
         DType::Bool => a.for_each_strided::<RawBool>(|v| found |= bool::from(v))?,
@@ -1076,7 +1080,7 @@ pub fn trim_zeros(a: &Array, axes: &[usize], front: bool, back: bool) -> Result<
     if ndim == 0 || axes.iter().any(|&ax| ax >= ndim) {
         return Err(Error::InvalidValue);
     }
-    a.dtype().numeric("trim_zeros")?;
+    a.dtype().native().numeric("trim_zeros")?;
     let mut cur = a.view(0, a.shape(), a.strides())?;
     if cur.is_empty() {
         return Ok(cur);

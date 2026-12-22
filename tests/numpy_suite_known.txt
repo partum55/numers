@@ -3274,3 +3274,25 @@ suite._core.tests.test_datetime.TestDateTime::test_datetime_scalar_construction_
 suite._core.tests.test_datetime.TestDateTime::test_string_parser_variants
 suite._core.tests.test_datetime.TestDateTime::test_string_parser_error_check
 suite._core.tests.test_datetime.TestDateTime::test_datetime_y2038
+# numers has no unaligned arrays: 11
+suite._core.tests.test_casting_unittests.TestCasting::test_unicode_byteswapped_cast[<->]
+suite._core.tests.test_casting_unittests.TestCasting::test_unicode_byteswapped_cast[>-<]
+suite._core.tests.test_casting_unittests.TestCasting::test_unicode_byteswapped_cast[>->]
+suite._core.tests.test_nditer::test_iter_buffering
+suite._core.tests.test_nditer::test_iter_nbo_align_contig
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-eq-equal-==]
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-ge-greater_equal->=]
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-gt-greater->]
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-le-less_equal-<=]
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-lt-less-<]
+suite._core.tests.test_strings::test_string_comparisons[False-dtypes4-ne-not_equal-!=]
+
+# NumPy's private casting implementations (_get_castingimpl): 4
+suite._core.tests.test_casting_unittests.TestCasting::test_string_to_string_cancast[S->U8]
+suite._core.tests.test_casting_unittests.TestCasting::test_string_to_string_cancast[U->U8]
+suite._core.tests.test_casting_unittests.TestCasting::test_time_to_time[>M8[ns]-None-1-None-1-1]
+suite._core.tests.test_casting_unittests.TestCasting::test_time_to_time[>m8[ns]-None-1-None-1-1]
+
+# a native dtype is always "=", never an explicit "<" or ">": 2
+suite._core.tests.test_dtype.TestBuiltin::test_dtype[float]
+suite._core.tests.test_dtype.TestBuiltin::test_dtype[int]

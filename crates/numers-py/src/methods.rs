@@ -11,7 +11,7 @@ use numers::sort::{SearchSide, SortKind};
 use numers::{Array, DType, IndexMode, Order};
 
 use crate::array::{PyArray, axes_of, reduction_axes, result};
-use crate::convert::{parse_order, to_array};
+use crate::convert::{native, parse_order, to_array};
 use crate::dtype::to_dtype;
 use crate::error::{check_imaginary, deprecated, guard, guard_sized};
 use crate::scalar::{Operand, infer};
@@ -20,6 +20,11 @@ type Obj<'py> = Bound<'py, PyAny>;
 
 fn inner(slf: &Bound<'_, PyArray>) -> Array {
     slf.borrow().inner.clone()
+}
+
+/// The array to compute with: in native byte order, a converted copy if it is not.
+fn values(slf: &Bound<'_, PyArray>) -> PyResult<Array> {
+    native(slf.py(), inner(slf))
 }
 
 fn view(slf: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
@@ -79,7 +84,7 @@ fn reduce(
     where_: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let py = slf.py();
-    let a = inner(slf);
+    let a = values(slf)?;
     let strict = matches!(what, Reduction::Mean | Reduction::Var | Reduction::Std);
     let axes = reduction_axes(py, axis, a.ndim(), strict)?;
     let initial = match initial.filter(|i| !i.is_none()) {
@@ -486,10 +491,10 @@ macro_rules! arg_extreme {
                 out: Option<Bound<'_, PyArray>>,
                 keepdims: bool,
             ) -> PyResult<Py<PyAny>> {
-                let a = inner(slf);
+                let a = values(slf)?;
                 let o = out_inner(&out);
                 if let Some(o) = o.as_ref()
-                    && o.dtype() != numers::INTP
+                    && o.dtype().native() != numers::INTP
                 {
                     return Err(crate::error::cast_error(o.dtype(), numers::INTP, "safe"));
                 }
@@ -562,7 +567,7 @@ macro_rules! cumulative {
                 dtype: Option<&Obj<'_>>,
                 out: Option<Bound<'_, PyArray>>,
             ) -> PyResult<Py<PyAny>> {
-                let (a, dtype, o) = (inner(slf), dtype_opt(dtype)?, out_inner(&out));
+                let (a, dtype, o) = (values(slf)?, dtype_opt(dtype)?, out_inner(&out));
                 if let Some(d) = dtype {
                     check_imaginary(slf.py(), a.dtype(), d)?;
                 }
@@ -648,7 +653,7 @@ impl PyArray {
         stable: Option<&Obj<'_>>,
         descending: Option<&Obj<'_>>,
     ) -> PyResult<Py<PyAny>> {
-        let a = ordered(inner(slf), order)?;
+        let a = ordered(values(slf)?, order)?;
         let (kind, descending) = sort_args(kind, order, stable, descending)?;
         let r = guard(slf.py(), "argsort", || match descending {
             true => numers::sort::argsort_descending(&a, axis, kind),
@@ -683,7 +688,7 @@ impl PyArray {
         kind: &str,
         order: Option<&Obj<'_>>,
     ) -> PyResult<Py<PyAny>> {
-        let (a, kth) = (ordered(inner(slf), order)?, kth_of(kth, kind)?);
+        let (a, kth) = (ordered(values(slf)?, order)?, kth_of(kth, kind)?);
         let r = guard(slf.py(), "argpartition", || a.argpartition(&kth, axis))?;
         result(slf.py(), r, None)
     }
@@ -707,7 +712,7 @@ impl PyArray {
                 )));
             }
         };
-        let (a, v) = (inner(slf), to_array(v, None)?.0);
+        let (a, v) = (values(slf)?, to_array(v, None)?.0);
         let sorter = sorter
             .filter(|s| !s.is_none())
             .map(|s| to_array(s, None).map(|x| x.0))
@@ -740,7 +745,7 @@ impl PyArray {
             }
             return into_out(slf.py(), r, out);
         }
-        let (a, o) = (inner(slf), out_inner(&out));
+        let (a, o) = (values(slf)?, out_inner(&out));
         let (lo, hi) = (clip_bound(min, &a, false)?, clip_bound(max, &a, true)?);
         let r = crate::error::run(slf.py(), "clip", || {
             a.clip(
@@ -770,7 +775,7 @@ impl PyArray {
         decimals: i32,
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
-        let a = inner(slf);
+        let a = values(slf)?;
         let r = guard(slf.py(), "multiply", || {
             numers::math_fn::round(&a, decimals)
         })?;
@@ -854,7 +859,7 @@ impl PyArray {
         dtype: Option<&Obj<'_>>,
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
-        let (a, dtype) = (inner(slf), dtype_opt(dtype)?);
+        let (a, dtype) = (values(slf)?, dtype_opt(dtype)?);
         let r = guard(slf.py(), "trace", || {
             numers::linalg::trace(&a, offset, axis1, axis2, dtype)
         })?;
@@ -870,7 +875,7 @@ impl PyArray {
         b: &Obj<'_>,
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
-        let (a, b) = (inner(slf), to_array(b, None)?.0);
+        let (a, b) = (values(slf)?, to_array(b, None)?.0);
         let r = guard(slf.py(), "dot", || numers::linalg::dot(&a, &b))?;
         into_out(slf.py(), r, out)
     }
@@ -879,7 +884,7 @@ impl PyArray {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.conj.html
     fn conj(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
-        let a = inner(slf);
+        let a = values(slf)?;
         let r = guard(slf.py(), "conjugate", || numers::complex::conj(&a, None))?;
         result(slf.py(), r, None)
     }
@@ -1080,7 +1085,7 @@ impl PyArray {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.nonzero.html
     fn nonzero<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-        let a = inner(slf);
+        let a = values(slf)?;
         let parts = guard(slf.py(), "nonzero", || a.nonzero())?;
         let items = parts
             .into_iter()
@@ -1139,7 +1144,7 @@ impl PyArray {
     #[setter(imag)]
     fn set_imag(slf: &Bound<'_, Self>, value: &Obj<'_>) -> PyResult<()> {
         let a = inner(slf);
-        if !a.dtype().is_complex() {
+        if !a.dtype().native().is_complex() {
             return Err(PyTypeError::new_err(
                 "array does not have imaginary part to set",
             ));

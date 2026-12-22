@@ -11,7 +11,7 @@ use numers::reporting_casts;
 use numers::{Array, DType, Order, Scalar};
 
 use crate::array::{PyArray, result};
-use crate::convert::{fill_scalar, like_call, other_like, parse_order, to_array};
+use crate::convert::{fill_scalar, like_call, other_like, parse_order, to_array, to_array_kept};
 use crate::dtype::to_dtype;
 use crate::error::{Lenient, deprecated, guard};
 use crate::scalar::infer;
@@ -63,7 +63,7 @@ pub fn _like(
     shape: Option<&Obj<'_>>,
     fill_value: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let x = to_array(a, None)?.0;
+    let x = to_array_kept(a, None)?.0;
     let (dtype, order, shape) = (dt(dtype)?, parse_order(Some(order))?, dims(shape)?);
     if !dtype.unwrap_or(x.dtype()).is_numeric()
         && let Some(v) = fill_value
@@ -323,7 +323,13 @@ pub fn tri(
 /// `tril`, `triu`, `diag`, `diagflat`: an array and an offset `k`.
 #[pyfunction]
 pub fn _offset(py: Python<'_>, kind: &str, m: &Obj<'_>, k: Lenient) -> PyResult<Py<PyAny>> {
-    let a = to_array(m, None)?.0;
+    // `diag` and `diagflat` keep the byte order; `tril` and `triu` compute, as in NumPy.
+    let read = if kind.starts_with("diag") {
+        to_array_kept
+    } else {
+        to_array
+    };
+    let a = read(m, None)?.0;
     // Only `tril` and `triu`, which go through `tri`, take a float.
     let k = match (kind, &k) {
         ("tril" | "triu", _) => {
@@ -392,7 +398,7 @@ pub fn meshgrid(
     };
     let all = xi
         .iter()
-        .map(|x| to_array(&x, None).map(|a| a.0))
+        .map(|x| to_array_kept(&x, None).map(|a| a.0))
         .collect::<PyResult<Vec<_>>>()?;
     let refs: Vec<&Array> = all.iter().collect();
     tuple(

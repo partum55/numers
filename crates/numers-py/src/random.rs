@@ -19,7 +19,7 @@ use numers::random::{
 use numers::{Array, DType, Generator, Pcg64, SeedSequence};
 
 use crate::array::{PyArray, result};
-use crate::convert::{shape_of, to_array};
+use crate::convert::{shape_of, to_array, to_array_kept};
 use crate::dtype::to_dtype;
 use crate::error::{guard, repr, to_py};
 use crate::scalar::builtin;
@@ -926,7 +926,7 @@ pub fn shuffle_items(x: &Obj<'_>, perm: impl FnOnce(usize) -> PyResult<Array>) -
 /// The array that `x` is or shares memory with, for shuffling in place.
 pub fn in_place(x: &Obj<'_>) -> PyResult<Option<Array>> {
     if x.is_instance_of::<PyArray>() || x.hasattr("__array_interface__")? {
-        return arr(x).map(Some);
+        return Ok(Some(to_array_kept(x, None)?.0));
     }
     Ok(None)
 }
@@ -937,6 +937,11 @@ fn out_array(o: &Bound<'_, PyArray>, size: Option<&Obj<'_>>, dt: DType) -> PyRes
     if shape(size)?.is_some_and(|s| s != a.shape()) {
         return Err(PyValueError::new_err(
             "size must match out.shape when used together",
+        ));
+    }
+    if !a.dtype().is_native() {
+        return Err(PyValueError::new_err(
+            "Supplied output array must be contiguous, writable, aligned, and in machine byte-order.",
         ));
     }
     if a.dtype() != dt {
@@ -1175,7 +1180,7 @@ impl PyGenerator {
             })?;
             return sample(py, r, sz.is_none());
         }
-        let a = arr(a)?;
+        let a = to_array_kept(a, None)?.0;
         let r = self.run(py, "choice", |g| {
             g.choice(&a, &s, replace, p.as_ref(), axis, shuffle)
         })?;
@@ -1197,7 +1202,7 @@ impl PyGenerator {
                 self.run(py, "permutation", |g| g.permutation_range(n))?
             }
             None => {
-                let a = arr(x)?;
+                let a = to_array_kept(x, None)?.0;
                 self.run(py, "permutation", |g| g.permutation(&a, axis))?
             }
         };
@@ -1229,7 +1234,7 @@ impl PyGenerator {
         axis: Option<isize>,
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
-        let a = arr(x)?;
+        let a = to_array_kept(x, None)?.0;
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
         let r = self.run(py, "permuted", |g| g.permuted(&a, axis, o.as_ref()))?;
         result(py, r, out)

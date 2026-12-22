@@ -119,18 +119,21 @@ fn layouts() {
 
 #[test]
 fn big_endian_and_later_versions() {
+    // The byte order of the file is kept.
+    let native = |name: &str| read(name).to_native().unwrap();
     let f8 = read("f8_be");
-    assert_eq!(f8.dtype(), DType::F64);
-    assert_eq!(f8.to_vec::<f64>().unwrap(), floats());
-    assert_eq!(written(&f8), fixture("f8"));
+    assert_eq!(f8.dtype(), DType::F64.swapped());
+    assert_eq!(native("f8_be").to_vec::<f64>().unwrap(), floats());
+    assert_eq!(written(&f8), fixture("f8_be"));
     assert_eq!(
-        read("i4_be").to_vec::<i32>().unwrap(),
+        native("i4_be").to_vec::<i32>().unwrap(),
         signed(|x| x as i32).to_vec::<i32>().unwrap()
     );
-    assert_eq!(read("c16_be").to_vec::<Complex<f64>>().unwrap(), complex());
+    let c16 = native("c16_be").to_vec::<Complex<f64>>().unwrap();
+    assert_eq!(c16, complex());
     let f = read("f8_fortran_be");
     assert!(f.is_f_contiguous() && !f.is_c_contiguous());
-    assert_eq!(f.to_vec::<f64>().unwrap(), floats());
+    assert_eq!(f.to_native().unwrap().to_vec::<f64>().unwrap(), floats());
     for v in ["f8_v2", "f8_v3"] {
         assert_eq!(written(&read(v)), fixture("f8"), "{v}");
     }
@@ -220,7 +223,7 @@ fn records_round_trip() {
         (fields[1].offset, fields[1].title.as_deref()),
         (4, Some("t"))
     );
-    // Fields in the other byte order are swapped to native, each element of a subarray too.
+    // Fields keep the other byte order, and each element of a subarray is read in it.
     let mut be = header("[('a', '>i4'), ('b', '<i2'), ('c', '>u2', (2,))]");
     let at = be.len() - 32;
     be[at..at + 10].copy_from_slice(&[0, 0, 1, 2, 3, 0, 0, 4, 0, 5]);

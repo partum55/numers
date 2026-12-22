@@ -20,14 +20,34 @@ use crate::dtype::to_dtype;
 use crate::error::{check_imaginary, guard, guard_casts, guard_sized, unsupported};
 use crate::scalar::{builtin, coerce, element_builtin, element_of, infer, is_number, is_scalar};
 
-/// `obj` as an array, without copying buffers and `__array_interface__` data; the second item is
-/// the object that owns the memory, if it is not the new array. `dtype` is only used for Python
-/// numbers and sequences, which are made in it; other inputs keep their dtype.
+/// `obj` as an array to compute with: [`to_array_kept`], with elements in the other byte order
+/// converted to native (a copy, which nothing owns).
 pub fn to_array(
     obj: &Bound<'_, PyAny>,
     dtype: Option<DType>,
 ) -> PyResult<(Array, Option<Py<PyAny>>)> {
+    let (a, base) = to_array_kept(obj, dtype)?;
+    let base = base.filter(|_| a.dtype().is_native());
+    Ok((native(obj.py(), a)?, base))
+}
+
+/// `a` in native byte order: itself, at no cost, if it is.
+pub fn native(py: Python<'_>, a: Array) -> PyResult<Array> {
+    if a.dtype().is_native() {
+        return Ok(a);
+    }
+    guard(py, "array", || a.to_native())
+}
+
+/// `obj` as an array, without copying buffers and `__array_interface__` data; the second item is
+/// the object that owns the memory, if it is not the new array. `dtype` is only used for Python
+/// numbers and sequences, which are made in its native byte order; other inputs keep their dtype.
+pub fn to_array_kept(
+    obj: &Bound<'_, PyAny>,
+    dtype: Option<DType>,
+) -> PyResult<(Array, Option<Py<PyAny>>)> {
     let py = obj.py();
+    let dtype = dtype.map(DType::native);
     if let Ok(a) = obj.cast::<PyArray>() {
         return Ok((a.borrow().inner.clone(), Some(obj.clone().unbind())));
     }
@@ -253,6 +273,12 @@ fn time_object(obj: &Bound<'_, PyAny>) -> PyResult<Option<Element>> {
 pub fn write_value(obj: &Bound<'_, PyAny>, dtype: DType, out: &mut Vec<u8>) -> PyResult<()> {
     let py = obj.py();
     let err = |e| numers_err(py, e);
+    if let numers::DType::Swapped(_) = dtype {
+        let at = out.len();
+        write_value(obj, dtype.native(), out)?;
+        numers::byteorder::swap_bytes(dtype, &mut out[at..]);
+        return Ok(());
+    }
     if let Some(layout) = dtype.fields() {
         if let Some(Element::Record(r)) = element_of(obj)? {
             return Element::Record(r).write(dtype, out).map_err(err);
@@ -651,7 +677,9 @@ fn stacked_arrays(
     let mut arrays = Vec::with_capacity(items.len());
     for item in &items {
         match item.cast_exact::<PyArray>() {
-            Ok(a) => arrays.push(a.borrow().inner.clone()),
+            Ok(a) => {
+                arrays.push(native(obj.py(), a.borrow().inner.clone())?);
+            }
             Err(_) => return Ok(None),
         }
     }
@@ -795,9 +823,9 @@ pub fn _asarray<'py>(
     let record = want.is_some_and(|d| d.fields().is_some());
     let nested = obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() && !record;
     let (a, base) = if nested && ndmax < MAX_NDIM {
-        (from_sequence(obj, want, ndmax)?, None)
+        (from_sequence(obj, want.map(DType::native), ndmax)?, None)
     } else {
-        to_array(obj, want)?
+        to_array_kept(obj, want)?
     };
     // `U`, `S`, `V` and `M8` ask for a kind of dtype and take any width or unit.
     let open = |d: DType| match d {

@@ -258,9 +258,11 @@ pub(crate) fn parse_dtype(s: &str) -> Result<Option<DType>> {
         } else {
             return Ok(None);
         };
-    if body.is_some() && s.starts_with(swapped) {
-        return Err(Error::NotImplemented("dtypes in non-native byte order"));
-    }
+    let foreign = body.is_some() && s.starts_with(swapped);
+    let make = |unit| {
+        let d = make(unit);
+        if foreign { d.swapped() } else { d }
+    };
     if unit.is_empty() {
         return Ok(Some(make(TimeUnit::GENERIC)));
     }

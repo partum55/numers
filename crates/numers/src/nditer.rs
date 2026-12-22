@@ -47,8 +47,10 @@ pub mod flag {
     pub const WRITEMASKED: u32 = 1 << 9;
     pub const OVERLAP_ASSUME_ELEMENTWISE: u32 = 1 << 10;
     pub const VIRTUAL: u32 = 1 << 11;
-    /// Asked for what every numers array is: aligned, native, of no subclass.
+    /// Asked for what every numers array is: aligned, of no subclass.
     pub const ALWAYS: u32 = 1 << 12;
+    /// Iterated in native byte order, through a copy or buffers if need be.
+    pub const NBO: u32 = 1 << 13;
 
     pub(super) const GLOBAL: [(&str, u32); 14] = [
         ("buffered", BUFFERED),
@@ -80,7 +82,7 @@ pub mod flag {
         ("overlap_assume_elementwise", OVERLAP_ASSUME_ELEMENTWISE),
         ("virtual", VIRTUAL),
         ("aligned", ALWAYS),
-        ("nbo", ALWAYS),
+        ("nbo", NBO),
         ("no_subtype", ALWAYS),
     ];
 }
@@ -847,7 +849,13 @@ impl NdIter {
             }
             let dtype = match drafts[0].dtype {
                 // Any dtype goes with itself, also one that does not promote.
-                Some(d) if known.iter().all(|k| *k == Operand::Array(d)) => d,
+                // Two or more in the other byte order give a native one, as in NumPy.
+                Some(d)
+                    if (d.is_native() || known.len() == 1)
+                        && known.iter().all(|k| *k == Operand::Array(d)) =>
+                {
+                    d
+                }
                 _ => result_type(&known)?,
             };
             for d in &mut drafts {
@@ -857,6 +865,9 @@ impl NdIter {
             }
         }
         for (iop, d) in drafts.iter_mut().enumerate() {
+            if d.spec.flags & NBO != 0 {
+                d.dtype = d.dtype.map(DType::native);
+            }
             d.check_casting(iop, options.casting)?;
         }
         if flags & COPY_IF_OVERLAP != 0 {

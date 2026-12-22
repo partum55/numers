@@ -15,7 +15,7 @@ use numers::io_text::{self, Converter, Encoding, Fmt, GenFromTxt, LoadTxt, SaveT
 use numers::{Array, DType, Error, Scalar, io_binary, io_npz};
 
 use crate::array::PyArray;
-use crate::convert::{like_call, other_like, to_array};
+use crate::convert::{like_call, other_like, to_array, to_array_kept};
 use crate::dtype::to_dtype;
 use crate::error::guard;
 use crate::scalar::{coerce, infer};
@@ -63,7 +63,7 @@ pub fn _load_npy(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
 
 #[pyfunction]
 pub fn _save_npy<'py>(py: Python<'py>, arr: &Obj<'py>) -> PyResult<Bound<'py, PyBytes>> {
-    let a = to_array(arr, None)?.0;
+    let a = to_array_kept(arr, None)?.0;
     guard(py, "save", || numers::io::check_npy(a.dtype()))?;
     let mut out = Vec::new();
     numers::write_npy(&mut out, &a).map_err(|e| PyOSError::new_err(e.to_string()))?;
@@ -89,7 +89,7 @@ pub fn _savez<'py>(
 ) -> PyResult<Bound<'py, PyBytes>> {
     let held = arrays
         .iter()
-        .map(|(n, a)| Ok((n.as_str(), to_array(a, None)?.0)))
+        .map(|(n, a)| Ok((n.as_str(), to_array_kept(a, None)?.0)))
         .collect::<PyResult<Vec<_>>>()?;
     let refs: Vec<(&str, &Array)> = held.iter().map(|(n, a)| (*n, a)).collect();
     let mut out = Vec::new();

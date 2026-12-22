@@ -299,7 +299,9 @@ fn check_view_as(a: &Array, m: &Model, data: &[i64]) {
     }
     let got = a.view_as(DType::I32);
     let n = m.shape.len();
-    if n == 0 || (m.shape[n - 1] > 1 && m.strides[n - 1] != 1) {
+    // As NumPy, an empty array takes the view whatever its strides.
+    let empty = m.shape.contains(&0);
+    if n == 0 || (!empty && m.shape[n - 1] > 1 && m.strides[n - 1] != 1) {
         assert!(got.is_err(), "i32 view of {m:?}");
         return;
     }

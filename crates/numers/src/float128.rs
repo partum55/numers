@@ -543,7 +543,7 @@ pub(crate) fn cumulate(a: &Array, axis: Option<isize>, opts: ReduceOptions<'_>) 
     let stride: usize = shape[axis + 1..].iter().product();
     let mut v = values(a)?;
     for i in stride..v.len() {
-        if i / stride % shape[axis] != 0 {
+        if !(i / stride).is_multiple_of(shape[axis]) {
             v[i] = v[i - stride] + v[i];
         }
     }

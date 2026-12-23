@@ -3056,3 +3056,7 @@ suite._core.tests.test_array_coercion.TestStringDiscovery::test_basic_stringleng
 
 # numers arrays are always aligned: no unaligned views or buffers: 1
 suite._core.tests.test_indexing.TestIndexing::test_unaligned
+
+# NumPy's C test dtypes (rational): numers has no user-defined dtypes: 2
+suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[rational]
+suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[rational2]

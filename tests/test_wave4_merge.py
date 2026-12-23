@@ -1,8 +1,7 @@
 """What broke when wave 4 was merged."""
 
-import pytest
-
 import numers as nr
+import pytest
 
 
 class Takes:

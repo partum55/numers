@@ -4372,3 +4372,78 @@ suite._core.tests.test_memmap.TestMemmap::test_slicing_keeps_references
 suite.random.tests.test_direct.TestSFC64::test_legacy_pickle
 suite.random.tests.test_generator_mt19937::test_legacy_pickle[121]
 suite.random.tests.test_generator_mt19937::test_legacy_pickle[126]
+
+# reprs and module names of numers say numers, not np or numpy (also in pickles): 23
+suite._core.tests.test_arrayprint.TestArray2String::test_unstructured_void_repr
+suite._core.tests.test_arrayprint.TestPrintOptions::test_sign_spacing_structured
+suite._core.tests.test_arrayprint::test_scalar_repr_special[scalar0-True-np.True_]
+suite._core.tests.test_datetime.TestDateTime::test_datetime_scalar_construction
+suite._core.tests.test_datetime.TestDateTime::test_timedelta_scalar_construction
+suite._core.tests.test_regression.TestRegression::test_pickle_module[2-val0]
+suite._core.tests.test_regression.TestRegression::test_pickle_module[2-val1]
+suite._core.tests.test_regression.TestRegression::test_pickle_module[3-val0]
+suite._core.tests.test_regression.TestRegression::test_pickle_module[3-val1]
+suite._core.tests.test_regression.TestRegression::test_pickle_module[4-val0]
+suite._core.tests.test_regression.TestRegression::test_pickle_module[4-val1]
+suite._core.tests.test_regression.TestRegression::test_pickle_module[5-val0]
+suite._core.tests.test_regression.TestRegression::test_pickle_module[5-val1]
+suite._core.tests.test_scalarinherit.TestInherit::test_int_repr
+suite._core.tests.test_scalarmath.TestRepr::test_float_repr
+suite._core.tests.test_scalarprint.TestRealScalars::test_scalar_cutoffs
+suite.ma.tests.test_core::test_convert2ma_signature[empty-(shape, dtype=None, order='C', *, device=None, like=None, fill_value=None, hardmask=False)]
+suite.ma.tests.test_core::test_convert2ma_signature[empty_like-(prototype, /, dtype=None, order='K', subok=True, shape=None, *, device=None)]
+suite.ma.tests.test_core::test_convert2ma_signature[identity-(n, dtype=None, *, like=None, fill_value=None, hardmask=False)]
+suite.ma.tests.test_core::test_convert2ma_signature[squeeze-(a, axis=None, *, fill_value=None, hardmask=False)]
+suite.ma.tests.test_extras.TestShapeBase::test_inspect_signature[atleast_1d]
+suite.ma.tests.test_extras.TestShapeBase::test_inspect_signature[diagflat]
+suite.ma.tests.test_extras.TestShapeBase::test_inspect_signature[vstack]
+
+# object dtype (no object arrays): conversions to datetime and Decimal objects, object_ and ints past 64 bits: 30
+suite._core.tests.test_datetime.TestDateTime::test_datetime_hash_weeks_vs_pydatetime[h]
+suite._core.tests.test_datetime.TestDateTime::test_datetime_hash_weeks_vs_pydatetime[m]
+suite._core.tests.test_datetime.TestDateTime::test_datetime_hash_weeks_vs_pydatetime[ms]
+suite._core.tests.test_datetime.TestDateTime::test_datetime_hash_weeks_vs_pydatetime[s]
+suite._core.tests.test_datetime.TestDateTime::test_datetime_hash_weeks_vs_pydatetime[us]
+suite._core.tests.test_datetime.TestDateTime::test_timedelta_hash_weeks_vs_pydelta[D]
+suite._core.tests.test_datetime.TestDateTime::test_timedelta_hash_weeks_vs_pydelta[W]
+suite._core.tests.test_datetime.TestDateTime::test_timedelta_hash_weeks_vs_pydelta[h]
+suite._core.tests.test_datetime.TestDateTime::test_timedelta_hash_weeks_vs_pydelta[m]
+suite._core.tests.test_datetime.TestDateTime::test_timedelta_hash_weeks_vs_pydelta[ms]
+suite._core.tests.test_datetime.TestDateTime::test_timedelta_hash_weeks_vs_pydelta[s]
+suite._core.tests.test_datetime.TestDateTime::test_timedelta_hash_weeks_vs_pydelta[us]
+suite._core.tests.test_deprecations.TestTriDeprecationWithNonInteger::test_tri
+suite._core.tests.test_deprecations.TestTriDeprecationWithNonInteger::test_triu_indices_from
+suite._core.tests.test_multiarray.TestCreation::test_sequence_non_homogeneous
+suite._core.tests.test_multiarray.TestMethods::test_argsort
+suite._core.tests.test_multiarray.TestMinScalarType::test_object
+suite._core.tests.test_numeric.TestCorrelate::test_object
+suite._core.tests.test_ufunc.TestUfunc::test_ufunc_at_advanced
+suite._core.tests.test_umath.TestRationalFunctions::test_decimal
+suite.polynomial.tests.test_printing.TestLatexRepr::test_numeric_object_coefficients
+suite.polynomial.tests.test_printing::test_complex_coefficients
+suite.polynomial.tests.test_printing::test_numeric_object_coefficients[coefs0-1/2 + 3/4\xb7x]
+suite.polynomial.tests.test_printing::test_numeric_object_coefficients[coefs1-1 + 2\xb7x + 5/7\xb7x\xb2]
+suite.polynomial.tests.test_printing::test_numeric_object_coefficients[coefs2-1.00 + 2.2\xb7x + 3\xb7x\xb2]
+suite._core.tests.test_multiarray.TestNeighborhoodIter::test_circular[object]
+suite._core.tests.test_multiarray.TestNeighborhoodIter::test_mirror2d[object]
+suite._core.tests.test_multiarray.TestNeighborhoodIter::test_mirror[object]
+suite._core.tests.test_multiarray.TestNeighborhoodIter::test_simple2d[object]
+suite._core.tests.test_multiarray.TestNeighborhoodIter::test_simple[object]
+
+# datetime time zones (numers has none): arrays print without the Z: 1
+suite._core.tests.test_datetime.TestDateTime::test_datetime_array_str
+
+# numers.char.chararray is a plain Array, without the string methods of NumPy's subclass: 7
+suite._core.tests.test_defchararray.TestOperations::test_getitem_length_zero_item[data0]
+suite._core.tests.test_defchararray.TestOperations::test_getitem_length_zero_item[data1]
+suite._core.tests.test_regression.TestRegression::test_character_array_strip
+suite._core.tests.test_regression.TestRegression::test_chararray_rstrip
+suite._core.tests.test_regression.TestRegression::test_numeric_carray_compare
+suite._core.tests.test_regression.TestRegression::test_replace_regression
+suite._core.tests.test_regression.TestRegression::test_startswith
+
+# NumPy's private insides (numpy._core, numpy.linalg._umath_linalg, numpy.fft._pocketfft_umath): 4
+suite._core.tests.test_multiarray.TestCAPI::test_import_entry_point[fft._pocketfft_umath.ifft]
+suite._core.tests.test_ufunc.TestUfunc::test_at_not_none_signature
+suite._core.tests.test_numerictypes.TestBoolDefinition::test_bool_definition
+suite.lib.tests.test_loadtxt.TestCReaderUnitTests::test_not_an_filelike

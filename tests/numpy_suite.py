@@ -74,8 +74,15 @@ _lenient = os.environ.get("NUMERS_SHIM_LENIENT") == "1"
 # import like numpy._core's `sctypes`, or a lenient collection) becomes numers': `type(x) is np.bool`
 # must not compare numpy with numers. Parametrize values, module globals and class attributes change
 # together, so that one still finds the other. Ids are already made, so they stay NumPy's.
+# NumPy's private `obj2sctype`, which tests import to turn typecodes into scalar types: numers' types.
+def _obj2sctype(rep):
+    return _ported(numpy._core.numerictypes.obj2sctype(rep))
+
+
 def _ported(value):
-    if isinstance(value, type):
+    if value is numpy._core.numerictypes.obj2sctype:
+        return _obj2sctype
+    elif isinstance(value, type):
         if issubclass(value, numpy.generic) and value.__module__ == "numpy":
             return getattr(numers, value.__name__, value)
     elif isinstance(value, numpy.ufunc):
@@ -122,6 +129,14 @@ def pytest_collection_modifyitems(items):
 def pytest_collection_finish(session):
     global _collecting
     _collecting = False
+
+
+# NumPy's private helper makes the arrays a test computes into: they must be the library under test's.
+_utils = importlib.import_module("numpy.testing._private.utils")
+_utils._gen_alignment_data = numpy.testing._gen_alignment_data = types.FunctionType(
+    _utils._gen_alignment_data.__code__,
+    {**vars(_utils), "empty": numers.empty, "arange": numers.arange},
+    "_gen_alignment_data", _utils._gen_alignment_data.__defaults__)
 
 
 class _Missing(type):

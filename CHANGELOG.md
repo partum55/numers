@@ -132,6 +132,16 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `tri`, `tril`, `triu` and the triangle indices count a float size or diagonal as NumPy does, and `rot90` takes a
   `k` of any size. A datetime parsing error shows at most 100 characters of the text.
 - `linspace` into `float16` no longer rounds its values down to whole numbers.
+- `numers.testing` failure messages list where the mismatches are and name `inf` mismatches, as NumPy 2.5 does;
+  masked elements are skipped, and `assert_almost_equal` checks the real and imaginary parts apart.
+- NEP 13 overrides: the arguments are asked in NumPy's order, `__array_ufunc__ = None` refuses ufuncs, and the
+  functions of `numers.strings` can be overridden.
+- As in NumPy: `real`/`imag` of any dtype and of big-endian complex arrays, keeping subclasses; `cholesky` gives a
+  real diagonal; `fromfile` of a file object reads from its position; `tofile(format=)` must be ASCII; `loadtxt`
+  parses `nan(...)`; `arange` takes 0-d arrays and refuses months with days; long datetime years parse;
+  `subtract.reduce` of datetimes is a `TypeError`; `count_nonzero(axis=)` of strings; an empty `take` from an empty
+  axis; too many index dimensions raise `IndexError`; `argmax`/`argmin` with `keepdims=True` and `out=` over the
+  flattened array.
 
 ## [1.1.0] - 2026-12-21
 

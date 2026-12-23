@@ -291,3 +291,45 @@ def test_comparisons_counts_and_times():
     assert np.count_nonzero(np.array([["", "0"], ["1", ""]], "T"), axis=1).tolist() == [1, 1]
     made = np.loadtxt(["a,b"], dtype="T", delimiter=",", converters=bytes.upper, encoding="bytes")
     assert made.tolist() == ["A", "B"]
+
+
+@pytest.mark.parametrize("na", ["?", "__nan__"])
+def test_string_na_object_is_false(na):
+    a = s("a", "", na, dtype=StringDType(na_object=na))
+    assert a.astype(bool).tolist() == [True, False, False]
+    assert a.nonzero()[0].tolist() == [0] and np.count_nonzero(a) == 1
+
+
+def test_void_and_struct_casts():
+    a = s("ab", "é")
+    assert a.astype("V3").tolist() == [b"ab\0", "é".encode() + b"\0"]
+    check(a.astype("V3").astype(T), ["ab", "é"])
+    with pytest.raises(TypeError, match="Invalid UTF-8"):
+        np.array([b"\xff"], "V1").astype(T)
+    with pytest.raises(TypeError, match="structured or subarray"):
+        a.astype("i8,i8")
+    with pytest.raises(TypeError, match="structured or subarray"):
+        np.zeros(1, "i8,i8").astype(T)
+    with pytest.raises(TypeError, match="VoidDType"):
+        a.astype("V")
+    assert np.can_cast(T, "V8", "same_kind") and not np.can_cast("V8", T)
+
+
+def test_numbers_do_not_end_in_nul():
+    with pytest.raises(ValueError):
+        s("1\0").astype("i8")
+
+
+@pytest.mark.parametrize("kinds", ["UTU", "UUT", "UTT"])
+def test_strings_promote_to_variable_width(kinds):
+    a, old, new = (np.array(v, k) for v, k in zip((["ab"], "a", "zz"), kinds))
+    check(np.strings.replace(a, old, new), ["zzb"])
+    if kinds[1] == "T":
+        check(np.strings.center(a, 4, np.array("/", "T")), ["/ab/"])
+
+
+def test_replace_refuses_a_missing_pattern():
+    d = StringDType(na_object=np.nan)
+    check(np.strings.replace(s("a", np.nan, dtype=d), "a", "b"), ["b", np.nan], d)
+    with pytest.raises(ValueError, match="Null values"):
+        np.strings.replace(s("a", dtype=d), "a", s(np.nan, dtype=d))

@@ -89,7 +89,9 @@ impl Kind {
 /// and the separator of `partition`.
 fn like(a: &Array, x: &Array) -> Result<Array> {
     match (a.dtype(), x.dtype()) {
-        (DType::Str(_), DType::Str(_)) | (DType::Bytes(_), DType::Bytes(_)) => Ok(x.clone()),
+        (DType::Str(_), DType::Str(_) | DType::VString(_)) | (DType::Bytes(_), DType::Bytes(_)) => {
+            Ok(x.clone())
+        }
         (DType::Str(_), _) => x.astype(DType::Str(0)),
         (DType::Bytes(_), _) => x.astype(DType::Bytes(0)),
         _ => Ok(x.clone()),
@@ -825,11 +827,14 @@ pub fn replace(a: &Array, old: &Array, new: &Array, count: &Array) -> Result<Arr
     let kind = Kind::all("replace", &[a, old, new])?;
     let shape = shape_of(&[a, old, new, count])?;
     let (old_in, new_in) = (old, new);
-    gaps(&[a, old, new], &shape, true, || {
+    // A missing NaN string stays missing; there is nothing to search for or put in its place.
+    let refused = || {
         Error::value(
-            "Only string or NaN-like null strings can be used as search strings for replace",
+            "Null values are not supported as search patterns or replacement strings for replace",
         )
-    })?;
+    };
+    gaps(&[old, new], &shape, false, refused)?;
+    gaps(&[a], &shape, true, refused)?;
     let (old, new) = (texts(old, &shape)?, texts(new, &shape)?);
     let count = ints(count, &shape, "count")?;
     let mut out = Texts::with_capacity(count.len());

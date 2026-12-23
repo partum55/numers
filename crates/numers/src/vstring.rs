@@ -423,6 +423,10 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
             let truth: Vec<RawBool> = values(src)?
                 .iter()
                 .map(|v| match v {
+                    // The string that stands for a missing value is as false as one.
+                    Some(s) if from.na.is_some_and(|na| na.kind == NaKind::Text) => {
+                        !s.is_empty() && *s != from.na_text()
+                    }
                     Some(s) => !s.is_empty(),
                     None => from.nan_like(),
                 })
@@ -430,15 +434,37 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
                 .collect();
             Array::from_vec(truth, src.shape())
         }
-        (DType::VString(from), DType::Str(0) | DType::Bytes(0)) => Err(Error::Type(format!(
-            "cannot cast dtype {} to <class 'numpy.dtypes.{}'>.",
-            from.repr_text(),
-            if matches!(to, DType::Str(_)) {
-                "StrDType"
-            } else {
-                "BytesDType"
-            },
+        (DType::VString(from), DType::Str(0) | DType::Bytes(0) | DType::Opaque { size: 0, .. }) => {
+            Err(Error::Type(format!(
+                "cannot cast dtype {} to <class 'numpy.dtypes.{}'>.",
+                from.repr_text(),
+                match to {
+                    DType::Str(_) => "StrDType",
+                    DType::Bytes(_) => "BytesDType",
+                    _ => "VoidDType",
+                },
+            )))
+        }
+        (DType::VString(_), DType::Struct(_)) => Err(Error::Type(format!(
+            "Only casts from StringDType to unstructured void dtypes are supported, but {to} is a \
+             structured or subarray dtype."
         ))),
+        (DType::Struct(_), DType::VString(_)) => Err(Error::Type(format!(
+            "Only casts from unstructured void dtypes to StringDType are supported, but {} is a \
+             structured or subarray dtype.",
+            src.dtype()
+        ))),
+        // Raw bytes hold the UTF-8 text, cut or padded to their size.
+        (DType::VString(from), DType::Opaque { size, .. }) => {
+            crate::memory::check(src.len(), size)?;
+            let na = from.na_text();
+            let mut bytes = Vec::with_capacity(src.len() * size);
+            for v in values(src)? {
+                let text = v.as_deref().unwrap_or(&na);
+                crate::strings::pad(text.as_bytes(), size, &mut bytes);
+            }
+            Array::from_bytes(to, src.shape(), &bytes)
+        }
         // A missing value is `NaT` to times.
         (DType::VString(_), _) if to.is_time() => {
             let values = values(src)?;
@@ -448,9 +474,15 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
                 .collect();
             Array::from_strs(&texts, src.shape())?.astype(to)
         }
-        (DType::VString(from), _) => fixed(src, from)?.astype(to),
+        (DType::VString(from), _) => {
+            // The fixed-width strings drop trailing NULs, which no number has.
+            if to.is_numeric() && values(src)?.iter().flatten().any(|s| s.ends_with('\0')) {
+                return Err(Error::value("a string that ends in NUL is not a number"));
+            }
+            fixed(src, from)?.astype(to)
+        }
         // Bytes are UTF-8 here, not ASCII as for `U`.
-        (DType::Bytes(_), DType::VString(spec)) => {
+        (DType::Bytes(_) | DType::Opaque { .. }, DType::VString(spec)) => {
             let texts = src
                 .try_element_bytes()?
                 .iter()
@@ -510,6 +542,9 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Casting {
             _ => Casting::Safe,
         },
         (DType::VString(_), DType::Str(_) | DType::Bytes(_) | DType::Bool) => Casting::SameKind,
+        (DType::VString(_), DType::Opaque { .. }) | (DType::Opaque { .. }, DType::VString(_)) => {
+            Casting::SameKind
+        }
         (DType::VString(_), _) => Casting::Unsafe,
         _ => Casting::Safe,
     }
@@ -574,6 +609,9 @@ fn refused(op: Ufunc, args: &[Input]) -> Error {
     ))
 }
 
+/// What `add` and the extremes make of two strings.
+type Join = dyn Fn(&Arc<str>, &Arc<str>) -> Result<Arc<str>>;
+
 /// `op` on operands of which one is a `StringDType`: comparisons, `add`, `multiply`, `maximum`,
 /// `minimum` and `isnan`.
 pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<Array> {
@@ -626,7 +664,7 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
             .collect::<Result<Vec<_>>>()?;
         Array::from_vec(found, &shape)
     };
-    let join = |f: &dyn Fn(&Arc<str>, &Arc<str>) -> Result<Arc<str>>, verb: &str| {
+    let join = |f: &Join, verb: &str| {
         let found = pairs
             .clone()
             .map(|(p, q)| match (p, q) {
@@ -692,9 +730,7 @@ fn repeat(a: &Array, n: &Input, refuse: &dyn Fn() -> Error) -> Result<Array> {
     };
     let n = match *n {
         Input::Array(n) => n.clone(),
-        Input::Int(v) => {
-            Array::from_vec(vec![i64::try_from(v).map_err(|_| Error::Overflow)?], &[])?
-        }
+        Input::Int(v) => Array::from_vec(vec![v], &[])?,
         Input::Scalar(s) => Array::from_scalar(s)?,
         _ => return Err(refuse()),
     };

@@ -6,7 +6,7 @@
 //! [`crate::datetime`] (`Datetime`, `Timedelta`) and [`crate::structured`] (`Struct`, `Opaque`).
 //! Each has functions of the same names: `cast`, `promote`, `cast_safety`, `ufunc`, `reduce`,
 //! `cumulate`, `ranks`, `words`. Of two dtypes the last in this order decides: datetimes,
-//! fixed-width strings, variable-width strings, records.
+//! fixed-width strings, records, variable-width strings.
 
 #![forbid(unsafe_code)]
 
@@ -195,8 +195,8 @@ impl Array {
 /// The family that decides for `dtypes`, as the one dtype of them to dispatch on.
 fn leader(dtypes: impl IntoIterator<Item = DType>) -> DType {
     let rank = |d: &DType| match d {
-        DType::Struct(_) | DType::Opaque { .. } => 4,
-        DType::VString(_) => 3,
+        DType::VString(_) => 4,
+        DType::Struct(_) | DType::Opaque { .. } => 3,
         DType::Str(_) | DType::Bytes(_) => 2,
         DType::Datetime(_) | DType::Timedelta(_) => 1,
         _ => 0,

@@ -18,6 +18,8 @@ pub enum Op {
     Log10,
     Sinh,
     Cosh,
+    Expm1,
+    Log1p,
 }
 
 /// A kernel: `out[i] = f(a[i])` for `i < n`. `out` may be `a`.
@@ -49,6 +51,8 @@ impl Blocks for f64 {
                 Op::Log10 => x86::log10_f64,
                 Op::Sinh => x86::sinh_f64,
                 Op::Cosh => x86::cosh_f64,
+                Op::Expm1 => x86::expm1_f64,
+                Op::Log1p => x86::log1p_f64,
             });
         }
         let _ = op;
@@ -262,6 +266,97 @@ mod x86 {
         }
     }
 
+    /// `e^x - 1`: as [`exp_vec`], with `2^(n/16) (1 + p) - 1` summed in two parts, so that only the
+    /// last addition rounds even where it cancels.
+    #[inline(always)]
+    unsafe fn expm1_vec(x: __m512d) -> __m512d {
+        const INV_LN2_16: f64 = f(0x40371547652b82fe);
+        // ln(2) / 16 with 32 bits, so that n times it and x minus that are exact, and the rest.
+        const LN2_16_HI: f64 = f(0x3fa62e42ff000000);
+        const LN2_16_LO: f64 = f(0xbd8718432a1b0e26);
+        // `vfixupimmpd` by the class of x: ±0 and NaN stay themselves, inf gives inf, -inf -1.
+        const FIXUP: i64 = 0x0059_0122;
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let y = _mm512_min_pd(c(710.0), _mm512_max_pd(c(-746.0), x));
+            let z = _mm512_fmadd_pd(y, c(INV_LN2_16), c(MAGIC));
+            let n = _mm512_sub_pd(z, c(MAGIC));
+            // r = r1 - n LN2_16_LO in two parts.
+            let r1 = _mm512_fnmadd_pd(n, c(LN2_16_HI), y);
+            let r = _mm512_fnmadd_pd(n, c(LN2_16_LO), r1);
+            let r_lo = _mm512_fnmadd_pd(n, c(LN2_16_LO), _mm512_sub_pd(r1, r));
+            let idx = _mm512_castpd_si512(z);
+            let m = _mm512_mul_pd(n, c(1.0 / 16.0));
+            let (th, tl) = (lookup(&EXP_HI, idx), lookup(&EXP_LO, idx));
+            let t_hi = _mm512_scalef_pd(th, m);
+            let t_lo = _mm512_scalef_pd(tl, m);
+            let q = _mm512_fmadd_pd(r, c(1.0 / 5040.0), c(1.0 / 720.0));
+            let q = _mm512_fmadd_pd(q, r, c(1.0 / 120.0));
+            let q = _mm512_fmadd_pd(q, r, c(1.0 / 24.0));
+            let q = _mm512_fmadd_pd(q, r, c(1.0 / 6.0));
+            let q = _mm512_fmadd_pd(q, r, c(0.5));
+            // e^r - 1 = r + rest, r in two parts.
+            let rest = _mm512_fmadd_pd(_mm512_mul_pd(r, r), q, r_lo);
+            // T e^r - 1 = (T - 1) + T r + T rest + ..., each sum with what it rounded off.
+            let tp = _mm512_mul_pd(t_hi, r);
+            let tp_lo = _mm512_fmadd_pd(t_hi, rest, _mm512_fmsub_pd(t_hi, r, tp));
+            let d = _mm512_sub_pd(t_hi, c(1.0));
+            let b = _mm512_sub_pd(d, t_hi);
+            let d_lo = _mm512_add_pd(
+                _mm512_sub_pd(t_hi, _mm512_sub_pd(d, b)),
+                _mm512_sub_pd(c(-1.0), b),
+            );
+            let s = _mm512_add_pd(d, tp);
+            let b = _mm512_sub_pd(s, d);
+            let s_lo = _mm512_add_pd(_mm512_sub_pd(d, _mm512_sub_pd(s, b)), _mm512_sub_pd(tp, b));
+            let lo = _mm512_add_pd(_mm512_add_pd(s_lo, d_lo), tp_lo);
+            let lo = _mm512_add_pd(lo, _mm512_fmadd_pd(t_lo, _mm512_add_pd(r, rest), t_lo));
+            let v = _mm512_add_pd(s, lo);
+            // Above 40, e^x - 1 rounds to e^x, which is scaled last, so that it overflows where it
+            // should and not in T alone.
+            let big = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(x, c(40.0));
+            let e = _mm512_add_pd(_mm512_fmadd_pd(th, _mm512_add_pd(r, rest), tl), th);
+            let v = _mm512_mask_blend_pd(big, v, _mm512_scalef_pd(e, m));
+            _mm512_fixupimm_pd::<0>(v, x, _mm512_set1_epi64(FIXUP))
+        }
+    }
+
+    /// `ln(1 + x)`: `u = 1 + x` rounded, `ln u` as [`log_vec`], and `(x - (u - 1)) / u`, what the
+    /// rounding of `u` lost, added to the small parts; where `u` is 1, `x` itself.
+    #[inline(always)]
+    unsafe fn log1p_vec(x: __m512d) -> __m512d {
+        const LN2_HI: f64 = f(0x3fe62e42fefa3800);
+        const LN2_LO: f64 = f(0x3d2ef35793c76730);
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let u = _mm512_add_pd(x, c(1.0));
+            // What u lost, exactly: the larger of 1 and x first.
+            let big = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(_mm512_abs_pd(x), c(1.0));
+            let small_lost = _mm512_sub_pd(x, _mm512_sub_pd(u, c(1.0)));
+            let big_lost = _mm512_sub_pd(c(1.0), _mm512_sub_pd(u, x));
+            let lost = _mm512_mask_blend_pd(big, small_lost, big_lost);
+            let (k, idx, r, rest, invc) = log_parts(u);
+            // lost / u = lost 2^-k invc / (1 + r), and 1 / (1 + r) = 1 - r to well within what
+            // this term needs: it is under an ULP of u.
+            let t = _mm512_mul_pd(
+                _mm512_scalef_pd(lost, _mm512_sub_pd(_mm512_setzero_pd(), k)),
+                invc,
+            );
+            let lost_u = _mm512_fnmadd_pd(r, t, t);
+            let w = _mm512_fmadd_pd(k, c(LN2_HI), lookup(&LOG_C_HI, idx));
+            let hi = _mm512_add_pd(w, r);
+            let hi_lo = _mm512_add_pd(_mm512_sub_pd(w, hi), r);
+            let lo = _mm512_add_pd(hi_lo, lookup(&LOG_C_LO, idx));
+            let lo = _mm512_fmadd_pd(k, c(LN2_LO), lo);
+            let lo = _mm512_add_pd(lo, _mm512_add_pd(rest, lost_u));
+            let v = log_edges(_mm512_add_pd(hi, lo), u);
+            let one = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(u, c(1.0));
+            _mm512_mask_blend_pd(one, v, x)
+        }
+    }
+
     /// [`exp_vec`] over a run.
     ///
     /// # Safety
@@ -300,6 +395,26 @@ mod x86 {
     pub(super) unsafe fn cosh_f64(a: *const f64, out: *mut f64, n: usize) {
         // SAFETY: the caller's promises.
         unsafe { each(a, out, n, |x| hyperbolic::<true>(x)) }
+    }
+
+    /// `expm1` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn expm1_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| expm1_vec(x)) }
+    }
+
+    /// `log1p` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn log1p_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| log1p_vec(x)) }
     }
 
     // c = 3/4 + i/20 for i in 0..16: 1/c rounded, and ln(c) = -ln(1/c rounded) in two parts.
@@ -449,9 +564,9 @@ mod x86 {
     /// `x = 2^k m` with `m` in [3/4, 3/2), `c` the nearest of 3/4 + i/20 (1 itself near 1), and
     /// `ln x = k ln(2) + ln(c) + ln(1 + r) + rest`: `1 + r` is `m` times 1/c rounded, which is
     /// exactly `p_hi + p_lo` with `r = p_hi - 1` exact too, `|r| < 1/30`, and `ln(c)` is the
-    /// logarithm of that 1/c. Gives `k`, the table index, `r` and `rest = ln(1 + r + p_lo) - r`.
+    /// logarithm of that 1/c. Gives `k`, the table index, `r`, `rest = ln(1 + r + p_lo) - r` and 1/c.
     #[inline(always)]
-    unsafe fn log_parts(x: __m512d) -> (__m512d, __m512i, __m512d, __m512d) {
+    unsafe fn log_parts(x: __m512d) -> (__m512d, __m512i, __m512d, __m512d, __m512d) {
         // SAFETY: AVX-512 F, which the caller has.
         unsafe {
             let c = |v: f64| _mm512_set1_pd(v);
@@ -478,7 +593,7 @@ mod x86 {
             let q = _mm512_fmadd_pd(q, r, c(LOG_Q[8]));
             // ln(1 + r + p_lo) = ln(1 + r) + p_lo (1 - r) to well under an ULP.
             let rest = _mm512_fmadd_pd(_mm512_mul_pd(r, r), q, _mm512_fnmadd_pd(p_lo, r, p_lo));
-            (k, idx, r, rest)
+            (k, idx, r, rest, invc)
         }
     }
 
@@ -500,7 +615,7 @@ mod x86 {
         // SAFETY: AVX-512 F, which the caller has.
         unsafe {
             let c = |v: f64| _mm512_set1_pd(v);
-            let (k, idx, r, rest) = log_parts(x);
+            let (k, idx, r, rest, _) = log_parts(x);
             let w = _mm512_fmadd_pd(k, c(LN2_HI), lookup(&LOG_C_HI, idx));
             // hi = w + r and what it rounded off: |w| > |r| unless w is 0.
             let hi = _mm512_add_pd(w, r);
@@ -522,7 +637,7 @@ mod x86 {
         // SAFETY: AVX-512 F, which the caller has.
         unsafe {
             let c = |v: f64| _mm512_set1_pd(v);
-            let (k, idx, r, rest) = log_parts(x);
+            let (k, idx, r, rest, _) = log_parts(x);
             let (inv, inv_lo) = if TEN { INV_LN10 } else { INV_LN2 };
             let (w, lc_lo) = if TEN {
                 let w = _mm512_fmadd_pd(k, c(LOG10_2.0), lookup(&LOG10_C_HI, idx));
@@ -645,7 +760,7 @@ mod tests {
     fn kernels_match_the_portable_functions() {
         // The kernel, the portable function and how far apart they may be, in ULPs.
         type Case = (Op, fn(f64) -> f64, f64);
-        let cases: [Case; 7] = [
+        let cases: [Case; 9] = [
             (Op::Exp, math::exp, 2.0),
             (Op::Exp2, math::exp2, 2.0),
             (Op::Log, math::log, 2.0),
@@ -653,6 +768,8 @@ mod tests {
             (Op::Log10, math::log10, 2.0),
             (Op::Sinh, math::sinh, 3.0),
             (Op::Cosh, math::cosh, 2.0),
+            (Op::Expm1, math::expm1, 2.5),
+            (Op::Log1p, math::log1p, 2.0),
         ];
         let x = inputs();
         for (op, portable, limit) in cases {

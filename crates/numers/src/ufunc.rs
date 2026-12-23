@@ -631,11 +631,11 @@ ufuncs! {
         Cbrt = c"cbrt" one_fp Same, float, reports: T::cbrt;
         Exp = c"exp" one_fp_block Same, float, reports: (T::exp, BlockOp::Exp);
         Exp2 = c"exp2" one_fp_block Same, float, reports: (T::exp2, BlockOp::Exp2);
-        Expm1 = c"expm1" one_fp Same, float, reports: T::expm1;
+        Expm1 = c"expm1" one_fp_block Same, float, reports: (T::expm1, BlockOp::Expm1);
         Log = c"log" one_fp_block Same, float, reports: (T::log, BlockOp::Log);
         Log2 = c"log2" one_fp_block Same, float, reports: (T::log2, BlockOp::Log2);
         Log10 = c"log10" one_fp_block Same, float, reports: (T::log10, BlockOp::Log10);
-        Log1p = c"log1p" one_fp Same, float, reports: T::log1p;
+        Log1p = c"log1p" one_fp_block Same, float, reports: (T::log1p, BlockOp::Log1p);
         Sin = c"sin" trig Same, float, reports: (T::sin_medium, T::sin);
         Cos = c"cos" trig Same, float, reports: (T::cos_medium, T::cos);
         Tan = c"tan" trig Same, float, reports: (T::tan_medium, T::tan);

@@ -1090,6 +1090,7 @@ impl Array {
                 (src.as_ptr().cast::<I>(), &sa),
                 (out.as_ptr().cast::<O>(), &so),
                 f,
+                None,
                 quiet,
                 |x, _| flags(x),
                 crate::kernels::walk::GRAIN,

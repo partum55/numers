@@ -459,11 +459,13 @@ const FP_BLOCK: usize = 256;
 /// # Safety
 /// As for [`unary`].
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn unary_fp<A: Copy, O: Copy>(
     shape: &[usize],
     a: (*const A, &[isize]),
     out: (*mut O, &[isize]),
     f: impl Fn(A) -> O + Sync,
+    block: Option<crate::kernels::avx512::Block<A, O>>,
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, O) -> u8 + Sync,
     grain: usize,
@@ -473,19 +475,68 @@ pub unsafe fn unary_fp<A: Copy, O: Copy>(
     unsafe {
         walk_par_grain(shape, [out.1, a.1], 1, grain, |at, len, step| {
             let (o, a) = (out.0.offset(at[0]), a.0.offset(at[1]));
-            let fl = simd(
-                #[inline(always)]
-                || match step {
-                    [1, 1] => unary_fp_run(o, a, len, 1, 1, &f, &quiet, &fp),
-                    [so, sa] => unary_fp_run(o, a, len, so, sa, &f, &quiet, &fp),
-                },
-            );
+            let fl = match (step, block) {
+                ([1, 1], Some(block)) => simd(
+                    #[inline(always)]
+                    || unary_fp_block_run(o, a, len, block, &quiet, &fp),
+                ),
+                _ => simd(
+                    #[inline(always)]
+                    || match step {
+                        [1, 1] => unary_fp_run(o, a, len, 1, 1, &f, &quiet, &fp),
+                        [so, sa] => unary_fp_run(o, a, len, so, sa, &f, &quiet, &fp),
+                    },
+                ),
+            };
             if fl != 0 {
                 flags.fetch_or(fl, std::sync::atomic::Ordering::Relaxed);
             }
         })
     }
     flags.into_inner()
+}
+
+/// The loop of [`unary_fp`] for contiguous elements with a kernel of whole vectors: the kernel
+/// writes a block of results, which are then checked as in [`unary_fp_run`].
+#[inline(always)]
+unsafe fn unary_fp_block_run<A: Copy, O: Copy>(
+    o: *mut O,
+    a: *const A,
+    len: usize,
+    block: crate::kernels::avx512::Block<A, O>,
+    quiet: &impl Fn(O) -> bool,
+    fp: &impl Fn(A, O) -> u8,
+) -> u8 {
+    let mut flags = 0;
+    let in_place = o.cast_const().cast::<u8>() == a.cast::<u8>();
+    let mut i = 0;
+    while i < len {
+        let n = FP_BLOCK.min(len - i);
+        // SAFETY: the caller's promises: elements `i..i + n` are valid in both. In place, the
+        // inputs are copied first, for the checks.
+        unsafe {
+            let first = *a.add(i);
+            let mut xs = [first; FP_BLOCK];
+            let src = if in_place {
+                std::ptr::copy_nonoverlapping(a.add(i), xs.as_mut_ptr(), n);
+                xs.as_ptr()
+            } else {
+                a.add(i)
+            };
+            block(src, o.add(i), n);
+            let mut ok = true;
+            for k in 0..n {
+                ok &= quiet(*o.add(i + k));
+            }
+            if !ok {
+                for k in 0..n {
+                    flags |= fp(*src.add(k), *o.add(i + k));
+                }
+            }
+        }
+        i += n;
+    }
+    flags
 }
 
 #[inline(always)]

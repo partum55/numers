@@ -1,0 +1,690 @@
+//! Whole-vector versions of some float functions, written with AVX-512 instructions: table lookups
+//! with `vpermi2pd`, exponents with `vscalefpd`, `vgetexppd` and `vgetmantpd`. They are what the
+//! vector math of [`crate::kernels::math`] cannot be in portable code, which has no lookups and no
+//! instruction to scale by a power of two, and they stay within 1 ULP like it.
+//!
+//! Each kernel takes a run of contiguous elements, reads every input before it writes the output
+//! of the same vector, and so may write over its input. [`block`] gives the kernel of a function
+//! when the processor has AVX-512 (see [`crate::kernels::walk::level`]); the loops use the portable
+//! functions otherwise, and for strided elements.
+
+/// The functions with a kernel here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Exp,
+    Exp2,
+    Log,
+    Log2,
+    Log10,
+    Sinh,
+    Cosh,
+}
+
+/// A kernel: `out[i] = f(a[i])` for `i < n`. `out` may be `a`.
+pub type Block<A, O = A> = unsafe fn(*const A, *mut O, usize);
+
+/// The element types with kernels.
+pub trait Blocks: Sized {
+    /// The kernel of `op` for this type, if there is one and the processor can run it.
+    fn block(op: Op) -> Option<Block<Self>>;
+}
+
+impl Blocks for f32 {
+    #[inline]
+    fn block(_op: Op) -> Option<Block<f32>> {
+        None
+    }
+}
+
+impl Blocks for f64 {
+    #[inline]
+    fn block(op: Op) -> Option<Block<f64>> {
+        #[cfg(target_arch = "x86_64")]
+        if crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512 {
+            return Some(match op {
+                Op::Exp => x86::exp_f64,
+                Op::Exp2 => x86::exp2_f64,
+                Op::Log => x86::log_f64,
+                Op::Log2 => x86::log2_f64,
+                Op::Log10 => x86::log10_f64,
+                Op::Sinh => x86::sinh_f64,
+                Op::Cosh => x86::cosh_f64,
+            });
+        }
+        let _ = op;
+        None
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    /// `x + MAGIC` rounds `x` to an integer, held in the low bits of the sum: `1.5 * 2^52`.
+    const MAGIC: f64 = 6755399441055744.0;
+
+    const fn f(bits: u64) -> f64 {
+        f64::from_bits(bits)
+    }
+
+    /// Runs `kernel` on every whole vector of 8 and once on the rest, with the lanes past the end
+    /// masked: they read zeros and write nothing.
+    #[inline(always)]
+    unsafe fn each(a: *const f64, out: *mut f64, n: usize, kernel: impl Fn(__m512d) -> __m512d) {
+        let mut i = 0;
+        // SAFETY: the caller's promise that `n` elements are valid in both; masked lanes are not
+        // touched.
+        unsafe {
+            while i + 8 <= n {
+                let x = _mm512_loadu_pd(a.add(i));
+                _mm512_storeu_pd(out.add(i), kernel(x));
+                i += 8;
+            }
+            if i < n {
+                let m: __mmask8 = (1u8 << (n - i)) - 1;
+                let x = _mm512_maskz_loadu_pd(m, a.add(i));
+                _mm512_mask_storeu_pd(out.add(i), m, kernel(x));
+            }
+        }
+    }
+
+    // 2^(j/16) for j in 0..16, as the nearest double and what it misses by.
+    const EXP_HI: [f64; 16] = [
+        f(0x3ff0000000000000),
+        f(0x3ff0b5586cf9890f),
+        f(0x3ff172b83c7d517b),
+        f(0x3ff2387a6e756238),
+        f(0x3ff306fe0a31b715),
+        f(0x3ff3dea64c123422),
+        f(0x3ff4bfdad5362a27),
+        f(0x3ff5ab07dd485429),
+        f(0x3ff6a09e667f3bcd),
+        f(0x3ff7a11473eb0187),
+        f(0x3ff8ace5422aa0db),
+        f(0x3ff9c49182a3f090),
+        f(0x3ffae89f995ad3ad),
+        f(0x3ffc199bdd85529c),
+        f(0x3ffd5818dcfba487),
+        f(0x3ffea4afa2a490da),
+    ];
+    const EXP_LO: [f64; 16] = [
+        0.0,
+        f(0x3c98a62e4adc610b),
+        f(0xbc819041b9d78a76),
+        f(0x3c99b07eb6c70573),
+        f(0x3c86f46ad23182e4),
+        f(0x3c8ada0911f09ebc),
+        f(0x3c7d4397afec42e2),
+        f(0x3c96324c054647ad),
+        f(0xbc9bdd3413b26456),
+        f(0xbc841577ee04992f),
+        f(0x3c96e9f156864b27),
+        f(0x3c7c7c46b071f2be),
+        f(0x3c97a1cd345dcc81),
+        f(0x3c811065895048dd),
+        f(0x3c82ed02d75b3707),
+        f(0xbc9e9c23179c2893),
+    ];
+
+    /// One of 16 table entries for each lane, by the low 4 bits of `idx`.
+    #[inline(always)]
+    unsafe fn lookup(table: &[f64; 16], idx: __m512i) -> __m512d {
+        // SAFETY: 16 elements are two vectors of 8.
+        unsafe {
+            let lo = _mm512_loadu_pd(table.as_ptr());
+            let hi = _mm512_loadu_pd(table.as_ptr().add(8));
+            _mm512_permutex2var_pd(lo, idx, hi)
+        }
+    }
+
+    /// `2^(n/16) e^r` for an integer `n` held in the low bits of `z` and as a float, and `|r|` up to
+    /// ln(2) / 32: 2^(j/16) for `j = n mod 16` from a table in two parts, `e^r - 1` from its Taylor
+    /// series up to `r^7`, and the power of two by `vscalefpd`, which rounds once even where the
+    /// result is subnormal and overflows or underflows in those lanes only.
+    #[inline(always)]
+    unsafe fn exp_tail(z: __m512d, n: __m512d, r: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let idx = _mm512_castpd_si512(z);
+            let t_hi = lookup(&EXP_HI, idx);
+            let t_lo = lookup(&EXP_LO, idx);
+            // e^r - 1 = r + r^2 (1/2 + r/6 + ... + r^5/5040).
+            let q = _mm512_fmadd_pd(r, c(1.0 / 5040.0), c(1.0 / 720.0));
+            let q = _mm512_fmadd_pd(q, r, c(1.0 / 120.0));
+            let q = _mm512_fmadd_pd(q, r, c(1.0 / 24.0));
+            let q = _mm512_fmadd_pd(q, r, c(1.0 / 6.0));
+            let q = _mm512_fmadd_pd(q, r, c(0.5));
+            let p = _mm512_fmadd_pd(_mm512_mul_pd(r, r), q, r);
+            // 2^(j/16) (1 + p), with the small parts first so that one rounding is left.
+            let e = _mm512_add_pd(_mm512_fmadd_pd(t_hi, p, t_lo), t_hi);
+            _mm512_scalef_pd(e, _mm512_mul_pd(n, c(1.0 / 16.0)))
+        }
+    }
+
+    /// `e^x`: `x = n ln(2) / 16 + r` with `|r| <= ln(2) / 32`. Inputs are clamped to where `e^x` is
+    /// 0 or infinite anyway, infinities too; NaN goes through as NaN.
+    #[inline(always)]
+    unsafe fn exp_vec(x: __m512d) -> __m512d {
+        const INV_LN2_16: f64 = f(0x40371547652b82fe);
+        const LN2_16_HI: f64 = f(0x3fa62e42fefa39ef);
+        const LN2_16_LO: f64 = f(0x3c3abc9e3b39803f);
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            // `vmaxpd` and `vminpd` give their second operand where one is NaN: here `x`.
+            let y = _mm512_min_pd(c(710.0), _mm512_max_pd(c(-746.0), x));
+            let z = _mm512_fmadd_pd(y, c(INV_LN2_16), c(MAGIC));
+            let n = _mm512_sub_pd(z, c(MAGIC));
+            let r = _mm512_fnmadd_pd(n, c(LN2_16_HI), y);
+            let r = _mm512_fnmadd_pd(n, c(LN2_16_LO), r);
+            exp_tail(z, n, r)
+        }
+    }
+
+    /// `2^x`: `x = n / 16 + t` with `|t| <= 1/32` exactly, `r = t ln(2)`.
+    #[inline(always)]
+    unsafe fn exp2_vec(x: __m512d) -> __m512d {
+        const LN2: f64 = f(0x3fe62e42fefa39ef);
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let y = _mm512_min_pd(c(1025.0), _mm512_max_pd(c(-1080.0), x));
+            let z = _mm512_fmadd_pd(y, c(16.0), c(MAGIC));
+            let n = _mm512_sub_pd(z, c(MAGIC));
+            let t = _mm512_fnmadd_pd(n, c(1.0 / 16.0), y);
+            exp_tail(z, n, _mm512_mul_pd(t, c(LN2)))
+        }
+    }
+
+    /// `sinh |x|` or `cosh |x|` (with `COSH`): with `|x| = n ln(2) / 16 + r`, `T = 2^(n/16) / 2` and
+    /// `T' = 2^(-n/16) / 2` from the table of [`exp_tail`], `sinh |x| = (T - T') cosh r +
+    /// (T + T') sinh r` and `cosh |x| = (T + T') cosh r + (T - T') sinh r`, the sums and differences
+    /// of the table values exact in two parts. Computed at half that and doubled at the end, which
+    /// is exact, they stay finite as long as the result does, and overflow where it does.
+    #[inline(always)]
+    unsafe fn hyperbolic<const COSH: bool>(x: __m512d) -> __m512d {
+        const INV_LN2_16: f64 = f(0x40371547652b82fe);
+        const LN2_16_HI: f64 = f(0x3fa62e42fefa39ef);
+        const LN2_16_LO: f64 = f(0x3c3abc9e3b39803f);
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let ax = _mm512_abs_pd(x);
+            let y = _mm512_min_pd(c(710.6), ax);
+            let z = _mm512_fmadd_pd(y, c(INV_LN2_16), c(MAGIC));
+            let n = _mm512_sub_pd(z, c(MAGIC));
+            let r = _mm512_fnmadd_pd(n, c(LN2_16_HI), y);
+            let r = _mm512_fnmadd_pd(n, c(LN2_16_LO), r);
+            // -n in the low bits, for 2^(-n/16).
+            let z2 = _mm512_sub_pd(c(MAGIC), n);
+            let (i1, i2) = (_mm512_castpd_si512(z), _mm512_castpd_si512(z2));
+            let s1 = _mm512_fmadd_pd(n, c(1.0 / 16.0), c(-2.0));
+            let s2 = _mm512_fnmadd_pd(n, c(1.0 / 16.0), c(-2.0));
+            let t_hi = _mm512_scalef_pd(lookup(&EXP_HI, i1), s1);
+            let t_lo = _mm512_scalef_pd(lookup(&EXP_LO, i1), s1);
+            let u_hi = _mm512_scalef_pd(lookup(&EXP_HI, i2), s2);
+            let u_lo = _mm512_scalef_pd(lookup(&EXP_LO, i2), s2);
+            let lo = _mm512_add_pd(t_lo, u_lo);
+            let sum = _mm512_add_pd(t_hi, u_hi);
+            let sum_lo = _mm512_add_pd(_mm512_add_pd(_mm512_sub_pd(t_hi, sum), u_hi), lo);
+            let lo = _mm512_sub_pd(t_lo, u_lo);
+            let dif = _mm512_sub_pd(t_hi, u_hi);
+            let dif_lo = _mm512_add_pd(_mm512_sub_pd(_mm512_sub_pd(t_hi, dif), u_hi), lo);
+            // cosh r - 1 and sinh r to well under an ULP for |r| <= ln(2) / 32.
+            let r2 = _mm512_mul_pd(r, r);
+            let ch = _mm512_fmadd_pd(r2, c(1.0 / 720.0), c(1.0 / 24.0));
+            let ch = _mm512_fmadd_pd(ch, r2, c(0.5));
+            let ch = _mm512_mul_pd(ch, r2);
+            // sinh r - r.
+            let sh = _mm512_fmadd_pd(r2, c(1.0 / 5040.0), c(1.0 / 120.0));
+            let sh = _mm512_fmadd_pd(sh, r2, c(1.0 / 6.0));
+            let sh = _mm512_mul_pd(_mm512_mul_pd(sh, r2), r);
+            if COSH {
+                let v = _mm512_fmadd_pd(dif, _mm512_add_pd(sh, r), sum_lo);
+                let v = _mm512_add_pd(sum, _mm512_fmadd_pd(sum, ch, v));
+                _mm512_add_pd(v, v)
+            } else {
+                // (T + T') r is about as large as T - T' for small n: their sum in two parts.
+                let p = _mm512_mul_pd(sum, r);
+                let p_lo = _mm512_fmsub_pd(sum, r, p);
+                let s = _mm512_add_pd(dif, p);
+                let b = _mm512_sub_pd(s, dif);
+                let s_lo =
+                    _mm512_add_pd(_mm512_sub_pd(dif, _mm512_sub_pd(s, b)), _mm512_sub_pd(p, b));
+                let v = _mm512_add_pd(_mm512_add_pd(s_lo, p_lo), dif_lo);
+                let v = _mm512_fmadd_pd(sum, sh, v);
+                let v = _mm512_add_pd(s, _mm512_fmadd_pd(dif, ch, v));
+                let v = _mm512_add_pd(v, v);
+                // sinh is odd.
+                _mm512_or_pd(v, _mm512_and_pd(x, c(-0.0)))
+            }
+        }
+    }
+
+    /// [`exp_vec`] over a run.
+    ///
+    /// # Safety
+    /// The processor has AVX-512 F and DQ; `n` elements are valid at `a` and `out`.
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn exp_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| exp_vec(x)) }
+    }
+
+    /// [`exp2_vec`] over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn exp2_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| exp2_vec(x)) }
+    }
+
+    /// `sinh` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn sinh_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| hyperbolic::<false>(x)) }
+    }
+
+    /// `cosh` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn cosh_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| hyperbolic::<true>(x)) }
+    }
+
+    // c = 3/4 + i/20 for i in 0..16: 1/c rounded, and ln(c) = -ln(1/c rounded) in two parts.
+    const LOG_INVC: [f64; 16] = [
+        f(0x3ff5555555555555),
+        f(0x3ff4000000000000),
+        f(0x3ff2d2d2d2d2d2d3),
+        f(0x3ff1c71c71c71c72),
+        f(0x3ff0d79435e50d79),
+        f(0x3ff0000000000000),
+        f(0x3fee79e79e79e79e),
+        f(0x3fed1745d1745d17),
+        f(0x3febd37a6f4de9bd),
+        f(0x3feaaaaaaaaaaaab),
+        f(0x3fe999999999999a),
+        f(0x3fe89d89d89d89d9),
+        f(0x3fe7b425ed097b42),
+        f(0x3fe6db6db6db6db7),
+        f(0x3fe611a7b9611a7c),
+        f(0x3fe5555555555555),
+    ];
+    const LOG_C_HI: [f64; 16] = [
+        f(0xbfd269621134e000),
+        f(0xbfcc8ff7c79aa000),
+        f(0xbfc4cd6b97964000),
+        f(0xbfbaf8e8210a4000),
+        f(0xbfaa431d5bcc0000),
+        0.0,
+        f(0x3fa8fb063ef30000),
+        f(0x3fb8663f793c4000),
+        f(0x3fc1e3b825dd0000),
+        f(0x3fc7565011e4a000),
+        f(0x3fcc8ff7c79aa000),
+        f(0x3fd0ca937be1c000),
+        f(0x3fd334e9e47d0000),
+        f(0x3fd588c2d9133000),
+        f(0x3fd7c7b282d0d000),
+        f(0x3fd9f323ecbfa000),
+    ];
+    const LOG_C_LO: [f64; 16] = [
+        f(0x3d31ba1f10522625),
+        f(0x3d27794f689f8434),
+        f(0xbd07946f9d8f5ca8),
+        f(0xbcf60a1945b71373),
+        f(0xbd292f8ec7d853af),
+        0.0,
+        f(0xbd3c0749d890e822),
+        f(0x3d1b2409228c1d35),
+        f(0x3d27b2367b02240b),
+        f(0xbd3316c0a4ad975c),
+        f(0xbd27814f689f8434),
+        f(0xbd38948ad9a1799a),
+        f(0x3d3fd65c790d9bb9),
+        f(0x3d323cfd7d835820),
+        f(0x3d31a8d8940804f8),
+        f(0xbd3ecc3525ca2643),
+    ];
+
+    // (ln(1 + r) - r) / r^2 on [-1/59, 1/30], highest power first: within 1.4e-18.
+    const LOG_Q: [f64; 9] = [
+        f(0xbfb7f9653dc93b82),
+        f(0x3fbc6c69c1e81989),
+        f(0xbfc00019bf94c3d2),
+        f(0x3fc249251cf2a7e8),
+        f(0xbfc55555546a8332),
+        f(0x3fc9999999934606),
+        f(0xbfd0000000000152),
+        f(0x3fd555555555555e),
+        f(0xbfe0000000000000),
+    ];
+
+    // -log2(1/c rounded) and -log10(1/c rounded), each in two parts, the first a multiple of
+    // 2^-42 (2^-43 for log10), so that k plus it (k log10(2) plus it) is exact.
+    const LOG2_C_HI: [f64; 16] = [
+        f(0xbfda8ff971811000),
+        f(0xbfd49a784bcd2000),
+        f(0xbfce02f51a35a000),
+        f(0xbfc374d65d9e6000),
+        f(0xbfb2f1b3bd2f8000),
+        f(0x0),
+        f(0x3fb20508f5480000),
+        f(0x3fc199b728cba000),
+        f(0x3fc9cf236bbec000),
+        f(0x3fd0d58e42b1e000),
+        f(0x3fd49a784bcd2000),
+        f(0x3fd83988d0c1f000),
+        f(0x3fdbb59b5fafc000),
+        f(0x3fdf113baed30000),
+        f(0x3fe12758696ea800),
+        f(0x3fe2b803473f7800),
+    ];
+    const LOG2_C_LO: [f64; 16] = [
+        f(0x3d368d64f1e45ceb),
+        f(0x3d31d406db502403),
+        f(0xbd3b18f2bcab8689),
+        f(0xbcf2157bfadf3d03),
+        f(0xbd3e11ec81235fcd),
+        f(0x0),
+        f(0xbd32036108027b6e),
+        f(0xbd17b22715a1233b),
+        f(0xbd38f6526908a1b2),
+        f(0xbd37a8f75fb905da),
+        f(0xbd31d9cc2d296ee4),
+        f(0x3d382cab0050f5a9),
+        f(0x3d3570ab0d4aa502),
+        f(0x3d376ceb188f09b3),
+        f(0xbd37608b91c41c26),
+        f(0x3d368d64f1e45ceb),
+    ];
+    const LOG10_C_HI: [f64; 16] = [
+        f(0xbfbffbfc2bbc8000),
+        f(0xbfb8cf1838864000),
+        f(0xbfb21199edc60000),
+        f(0xbfa76d869b02c000),
+        f(0xbf96cf9f8b078000),
+        f(0x0),
+        f(0x3f95b2a5ca1f8000),
+        f(0x3fa5316c0a18c000),
+        f(0x3faf13c98e834000),
+        f(0x3fb44538de3b2000),
+        f(0x3fb8cf1838864000),
+        f(0x3fbd2b643bc12000),
+        f(0x3fc0aec6e4a01000),
+        f(0x3fc2b452cf222000),
+        f(0x3fc4a7b4ea1c3000),
+        f(0x3fc68a288b60b000),
+    ];
+    const LOG10_C_LO: [f64; 16] = [
+        f(0x3d1ff91cd0d41d8b),
+        f(0xbd2019365163f2fc),
+        f(0xbd2d13788b99ebe0),
+        f(0x3d2fcdc4a3e55038),
+        f(0x3d221a4686402545),
+        f(0x0),
+        f(0xbd2c194235aca63e),
+        f(0xbd222c31bb5c30c0),
+        f(0x3d2fef9d50ee9a13),
+        f(0x3d1fa95f55bbcc9e),
+        f(0x3d2015bce2014e1f),
+        f(0x3d13c71b21942e0c),
+        f(0xbcbda66bec2e8621),
+        f(0x3d23e8cb9bc1d5d7),
+        f(0xbd22bae4ce1e2876),
+        f(0x3d2ff426f7f36872),
+    ];
+
+    /// `x = 2^k m` with `m` in [3/4, 3/2), `c` the nearest of 3/4 + i/20 (1 itself near 1), and
+    /// `ln x = k ln(2) + ln(c) + ln(1 + r) + rest`: `1 + r` is `m` times 1/c rounded, which is
+    /// exactly `p_hi + p_lo` with `r = p_hi - 1` exact too, `|r| < 1/30`, and `ln(c)` is the
+    /// logarithm of that 1/c. Gives `k`, the table index, `r` and `rest = ln(1 + r + p_lo) - r`.
+    #[inline(always)]
+    unsafe fn log_parts(x: __m512d) -> (__m512d, __m512i, __m512d, __m512d) {
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let m = _mm512_getmant_pd::<_MM_MANT_NORM_P75_1P5, _MM_MANT_SIGN_ZERO>(x);
+            let e = _mm512_getexp_pd(x);
+            // A mantissa below 1 was taken from [3/2, 2) halved.
+            let below = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(m, c(1.0));
+            let k = _mm512_mask_add_pd(e, below, e, c(1.0));
+            // i = round(20 (m - 3/4)), in the low bits of z.
+            let z = _mm512_fmadd_pd(m, c(20.0), c(MAGIC - 15.0));
+            let idx = _mm512_castpd_si512(z);
+            let invc = lookup(&LOG_INVC, idx);
+            let p_hi = _mm512_mul_pd(m, invc);
+            let p_lo = _mm512_fmsub_pd(m, invc, p_hi);
+            let r = _mm512_sub_pd(p_hi, c(1.0));
+            let q = c(LOG_Q[0]);
+            let q = _mm512_fmadd_pd(q, r, c(LOG_Q[1]));
+            let q = _mm512_fmadd_pd(q, r, c(LOG_Q[2]));
+            let q = _mm512_fmadd_pd(q, r, c(LOG_Q[3]));
+            let q = _mm512_fmadd_pd(q, r, c(LOG_Q[4]));
+            let q = _mm512_fmadd_pd(q, r, c(LOG_Q[5]));
+            let q = _mm512_fmadd_pd(q, r, c(LOG_Q[6]));
+            let q = _mm512_fmadd_pd(q, r, c(LOG_Q[7]));
+            let q = _mm512_fmadd_pd(q, r, c(LOG_Q[8]));
+            // ln(1 + r + p_lo) = ln(1 + r) + p_lo (1 - r) to well under an ULP.
+            let rest = _mm512_fmadd_pd(_mm512_mul_pd(r, r), q, _mm512_fnmadd_pd(p_lo, r, p_lo));
+            (k, idx, r, rest)
+        }
+    }
+
+    /// `vfixupimmpd` by the class of x for the logarithms: NaN stays NaN, ±0 gives -inf, negative
+    /// numbers and -inf NaN, inf inf; 1 and other positive numbers keep the computed result.
+    #[inline(always)]
+    unsafe fn log_edges(v: __m512d, x: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe { _mm512_fixupimm_pd::<0>(v, x, _mm512_set1_epi64(0x0353_0422)) }
+    }
+
+    /// `ln x` from [`log_parts`]: `k ln(2) + ln(c)` is exact as the tables hold it, and `+ r` is
+    /// kept in two parts, so that only the last addition rounds.
+    #[inline(always)]
+    unsafe fn log_vec(x: __m512d) -> __m512d {
+        // ln(2) to a multiple of 2^-42, so that k ln(2) + ln(c) is exact for every k, and the rest.
+        const LN2_HI: f64 = f(0x3fe62e42fefa3800);
+        const LN2_LO: f64 = f(0x3d2ef35793c76730);
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let (k, idx, r, rest) = log_parts(x);
+            let w = _mm512_fmadd_pd(k, c(LN2_HI), lookup(&LOG_C_HI, idx));
+            // hi = w + r and what it rounded off: |w| > |r| unless w is 0.
+            let hi = _mm512_add_pd(w, r);
+            let hi_lo = _mm512_add_pd(_mm512_sub_pd(w, hi), r);
+            let lo = _mm512_add_pd(hi_lo, lookup(&LOG_C_LO, idx));
+            let lo = _mm512_fmadd_pd(k, c(LN2_LO), lo);
+            log_edges(_mm512_add_pd(hi, _mm512_add_pd(lo, rest)), x)
+        }
+    }
+
+    /// `log2 x` or `log10 x` from [`log_parts`]: `k log_b(2) + log_b(c)` from the tables, exact, and
+    /// `ln(1 + r) / ln(b)` with `r / ln(b)` in two parts.
+    #[inline(always)]
+    unsafe fn log_base<const TEN: bool>(x: __m512d) -> __m512d {
+        const INV_LN2: (f64, f64) = (f(0x3ff71547652b82fe), f(0x3c7777d0ffda0d24));
+        const INV_LN10: (f64, f64) = (f(0x3fdbcb7b1526e50e), f(0x3c695355baaafad3));
+        // log10(2) to a multiple of 2^-43, so that k log10(2) + log10(c) is exact, and the rest.
+        const LOG10_2: (f64, f64) = (f(0x3fd34413509f7800), f(0x3d1fef311f12b358));
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let (k, idx, r, rest) = log_parts(x);
+            let (inv, inv_lo) = if TEN { INV_LN10 } else { INV_LN2 };
+            let (w, lc_lo) = if TEN {
+                let w = _mm512_fmadd_pd(k, c(LOG10_2.0), lookup(&LOG10_C_HI, idx));
+                let lo = _mm512_fmadd_pd(k, c(LOG10_2.1), lookup(&LOG10_C_LO, idx));
+                (w, lo)
+            } else {
+                (
+                    _mm512_add_pd(k, lookup(&LOG2_C_HI, idx)),
+                    lookup(&LOG2_C_LO, idx),
+                )
+            };
+            // u = r / ln(b) in two parts.
+            let u = _mm512_mul_pd(r, c(inv));
+            let u_lo = _mm512_fmadd_pd(r, c(inv_lo), _mm512_fmsub_pd(r, c(inv), u));
+            // hi = w + u and what it rounded off: |w| > |u| unless w is 0.
+            let hi = _mm512_add_pd(w, u);
+            let hi_lo = _mm512_add_pd(_mm512_sub_pd(w, hi), u);
+            let lo = _mm512_add_pd(_mm512_add_pd(hi_lo, u_lo), lc_lo);
+            let lo = _mm512_fmadd_pd(rest, c(inv), lo);
+            log_edges(_mm512_add_pd(hi, lo), x)
+        }
+    }
+
+    /// [`log_vec`] over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn log_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| log_vec(x)) }
+    }
+
+    /// `log2` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn log2_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| log_base::<false>(x)) }
+    }
+
+    /// `log10` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn log10_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| log_base::<true>(x)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Blocks, Op};
+    use crate::kernels::math;
+
+    fn ulps(a: f64, b: f64) -> f64 {
+        if a == b || (a.is_nan() && b.is_nan()) {
+            return 0.0;
+        }
+        if !a.is_finite() || !b.is_finite() {
+            return f64::INFINITY;
+        }
+        let spacing = |x: f64| {
+            let x = x.abs().max(f64::MIN_POSITIVE);
+            f64::from_bits(x.to_bits() + 1) - x
+        };
+        (a - b).abs() / spacing(b)
+    }
+
+    fn inputs() -> Vec<f64> {
+        let mut x = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            2.0,
+            5e-324,
+            -5e-324,
+            1e-310,
+            2.2250738585072014e-308,
+            1e-20,
+            0.026,
+            -0.026,
+            0.97,
+            1.03,
+            22.0,
+            709.78,
+            710.4,
+            710.6,
+            -745.2,
+            -746.0,
+            1024.0,
+            -1075.0,
+            1e300,
+            f64::MAX,
+            -f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        // A fixed pseudo-random spread over many binades and signs.
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..20_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let u = (s >> 11) as f64 / (1u64 << 53) as f64;
+            x.push((u * 1500.0 - 750.0) * if s & 1 == 0 { 1.0 } else { 1e-3 });
+            x.push(f64::from_bits(s & !(1 << 63)));
+        }
+        x
+    }
+
+    #[test]
+    fn kernels_match_the_portable_functions() {
+        // The kernel, the portable function and how far apart they may be, in ULPs.
+        type Case = (Op, fn(f64) -> f64, f64);
+        let cases: [Case; 7] = [
+            (Op::Exp, math::exp, 2.0),
+            (Op::Exp2, math::exp2, 2.0),
+            (Op::Log, math::log, 2.0),
+            (Op::Log2, math::log2, 2.0),
+            (Op::Log10, math::log10, 2.0),
+            (Op::Sinh, math::sinh, 3.0),
+            (Op::Cosh, math::cosh, 2.0),
+        ];
+        let x = inputs();
+        for (op, portable, limit) in cases {
+            let Some(block) = f64::block(op) else {
+                return; // no AVX-512 here
+            };
+            let mut out = vec![0.0; x.len()];
+            // SAFETY: both hold `x.len()` elements.
+            unsafe { block(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+            for (&xi, &yi) in x.iter().zip(&out) {
+                let want = portable(xi);
+                assert!(
+                    ulps(yi, want) <= limit,
+                    "{op:?}({xi:e}) = {yi:e}, portable {want:e}"
+                );
+            }
+            // Every length up to two vectors, so that the masked tail is exercised, and in place.
+            for n in 0..17 {
+                let mut buf: Vec<f64> = x[..n].to_vec();
+                let mut sep = vec![0.0; n];
+                // SAFETY: both hold `n` elements; in place is allowed.
+                unsafe {
+                    block(buf.as_ptr(), sep.as_mut_ptr(), n);
+                    block(buf.as_ptr(), buf.as_mut_ptr(), n);
+                }
+                for k in 0..n {
+                    assert!(
+                        buf[k].to_bits() == sep[k].to_bits() || buf[k].is_nan() && sep[k].is_nan()
+                    );
+                    assert!(ulps(sep[k], out[k]) == 0.0);
+                }
+            }
+        }
+    }
+}

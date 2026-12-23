@@ -467,21 +467,34 @@ pub(crate) fn one_fp<A: Item, O: Item>(
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, O) -> u8 + Sync,
 ) -> (bool, u8) {
-    one_fp_grain(c, f, quiet, fp, crate::kernels::walk::GRAIN)
+    one_fp_grain(c, f, None, quiet, fp, crate::kernels::walk::GRAIN)
+}
+
+/// [`one_fp`] with a kernel of whole vectors for contiguous runs, when there is one.
+pub(crate) fn one_fp_block<A: Item, O: Item>(
+    c: &Call,
+    f: impl Fn(A) -> O + Sync,
+    block: Option<crate::kernels::avx512::Block<A, O>>,
+    quiet: impl Fn(O) -> bool + Sync,
+    fp: impl Fn(A, O) -> u8 + Sync,
+) -> (bool, u8) {
+    one_fp_grain(c, f, block, quiet, fp, crate::kernels::walk::GRAIN)
 }
 
 /// [`one_fp`] in pieces of at least `grain` elements for threads.
 pub(crate) fn one_fp_grain<A: Item, O: Item>(
     c: &Call,
     f: impl Fn(A) -> O + Sync,
+    block: Option<crate::kernels::avx512::Block<A, O>>,
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, O) -> u8 + Sync,
     grain: usize,
 ) -> (bool, u8) {
     c.check::<A, O>();
-    if !c.track_fp {
+    if !c.track_fp && block.is_none() {
         return one::<A, O>(c, f);
     }
+    let track = c.track_fp;
     let flags = AtomicU8::new(0);
     if let Some(m) = c.mask {
         unsafe {
@@ -505,7 +518,7 @@ pub(crate) fn one_fp_grain<A: Item, O: Item>(
                 }
             });
         }
-        return (true, flags.into_inner());
+        return (true, if track { flags.into_inner() } else { 0 });
     }
     // SAFETY: `run_loop` validated shapes, strides and output; `check` the dtypes.
     let flags = unsafe {
@@ -514,12 +527,14 @@ pub(crate) fn one_fp_grain<A: Item, O: Item>(
             (c.a.0.cast(), c.a.1),
             (c.out.0.cast::<O>(), c.out.1),
             f,
-            quiet,
+            block,
+            #[inline(always)]
+            move |o| !track | quiet(o),
             fp,
             grain,
         )
     };
-    (true, flags)
+    (true, if track { flags } else { 0 })
 }
 
 /// [`one_fp`] for a function with a fast version, used for blocks where `needs_full` is false for
@@ -547,7 +562,7 @@ pub(crate) fn one_fp_split<A: Item, O: Item>(
             full,
             needs_full,
             #[inline(always)]
-            |o| !track || quiet(o),
+            move |o| !track | quiet(o),
             fp,
         )
     };

@@ -22,11 +22,12 @@ use crate::dtype::{Casting, DType, INTP, Item, can_cast, promote_types};
 use crate::err_state::{ErrAction, FpFlags, get_err, report};
 use crate::error::{Error, Result};
 use crate::index::{IndexItem, IndexOutput};
+use crate::kernels::avx512::Op as BlockOp;
 use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
 use crate::kernels::element::{Bits, Cast, Element, Float, Integer, Number, RawBool};
 use crate::kernels::ufunc_loops::{
-    Loop, Operand, Slot, binary2_into, checked, one, one_fp, one_fp_split, run_loop, slot_get,
-    slot_put, slot_put_scalar, two, two_fp, two_fp_grain, unary2_into, with_real,
+    Loop, Operand, Slot, binary2_into, checked, one, one_fp, one_fp_block, one_fp_split, run_loop,
+    slot_get, slot_put, slot_put_scalar, two, two_fp, two_fp_grain, unary2_into, with_real,
 };
 use crate::layout::{
     Dims, MAX_NDIM, Order, axis_order, broadcast_many, broadcast_strides, normalize_axes,
@@ -484,6 +485,7 @@ macro_rules! ufuncs {
     };
     (@inputs one) => { 1 };
     (@inputs one_fp) => { 1 };
+    (@inputs one_fp_block) => { 1 };
     (@inputs two_fp_slow) => { 2 };
     (@inputs trig) => { 1 };
     (@inputs one_num_fp) => { 1 };
@@ -494,6 +496,10 @@ macro_rules! ufuncs {
     // which may stay a function of its own, compiled without the vector instructions.
     (@loop $op:ident one_fp $f:expr) => {
         |c| one_fp::<T, _>(c, #[inline(always)] |x| ($f)(x), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
+    };
+    // ($f, $op): with the whole-vector kernel of `$op` for contiguous runs, where there is one.
+    (@loop $op:ident one_fp_block $f:expr) => {
+        |c| one_fp_block::<T, _>(c, #[inline(always)] |x| (($f).0)(x), T::block(($f).1), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o))
     };
     // sin, cos and tan: ($medium, $full), the medium version for blocks without huge inputs.
     (@loop $op:ident trig $f:expr) => {
@@ -623,12 +629,12 @@ ufuncs! {
         Spacing = c"spacing" one_fp Same, float, reports: T::spacing;
         Sqrt = c"sqrt" one_fp Same, float, reports: T::sqrt;
         Cbrt = c"cbrt" one_fp Same, float, reports: T::cbrt;
-        Exp = c"exp" one_fp Same, float, reports: T::exp;
-        Exp2 = c"exp2" one_fp Same, float, reports: T::exp2;
+        Exp = c"exp" one_fp_block Same, float, reports: (T::exp, BlockOp::Exp);
+        Exp2 = c"exp2" one_fp_block Same, float, reports: (T::exp2, BlockOp::Exp2);
         Expm1 = c"expm1" one_fp Same, float, reports: T::expm1;
-        Log = c"log" one_fp Same, float, reports: T::log;
-        Log2 = c"log2" one_fp Same, float, reports: T::log2;
-        Log10 = c"log10" one_fp Same, float, reports: T::log10;
+        Log = c"log" one_fp_block Same, float, reports: (T::log, BlockOp::Log);
+        Log2 = c"log2" one_fp_block Same, float, reports: (T::log2, BlockOp::Log2);
+        Log10 = c"log10" one_fp_block Same, float, reports: (T::log10, BlockOp::Log10);
         Log1p = c"log1p" one_fp Same, float, reports: T::log1p;
         Sin = c"sin" trig Same, float, reports: (T::sin_medium, T::sin);
         Cos = c"cos" trig Same, float, reports: (T::cos_medium, T::cos);
@@ -636,8 +642,8 @@ ufuncs! {
         Arcsin = c"arcsin" one_fp Same, float, reports: T::arcsin;
         Arccos = c"arccos" one_fp Same, float, reports: T::arccos;
         Arctan = c"arctan" one_fp Same, float, reports: T::arctan;
-        Sinh = c"sinh" one_fp Same, float, reports: T::sinh;
-        Cosh = c"cosh" one_fp Same, float, reports: T::cosh;
+        Sinh = c"sinh" one_fp_block Same, float, reports: (T::sinh, BlockOp::Sinh);
+        Cosh = c"cosh" one_fp_block Same, float, reports: (T::cosh, BlockOp::Cosh);
         Tanh = c"tanh" one_fp Same, float, reports: T::tanh;
         Arcsinh = c"arcsinh" one_fp Same, float, reports: T::arcsinh;
         Arccosh = c"arccosh" one_fp Same, float, reports: T::arccosh;

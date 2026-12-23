@@ -23,6 +23,7 @@ use crate::error::{Error, Result};
 use crate::kernels::element::RawBool;
 use crate::layout::broadcast_many;
 use crate::print::{exact_fixed, exact_sci};
+use crate::vstring::{self, VString};
 use crate::{Array, Scalar};
 
 #[rustfmt::skip]
@@ -42,7 +43,7 @@ enum Kind {
 impl Kind {
     fn of(op: &str, a: &Array) -> Result<Kind> {
         match a.dtype() {
-            DType::Str(_) => Ok(Kind::Str),
+            DType::Str(_) | DType::VString(_) => Ok(Kind::Str),
             DType::Bytes(_) => Ok(Kind::Bytes),
             d => Err(Error::Type(format!(
                 "string operation '{op}' on non-string array of dtype {d}"
@@ -101,6 +102,53 @@ fn shape_of(arrays: &[&Array]) -> Result<Vec<usize>> {
     // Every function keeps at least this much for each string.
     crate::memory::elements::<[usize; 2]>(&shape)?;
     Ok(shape)
+}
+
+/// The dtype of the first `StringDType` of `arrays`, merged with that of the others.
+fn var(arrays: &[&Array]) -> Result<Option<VString>> {
+    let mut found: Option<VString> = None;
+    for a in arrays {
+        if let DType::VString(spec) = a.dtype() {
+            found = Some(found.map_or(Ok(spec), |f| f.merge(spec))?);
+        }
+    }
+    Ok(found)
+}
+
+/// Which strings of the broadcast `shape` have a missing value among those of `arrays`; `None`
+/// if none does.
+fn missing(arrays: &[&Array], shape: &[usize]) -> Result<Option<Vec<bool>>> {
+    let mut found: Option<Vec<bool>> = None;
+    for a in arrays.iter().filter(|a| a.dtype().is_vstring()) {
+        let values = vstring::values(&a.broadcast_to(shape)?)?;
+        if values.iter().any(Option::is_none) {
+            let found = found.get_or_insert_with(|| vec![false; values.len()]);
+            values
+                .iter()
+                .zip(found)
+                .for_each(|(v, f)| *f |= v.is_none());
+        }
+    }
+    Ok(found)
+}
+
+/// [`missing`], or `error` if there are missing values that the function cannot take: any, or
+/// with `nan_passes` those that are not like NaN.
+fn gaps(
+    arrays: &[&Array],
+    shape: &[usize],
+    nan_passes: bool,
+    error: impl FnOnce() -> Error,
+) -> Result<Option<Vec<bool>>> {
+    let found = missing(arrays, shape)?;
+    if found.is_some() && !(nan_passes && var(arrays)?.is_some_and(VString::nan_like)) {
+        return Err(error());
+    }
+    Ok(found)
+}
+
+fn no_nulls(op: &str) -> Error {
+    Error::Value(format!("Null values are not supported arguments for {op}"))
 }
 
 /// The strings of an array without their padding, all in one buffer: `t[i]` is the `i`th.
@@ -202,12 +250,21 @@ fn texts(a: &Array, shape: &[usize]) -> Result<Texts> {
             )
         }
     };
-    let str = matches!(a.dtype(), DType::Str(_));
-    let items = a.try_element_bytes()?;
-    let mut t = Texts::with_capacity(items.len());
-    for b in items {
-        decode_into(str, b, &mut t.chars);
-        t.ends.push(t.chars.len());
+    let mut t = Texts::with_capacity(a.len());
+    if a.dtype().is_vstring() {
+        // A missing value reads as empty: the callers have said what becomes of it.
+        for v in vstring::values(a)? {
+            let v = v.as_deref().unwrap_or("");
+            t.reserve(v.len())?;
+            t.chars.extend(v.chars().map(u32::from));
+            t.ends.push(t.chars.len());
+        }
+    } else {
+        let str = matches!(a.dtype(), DType::Str(_));
+        for b in a.try_element_bytes()? {
+            decode_into(str, b, &mut t.chars);
+            t.ends.push(t.chars.len());
+        }
     }
     t.index = index;
     t.len = shape.iter().product();
@@ -236,7 +293,7 @@ fn each_text(
     mut f: impl FnMut(usize, &[u32]) -> Result<()>,
 ) -> Result<()> {
     crate::memory::elements::<[usize; 2]>(shape)?;
-    if a.shape() != shape {
+    if a.shape() != shape || a.dtype().is_vstring() {
         let t = texts(a, shape)?;
         return t.iter().enumerate().try_for_each(|(i, t)| f(i, t));
     }
@@ -303,8 +360,30 @@ fn width_of(d: DType) -> usize {
     crate::strings::width(d).unwrap_or(0) as usize
 }
 
-/// An array of `kind` holding `items`, `width` characters wide or as wide as the longest.
-fn strings(kind: Kind, items: &Texts, shape: &[usize], width: Option<usize>) -> Result<Array> {
+/// An array of `kind` holding `items`, `width` characters wide or as wide as the longest. If one
+/// of the operands `like` is a `StringDType`, so is the result, without a width and with the
+/// missing values of the operands.
+fn strings(
+    kind: Kind,
+    like: &[&Array],
+    items: &Texts,
+    shape: &[usize],
+    width: Option<usize>,
+) -> Result<Array> {
+    if let Some(spec) = var(like)?.filter(|_| kind == Kind::Str) {
+        let gone = missing(like, shape)?;
+        let values: Vec<vstring::Value> = items
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                (!gone.as_ref().is_some_and(|g| g[i])).then(|| {
+                    let text = t.iter().filter_map(|&c| char::from_u32(c));
+                    text.collect::<String>().into()
+                })
+            })
+            .collect();
+        return vstring::from_values(spec, shape, &values);
+    }
     let n = width.unwrap_or_else(|| items.iter().map(<[u32]>::len).max().unwrap_or(0));
     let to = kind.dtype(n)?;
     let n = width_of(to);
@@ -457,11 +536,17 @@ pub fn is(a: &Array, class: Class) -> Result<Array> {
         )));
     }
     let shape = shape_of(&[a])?;
+    let gone = gaps(&[a], &shape, true, || {
+        Error::value("Cannot use this function with a null that is not a nan-like value")
+    })?;
     let mut v = Vec::with_capacity(a.len());
     each_text(a, &shape, |_, t| {
         v.push(test(kind, class, t));
         Ok(())
     })?;
+    if let Some(gone) = gone {
+        v.iter_mut().zip(gone).for_each(|(v, gone)| *v &= !gone);
+    }
     bools(v.into_iter(), &shape)
 }
 
@@ -550,19 +635,25 @@ fn recased(kind: Kind, how: Case, t: &[u32], out: &mut Text) {
 pub fn recase(a: &Array, how: Case) -> Result<Array> {
     let kind = Kind::of("upper", a)?;
     let shape = shape_of(&[a])?;
+    gaps(&[a], &shape, false, || {
+        Error::dtype("str methods do not apply to a null value")
+    })?;
     let mut out = Texts::with_capacity(a.len());
     each_text(a, &shape, |_, t| {
         recased(kind, how, t, &mut out.chars);
         out.ends.push(out.chars.len());
         Ok(())
     })?;
-    strings(kind, &out, &shape, Some(width_of(a.dtype())))
+    strings(kind, &[a], &out, &shape, Some(width_of(a.dtype())))
 }
 
 /// `numpy.strings.str_len`: the number of characters of each string.
 pub fn str_len(a: &Array) -> Result<Array> {
     Kind::of("str_len", a)?;
     let shape = shape_of(&[a])?;
+    gaps(&[a], &shape, false, || {
+        Error::value("The length of a null string is undefined")
+    })?;
     let mut n = Vec::with_capacity(a.len());
     each_text(a, &shape, |_, t| {
         n.push(t.len() as i64);
@@ -635,6 +726,19 @@ fn count(t: &[u32], sub: &[u32]) -> usize {
 pub fn find(a: &Array, sub: &Array, start: &Array, end: &Array, how: Find) -> Result<Array> {
     Kind::all("find", &[a, sub])?;
     let shape = shape_of(&[a, sub, start, end])?;
+    let affix = matches!(how, Find::StartsWith | Find::EndsWith);
+    let gone = gaps(&[a, sub], &shape, affix, || {
+        Error::Value(match how {
+            Find::Index | Find::RIndex => "substring not found".into(),
+            Find::StartsWith => "'startswith' not supported for null values that are not nan-like \
+                                 or strings."
+                .into(),
+            Find::EndsWith => "'endswith' not supported for null values that are not nan-like \
+                               or strings."
+                .into(),
+            _ => "'find' not supported for null values that are not strings.".into(),
+        })
+    })?;
     let s = texts(sub, &shape)?;
     let (start, end) = (ints(start, &shape, "start")?, ints(end, &shape, "end")?);
     let mut found = Vec::with_capacity(s.len());
@@ -655,6 +759,13 @@ pub fn find(a: &Array, sub: &Array, start: &Array, end: &Array, how: Find) -> Re
         found.push(n);
         Ok(())
     })?;
+    if let Some(gone) = gone {
+        found.iter_mut().zip(gone).for_each(|(n, gone)| {
+            if gone {
+                *n = 0;
+            }
+        });
+    }
     if matches!(how, Find::StartsWith | Find::EndsWith) {
         return bools(found.into_iter().map(|n| n != 0), &shape);
     }
@@ -676,6 +787,10 @@ pub enum Side {
 pub fn strip(a: &Array, chars: Option<&Array>, side: Side) -> Result<Array> {
     let kind = Kind::all("strip", &[a, chars.unwrap_or(a)])?;
     let shape = shape_of(&[a, chars.unwrap_or(a)])?;
+    let chars_in = chars.unwrap_or(a);
+    gaps(&[a, chars_in], &shape, true, || {
+        Error::value("Can only strip null values that are strings or NaN-like values")
+    })?;
     let chars = chars.map(|c| texts(c, &shape)).transpose()?;
     let mut out = Texts::with_capacity(shape.iter().product());
     each_text(a, &shape, |i, t| {
@@ -694,7 +809,13 @@ pub fn strip(a: &Array, chars: Option<&Array>, side: Side) -> Result<Array> {
         out.push(&t[from..to.max(from)]);
         Ok(())
     })?;
-    strings(kind, &out, &shape, Some(width_of(a.dtype())))
+    strings(
+        kind,
+        &[a, chars_in],
+        &out,
+        &shape,
+        Some(width_of(a.dtype())),
+    )
 }
 
 /// `numpy.strings.replace`: `old` replaced by `new` at most `count` times, every time if `count`
@@ -703,6 +824,12 @@ pub fn replace(a: &Array, old: &Array, new: &Array, count: &Array) -> Result<Arr
     let (old, new) = (&like(a, old)?, &like(a, new)?);
     let kind = Kind::all("replace", &[a, old, new])?;
     let shape = shape_of(&[a, old, new, count])?;
+    let (old_in, new_in) = (old, new);
+    gaps(&[a, old, new], &shape, true, || {
+        Error::value(
+            "Only string or NaN-like null strings can be used as search strings for replace",
+        )
+    })?;
     let (old, new) = (texts(old, &shape)?, texts(new, &shape)?);
     let count = ints(count, &shape, "count")?;
     let mut out = Texts::with_capacity(count.len());
@@ -746,7 +873,7 @@ pub fn replace(a: &Array, old: &Array, new: &Array, count: &Array) -> Result<Arr
         out.push(&r);
         Ok(())
     })?;
-    strings(kind, &out, &shape, None)
+    strings(kind, &[a, old_in, new_in], &out, &shape, None)
 }
 
 /// Where `justify` puts the string.
@@ -763,6 +890,10 @@ pub fn justify(a: &Array, width: &Array, fill: &Array, how: Justify) -> Result<A
     let fill = &like(a, fill)?;
     let kind = Kind::all("center", &[a, fill])?;
     let shape = shape_of(&[a, width, fill])?;
+    let fill_in = fill;
+    gaps(&[a, fill], &shape, true, || {
+        Error::value("Cannot justify null that is not a nan-like value")
+    })?;
     let fill = texts(fill, &shape)?;
     let width = ints(width, &shape, "width")?;
     crate::memory::check(width.total(), 4)?;
@@ -789,13 +920,16 @@ pub fn justify(a: &Array, width: &Array, fill: &Array, how: Justify) -> Result<A
         out.ends.push(end);
         Ok(())
     })?;
-    strings(kind, &out, &shape, None)
+    strings(kind, &[a, fill_in], &out, &shape, None)
 }
 
 /// `numpy.strings.zfill`: zeros on the left to `width` characters, after a leading sign.
 pub fn zfill(a: &Array, width: &Array) -> Result<Array> {
     let kind = Kind::of("zfill", a)?;
     let shape = shape_of(&[a, width])?;
+    gaps(&[a], &shape, true, || {
+        Error::dtype("Cannot zfill null string that is not a nan-like value")
+    })?;
     let width = ints(width, &shape, "width")?;
     let zero = u32::from(b'0');
     crate::memory::check(width.total(), 4)?;
@@ -821,7 +955,7 @@ pub fn zfill(a: &Array, width: &Array) -> Result<Array> {
         out.push(&r);
         Ok(())
     })?;
-    strings(kind, &out, &shape, None)
+    strings(kind, &[a], &out, &shape, None)
 }
 
 /// `numpy.strings.partition`, or `rpartition` if `last`: the part before the first (last) `sep`,
@@ -830,6 +964,8 @@ pub fn partition(a: &Array, sep: &Array, last: bool) -> Result<[Array; 3]> {
     let sep = &like(a, sep)?;
     let kind = Kind::all("partition", &[a, sep])?;
     let shape = shape_of(&[a, sep])?;
+    let sep_in = sep;
+    gaps(&[a, sep], &shape, false, || no_nulls("partition"))?;
     let sep = texts(sep, &shape)?;
     let n = sep.len();
     let mut parts = [0; 3].map(|_| Texts::with_capacity(n));
@@ -850,9 +986,9 @@ pub fn partition(a: &Array, sep: &Array, last: bool) -> Result<[Array; 3]> {
     })?;
     let [x, y, z] = parts;
     Ok([
-        strings(kind, &x, &shape, None)?,
-        strings(kind, &y, &shape, None)?,
-        strings(kind, &z, &shape, None)?,
+        strings(kind, &[a, sep_in], &x, &shape, None)?,
+        strings(kind, &[a, sep_in], &y, &shape, None)?,
+        strings(kind, &[a, sep_in], &z, &shape, None)?,
     ])
 }
 
@@ -865,6 +1001,9 @@ pub fn multiply(a: &Array, n: &Array) -> Result<Array> {
 pub(crate) fn multiply_capped(a: &Array, n: &Array, cap: Option<usize>) -> Result<Array> {
     let kind = Kind::of("multiply", a)?;
     let shape = shape_of(&[a, n])?;
+    gaps(&[a], &shape, true, || {
+        Error::dtype("Cannot multiply null that is not a nan-like value")
+    })?;
     let n = ints(n, &shape, "i")?;
     let t = texts(a, &shape)?;
     let total = t.iter().enumerate().fold(0usize, |sum, (i, t)| {
@@ -886,13 +1025,14 @@ pub(crate) fn multiply_capped(a: &Array, n: &Array, cap: Option<usize>) -> Resul
         out.chars.extend(t.iter().cycle().take(len));
         out.ends.push(out.chars.len());
     }
-    strings(kind, &out, &shape, None)
+    strings(kind, &[a], &out, &shape, None)
 }
 
 /// `numpy.strings.expandtabs`: tabs as spaces to the next multiple of `tabsize` columns.
 pub fn expandtabs(a: &Array, tabsize: &Array) -> Result<Array> {
     let kind = Kind::of("expandtabs", a)?;
     let shape = shape_of(&[a, tabsize])?;
+    gaps(&[a], &shape, false, || no_nulls("expandtabs"))?;
     let t = texts(a, &shape)?;
     let size = ints(tabsize, &shape, "tabsize")?;
     let mut out = Texts::with_capacity(t.len());
@@ -923,7 +1063,7 @@ pub fn expandtabs(a: &Array, tabsize: &Array) -> Result<Array> {
         }
         out.push(&r);
     }
-    strings(kind, &out, &shape, None)
+    strings(kind, &[a], &out, &shape, None)
 }
 
 /// `numpy.strings.slice`: `s[start:stop:step]` of each string; `None` as in Python. In the width
@@ -937,6 +1077,7 @@ pub fn slice(
     let kind = Kind::of("slice", a)?;
     let given: Vec<&Array> = [start, stop, step].into_iter().flatten().collect();
     let shape = shape_of(&[&[a][..], &given].concat())?;
+    gaps(&[a], &shape, false, || no_nulls("slice"))?;
     let t = texts(a, &shape)?;
     let read = |x: Option<&Array>, what| -> Result<Option<Ints>> {
         x.map(|x| ints(x, &shape, what)).transpose()
@@ -973,24 +1114,27 @@ pub fn slice(
         let mut r = Vec::new();
         while (step > 0 && at < end) || (step < 0 && at > end) {
             r.push(t[at as usize]);
-            at += step;
+            // A step near `i64::MAX` leaves the string at once.
+            at = at.saturating_add(step);
         }
         out.push(&r);
     }
-    strings(kind, &out, &shape, Some(width_of(a.dtype())))
+    strings(kind, &[a], &out, &shape, Some(width_of(a.dtype())))
 }
 
 /// `numpy.char.join`: the characters of each string of `a` with `sep` between them.
 pub fn join(sep: &Array, a: &Array) -> Result<Array> {
     let kind = Kind::all("join", &[sep, a])?;
     let shape = shape_of(&[sep, a])?;
+    let sep_in = sep;
+    gaps(&[sep, a], &shape, false, || no_nulls("join"))?;
     let (sep, t) = (texts(sep, &shape)?, texts(a, &shape)?);
     let out: Texts = t
         .iter()
         .zip(&sep)
         .map(|(t, sep)| t.iter().map(|&c| vec![c]).collect::<Vec<_>>().join(sep))
         .collect();
-    strings(kind, &out, &shape, None)
+    strings(kind, &[sep_in, a], &out, &shape, None)
 }
 
 /// What `translate` makes of characters: their text, or `None` to leave them out.
@@ -1001,6 +1145,7 @@ pub type Table = HashMap<u32, Option<Vec<u32>>>;
 pub fn translate(a: &Array, table: &Table, delete: &[u32]) -> Result<Array> {
     let kind = Kind::of("translate", a)?;
     let shape = shape_of(&[a])?;
+    gaps(&[a], &shape, false, || no_nulls("translate"))?;
     let mut out = Texts::with_capacity(a.len());
     for t in &texts(a, &shape)? {
         let mut r = Vec::with_capacity(t.len());
@@ -1013,7 +1158,7 @@ pub fn translate(a: &Array, table: &Table, delete: &[u32]) -> Result<Array> {
         }
         out.push(&r);
     }
-    strings(kind, &out, &shape, Some(width_of(a.dtype())))
+    strings(kind, &[a], &out, &shape, Some(width_of(a.dtype())))
 }
 
 // Encodings.
@@ -1083,6 +1228,7 @@ pub fn encode(a: &Array, encoding: &str, errors: &str) -> Result<Array> {
         Codec::Latin1 => 0x100,
     };
     let shape = shape_of(&[a])?;
+    gaps(&[a], &shape, false, || no_nulls("encode"))?;
     let mut out = Texts::with_capacity(a.len());
     for t in &texts(a, &shape)? {
         let mut r = Text::new();
@@ -1114,7 +1260,7 @@ pub fn encode(a: &Array, encoding: &str, errors: &str) -> Result<Array> {
         }
         out.push(&r);
     }
-    strings(Kind::Bytes, &out, &shape, None)
+    strings(Kind::Bytes, &[], &out, &shape, None)
 }
 
 /// `numpy.strings.decode`: `bytes_` to `str_` from `encoding`.
@@ -1181,7 +1327,7 @@ pub fn decode(a: &Array, encoding: &str, errors: &str) -> Result<Array> {
         }
         out.push(&r);
     }
-    strings(Kind::Str, &out, &shape, None)
+    strings(Kind::Str, &[], &out, &shape, None)
 }
 
 // Formatting.
@@ -1528,9 +1674,11 @@ fn format_one(kind: Kind, format: &[u32], value: &Value) -> Result<Text> {
 pub fn mod_(a: &Array, values: &Array) -> Result<Array> {
     let kind = Kind::of("mod", a)?;
     let shape = shape_of(&[a, values])?;
+    let values_in = values;
+    gaps(&[a, values], &shape, false, || no_nulls("mod"))?;
     let t = texts(a, &shape)?;
     let values: Vec<Value> = match values.dtype() {
-        DType::Str(_) => texts(values, &shape)?
+        DType::Str(_) | DType::VString(_) => texts(values, &shape)?
             .into_iter()
             .map(|t| Value::Text(Kind::Str, t.to_vec()))
             .collect(),
@@ -1559,7 +1707,7 @@ pub fn mod_(a: &Array, values: &Array) -> Result<Array> {
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .collect();
-    strings(kind, &out, &shape, None)
+    strings(kind, &[a, values_in], &out, &shape, None)
 }
 
 #[cfg(test)]

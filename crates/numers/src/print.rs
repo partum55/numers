@@ -203,7 +203,7 @@ pub fn array_repr(a: &Array, o: &PrintOptions) -> String {
     );
     if !implied || a.is_empty() {
         let name = match a.dtype() {
-            d @ DType::Struct(_) => d.to_string(),
+            d @ (DType::Struct(_) | DType::VString(_)) => d.to_string(),
             d if d.is_numeric() => d.name().to_string(),
             d @ (DType::Datetime(u) | DType::Timedelta(u)) if u.is_generic() => d.to_string(),
             d => format!("'{d}'"),
@@ -403,6 +403,17 @@ fn words(a: &Array, shown: &[Vec<usize>], o: &PrintOptions) -> Vec<String> {
         DType::F64 => float_words(&gather::<f64>(a, shown), o),
         DType::C64 => complex_words(&gather::<Complex<f32>>(a, shown), o),
         DType::C128 => complex_words(&gather::<Complex<f64>>(a, shown), o),
+        // Their elements mean nothing apart from the array, so each is shown as a view of it.
+        crate::dtype::not_numeric!() if a.dtype().is_vstring() => {
+            let n: usize = shown.iter().map(Vec::len).product();
+            let words = offsets(a, shown)
+                .into_iter()
+                .map(|off| {
+                    crate::element::words(&a.view(off, &[], &[])?.ravel(crate::Order::C)?, o)
+                })
+                .collect::<crate::Result<Vec<_>>>();
+            words.map_or_else(|e| vec![format!("<{e}>"); n], |w| w.concat())
+        }
         crate::dtype::not_numeric!() => {
             let picked = offsets(a, shown)
                 .into_iter()

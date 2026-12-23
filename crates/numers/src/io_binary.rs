@@ -86,6 +86,11 @@ fn join<const N: usize, const H: usize>(re: [u8; H], im: [u8; H]) -> [u8; N] {
 /// The elements of `a` in C order as native-endian bytes.
 pub(crate) fn encode(a: &Array) -> Result<Vec<u8>> {
     crate::memory::check(a.len(), a.itemsize().max(16))?;
+    if a.dtype().is_vstring() {
+        return Err(Error::value(
+            "cannot write StringDType elements as raw bytes, which mean nothing without their array",
+        ));
+    }
     Ok(match a.dtype() {
         DType::Bool => encode_as(a, |b: RawBool| [b.0]),
         DType::I8 => encode_as(a, i8::to_ne_bytes),

@@ -1,7 +1,11 @@
 """``numpy.dtypes``: the classes of dtypes. ``isinstance(numers.dtype("f8"), Float64DType)`` holds and
 ``Float64DType()`` is ``dtype("float64")``; ``type(dtype)`` is always ``numers.dtype``."""
 
+from inspect import Parameter as _Parameter
+from inspect import Signature as _Signature
+
 from ._missing import missing as _missing
+from ._numers import _string_dtype
 from ._numers import dtype as _dtype
 
 
@@ -11,8 +15,8 @@ class _Meta(type(_dtype)):
     def __instancecheck__(cls, d):
         return isinstance(d, _dtype) and d.subdtype is None and cls._holds(d)
 
-    def __call__(cls, *args):
-        return cls._make(*args)
+    def __call__(cls, *args, **kwargs):
+        return cls._make(*args, **kwargs)
 
 
 def _class(name, doc, d, holds, make):
@@ -67,6 +71,19 @@ BytesDType = _text("BytesDType", "The class of byte string dtypes; ``BytesDType(
 VoidDType = _flexible("VoidDType", "The class of void and structured dtypes.", "V")
 DateTime64DType = _flexible("DateTime64DType", "The class of ``datetime64`` dtypes of any unit.", "M")
 TimeDelta64DType = _flexible("TimeDelta64DType", "The class of ``timedelta64`` dtypes of any unit.", "m")
+
+StringDType = _class("StringDType", "The class of variable-width string dtypes, ``dtype('T')``; "
+                     "``StringDType(na_object=None, coerce=False)``.\n\n"
+                     "See https://numpy.org/doc/stable/reference/routines.dtypes.html#numpy.dtypes.StringDType",
+                     _dtype("T"), lambda x: x.kind == "T", _string_dtype)
+StringDType.__signature__ = _Signature([_Parameter("coerce", _Parameter.KEYWORD_ONLY, default=True),
+                                        _Parameter("kwargs", _Parameter.VAR_KEYWORD)])
+
+
+def _restore_string_dtype(coerce, na):
+    """Unpickles a ``StringDType``; ``na`` holds the ``na_object``, if it has one."""
+    return _string_dtype(coerce=coerce, **({"na_object": na[0]} if na else {}))
+
 
 # The C types, which are other names of the same dtypes here.
 ByteDType, UByteDType, ShortDType, UShortDType, IntDType, UIntDType = (

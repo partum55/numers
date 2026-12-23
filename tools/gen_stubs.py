@@ -39,7 +39,6 @@ SKIP_DUNDERS = {"__doc__", "__module__", "__dict__", "__weakref__", "__slots__",
 # Names of NumPy that numers leaves out on purpose, and why.
 BY_DESIGN = {
     "ObjectDType": "numers has no object dtype",
-    "StringDType": "numers has strings of a fixed width only",
     "core": "it is a private module of NumPy",
     "f2py": "it wraps Fortran code for NumPy",
     "get_include": "numers has no C API",

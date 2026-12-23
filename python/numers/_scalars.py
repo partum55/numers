@@ -61,11 +61,17 @@ def _defers(b):
 
 
 def _binary(name):
+    def repeats(a, b):
+        # An integer times text repeats the text, as in NumPy.
+        return name == "multiply" and isinstance(b, (str, _b.bytes)) and isinstance(a, integer)
+
     def op(a, b):
+        if repeats(a, b):
+            return b * a.__index__()
         return NotImplemented if _defers(b) else _n._ufunc(name, a, b)
 
     def rop(a, b):
-        return _n._ufunc(name, b, a)
+        return b * a.__index__() if repeats(a, b) else _n._ufunc(name, b, a)
 
     return op, rop
 

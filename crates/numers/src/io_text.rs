@@ -559,6 +559,17 @@ fn text_table(mut items: Vec<Element>, dtype: DType, shape: &[usize]) -> Result<
             }
         }
     }
+    if let DType::VString(spec) = dtype {
+        let values = items
+            .iter()
+            // A converter of `encoding='bytes'` gives latin-1 bytes back.
+            .map(|e| match e {
+                Element::Bytes(b) => Ok(Some(b.iter().map(|&c| char::from(c)).collect())),
+                e => e.text().map(Some),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Array::from_vstrings(spec, &values, shape);
+    }
     let widest = |items: &[Element]| -> Result<u32> {
         let mut widest = 1;
         for e in items {

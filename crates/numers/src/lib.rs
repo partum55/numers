@@ -44,6 +44,7 @@ pub mod stride_tricks;
 pub mod strings;
 pub mod structured;
 pub mod testing;
+pub mod vstring;
 
 mod kernels;
 mod overlap;
@@ -95,3 +96,4 @@ pub use signals::{
     reporting_casts, scalar_overflows, takes_integer_as_time,
 };
 pub use storage::{ALIGN, Export, MapAccess, Storage};
+pub use vstring::{Na, NaKind, VString};

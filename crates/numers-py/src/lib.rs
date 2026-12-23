@@ -31,6 +31,7 @@ mod shape;
 mod stats;
 mod strings;
 mod ufunc;
+mod vstring;
 
 use pyo3::prelude::*;
 
@@ -51,6 +52,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(array::_divmod, m)?)?;
     m.add_function(wrap_pyfunction!(convert::_asarray, m)?)?;
     m.add_function(wrap_pyfunction!(convert::_frombytes, m)?)?;
+    m.add_function(wrap_pyfunction!(vstring::_string_dtype, m)?)?;
     m.add_function(wrap_pyfunction!(convert::zeros, m)?)?;
     m.add_function(wrap_pyfunction!(convert::ones, m)?)?;
     m.add_function(wrap_pyfunction!(convert::empty, m)?)?;

@@ -9,12 +9,14 @@ use std::alloc::{self, Layout};
 use std::any::Any;
 use std::fmt;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use memmap2::MmapRaw;
 
 use crate::error::Result;
 use crate::memory::out_of_memory;
+use crate::vstring::Heap;
 
 /// Alignment of the storage that numers allocates: a cache line, enough for every SIMD load.
 pub const ALIGN: usize = 64;
@@ -33,6 +35,8 @@ pub struct Storage {
     len: usize,
     owner: Owner,
     exports: AtomicUsize,
+    /// The strings of `StringDType` elements; see [`crate::vstring`].
+    heap: OnceLock<Box<Heap>>,
 }
 
 enum Owner {
@@ -93,6 +97,7 @@ impl Storage {
             len,
             owner: Owner::Own,
             exports: AtomicUsize::new(0),
+            heap: OnceLock::new(),
         })
     }
 
@@ -114,6 +119,7 @@ impl Storage {
             len,
             owner: Owner::Own,
             exports: AtomicUsize::new(0),
+            heap: OnceLock::new(),
         })
     }
 
@@ -140,6 +146,7 @@ impl Storage {
             len,
             owner: Owner::Calloc(base),
             exports: AtomicUsize::new(0),
+            heap: OnceLock::new(),
         })
     }
 
@@ -152,6 +159,7 @@ impl Storage {
             len,
             owner: Owner::Foreign(Box::new(v)),
             exports: AtomicUsize::new(0),
+            heap: OnceLock::new(),
         }
     }
 
@@ -166,6 +174,7 @@ impl Storage {
             len,
             owner: Owner::Foreign(owner),
             exports: AtomicUsize::new(0),
+            heap: OnceLock::new(),
         }
     }
 
@@ -179,6 +188,7 @@ impl Storage {
             len: map.len(),
             owner: Owner::Mapped(map, access),
             exports: AtomicUsize::new(0),
+            heap: OnceLock::new(),
         }
     }
 
@@ -198,6 +208,19 @@ impl Storage {
             Owner::Mapped(map, MapAccess::Shared) => map.flush().map_err(crate::io_binary::io_err),
             _ => Ok(()),
         }
+    }
+
+    pub(crate) fn heap(&self) -> &Heap {
+        self.heap.get_or_init(Box::default)
+    }
+
+    pub(crate) fn heap_if_any(&self) -> Option<&Heap> {
+        self.heap.get().map(Box::as_ref)
+    }
+
+    pub(crate) fn with_heap(mut self, heap: Heap) -> Self {
+        self.heap = OnceLock::from(Box::new(heap));
+        self
     }
 
     /// The first byte.

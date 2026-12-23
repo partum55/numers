@@ -83,7 +83,7 @@ np.random.default_rng(42).normal(size=3)
   in date strings.
 - Structured masked arrays, and `numpy.char.split`, `rsplit` and `splitlines`, which need object arrays.
 - `longdouble` is `float64`.
-- The object dtype and `StringDType` are not planned.
+- The object dtype is not planned.
 
 The full list is in [COMPATIBILITY.md](https://github.com/partum55/numers/blob/main/COMPATIBILITY.md#not-yet-implemented).
 

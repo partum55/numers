@@ -198,6 +198,12 @@ impl StructLayout {
     /// A dtype with `fields` at their offsets, which may leave gaps or overlap, in records of
     /// `size` bytes (by default, up to the end of the last field).
     pub fn placed(mut fields: Vec<Field>, size: Option<usize>, aligned: bool) -> Result<DType> {
+        // A record is moved and read as bytes, apart from the table its strings are in.
+        if fields.iter().any(|f| f.dtype.is_vstring()) {
+            return Err(Error::dtype(
+                "StringDType is not currently supported for structured dtype fields.",
+            ));
+        }
         let (mut end, mut align) = (0usize, 1usize);
         for (i, f) in fields.iter_mut().enumerate() {
             if f.name.is_empty() {

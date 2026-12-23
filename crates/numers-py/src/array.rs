@@ -609,7 +609,12 @@ fn outranks(b: &Bound<'_, PyAny>, a: &Bound<'_, PyAny>) -> PyResult<bool> {
 fn equality(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
     let py = a.py();
     let shape = |x| crate::convert::to_array(x, None).map(|(x, _)| x.shape().to_vec());
+    let variable = |x| crate::convert::to_array(x, None).is_ok_and(|(x, _)| x.dtype().is_vstring());
     let e = match binary(a, b, op) {
+        // Two `StringDType`s with different `na_object`s: NumPy raises, not "unequal".
+        Err(e) if e.is_instance_of::<PyTypeError>(py) && variable(a) && variable(b) => {
+            return Err(e);
+        }
         Err(e) if e.is_instance_of::<PyTypeError>(py) => e,
         // An object without its own `==` is an object scalar to NumPy, equal to no element.
         Ok(r) if r.is(py.NotImplemented()) && plain_object(b)? => {
@@ -1812,6 +1817,12 @@ impl PyArray {
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
         let rebuild = py.import("numers")?.getattr("_reconstruct")?;
         let dtype = self.inner.dtype();
+        if dtype.is_vstring() {
+            let dtype = Bound::new(py, PyDType::from(dtype))?;
+            let flat = guard(py, "pickle", || self.inner.ravel(Order::C))?;
+            let args = (self.shape(py)?, dtype, tolist(py, &flat)?);
+            return Ok((rebuild, args.into_pyobject(py)?));
+        }
         let dtype = match dtype.fields() {
             None => dtype.typestr().into_pyobject(py)?.into_any(),
             Some(_) => Bound::new(py, PyDType::from(dtype))?.into_any(),
@@ -1823,6 +1834,12 @@ impl PyArray {
     #[getter]
     fn __array_interface__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let a = &self.inner;
+        if a.dtype().is_vstring() {
+            // NumPy asks `__array__`, which copies the strings.
+            return Err(PyAttributeError::new_err(
+                "the array interface cannot describe StringDType",
+            ));
+        }
         // Consumers turn the gaps of a `descr` into fields. Without this they ask `__array__`.
         let exact = a
             .dtype()
@@ -1859,7 +1876,20 @@ impl PyArray {
     ) -> PyResult<Bound<'py, PyAny>> {
         let np = slf.py().import("numpy")?;
         let a = slf.borrow().inner.clone();
-        let mut out = if a.dtype().is_numeric() {
+        let mut out = if a.dtype().is_vstring() {
+            // NumPy has its own strings: a copy, always.
+            if copy == Some(false) {
+                return Err(PyValueError::new_err(
+                    "Unable to avoid copy while creating an array as requested.",
+                ));
+            }
+            let py = slf.py();
+            let flat = guard(py, "__array__", || a.ravel(Order::C))?;
+            let of = PyDict::new(py);
+            of.set_item("dtype", crate::dtype::to_numpy(np.as_any(), a.dtype())?)?;
+            np.call_method("array", (tolist(py, &flat)?,), Some(&of))?
+                .call_method1("reshape", (PyTuple::new(py, a.shape())?,))?
+        } else if a.dtype().is_numeric() {
             np.call_method1("asarray", (PyMemoryView::from(slf.as_any())?,))?
         } else {
             // As raw bytes: buffers have no formats for datetimes and for some records.

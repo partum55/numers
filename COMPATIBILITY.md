@@ -150,7 +150,11 @@ files, and `numers.ma`. What is still missing raises `NotImplementedError` (or `
 - subclasses of `numers.Array` other than `ma.MaskedArray` and `matrix`: indexing and ufuncs give plain arrays (there is no
   `__array_wrap__`), so a masked array of such a subclass has plain data after them.
 
-The object dtype and `StringDType` are not planned. `numpy.object_`, `f2py`, `core`,
+`numpy.dtypes.StringDType` (`dtype('T')`) has casts, comparisons, `+`, `*`, sorting, `numers.strings`, `na_object` and
+`coerce`. It does not go into `.npy` files, structured fields, memory maps or `__array_interface__`, and `savetxt`,
+`genfromtxt`, `eye`, `pad`, `triu`, `trim_zeros` and masked arrays do not take it.
+
+The object dtype is not planned. `numpy.object_`, `f2py`, `core`,
 `get_include` (numers has no C API) and `test` are left out by design; the `AttributeError` for them says why.
 
 Differences in what works:

@@ -20,7 +20,7 @@ NUMPY = {
         'extbuild', 'overrides', 'test',
     }),
     'numers.dtypes': frozenset({
-        'ObjectDType', 'StringDType', 'register_dlpack_dtype',
+        'ObjectDType', 'register_dlpack_dtype',
     }),
     'numers.lib': frozenset({
         'test', 'tracemalloc_domain',
@@ -29,7 +29,6 @@ NUMPY = {
 
 BY_DESIGN = {
     'ObjectDType': 'numers has no object dtype',
-    'StringDType': 'numers has strings of a fixed width only',
     'core': 'it is a private module of NumPy',
     'f2py': 'it wraps Fortran code for NumPy',
     'get_include': 'numers has no C API',

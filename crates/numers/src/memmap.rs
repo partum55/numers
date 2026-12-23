@@ -108,6 +108,11 @@ pub unsafe fn map_file(
     shape: Option<&[usize]>,
     order: Order,
 ) -> Result<Array> {
+    if dtype.is_vstring() {
+        return Err(Error::value(
+            "Array can't be memory-mapped: Python objects in dtype.",
+        ));
+    }
     let size = dtype.size() as u64;
     check_offset(dtype, offset)?;
     let mut on_disk = file.metadata().map_err(io_err)?.len();

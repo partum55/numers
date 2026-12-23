@@ -1531,7 +1531,10 @@ impl Ufunc {
         if !a.dtype().is_native() {
             return self.reduce(&a.to_native()?, axes, opts);
         }
-        crate::element::numbers_only("out=", [opts.out.map(Array::dtype)])?;
+        // The reductions of variable-width strings write into `out` themselves.
+        if !a.dtype().is_vstring() {
+            crate::element::numbers_only("out=", [opts.out.map(Array::dtype)])?;
+        }
         if !a.dtype().is_numeric() {
             return match self.reduction() {
                 Some(what) => crate::element::reduce(a, what, axes, opts),
@@ -2020,7 +2023,7 @@ impl Ufunc {
         if !a.dtype().is_native() {
             return self.accumulate(&a.to_native()?, axis, dtype, out);
         }
-        if self == Ufunc::Add && matches!(a.dtype(), DType::Timedelta(_)) {
+        if self == Ufunc::Add && matches!(a.dtype(), DType::Timedelta(_) | DType::VString(_)) {
             return crate::reduce::cumsum(a, Some(axis), dtype, out);
         }
         let out_dtype = out.map(Array::dtype);

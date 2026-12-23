@@ -29,6 +29,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - Subarray dtypes on their own (`dtype(('i4', (2, 3)))`, `dtype * n`), taken by `zeros`, `ones`, `empty` and `full`;
   `dtype()` of `bytes` and of `ctypes` types; `var(mean=)` and `std(mean=)` (`numers::reduce::moment_about`);
   `conjugate(out)`, `astype(subok=)`, `shares_memory(max_work=None)`.
+- `numers.dtypes.StringDType` (`dtype('T')`), strings of any length, with `na_object=` and `coerce=`: casts,
+  comparisons, `+`, `*`, sorting, `numers.strings`, pickling (`numers::VString` in Rust). `.npy`, structured fields
+  and `savetxt`, `eye`, `pad`, `genfromtxt` do not take it.
 
 ### Changed
 

@@ -195,6 +195,13 @@ pub(crate) fn shaped_dtype(obj: &Bound<'_, PyAny>, align: bool) -> PyResult<(DTy
     {
         return shaped_dtype(PyString::new(py, s).as_any(), align);
     }
+    // A numers scalar type, the common `view(numers.int64)`: before the slower tests below.
+    if let Ok(t) = obj.cast::<PyType>()
+        && let Some(d) = t.getattr_opt(pyo3::intern!(py, "dtype"))?
+        && let Ok(d) = d.cast::<PyDType>()
+    {
+        return Ok((d.get().0, d.get().2.clone()));
+    }
     if let Ok(t) = obj.cast::<PyType>()
         && let Some(found) = from_ctypes(t)?
     {

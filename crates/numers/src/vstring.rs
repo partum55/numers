@@ -370,6 +370,7 @@ pub(crate) fn scalar_array(e: &Element, spec: VString) -> Result<Array> {
         Element::Str(s) => Some(s.as_str().into()),
         Element::Bytes(b) => Some(crate::strings::ascii(b)?.into()),
         Element::Scalar(s) => Some(crate::strings::scalar_text(*s).into()),
+        Element::Float128(x) => Some(crate::float128::text(*x).into()),
         Element::Missing(from) => match spec.na {
             Some(na) if na.kind != NaKind::Text => None,
             Some(na) => Some(na.text()),

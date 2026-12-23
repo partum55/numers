@@ -13,8 +13,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `numers.random`: the bit generators `PCG64DXSM`, `Philox` and `SFC64`, bit for bit NumPy's, and the modules
   `random.bit_generator` and `random.mtrand`.
 - `numers.emath`, which gives complex results outside the real domain (`numers::scimath` in Rust).
-- `longdouble` and `float128` as names of `float64`, `clongdouble` and `complex256` as names of `complex128`, also as
-  dtype strings (`'g'`, `'G'`).
+- `longdouble` as a name of `float64`, `clongdouble` and `complex256` as names of `complex128`, also as dtype strings
+  (`'g'`, `'G'`).
+- `float128`: IEEE 754 binary128, about 34 digits, the same on every machine, in software and in Rust
+  (`numers::f128`, `DType::F128`). Arrays and scalars take arithmetic, comparisons, `sqrt` and rounding, reductions,
+  sorting, `unique` and casts; other functions raise `NotImplementedError`. NumPy has no such type, so `.npy`, the
+  buffer protocol and `__array_interface__` refuse it.
 - `numers.lib`: `stride_tricks` (`as_strided`, `sliding_window_view`; `numers::stride_tricks` in Rust), `mixins`,
   `format`, `array_utils`, `introspect`, `npyio`, `scimath`, `NumpyVersion`, `Arrayterator`.
 - `numers.dtypes`, `numers.ctypeslib`, `flatiter`, `info`, the rest of `numers.testing` and `numers.exceptions`.

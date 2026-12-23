@@ -3,6 +3,7 @@
 //! `eye`/`identity`/`tri`/`tril`/`triu`/`diag`/`diagflat`/`vander`, grids & index builders,
 //! window functions, and NEP 50 scalar helpers.
 
+use crate::dtype::Casting;
 use crate::dtype::{DType, INTP, Operand, promote_types, result_type};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
@@ -14,6 +15,7 @@ use crate::kernels::element::RawBool;
 use crate::kernels::manip::diagonal_layout;
 use crate::kernels::shape::copy_into;
 use crate::layout::{CopyOrder, MAX_NDIM, Order};
+use crate::quad::f128;
 use crate::scalar::Scalar;
 use crate::ufunc::{Arg, Ufunc, call};
 use crate::{Array, Item};
@@ -633,6 +635,11 @@ pub fn full_like(
     shape: Option<&[usize]>,
 ) -> Result<Array> {
     let out = empty_like(a, dtype, order, shape)?;
+    if out.dtype() == DType::F128 {
+        let one = Array::full(DType::F128, &[], fill_value, Order::C)?;
+        crate::manip::copyto(&out, &one, Casting::Unsafe, None)?;
+        return Ok(out);
+    }
     let val = fill_value.cast_checked(out.dtype())?;
     fill_scalar_in_place(&out, val)?;
     Ok(out)
@@ -654,6 +661,14 @@ const MAX_ARANGE_LEN: usize = 1 << 30;
 /// As in NumPy, the first two elements are `start` and `start + step` cast to the dtype, and the
 /// others continue with their difference: `arange(0, 3, 0.5)` of an integer dtype is all 0.
 pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Array> {
+    if dtype == Some(DType::F128) {
+        // As long doubles in NumPy, the values are computed in the type itself.
+        let n = arange(start, stop, step, Some(DType::F64))?.len();
+        let quad = |s| crate::float128::values(&crate::float128::scalar_array(s)?).map(|v| v[0]);
+        let (first, gap) = (quad(start)?, quad(step)?);
+        let values: Vec<_> = (0..n as u64).map(|i| first + f128::from(i) * gap).collect();
+        return Array::from_vec(values, &[n]);
+    }
     if let Some(d) = dtype.filter(|d| !d.is_native()) {
         return arange(start, stop, step, Some(d.native()))?.in_order_of(d);
     }
@@ -1312,6 +1327,9 @@ pub fn float_tri(m: f64, k: f64) -> Result<(usize, isize)> {
 pub fn tri(n: usize, m: Option<usize>, k: isize, dtype: DType) -> Result<Array> {
     if !dtype.is_native() {
         return tri(n, m, k, dtype.native())?.in_order_of(dtype);
+    }
+    if dtype == DType::F128 {
+        return tri(n, m, k, DType::F64)?.astype(dtype);
     }
     dtype.numeric("tri")?;
     let m = m.unwrap_or(n);

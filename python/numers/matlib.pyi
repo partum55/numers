@@ -27,6 +27,7 @@ from numers import fft as fft
 from numers import finfo as finfo
 from numers import flatiter as flatiter
 from numers import flexible as flexible
+from numers import float128 as float128
 from numers import float16 as _float16
 from numers import float16 as float16
 from numers import float32 as _float32
@@ -513,5 +514,4 @@ cdouble = _complex128
 clongdouble = _complex128
 complex256 = _complex128
 double = _float64
-float128 = _float64
 longdouble = _float64

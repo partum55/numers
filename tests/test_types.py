@@ -20,9 +20,10 @@ def test_tables():
         assert all(nr.dtype(c).name == np.dtype(c).name for c in codes)
     for name, cls in nr.sctypeDict.items():
         want = np.dtype(np.sctypeDict[name]).name
-        # The long doubles of numers are doubles.
-        assert nr.dtype(cls).name == {"float128": "float64", "complex256": "complex128"}.get(want, want), name
-    theirs = {t.__name__ for t in np.ScalarType}
+        # The long doubles of numers are doubles; only the name float128 is its binary128.
+        ours = {"float128": "float128" if name == "float128" else "float64", "complex256": "complex128"}
+        assert nr.dtype(cls).name == ours.get(want, want), name
+    theirs = {t.__name__ for t in np.ScalarType} | {"float128"}  # NumPy calls its own `longdouble`
     assert {t.__name__ for t in nr.ScalarType} <= theirs and bool in nr.ScalarType and nr.bool in nr.ScalarType
 
 

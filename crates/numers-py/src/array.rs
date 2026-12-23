@@ -257,6 +257,9 @@ impl PyArray {
     }
 }
 
+/// NumPy reads `<f16` as its own 80-bit long double, so float128 is not handed to it.
+const NO_NUMPY_FLOAT128: &str = "NumPy has no type for float128: convert with astype('float64')";
+
 fn interface_writable(obj: &Bound<'_, PyAny>) -> bool {
     let readonly = || -> PyResult<bool> {
         obj.getattr("__array_interface__")?
@@ -1917,6 +1920,9 @@ impl PyArray {
             .dtype()
             .fields()
             .is_none_or(|l| l.pieces().is_some_and(|p| p.iter().all(Result::is_ok)));
+        if a.dtype().holds_float128() {
+            return Err(PyAttributeError::new_err(NO_NUMPY_FLOAT128));
+        }
         if !exact {
             return Err(PyAttributeError::new_err(
                 "the array interface cannot describe records with gaps",
@@ -1948,6 +1954,9 @@ impl PyArray {
     ) -> PyResult<Bound<'py, PyAny>> {
         let np = slf.py().import("numpy")?;
         let a = slf.borrow().inner.clone();
+        if a.dtype().holds_float128() {
+            return Err(PyTypeError::new_err(NO_NUMPY_FLOAT128));
+        }
         let mut out = if a.dtype().is_vstring() {
             // NumPy has its own strings: a copy, always.
             if copy == Some(false) {

@@ -167,7 +167,7 @@ parse	<e4	error
 parse	<e8	error	
 parse	<f	float32	
 parse	<f1	error	
-parse	<f16	error	
+parse	<f16	float128	
 parse	<f2	float16	
 parse	<f3	error	
 parse	<f4	float32	
@@ -427,7 +427,7 @@ parse	=e4	error
 parse	=e8	error	
 parse	=f	float32	
 parse	=f1	error	
-parse	=f16	error	
+parse	=f16	float128	
 parse	=f2	float16	
 parse	=f3	error	
 parse	=f4	float32	
@@ -687,7 +687,7 @@ parse	>e4	error
 parse	>e8	error	
 parse	>f	>f4	
 parse	>f1	error	
-parse	>f16	error	
+parse	>f16	>f16	
 parse	>f2	>f2	
 parse	>f3	error	
 parse	>f4	>f4	
@@ -993,7 +993,7 @@ parse	f	float32
 parse	f-8	error	
 parse	f08	float64	
 parse	f1	error	
-parse	f16	error	
+parse	f16	float128	
 parse	f2	float16	
 parse	f3	error	
 parse	f4	float32	
@@ -1001,7 +1001,7 @@ parse	f8	float64
 parse	f8 	error	
 parse	float	float64	
 parse	float 64	error	
-parse	float128	float64	
+parse	float128	float128	
 parse	float16	float16	
 parse	float32	float32	
 parse	float64	float64	
@@ -1292,7 +1292,7 @@ parse	|e4	error
 parse	|e8	error	
 parse	|f	float32	
 parse	|f1	error	
-parse	|f16	error	
+parse	|f16	float128	
 parse	|f2	float16	
 parse	|f3	error	
 parse	|f4	float32	

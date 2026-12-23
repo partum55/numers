@@ -75,8 +75,11 @@ for s in sorted(spellings):
     except (TypeError, ValueError, SyntaxError, DeprecationWarning):
         ours = "error"
     body = s.lstrip("<>=|")
-    if body in ("f16", "c32"):
-        ours = "error"  # sizes say what the bytes of data are, which are not those of a double
+    if body == "c32":
+        ours = "error"  # sizes say what the bytes of data are, which are not those of two doubles
+    elif body == "f16" or s == "float128":
+        # numers' float128 is IEEE binary128, where NumPy's is the long double of the machine.
+        ours = ">f16" if s.startswith(">") else "float128"
     row("parse", s, ours, "clong" if body in C_LONG else "")
 
 # promote_types

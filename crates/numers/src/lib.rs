@@ -52,8 +52,10 @@ mod overlap;
 pub mod busday;
 pub mod complex;
 pub mod fft;
+pub mod float128;
 pub mod half;
 pub mod linalg;
+pub mod quad;
 pub mod random;
 mod random_bitgen;
 mod random_legacy;
@@ -89,6 +91,7 @@ pub use print::{
     FloatMode, Formatter, PrintOptions, Sign, array_repr, array_str, array2string,
     get_printoptions, set_printoptions, with_printoptions,
 };
+pub use quad::f128;
 pub use random::{Generator, MvNormMethod, Pcg64, RandomState, SeedSequence};
 pub use scalar::Scalar;
 pub use signals::{

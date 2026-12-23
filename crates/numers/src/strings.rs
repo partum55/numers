@@ -207,6 +207,10 @@ pub(crate) fn write(e: &Element, to: DType, out: &mut Vec<u8>) -> Result<()> {
             held = scalar_text(*s);
             &held
         }
+        Element::Float128(x) => {
+            held = crate::float128::text(*x);
+            &held
+        }
         Element::Missing(spec) => {
             held = spec.na_text().to_string();
             &held

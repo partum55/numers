@@ -114,6 +114,9 @@ impl Array {
         if !dtype.is_native() {
             return Self::full(dtype.native(), shape, value, order)?.in_order_of(dtype);
         }
+        if dtype == DType::F128 {
+            return Self::filled(dtype, shape, &value.into(), order);
+        }
         let val = value.cast_checked(dtype)?;
         // Larger arrays are filled below, on threads. Up to this size the allocator reuses memory,
         // which one thread fills faster than several can touch new pages.

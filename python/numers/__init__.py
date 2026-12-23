@@ -42,7 +42,7 @@ from ._io import (frombuffer, fromfile, fromregex, fromstring, genfromtxt, load,
 from ._numers import (Array, __version__, arange, dtype, empty, from_dlpack, full, may_share_memory, min_scalar_type,
                       ones, shares_memory, ufunc, zeros)
 from ._scalars import (bool, bytes_, character, complex64, complex128, complexfloating, datetime64, flexible, float16,
-                       float32, float64, floating, generic, inexact, int8, int16, int32, int64, integer, number,
+                       float32, float64, float128, floating, generic, inexact, int8, int16, int32, int64, integer, number,
                        signedinteger, str_, timedelta64, uint8, uint16, uint32, uint64, unsignedinteger, void)
 from ._datetime import (busday_count, busday_offset, busdaycalendar, datetime_as_string, datetime_data, is_busday,
                         isnat)
@@ -66,8 +66,8 @@ intp, uintp = int64, uint64
 int_, uint = intp, uintp
 half, single, double = float16, float32, float64
 csingle, cdouble = complex64, complex128
-# numers has no extended precision: its long doubles are doubles.
-longdouble = float128 = float64
+# numers has no extended precision: its long doubles are doubles. `float128` is binary128.
+longdouble = float64
 clongdouble = complex256 = complex128
 
 globals().update(_numers._ufuncs())

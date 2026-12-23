@@ -3060,3 +3060,11 @@ suite._core.tests.test_indexing.TestIndexing::test_unaligned
 # NumPy's C test dtypes (rational): numers has no user-defined dtypes: 2
 suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[rational]
 suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[rational2]
+
+# NumPy's C test dtypes (rational): numers has no user-defined dtypes: 6
+suite._core.tests.test_api::test_array_impossible_casts[True-rational]
+suite._core.tests.test_api::test_array_impossible_casts[True-rational2]
+suite._core.tests.test_multiarray.TestNewBufferProtocol::test_export_and_pickle_user_dtype[array]
+suite._core.tests.test_multiarray.TestNewBufferProtocol::test_export_and_pickle_user_dtype[array_new_api]
+suite._core.tests.test_multiarray.TestNewBufferProtocol::test_export_and_pickle_user_dtype[scalar]
+suite._core.tests.test_multiarray.TestNewBufferProtocol::test_export_and_pickle_user_dtype[scalar_new_api]

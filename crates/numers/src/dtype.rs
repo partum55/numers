@@ -32,6 +32,9 @@ pub enum DType {
     F64,
     C64,
     C128,
+    /// IEEE quadruple precision, [`crate::f128`]: its own family, without the numeric kernels
+    /// (see [`crate::float128`]). `longdouble` stays `F64`.
+    F128,
     /// Opaque fixed-size elements: NumPy's unstructured `void` (`V10`).
     Opaque {
         size: usize,
@@ -63,7 +66,8 @@ const _: () = assert!(size_of::<DType>() <= 24);
 /// The dtypes without numeric kernels, as a pattern: matches on numbers stay exhaustive.
 macro_rules! not_numeric {
     () => {
-        $crate::DType::Opaque { .. }
+        $crate::DType::F128
+            | $crate::DType::Opaque { .. }
             | $crate::DType::Str(_)
             | $crate::DType::Bytes(_)
             | $crate::DType::Datetime(_)
@@ -99,7 +103,7 @@ impl DType {
             DType::I16 | DType::U16 | DType::F16 => 2,
             DType::I32 | DType::U32 | DType::F32 => 4,
             DType::I64 | DType::U64 | DType::F64 | DType::C64 => 8,
-            DType::C128 | DType::VString(_) => 16,
+            DType::C128 | DType::F128 | DType::VString(_) => 16,
             DType::Opaque { size, .. } => size,
             DType::Str(n) => 4 * n as usize,
             DType::Bytes(n) => n as usize,
@@ -141,6 +145,7 @@ impl DType {
             DType::F64 => "float64",
             DType::C64 => "complex64",
             DType::C128 => "complex128",
+            DType::F128 => "float128",
             DType::Opaque { .. } | DType::Struct(_) => "void",
             DType::Str(_) => "str",
             DType::Bytes(_) => "bytes",
@@ -157,7 +162,7 @@ impl DType {
             DType::Bool => 'b',
             DType::I8 | DType::I16 | DType::I32 | DType::I64 => 'i',
             DType::U8 | DType::U16 | DType::U32 | DType::U64 => 'u',
-            DType::F16 | DType::F32 | DType::F64 => 'f',
+            DType::F16 | DType::F32 | DType::F64 | DType::F128 => 'f',
             DType::C64 | DType::C128 => 'c',
             DType::Opaque { .. } | DType::Struct(_) => 'V',
             DType::Str(_) => 'U',
@@ -198,6 +203,8 @@ impl DType {
             DType::F64 => 'd',
             DType::C64 => 'F',
             DType::C128 => 'D',
+            // NumPy has no code for binary128, and its `g` is `float64` here.
+            DType::F128 => 'r',
             DType::Swapped(d) => d.char_code(),
             _ => self.kind_char(),
         }
@@ -233,9 +240,18 @@ impl DType {
         match self {
             DType::Datetime(u) | DType::Timedelta(u) => format!("{}{u}", self.name()),
             DType::Swapped(d) => d.full_name(),
-            d if d.is_numeric() || d.size() == 0 => d.name().to_string(),
+            d if d.is_numeric() || d == DType::F128 || d.size() == 0 => d.name().to_string(),
             d => format!("{}{}", d.name(), 8 * d.size()),
         }
+    }
+
+    /// Whether the elements, or a field of them, are float128. NumPy has no such type and reads
+    /// `<f16` as its 80-bit long double, so these bytes are not exchanged with anything.
+    pub fn holds_float128(self) -> bool {
+        self.native() == DType::F128
+            || self
+                .fields()
+                .is_some_and(|l| l.fields().iter().any(|f| f.dtype.holds_float128()))
     }
 
     /// What NumPy's `repr` writes between `dtype(` and `)`: `'float64'`, `'<U5'`, `'S5'`,
@@ -244,7 +260,7 @@ impl DType {
         match self {
             DType::Struct(s) => s.layout().repr_text(),
             DType::VString(spec) => spec.repr_text(),
-            d if d.is_numeric() => format!("'{}'", d.name()),
+            d if d.is_numeric() || d == DType::F128 => format!("'{}'", d.name()),
             _ => self.field_text(),
         }
     }
@@ -268,6 +284,9 @@ impl DType {
 
     /// NumPy's type number (`numpy.dtype.num`): 12 for `float64`.
     pub fn num(self) -> usize {
+        if self.native() == DType::F128 {
+            return 13; // NumPy's number for `longdouble`
+        }
         // NumPy's number for a dtype that is not one of its legacy ones.
         if self.is_vstring() {
             return 2056;
@@ -562,6 +581,7 @@ items!(
     i64 => I64,
     u64 => U64,
     crate::half::f16 => F16,
+    crate::quad::f128 => F128,
     f32 => F32,
     f64 => F64,
     Complex<f32> => C64,
@@ -585,8 +605,10 @@ fn named(s: &str) -> Option<DType> {
         "ulong" => ULONG,
         "float16" | "half" => DType::F16,
         "float32" | "single" => DType::F32,
-        // numers has no extended precision: its long doubles are doubles.
-        "float64" | "double" | "float" | "longdouble" | "float128" => DType::F64,
+        // numers has no extended precision: its long doubles are doubles. `float128` is a type of
+        // its own.
+        "float64" | "double" | "float" | "longdouble" => DType::F64,
+        "float128" => DType::F128,
         "complex64" | "csingle" => DType::C64,
         "complex128" | "cdouble" | "complex" | "clongdouble" | "complex256" => DType::C128,
         "str" | "str_" | "unicode" => DType::Str(0),
@@ -622,6 +644,7 @@ fn coded(s: &str) -> Option<DType> {
             'e' => DType::F16,
             'f' => DType::F32,
             'd' | 'g' => DType::F64,
+            'r' => DType::F128,
             'F' => DType::C64,
             'D' | 'G' => DType::C128,
             'U' => DType::Str(0),
@@ -652,6 +675,7 @@ fn coded(s: &str) -> Option<DType> {
             ('f', 2) => DType::F16,
             ('f', 4) => DType::F32,
             ('f', 8) => DType::F64,
+            ('f', 16) => DType::F128,
             ('c', 8) => DType::C64,
             ('c', 16) => DType::C128,
             ('U', n) if n <= i32::MAX as usize / 4 => DType::Str(n as u32),
@@ -818,7 +842,7 @@ fn fits(v: i128, d: DType) -> bool {
         // A timedelta is an i64 too; i64::MIN becomes NaT, as in NumPy.
         DType::I64 | DType::Timedelta(_) => i64::try_from(v).is_ok(),
         DType::U64 => u64::try_from(v).is_ok(),
-        DType::F16 | DType::F32 | DType::F64 | DType::C64 | DType::C128 => true,
+        DType::F16 | DType::F32 | DType::F64 | DType::F128 | DType::C64 | DType::C128 => true,
         DType::Bool
         | DType::Opaque { .. }
         | DType::Str(_)
@@ -879,6 +903,9 @@ pub fn result_type(args: &[Operand]) -> Result<DType> {
         (None, Some(Kind::Complex)) => DType::C128,
         (None, Some(Kind::Float)) => DType::F64,
         (None, Some(_)) => INTP,
+        // A Python number does not change the precision.
+        (Some(DType::F128), Some(Kind::Complex)) => DType::C128,
+        (Some(s @ DType::F128), Some(_)) => s,
         // A Python int is a number of the timedelta's units.
         (Some(s @ DType::Timedelta(_)), Some(Kind::Signed)) => s,
         (Some(s), Some(w)) if !s.is_numeric() => {

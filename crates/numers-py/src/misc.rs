@@ -11,7 +11,7 @@ use numers::{Array, Casting, DType, testing};
 
 use crate::array::PyArray;
 use crate::convert::{sized, to_array, to_array_kept};
-use crate::dtype::{PyDType, to_dtype};
+use crate::dtype::{PyDType, shaped_dtype, to_dtype};
 use crate::error::guard;
 use crate::scalar::{infer, to_py};
 
@@ -249,9 +249,18 @@ pub fn promote_types<'py>(type1: &Obj<'py>, type2: &Obj<'py>) -> PyResult<Bound<
             return Bound::new(type1.py(), d.get().native());
         }
     }
-    let (a, b) = (to_dtype(type1)?, to_dtype(type2)?);
+    let ((a, shape), (b, other)) = (shaped_dtype(type1, false)?, shaped_dtype(type2, false)?);
     let out = numers::promote_types(a, b)
         .map_err(|e| crate::error::to_py(type1.py(), e, "promote_types"))?;
+    // Two subarray dtypes of one shape promote their bases.
+    if shape != other {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "invalid type promotion between subarray dtypes of different shapes",
+        ));
+    }
+    if !shape.is_empty() {
+        return Bound::new(type1.py(), PyDType::shaped(out, shape));
+    }
     // NumPy returns an argument that already is the result, in native byte order; only flexible
     // dtypes keep metadata.
     for t in [type1, type2] {
@@ -406,6 +415,11 @@ pub fn can_cast(from_: &Obj<'_>, to: &Obj<'_>, casting: &str) -> PyResult<bool> 
             "can_cast() does not support Python ints, floats, and complex because the result used to depend on the value.",
         ));
     }
+    if from_.is_none() || to.is_none() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "did not understand one of the types; 'None' not accepted",
+        ));
+    }
     let rule = Casting::parse(casting).map_err(|_| {
         PyValueError::new_err(format!(
             "casting must be one of 'no', 'equiv', 'safe', 'same_kind', 'unsafe' (got '{casting}')"
@@ -450,6 +464,7 @@ pub fn result_type<'py>(py: Python<'py>, args: Vec<Obj<'py>>) -> PyResult<Bound<
     if let [only] = &args[..]
         && let Ok(d) = only.cast::<PyDType>()
         && d.get().0.is_native()
+        && d.get().0.fields().is_none()
     {
         return Ok(d.clone());
     }
@@ -459,6 +474,19 @@ pub fn result_type<'py>(py: Python<'py>, args: Vec<Obj<'py>>) -> PyResult<Bound<
             Some(w) => w,
             None => Operand::Array(dtype_arg(a)?),
         });
+    }
+    // Next to anything but a time, a Python int counts for its kind only (NEP 50): its value
+    // is not looked at.
+    if ops.len() > 1
+        && !ops
+            .iter()
+            .any(|o| matches!(o, Operand::Array(d) if d.is_time()))
+    {
+        for o in &mut ops {
+            if matches!(o, Operand::Int(_)) {
+                *o = Operand::Int(0);
+            }
+        }
     }
     let out =
         numers::dtype::result_type(&ops).map_err(|e| crate::error::to_py(py, e, "result_type"))?;

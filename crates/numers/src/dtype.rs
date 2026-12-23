@@ -483,6 +483,14 @@ impl DType {
         if crate::structured::is_field_list(s) {
             return crate::structured::parse_fields(s);
         }
+        if matches!(
+            s,
+            "int0" | "uint0" | "bool8" | "bytes0" | "str0" | "object0" | "void0"
+        ) {
+            return Err(Error::Type(format!(
+                "Alias '{s}' was removed in NumPy 2.0. Use a name without a digit at the end."
+            )));
+        }
         match crate::datetime::parse_dtype(s)? {
             Some(d) => Ok(d),
             None => coded(s).ok_or_else(|| Error::Type(format!("data type '{s}' not understood"))),
@@ -800,7 +808,18 @@ fn fits(v: i128, d: DType) -> bool {
 pub fn result_type(args: &[Operand]) -> Result<DType> {
     let mut strong: Option<DType> = None;
     let mut weak: Option<Kind> = None;
-    for &arg in args {
+    // As NumPy, the higher kinds promote first, so that the order of the arguments does not
+    // matter: (uint16, int8, float16) is float32 and not float64.
+    let mut ordered: Vec<Operand> = args.to_vec();
+    // What is no number stays first, as it was.
+    ordered.sort_by_key(|a| {
+        let of = match a {
+            Operand::Array(d) => Some(kind(d.native())),
+            _ => None,
+        };
+        std::cmp::Reverse((matches!(of, Some(Err(_))), of.and_then(Result::ok)))
+    });
+    for &arg in &ordered {
         let d = match arg {
             Operand::Array(d) => d.native(),
             Operand::Bool => DType::Bool,
@@ -865,7 +884,11 @@ pub fn result_type(args: &[Operand]) -> Result<DType> {
             return Err(Error::InvalidValue);
         }
     }
-    Ok(out)
+    // A record comes out in NumPy's canonical layout, without the gaps.
+    match out {
+        DType::Struct(_) => promote_types(out, out),
+        out => Ok(out),
+    }
 }
 
 /// Smallest type holding a scalar value (`numpy.min_scalar_type`).

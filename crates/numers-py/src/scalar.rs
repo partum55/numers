@@ -396,14 +396,14 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
         s
     } else if let Some(s) = infer(obj)? {
         s
-    } else if let Ok(text) = obj.cast::<PyString>() {
+    } else if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
         let kind = match dtype.kind_char() {
             'b' => "bool",
             'i' | 'u' => "int",
             'c' => "complex",
             _ => "float",
         };
-        let parsed = obj.py().import("builtins")?.getattr(kind)?.call1((text,))?;
+        let parsed = obj.py().import("builtins")?.getattr(kind)?.call1((obj,))?;
         return coerce(&parsed, dtype);
     } else {
         let a = to_array(obj, None)?.0;
@@ -415,6 +415,21 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
         a.item_flat(0)
             .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"))?
     };
+    // A time goes into a number as its count, and into an integer only where NumPy's `int()`
+    // reads it.
+    if let Scalar::Datetime(count, _) | Scalar::Timedelta(count, _) = s
+        && dtype.is_numeric()
+    {
+        if dtype.is_integer() && s.time_count().is_none() {
+            return Err(PyTypeError::new_err(
+                "int() argument must be a string, a bytes-like object or a real number, not a \
+                 datetime object",
+            ));
+        }
+        return Scalar::I64(count)
+            .cast_unsafe(dtype)
+            .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"));
+    }
     match s {
         Scalar::F16(_) | Scalar::F32(_) | Scalar::F64(_)
             if dtype.is_integer()
@@ -442,6 +457,23 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
                 .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"))
         }
     }
+}
+
+/// [`coerce`] for `a[i] = obj`: a numers scalar goes into a signed integer only if it fits,
+/// while into an unsigned one it wraps, as NumPy's scalars do.
+pub fn assigned_scalar(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
+    if dtype.kind_char() == 'i'
+        && is_scalar(obj)?
+        && let Some(s) = infer(obj)?
+        && (s.dtype().is_integer() || s.dtype().is_float() && s.is_finite())
+        && s.cast_checked(dtype).is_err()
+    {
+        return Err(PyOverflowError::new_err(format!(
+            "Python integer too large for {}",
+            dtype.name()
+        )));
+    }
+    coerce(obj, dtype)
 }
 
 /// An operand of a ufunc, as NEP 50 sees it.

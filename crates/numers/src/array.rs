@@ -90,8 +90,18 @@ impl Array {
         if matches!(dtype, DType::Opaque { size: 0, .. }) {
             return Self::zeros(dtype, shape, order);
         }
-        if matches!(dtype, DType::Opaque { .. }) {
-            return Err(Error::UnsupportedDType { op: "ones", dtype });
+        if !dtype.is_native() {
+            return Self::ones(dtype.native(), shape, order)?.in_order_of(dtype);
+        }
+        // NumPy makes ones of generic datetimes, though no integer converts to one.
+        if let DType::Datetime(unit) = dtype
+            && unit.is_generic()
+        {
+            return Self::filled(dtype, shape, &Scalar::Datetime(1, unit).into(), order);
+        }
+        // Ones of void are the bytes of an integer one.
+        if let DType::Opaque { .. } = dtype {
+            return Self::filled(DType::I64, shape, &Scalar::I64(1).into(), order)?.astype(dtype);
         }
         if !dtype.is_numeric() {
             return Self::filled(dtype, shape, &Scalar::I64(1).into(), order);

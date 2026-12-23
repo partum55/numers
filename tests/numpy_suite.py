@@ -92,6 +92,10 @@ def _ported(value):
             return numers.dtype(value.str)
     elif isinstance(value, numpy.generic) and value.dtype.kind in "?biufc" and value.dtype.char not in "gG":
         return getattr(numers, value.dtype.name)(value.item())
+    elif isinstance(value, (numpy.datetime64, numpy.timedelta64)):
+        unit, n = numpy.datetime_data(value.dtype)
+        if unit != "generic":
+            return getattr(numers, type(value).__name__)(int(value.astype("i8")), f"{n}{unit}")
     elif type(value) in (list, tuple):
         ported = [_ported(v) for v in value]
         if any(a is not b for a, b in zip(ported, value)):

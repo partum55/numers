@@ -465,6 +465,11 @@ impl Draft {
                         "Iteration of zero-sized operands is not enabled",
                     ));
                 }
+                if spec.flags & ARRAYMASK != 0 && !matches!(a.dtype(), DType::Bool | DType::U8) {
+                    return Err(Error::Type(
+                        "Iterator ARRAYMASK operand must be of dtype bool or uint8".into(),
+                    ));
+                }
                 Some(match spec.dtype {
                     Some(d) => adapted(a, d)?,
                     None => a.dtype(),
@@ -2035,7 +2040,10 @@ impl Nested {
     /// For a `while` loop over the level `k`: the first call after a start stays at the first
     /// element, later ones advance. `false` once there is none.
     pub fn next(&mut self, k: usize) -> Result<bool> {
-        let it = self.level(k)?;
+        // A closed level has nothing left, as in NumPy.
+        let Some(it) = self.levels.get(k).and_then(Option::as_ref) else {
+            return Ok(false);
+        };
         if it.finished || it.started && !self.advance(k)? {
             return Ok(false);
         }

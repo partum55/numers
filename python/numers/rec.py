@@ -154,6 +154,9 @@ class recarray(_Array):
         else:
             _Array.__setattr__(self, attr, val)
 
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))  # the rows as ``self[i]`` gives them
+
     def __getitem__(self, key):
         obj = _Array.__getitem__(self, key)
         if isinstance(obj, _Array):
@@ -169,6 +172,9 @@ class recarray(_Array):
         else:
             lst = f"[], shape={self.shape!r}"
         return f"rec.array({lst},\n{' ' * len('rec.array(')}dtype={self.dtype})"
+
+    def reshape(self, *shape, **kwargs):
+        return _wrap(type(self), _Array.reshape(self, *shape, **kwargs))
 
     def copy(self, order="C"):
         return _wrap(type(self), _Array.copy(self, order))
@@ -217,11 +223,19 @@ def fromarrays(arrayList, dtype=None, shape=None, formats=None, names=None, titl
     return out
 
 
+def _columns(records):
+    """The values of each field of ``records``, tuples in lists nested to any depth, nested the same way."""
+    first = records[0] if records else None
+    if isinstance(first, list) and first and isinstance(first[0], (tuple, list)):
+        return [list(c) for c in zip(*map(_columns, records))]
+    return [list(c) for c in zip(*records)]
+
+
 def fromrecords(recList, dtype=None, shape=None, formats=None, names=None, titles=None, aligned=False,
                 byteorder=None):
     """A record array of a list of records (tuples)."""
     if formats is None and dtype is None:
-        columns = [_asarray(list(c), None, None) for c in zip(*recList)]
+        columns = [_asarray(c, None, None) for c in _columns(recList)]
         return fromarrays(columns, formats=formats, shape=shape, names=names, titles=titles, aligned=aligned,
                           byteorder=byteorder)
     descr = _parse(dtype, formats, names, titles, aligned, byteorder)

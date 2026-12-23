@@ -601,7 +601,6 @@ def test_dtypes(spec, align):
     ("a5", TypeError), ("U-1", TypeError), ("M8[xx]", TypeError), ("M8[s/3]", ValueError), ("i4,xx", TypeError),
     ([("a", "i4"), ("a", "f8")], ValueError), ([("a",)], TypeError), ([(5, "i4")], TypeError), (["i4"], TypeError),
     ({"names": ["a"], "formats": ["i4"], "itemsize": 2}, ValueError),
-    ("3i4", NotImplementedError),
     ([("a", "O")], TypeError), ("O", TypeError), ({"names": ["a"], "formats": {"i4"}}, TypeError),
     ({"names": {"a"}, "formats": ["i4"]}, TypeError),  # sets have no order
 ], ids=str)

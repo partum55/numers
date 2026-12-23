@@ -1532,6 +1532,15 @@ impl Ufunc {
             return self.reduce(&a.to_native()?, axes, opts);
         }
         crate::element::numbers_only("out=", [opts.out.map(Array::dtype)])?;
+        // Raw bytes are true when one of them is not zero.
+        if matches!(a.dtype(), DType::Opaque { .. })
+            && matches!(
+                self,
+                Ufunc::LogicalAnd | Ufunc::LogicalOr | Ufunc::LogicalXor
+            )
+        {
+            return self.reduce(&a.astype(DType::Bool)?, axes, opts);
+        }
         if !a.dtype().is_numeric() {
             return match self.reduction() {
                 Some(what) => crate::element::reduce(a, what, axes, opts),
@@ -2929,9 +2938,17 @@ fn clip_impl(
         assign(o, &native)?;
         return Ok(o.clone());
     }
-    let bounds = [low, high].map(crate::element::dtype_of);
-    crate::element::numbers_only("clip", [Some(a.dtype()), out.map(Array::dtype)])?;
-    crate::element::numbers_only("clip", bounds)?;
+    // Times have no clipping loop of their own: the bounds are `maximum` and `minimum`.
+    if a.dtype().is_time() {
+        if let (Some(lo), Some(hi)) = (low, high) {
+            let raised = clip_impl(a, Some(lo), None, None)?;
+            return clip_impl(&raised, None, Some(hi), out);
+        }
+    } else {
+        let bounds = [low, high].map(crate::element::dtype_of);
+        crate::element::numbers_only("clip", [Some(a.dtype()), out.map(Array::dtype)])?;
+        crate::element::numbers_only("clip", bounds)?;
+    }
     match (low, high) {
         (None, None) => {
             let res = a.try_copy_with(crate::layout::CopyOrder::K)?;
@@ -3118,7 +3135,10 @@ pub fn assign(dst: &Array, src: &Array) -> Result<()> {
     }
     if !(dst.dtype().is_numeric() && src.dtype().is_numeric()) {
         // NumPy has no loops that write numbers or text into an `out=` of records.
-        if dst.dtype().fields().is_some() && src.dtype().fields().is_none() {
+        let void = |d: DType| matches!(d, DType::Opaque { .. });
+        if (dst.dtype().fields().is_some() && src.dtype().fields().is_none())
+            || (void(dst.dtype()) && !void(src.dtype()))
+        {
             return Err(Error::CastError {
                 from: src.dtype(),
                 to: dst.dtype(),

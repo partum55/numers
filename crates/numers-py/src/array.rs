@@ -40,7 +40,7 @@ use numers::ufunc::{Gufunc, Input, Ufunc};
 use numers::{Array, Casting, CopyOrder, DType, Element, Order, Scalar};
 
 use crate::convert::{index_key, parse_order, sized, tolist};
-use crate::dtype::{PyDType, to_dtype};
+use crate::dtype::{PyDType, shaped_dtype, to_dtype};
 use crate::error::{
     check_cast, check_imaginary, check_scalar_cast, complex_warning, deprecated, guard,
     guard_casts, guard_sized,
@@ -97,7 +97,7 @@ impl ArrayIter {
 /// An n-dimensional array of elements of one dtype: numers' `numpy.ndarray`, also named `numers.ndarray`.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.html
-#[pyclass(name = "Array", module = "numers", subclass)]
+#[pyclass(weakref, name = "Array", module = "numers", subclass)]
 pub struct PyArray {
     pub inner: Array,
     /// The object whose memory this array uses (`ndarray.base`): the array it is a view of, or
@@ -681,7 +681,11 @@ fn compare_records(
 ) -> PyResult<Option<Py<PyAny>>> {
     let py = slf.py();
     let a = slf.borrow().inner.clone();
-    if a.dtype().kind_char() != 'V' {
+    let void = |d: DType| d.kind_char() == 'V';
+    let other_void = other
+        .cast::<PyArray>()
+        .is_ok_and(|b| void(b.borrow().inner.dtype()));
+    if !void(a.dtype()) && !other_void {
         return Ok(None);
     }
     let b = crate::convert::to_array(other, None).map_err(|_| {
@@ -712,7 +716,9 @@ fn fast_scalar_power(a: &Bound<'_, PyArray>, b: &Bound<'_, PyAny>) -> Option<Ufu
         return None;
     };
     let dtype = a.borrow().inner.dtype();
-    (dtype.is_float() || dtype.is_complex()).then_some(op)
+    // For records it is only the name in NumPy's error.
+    let square = matches!(op, Ufunc::Square) && dtype.fields().is_some();
+    (dtype.is_float() || dtype.is_complex() || square).then_some(op)
 }
 
 fn inplace(slf: &Bound<'_, PyArray>, other: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<()> {
@@ -796,6 +802,13 @@ pub fn _matmul(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>
         return Ok(py.NotImplemented());
     };
     let (x, y) = (x.to_array()?, y.to_array()?);
+    if !(x.dtype().is_numeric() && y.dtype().is_numeric()) {
+        return Err(PyTypeError::new_err(format!(
+            "ufunc 'matmul' did not contain a loop with signature matching types ({}, {}) -> None",
+            x.dtype(),
+            y.dtype()
+        )));
+    }
     for (i, v) in [&x, &y].into_iter().enumerate() {
         if v.ndim() == 0 {
             return Err(PyValueError::new_err(format!(
@@ -953,7 +966,9 @@ fn field_names(a: &Array, key: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<String
         return Ok(None);
     }
     let names: Vec<String> = l.extract()?;
-    if let Some(bad) = names.iter().find(|n| layout.field(n).is_none()) {
+    // A list takes names only, no titles, as in NumPy.
+    let known = |n: &String| layout.fields().iter().any(|f| f.name == *n);
+    if let Some(bad) = names.iter().find(|n| !known(n)) {
         return Err(PyKeyError::new_err(bad.clone()));
     }
     Ok(Some((names, false)))
@@ -1216,6 +1231,14 @@ impl PyArray {
         order: &str,
     ) -> PyResult<Self> {
         let Some(buffer) = buffer.filter(|b| !b.is_none()) else {
+            // Unlike `empty`, the constructor keeps strings of no width.
+            if let Some(d) = dtype.and_then(|d| Some(d.cast::<PyDType>().ok()?.get().0))
+                && matches!(d, DType::Str(0) | DType::Bytes(0))
+            {
+                let (shape, _, order) = crate::convert::described(shape, dtype, order)?;
+                let a = guard(py, "ndarray", || Array::zeros(d, &shape, order))?;
+                return Ok(PyArray::new(a));
+            }
             let a = crate::convert::empty(py, shape, dtype, order, None, None)?;
             let a = a.bind(py).cast::<PyArray>()?.borrow().inner.clone();
             return Ok(PyArray::new(a));
@@ -1585,7 +1608,7 @@ impl PyArray {
         let py = slf.py();
         // Without `subok` a subclass (`matrix`, `memmap`) comes back as an `Array`.
         let keep = subok || slf.is_exact_instance_of::<PyArray>();
-        let (to, order) = (to_dtype(dtype)?, parse_order(Some(order))?);
+        let ((to, sub), order) = (shaped_dtype(dtype, false)?, parse_order(Some(order))?);
         let same_value = casting == "same_value";
         let rule = Casting::parse(if same_value { "unsafe" } else { casting }).map_err(|_| {
             PyValueError::new_err(
@@ -1597,6 +1620,13 @@ impl PyArray {
         let numbers = a.dtype().is_numeric() && to.is_numeric();
         if !numers::can_cast(a.dtype(), to, rule) || same_value && to != a.dtype() && !numbers {
             return Err(crate::error::cast_error(a.dtype(), to, casting));
+        }
+        if !sub.is_empty() {
+            check_imaginary(py, a.dtype(), to)?;
+            let out = guard_casts(py, "astype", a.len(), || {
+                numers::structured::into_subarray(&a, to, &sub)?.try_copy_with(order)
+            })?;
+            return Ok(Py::new(py, PyArray::new(out))?.into_any());
         }
         let fits = match order {
             CopyOrder::C => a.is_c_contiguous(),
@@ -1830,12 +1860,14 @@ impl PyArray {
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
         let rebuild = py.import("numers")?.getattr("_reconstruct")?;
-        let dtype = self.inner.dtype();
+        // As NumPy's, an array comes back in native byte order.
+        let a = crate::convert::native(py, self.inner.clone())?;
+        let dtype = a.dtype();
         let dtype = match dtype.fields() {
             None => dtype.typestr().into_pyobject(py)?.into_any(),
             Some(_) => Bound::new(py, PyDType::from(dtype))?.into_any(),
         };
-        let args = (self.shape(py)?, dtype, self.tobytes(py, "C")?);
+        let args = (self.shape(py)?, dtype, PyArray::new(a).tobytes(py, "C")?);
         Ok((rebuild, args.into_pyobject(py)?))
     }
 

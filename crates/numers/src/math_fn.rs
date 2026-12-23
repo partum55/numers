@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 
 use crate::Array;
 use crate::create::{ScalarConv, cast_checked_array, cast_into_array, intp_from_isize};
+use crate::datetime::{NAT, TimeUnit};
 use crate::dtype::{Casting, DType, INTP, can_cast, promote_types};
 use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
@@ -943,6 +944,34 @@ impl GradCoeffs {
     }
 }
 
+/// [`gradient`] of datetimes or timedeltas: timedeltas of the same unit, cut towards zero.
+fn time_gradient(
+    f: &Array,
+    unit: TimeUnit,
+    spacing: &[Spacing],
+    axes: &[isize],
+    edge_order: usize,
+) -> Result<Vec<Array>> {
+    let counts: Vec<i64> = (f.view_as(DType::I64)?.to_vec()).ok_or(Error::InvalidValue)?;
+    // Counted from one of them, so that double precision holds the differences.
+    let origin = counts.iter().copied().find(|&v| v != NAT).unwrap_or(0);
+    let shifted = counts.iter().map(|&v| match v {
+        NAT => f64::NAN,
+        v => v.wrapping_sub(origin) as f64,
+    });
+    let shifted = Array::from_vec(shifted.collect::<Vec<_>>(), f.shape())?;
+    let parts = gradient(&shifted, spacing, axes, edge_order)?;
+    let back = |part: Array| -> Result<Array> {
+        let v: Vec<f64> = part.ravel(Order::C)?.to_vec().ok_or(Error::InvalidValue)?;
+        let v: Vec<i64> = v
+            .into_iter()
+            .map(|x| if x.is_nan() { NAT } else { x as i64 })
+            .collect();
+        Array::from_vec(v, part.shape())?.view_as(DType::Timedelta(unit))
+    };
+    parts.into_iter().map(back).collect()
+}
+
 /// Numerical gradient along `axes` with `spacing` and `edge_order` (`1` or `2`, `numpy.gradient`).
 pub fn gradient(
     f: &Array,
@@ -966,6 +995,9 @@ pub fn gradient(
     if f.dtype() == DType::F16 {
         let wide = gradient(&widen(f)?, spacing, axes, edge_order)?;
         return wide.into_iter().map(narrow).collect();
+    }
+    if let DType::Datetime(unit) | DType::Timedelta(unit) = f.dtype() {
+        return time_gradient(f, unit, spacing, axes, edge_order);
     }
     if f.dtype() == DType::Bool || !f.dtype().is_numeric() {
         return Err(Error::InvalidValue);

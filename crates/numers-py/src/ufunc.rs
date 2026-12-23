@@ -588,6 +588,13 @@ impl PyUfunc {
                 .map(|d| dtype_of(Some(&d)))
                 .collect::<PyResult<_>>()?
         };
+        // There is no list of time loops: the caller reads the unit of the one asked for.
+        if let Some(&first) = wanted.iter().flatten().next()
+            && first.is_time()
+            && wanted.iter().flatten().all(|d| *d == first)
+        {
+            return Ok(first);
+        }
         let fits = |l: &Vec<DType>| wanted.iter().zip(l).all(|(w, d)| w.is_none_or(|w| w == *d));
         let mut loops = self.loops().into_iter().filter(fits);
         // Loops with one dtype throughout are what `dtype=` can select.
@@ -949,6 +956,14 @@ impl PyUfunc {
                 let ([out], keep) = out.one()?;
                 let dtype = match dtype {
                     None => None,
+                    // A time dtype selects its class only, whatever the unit of the operands.
+                    Some(DType::Datetime(u) | DType::Timedelta(u)) if u.is_generic() => None,
+                    Some(d) if d.is_time() || !d.is_native() => {
+                        return Err(PyTypeError::new_err(
+                            "The `dtype` and `signature` arguments to ufuncs only select the \
+                             general DType and not details such as the byte order or time unit.",
+                        ));
+                    }
                     Some(d) => op.loop_of_result(d).map_err(|_| no_matching_loop(name))?,
                 };
                 let refs: Vec<&Obj<'py>> = args.iter().collect();
@@ -1454,6 +1469,27 @@ impl PyUfunc {
             ));
         }
         let casting = casting_of(casting.unwrap_or("same_kind"))?;
+        // No ufunc has a loop for a subarray.
+        if dtypes
+            .iter()
+            .any(|d| d.cast::<PyDType>().is_ok_and(|d| d.get().is_subarray()))
+        {
+            return Err(no_types(name));
+        }
+        // Strings compare as they are.
+        if op.compares() && !reduction && signature.is_none() {
+            let (a, b) = (
+                dtype_of(Some(&dtypes.get_item(0)?))?,
+                dtype_of(Some(&dtypes.get_item(1)?))?,
+            );
+            if let (Some(a), Some(b)) = (a, b)
+                && a.is_text()
+                && a.kind_char() == b.kind_char()
+            {
+                let found = [a, b, DType::Bool].map(|d| Bound::new(py, PyDType::from(d)));
+                return PyTuple::new(py, found.into_iter().collect::<PyResult<Vec<_>>>()?);
+            }
+        }
         let chosen = signature
             .filter(|s| !s.is_none())
             .map(|s| self.signature_dtype(&s))

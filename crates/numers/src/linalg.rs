@@ -2419,8 +2419,16 @@ pub fn trace(
     } else {
         DType::I64
     };
-    let casted = diag.astype(acc_dt)?;
+    // No copies where the diagonal is summed in its own type and gives the result's.
+    let casted = if diag.dtype() == acc_dt {
+        diag
+    } else {
+        diag.astype(acc_dt)?
+    };
     let summed = sum_axes(&casted, &[casted.ndim() - 1])?;
+    if summed.dtype() == out_dt {
+        return Ok(summed);
+    }
     cast_array(&summed, out_dt)
 }
 
@@ -2818,7 +2826,7 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
     let b_b = b.broadcast_to(&b_bshape)?;
     let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = batch_count * m * m >= 1 << 20;
+    let big = batch_count * m * m >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn solve_impl<T: SolverScalar>(
@@ -2899,7 +2907,7 @@ pub fn inv(a: &Array) -> Result<Array> {
     }
     let batch_count = crate::memory::elements::<[f64; 4]>(&a.shape()[..nd - 2])?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     fn inv_impl<T: SolverScalar>(
         a: &Array,
@@ -2971,7 +2979,7 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
     }
 
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn slogdet_impl<T: SolverScalar>(
@@ -3099,7 +3107,7 @@ pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
     }
     let batch_count = crate::memory::elements::<[f64; 4]>(&a.shape()[..nd - 2])?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     fn chol_impl<T: SolverScalar>(
         a: &Array,
@@ -3175,7 +3183,7 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
     }
     let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn qr_impl<T: SolverScalar>(
@@ -3373,7 +3381,7 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
 
     let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn svd_impl<T: SolverScalar>(
@@ -3481,7 +3489,7 @@ pub fn svdvals(a: &Array) -> Result<Array> {
 
     let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn svdvals_impl<T: SolverScalar>(
@@ -3540,7 +3548,7 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
 
     let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn eigh_impl<T: SolverScalar>(
@@ -3625,7 +3633,7 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
 
     let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn eigvalsh_impl<T: SolverScalar>(
@@ -3684,7 +3692,7 @@ pub fn eig(a: &Array) -> Result<Eig> {
 
     let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn eig_impl<T: SolverScalar>(
@@ -3780,7 +3788,7 @@ pub(crate) fn real_or_complex_eigvals(a: &Array) -> Result<EigVals> {
 
     let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn eigvals_impl<T: SolverScalar>(
@@ -3904,7 +3912,7 @@ pub fn lstsq(a: &Array, b: &Array, rcond: Option<f64>) -> Result<Lstsq> {
     }
 
     let solver_dt = solver_work_dtype(work_dt);
-    let big = m * n >= 1 << 20;
+    let big = m * n >= 1 << 19;
 
     type LstsqRaw<T> = (Vec<T>, Vec<f64>, usize, Vec<f64>);
 
@@ -4024,7 +4032,7 @@ pub fn pinv_with(a: &Array, rcond: Option<&Array>, hermitian: bool) -> Result<Ar
         Some(r) => array_to_c_vec::<f64>(&cast_array(r, DType::F64)?.broadcast_to(batch)?)?,
     };
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn pinv_impl<T: SolverScalar>(

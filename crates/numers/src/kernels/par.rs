@@ -275,11 +275,13 @@ pub(crate) fn each<T: Send, R: Send>(items: Vec<T>, f: impl Fn(usize, T) -> R + 
         .collect()
 }
 
-/// Multiplications in a matrix product from which threads pay off: 1024 x 1024 x 1024. Below,
+/// Multiplications in a matrix product from which threads pay off: some 810 x 810 x 810. Below,
 /// waking every thread of the pool (see `faer`) can cost a time slice of the system's scheduler
-/// on a busy machine, more than the work saves, the more so with NumPy's BLAS threads beside.
+/// on a busy machine, more than the work saves, the more so with NumPy's BLAS threads beside,
+/// which wait awake after each call: measured on 4 cores with NumPy called in between, threads
+/// made 256 to 700 slower and 1000 two to three times faster.
 // ponytail: the broadcast in `faer` sets this floor; collect the errors without it to go lower.
-pub(crate) const GEMM_THREADS: usize = 1 << 30;
+pub(crate) const GEMM_THREADS: usize = 1 << 29;
 
 /// `f()` on the pool, with faer's parallelism set to it, or on one thread where there is none
 /// or the work is too small to share. Errors raised on any thread of the pool meanwhile are

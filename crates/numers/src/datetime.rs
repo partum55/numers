@@ -552,7 +552,11 @@ fn unit_safety(from: TimeUnit, to: TimeUnit, timedelta: bool) -> Casting {
             .and_then(|f| f.checked_mul(n))
             .is_some_and(|n| n % m == 0),
     };
-    if divides {
+    // The same length in two decimal units of a second (`[7000ms]` and `[7s]`) casts both ways.
+    let same = from.base > to.base
+        && to.base >= Second
+        && factor(to.base, from.base).and_then(|f| f.checked_mul(m)) == Some(n);
+    if divides || same {
         Casting::Safe
     } else {
         Casting::SameKind
@@ -620,7 +624,7 @@ pub fn parse_iso(text: &str, unit: Option<TimeUnit>) -> Result<(i64, TimeUnit)> 
     let negative = b[0] == b'-';
     at += usize::from(negative || b[0] == b'+');
     let len = b[at..].iter().take_while(|c| c.is_ascii_digit()).count();
-    if !(4..=18).contains(&len) || (len > 4 && at == 0 && b.len() == len) {
+    if !(4..=19).contains(&len) {
         return Err(bad(at + len.min(4)));
     }
     let year: i128 = s[at..at + len].parse().map_err(|_| bad(at))?;
@@ -1894,6 +1898,18 @@ pub fn arange(
         return bad("cannot mix datetimes and numbers this way");
     }
     let count = |s: Scalar, date: bool| -> Result<i64> {
+        // Months and years have no length in days, so they do not step through dates.
+        let calendar = |u: TimeUnit| matches!(u.base, Year | Month);
+        if let Scalar::Timedelta(_, u) = s
+            && dated
+            && !u.is_generic()
+            && !unit.is_generic()
+            && calendar(u) != calendar(unit)
+        {
+            return Err(Error::Type(format!(
+                "arange: cannot cast a timedelta64 from metadata {u} to {unit}"
+            )));
+        }
         let v = match s {
             Scalar::Datetime(v, u) if date => convert_datetime(v, u, unit)?,
             Scalar::Timedelta(v, u) if !date => convert_timedelta(v, u, unit)?,

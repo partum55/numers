@@ -485,6 +485,11 @@ pub fn _fromfile(
     offset: usize,
 ) -> PyResult<Py<PyAny>> {
     let d = dtype_or_f64(dtype)?;
+    if !sep.is_empty() && offset != 0 {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "'offset' argument only permitted for binary files",
+        ));
+    }
     new(
         py,
         guard(py, "fromfile", || {

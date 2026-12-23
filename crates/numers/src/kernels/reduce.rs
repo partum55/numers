@@ -65,6 +65,30 @@ pub(crate) fn dots<T: super::element::Element + Send>(
 
 #[inline(always)]
 fn dot_piece<T: super::element::Element>(a: &[T], b: &[T]) -> T {
+    // The same sums in whole AVX-512 vectors, which the compiler does not use here by itself.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::any::TypeId;
+        let n = a.len().min(b.len());
+        if TypeId::of::<T>() == TypeId::of::<f64>() {
+            // `T` is `f64`.
+            let (x, y) = (a.as_ptr().cast::<f64>(), b.as_ptr().cast::<f64>());
+            // SAFETY: `n` elements are valid in both.
+            if let Some(s) = unsafe { super::avx512::dot_f64(x, y, n) } {
+                // SAFETY: as above.
+                return unsafe { std::mem::transmute_copy::<f64, T>(&s) };
+            }
+        }
+        if TypeId::of::<T>() == TypeId::of::<f32>() {
+            // `T` is `f32`.
+            let (x, y) = (a.as_ptr().cast::<f32>(), b.as_ptr().cast::<f32>());
+            // SAFETY: `n` elements are valid in both.
+            if let Some(s) = unsafe { super::avx512::dot_f32(x, y, n) } {
+                // SAFETY: as above.
+                return unsafe { std::mem::transmute_copy::<f32, T>(&s) };
+            }
+        }
+    }
     let mut acc = [T::default(); 32];
     let (ca, ra) = a.as_chunks::<32>();
     let (cb, rb) = b.as_chunks::<32>();

@@ -60,6 +60,35 @@ impl Blocks for f64 {
     }
 }
 
+/// `sum(a[i] * b[i])` for `i < n` as [`crate::kernels::reduce`]'s `dot_piece` sums it, in 32
+/// lanes of partial sums, products then sums (no fused multiply-add), the lanes added pairwise
+/// and the rest one by one: the same result, bit for bit, in whole AVX-512 vectors. `None`
+/// without AVX-512.
+///
+/// # Safety
+/// `n` elements are valid at `a` and `b`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn dot_f64(a: *const f64, b: *const f64, n: usize) -> Option<f64> {
+    if crate::kernels::walk::level() != crate::kernels::walk::Level::Avx512 {
+        return None;
+    }
+    // SAFETY: the processor has AVX-512; the caller's promise.
+    Some(unsafe { x86::dot_f64(a, b, n) })
+}
+
+/// [`dot_f64`] for `f32`.
+///
+/// # Safety
+/// As for [`dot_f64`].
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn dot_f32(a: *const f32, b: *const f32, n: usize) -> Option<f32> {
+    if crate::kernels::walk::level() != crate::kernels::walk::Level::Avx512 {
+        return None;
+    }
+    // SAFETY: the processor has AVX-512; the caller's promise.
+    Some(unsafe { x86::dot_f32(a, b, n) })
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
@@ -415,6 +444,70 @@ mod x86 {
     pub(super) unsafe fn log1p_f64(a: *const f64, out: *mut f64, n: usize) {
         // SAFETY: the caller's promises.
         unsafe { each(a, out, n, |x| log1p_vec(x)) }
+    }
+
+    /// See [`super::dot_f64`].
+    ///
+    /// # Safety
+    /// The processor has AVX-512 F; `n` elements are valid at `a` and `b`.
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn dot_f64(a: *const f64, b: *const f64, n: usize) -> f64 {
+        // SAFETY: the caller's promises.
+        unsafe {
+            let mut acc = [_mm512_setzero_pd(); 4];
+            let whole = n / 32 * 32;
+            let mut i = 0;
+            while i < whole {
+                for (k, s) in acc.iter_mut().enumerate() {
+                    let x = _mm512_loadu_pd(a.add(i + 8 * k));
+                    let y = _mm512_loadu_pd(b.add(i + 8 * k));
+                    *s = _mm512_add_pd(*s, _mm512_mul_pd(x, y));
+                }
+                i += 32;
+            }
+            // Lanes j and j + 16, j + 8, j + 4, j + 2, j + 1, as the portable code adds them.
+            let v = _mm512_add_pd(_mm512_add_pd(acc[0], acc[2]), _mm512_add_pd(acc[1], acc[3]));
+            let v4 = _mm256_add_pd(_mm512_castpd512_pd256(v), _mm512_extractf64x4_pd::<1>(v));
+            let v2 = _mm_add_pd(_mm256_castpd256_pd128(v4), _mm256_extractf128_pd::<1>(v4));
+            let mut s = _mm_cvtsd_f64(v2) + _mm_cvtsd_f64(_mm_unpackhi_pd(v2, v2));
+            while i < n {
+                s += *a.add(i) * *b.add(i);
+                i += 1;
+            }
+            s
+        }
+    }
+
+    /// [`dot_f64`] for `f32`: the 32 lanes are two vectors.
+    ///
+    /// # Safety
+    /// As for [`dot_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn dot_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
+        // SAFETY: the caller's promises.
+        unsafe {
+            let mut acc = [_mm512_setzero_ps(); 2];
+            let whole = n / 32 * 32;
+            let mut i = 0;
+            while i < whole {
+                for (k, s) in acc.iter_mut().enumerate() {
+                    let x = _mm512_loadu_ps(a.add(i + 16 * k));
+                    let y = _mm512_loadu_ps(b.add(i + 16 * k));
+                    *s = _mm512_add_ps(*s, _mm512_mul_ps(x, y));
+                }
+                i += 32;
+            }
+            let v = _mm512_add_ps(acc[0], acc[1]);
+            let v8 = _mm256_add_ps(_mm512_castps512_ps256(v), _mm512_extractf32x8_ps::<1>(v));
+            let v4 = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps::<1>(v8));
+            let v2 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
+            let mut s = _mm_cvtss_f32(v2) + _mm_cvtss_f32(_mm_shuffle_ps::<1>(v2, v2));
+            while i < n {
+                s += *a.add(i) * *b.add(i);
+                i += 1;
+            }
+            s
+        }
     }
 
     // c = 3/4 + i/20 for i in 0..16: 1/c rounded, and ln(c) = -ln(1/c rounded) in two parts.
@@ -802,6 +895,58 @@ mod tests {
                     assert!(ulps(sep[k], out[k]) == 0.0);
                 }
             }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn dots_match_the_portable_sums_bit_for_bit() {
+        let x = inputs();
+        let f: Vec<f64> = x
+            .iter()
+            .filter(|v| v.is_finite())
+            .map(|v| (v.abs() % 3.0) - 1.5)
+            .collect();
+        let g: Vec<f64> = f.iter().rev().copied().collect();
+        for n in [0, 1, 7, 31, 32, 33, 100, 1000, 40_001] {
+            let (a, b) = (&f[..n], &g[..n]);
+            let Some(fast) = (unsafe { super::dot_f64(a.as_ptr(), b.as_ptr(), n) }) else {
+                return;
+            };
+            let mut acc = [0.0f64; 32];
+            let whole = n / 32 * 32;
+            for i in (0..whole).step_by(32) {
+                for j in 0..32 {
+                    acc[j] += a[i + j] * b[i + j];
+                }
+            }
+            let mut w = 32;
+            while w > 1 {
+                w /= 2;
+                for j in 0..w {
+                    acc[j] += acc[j + w];
+                }
+            }
+            let slow = (whole..n).fold(acc[0], |s, i| s + a[i] * b[i]);
+            assert_eq!(fast.to_bits(), slow.to_bits(), "n = {n}");
+            let (a32, b32): (Vec<f32>, Vec<f32>) =
+                a.iter().zip(b).map(|(&p, &q)| (p as f32, q as f32)).unzip();
+            let fast = unsafe { super::dot_f32(a32.as_ptr(), b32.as_ptr(), n) }.unwrap();
+            let mut acc = [0.0f32; 32];
+            for i in (0..whole).step_by(32) {
+                for j in 0..32 {
+                    acc[j] += a32[i + j] * b32[i + j];
+                }
+            }
+            let mut w = 32;
+            while w > 1 {
+                w /= 2;
+                for j in 0..w {
+                    acc[j] += acc[j + w];
+                }
+            }
+            let slow = (whole..n).fold(acc[0], |s, i| s + a32[i] * b32[i]);
+            assert_eq!(fast.to_bits(), slow.to_bits(), "f32 n = {n}");
         }
     }
 }

@@ -465,6 +465,11 @@ impl Draft {
                         "Iteration of zero-sized operands is not enabled",
                     ));
                 }
+                if spec.flags & ARRAYMASK != 0 && !matches!(a.dtype(), DType::Bool | DType::U8) {
+                    return Err(Error::Type(
+                        "Iterator ARRAYMASK operand must be of dtype bool or uint8".into(),
+                    ));
+                }
                 Some(match spec.dtype {
                     Some(d) => adapted(a, d)?,
                     None => a.dtype(),

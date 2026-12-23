@@ -206,7 +206,7 @@ pub fn tofile(mut w: impl Write, a: &Array, sep: &str, format: &str) -> Result<(
     let flat = a.try_copy(crate::layout::Order::C)?;
     // Text is written as it is; `format` can only say so again.
     let text = matches!(a.dtype(), DType::Str(_)) && matches!(format, "" | "%s");
-    let strings = if text { flat.to_strings()? } else { Vec::new() };
+    let mut strings = if text { flat.to_strings()? } else { Vec::new() }.into_iter();
     if !text && !a.dtype().is_time() {
         a.dtype().numeric("writing as text")?;
     }
@@ -215,8 +215,8 @@ pub fn tofile(mut w: impl Write, a: &Array, sep: &str, format: &str) -> Result<(
         if i > 0 {
             out.push_str(sep);
         }
-        if text {
-            out.push_str(&strings[i]);
+        if let Some(s) = strings.next() {
+            out.push_str(&s);
             continue;
         }
         let x = flat.item_flat(i)?;

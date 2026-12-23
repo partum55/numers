@@ -582,6 +582,17 @@ impl Array {
     /// array following NumPy's broadcasting and subspace placement rules.
     pub fn get(&self, key: &[IndexItem]) -> Result<IndexOutput> {
         let (expanded, is_advanced) = expand_ellipsis(self.ndim(), key)?;
+        // Text without a width has no bytes to gather: only the shape matters.
+        if is_advanced && matches!(self.dtype(), DType::Str(0) | DType::Bytes(0)) {
+            return Ok(
+                match Array::zeros(DType::Bool, self.shape(), Order::C)?.get(key)? {
+                    IndexOutput::Array(picked) => {
+                        IndexOutput::Array(Array::zeros(self.dtype(), picked.shape(), Order::C)?)
+                    }
+                    other => other,
+                },
+            );
+        }
         if !is_advanced {
             let (view, used_int) = basic_view(self, &expanded)?;
             // NumPy: `a[()]` on a 0-d array (empty key) yields a scalar too; `a[...]` and `a[0, ...]`
@@ -645,6 +656,15 @@ impl Array {
     pub fn set(&self, key: &[IndexItem], value: IndexValue<'_>) -> Result<()> {
         if !self.is_writeable() {
             return Err(Error::ReadOnly);
+        }
+        // Text without a width has no bytes to write: only the shapes must fit.
+        if let (DType::Str(0) | DType::Bytes(0), IndexValue::Array(src)) = (self.dtype(), &value) {
+            let shape = match self.get(key)? {
+                IndexOutput::Array(target) => target.shape().to_vec(),
+                _ => Vec::new(),
+            };
+            broadcast_value(src, &shape).map_err(|_| Error::no_broadcast(src.shape(), &shape))?;
+            return Ok(());
         }
         let (expanded, is_advanced) = expand_ellipsis(self.ndim(), key)?;
         if !is_advanced {

@@ -1483,13 +1483,6 @@ pub fn assigned(
         })?,
         false => v,
     };
-    // Text without a width holds nothing, whatever is assigned.
-    let v = match dtype {
-        DType::Str(0) | DType::Bytes(0) => {
-            guard(py, "setitem", || Array::zeros(dtype, v.shape(), Order::C))?
-        }
-        _ => v,
-    };
     if v.ndim() > 0 && element {
         return Err(PyValueError::new_err(
             "setting an array element with a sequence.",

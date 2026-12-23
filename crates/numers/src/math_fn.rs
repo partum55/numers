@@ -413,6 +413,9 @@ fn equal_broadcast_check(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> 
             .for_each_strided::<RawBool>(|v| all &= bool::from(v))?;
         return Ok(all);
     }
+    if equal_nan && (a.dtype().is_vstring() || b.dtype().is_vstring()) {
+        return all_equal_nan(a, b);
+    }
     if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
         return all_equal(a, b);
     }
@@ -500,6 +503,20 @@ fn all_equal(a: &Array, b: &Array) -> Result<bool> {
     let mut all = true;
     eq.for_each_strided::<RawBool>(|v| all &= bool::from(v))?;
     Ok(all)
+}
+
+/// [`all_equal`] with `equal_nan`: missing strings that are like NaN equal each other.
+fn all_equal_nan(a: &Array, b: &Array) -> Result<bool> {
+    let shape = crate::layout::broadcast_many(&[a.shape(), b.shape()])?;
+    let x = crate::vstring::nan_places(a, &shape)?;
+    let y = crate::vstring::nan_places(b, &shape)?;
+    let eq = call(Ufunc::Equal, &[Arg::Array(a), Arg::Array(b)], None)?.array;
+    let mut held = Vec::with_capacity(eq.len());
+    eq.for_each_strided::<RawBool>(|v| held.push(bool::from(v)))?;
+    Ok(held
+        .iter()
+        .zip(x.iter().zip(&y))
+        .all(|(&h, (&x, &y))| h || (x && y)))
 }
 
 /// The numeric set routine `f` run on the ranks of `a` and `b`, of which one is not numeric

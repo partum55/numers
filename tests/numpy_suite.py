@@ -40,7 +40,7 @@ SKIPPED = {
     "_core/test_arraymethod": "a private C helper",
     "_core/test_custom_dtypes": "NumPy's C API for new dtypes",
     "_core/test_extint128": "a private C helper",
-    "_core/test_stringdtype": "numers has no StringDType",
+    "_core/test_stringdtype": "not all of it passes yet (run it by name): object arrays, NumPy's allocators",
     "tests/test_public_api": "walks NumPy's own package",
     "tests/test_configtool": "NumPy's packaging",
     "tests/test_numpy_config": "NumPy's packaging",

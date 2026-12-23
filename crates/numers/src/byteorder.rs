@@ -48,7 +48,7 @@ impl DType {
         match self {
             DType::Swapped(d) => *d,
             DType::Struct(s) => with_fields(s, DType::swapped),
-            DType::Bytes(_) | DType::Opaque { .. } => self,
+            DType::Bytes(_) | DType::Opaque { .. } | DType::VString(_) => self,
             d if d.size() == 1 => d,
             d => DType::Swapped(interned(d)),
         }

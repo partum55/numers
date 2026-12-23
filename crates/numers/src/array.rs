@@ -512,6 +512,12 @@ impl Array {
         shape: &[usize],
         strides: &[isize],
     ) -> Result<Self> {
+        // Elements that name strings are not bytes to be read as something else, nor the reverse.
+        if self.dtype.is_vstring() != dtype.is_vstring() {
+            return Err(Error::dtype(
+                "Cannot change data-type for array of references.",
+            ));
+        }
         let offset = (self.offset as isize)
             .checked_add(delta)
             .ok_or(Error::InvalidValue)?;
@@ -745,6 +751,7 @@ impl Array {
             return Ok(out);
         }
         let out = Self::zeros(self.dtype, self.shape(), order)?;
+        crate::vstring::adopt(&out, self);
         let copy_fn = match order {
             Order::C => crate::kernels::shape::copy_strided_c,
             Order::F => crate::kernels::shape::copy_strided_f,
@@ -845,6 +852,11 @@ impl Array {
     /// # Ok::<(), numers::Error>(())
     /// ```
     pub fn from_bytes(dtype: DType, shape: &[usize], bytes: &[u8]) -> Result<Self> {
+        if dtype.is_vstring() {
+            return Err(Error::value(
+                "cannot create an OBJECT array from memory buffer",
+            ));
+        }
         let storage = checked_count(shape)
             .and_then(|n| n.checked_mul(dtype.size()))
             .filter(|&n| n == bytes.len())

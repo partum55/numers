@@ -9,6 +9,7 @@ use crate::kernels::element::RawBool;
 
 pub use crate::datetime::{TimeBase, TimeUnit};
 pub use crate::structured::{Field, StructId, StructLayout};
+pub use crate::vstring::VString;
 
 /// Element dtype of an [`crate::Array`].
 ///
@@ -51,6 +52,9 @@ pub enum DType {
     /// little-endian machine). Made by [`DType::swapped`]. No kernel reads such elements:
     /// [`Array::to_native`](crate::Array::to_native) converts them first.
     Swapped(&'static DType),
+    /// Variable-width strings (`StringDType`): each element names a string that the array keeps
+    /// (see [`crate::vstring`]).
+    VString(VString),
 }
 
 // Every array holds a dtype and kernels pass it around by value.
@@ -66,6 +70,7 @@ macro_rules! not_numeric {
             | $crate::DType::Timedelta(_)
             | $crate::DType::Struct(_)
             | $crate::DType::Swapped(_)
+            | $crate::DType::VString(_)
     };
 }
 pub(crate) use not_numeric;
@@ -94,7 +99,7 @@ impl DType {
             DType::I16 | DType::U16 | DType::F16 => 2,
             DType::I32 | DType::U32 | DType::F32 => 4,
             DType::I64 | DType::U64 | DType::F64 | DType::C64 => 8,
-            DType::C128 => 16,
+            DType::C128 | DType::VString(_) => 16,
             DType::Opaque { size, .. } => size,
             DType::Str(n) => 4 * n as usize,
             DType::Bytes(n) => n as usize,
@@ -113,6 +118,7 @@ impl DType {
             DType::Str(_) => 4,
             DType::Bytes(_) => 1,
             DType::Struct(s) => s.align(),
+            DType::VString(_) => 8,
             DType::Swapped(d) => d.align(),
             other => other.size(),
         }
@@ -141,6 +147,7 @@ impl DType {
             DType::Datetime(_) => "datetime64",
             DType::Timedelta(_) => "timedelta64",
             DType::Swapped(d) => d.name(),
+            DType::VString(_) => "StringDType",
         }
     }
 
@@ -158,6 +165,7 @@ impl DType {
             DType::Datetime(_) => 'M',
             DType::Timedelta(_) => 'm',
             DType::Swapped(d) => d.kind_char(),
+            DType::VString(_) => 'T',
         }
     }
 
@@ -205,6 +213,7 @@ impl DType {
             DType::U8 => "|u1".to_string(),
             DType::Opaque { .. } | DType::Struct(_) => format!("|V{}", self.size()),
             DType::Bytes(n) => format!("|S{n}"),
+            DType::VString(spec) => spec.repr_text(),
             DType::Str(n) => format!("{}U{n}", if le { '<' } else { '>' }),
             DType::Swapped(d) => {
                 format!("{}{}", if le { '>' } else { '<' }, &d.typestr()[1..])
@@ -234,6 +243,7 @@ impl DType {
     pub fn repr_text(self) -> String {
         match self {
             DType::Struct(s) => s.layout().repr_text(),
+            DType::VString(spec) => spec.repr_text(),
             d if d.is_numeric() => format!("'{}'", d.name()),
             _ => self.field_text(),
         }
@@ -258,6 +268,10 @@ impl DType {
 
     /// NumPy's type number (`numpy.dtype.num`): 12 for `float64`.
     pub fn num(self) -> usize {
+        // NumPy's number for a dtype that is not one of its legacy ones.
+        if self.is_vstring() {
+            return 2056;
+        }
         "?bBhHiIlLqQfdgFDGOSUVMme"
             .find(self.char_code())
             .expect("every code is listed")
@@ -402,6 +416,11 @@ impl DType {
         matches!(self, DType::Datetime(_) | DType::Timedelta(_))
     }
 
+    /// `StringDType`, the variable-width strings.
+    pub const fn is_vstring(self) -> bool {
+        matches!(self, DType::VString(_))
+    }
+
     /// `Str` or `Bytes`.
     pub const fn is_text(self) -> bool {
         matches!(self, DType::Str(_) | DType::Bytes(_))
@@ -513,9 +532,11 @@ impl std::fmt::Display for DType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DType::Struct(s) => f.write_str(&s.layout().text(true)),
-            DType::Str(_) | DType::Bytes(_) | DType::Opaque { .. } | DType::Swapped(_) => {
-                f.write_str(&self.typestr())
-            }
+            DType::Str(_)
+            | DType::Bytes(_)
+            | DType::Opaque { .. }
+            | DType::Swapped(_)
+            | DType::VString(_) => f.write_str(&self.typestr()),
             _ => f.write_str(&self.full_name()),
         }
     }
@@ -606,6 +627,10 @@ fn coded(s: &str) -> Option<DType> {
             'U' => DType::Str(0),
             'S' => DType::Bytes(0),
             'c' => DType::Bytes(1),
+            'T' => DType::VString(VString {
+                na: None,
+                coerce: true,
+            }),
             'V' => DType::Opaque { size: 0, align: 1 },
             _ => return None,
         }
@@ -799,7 +824,8 @@ fn fits(v: i128, d: DType) -> bool {
         | DType::Str(_)
         | DType::Bytes(_)
         | DType::Datetime(_)
-        | DType::Struct(_) => false,
+        | DType::Struct(_)
+        | DType::VString(_) => false,
         DType::Swapped(d) => fits(v, *d),
     }
 }

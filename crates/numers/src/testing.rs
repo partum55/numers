@@ -448,6 +448,14 @@ impl Check<'_> {
                 h.0 |= x.0 & y.0;
             }
         }
+        // And a missing string that is like NaN equals another.
+        if op == Ufunc::Equal && self.equal_nan {
+            let nan = |a| crate::vstring::nan_places(a, self.shape()).map_err(invalid);
+            let (x, y) = (nan(self.x)?, nan(self.y)?);
+            for (h, (x, y)) in held.iter_mut().zip(x.into_iter().zip(y)) {
+                h.0 |= u8::from(x && y);
+            }
+        }
         let failing: Vec<usize> = (0..held.len()).filter(|&i| !bool::from(held[i])).collect();
         if failing.is_empty() {
             return Ok(());

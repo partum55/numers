@@ -267,7 +267,7 @@ pub fn default_fill_value(dtype: DType) -> Result<Element> {
     Ok(match dtype {
         DType::Swapped(&d) => default_fill_value(d)?,
         DType::Bool => Element::Scalar(Scalar::Bool(true)),
-        DType::Str(_) => Element::Str("N/A".into()),
+        DType::Str(_) | DType::VString(_) => Element::Str("N/A".into()),
         DType::Bytes(_) => Element::Bytes(b"N/A".to_vec()),
         DType::Datetime(u) => Element::Scalar(Scalar::Datetime(i64::MIN, u)),
         DType::Timedelta(u) => Element::Scalar(Scalar::Timedelta(i64::MIN, u)),
@@ -300,7 +300,7 @@ fn record_of(dtype: DType, f: &dyn Fn(DType) -> Result<Array>) -> Result<Array> 
 /// no extremes, give the default fill value.
 pub fn extreme_fill_value(dtype: DType, largest: bool) -> Result<Array> {
     record_of(dtype, &|d| match d {
-        DType::Str(_) | DType::Bytes(_) => {
+        DType::Str(_) | DType::Bytes(_) | DType::VString(_) => {
             let e = default_fill_value(d)?;
             e.to_array(e.dtype())
         }

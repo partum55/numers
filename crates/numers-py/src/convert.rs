@@ -57,6 +57,12 @@ pub fn to_array_kept(
     if let Ok(a) = obj.cast::<PyArray>() {
         return Ok((a.borrow().inner.clone(), Some(obj.clone().unbind())));
     }
+    if let Some(DType::VString(spec)) = dtype
+        && crate::vstring::is_leaf(obj)?
+    {
+        let value = crate::vstring::value(obj, spec)?;
+        return Ok((crate::vstring::array(py, &[value], spec, &[])?, None));
+    }
     if let Some(a) = plain_numbers(obj, dtype)? {
         return Ok((a, None));
     }
@@ -108,12 +114,22 @@ pub fn to_array_kept(
             }
             (_, Element::Record(r)) => r,
             (None, e) => guard(py, "array", || e.to_array(e.dtype()))?,
-            (Some(_), Element::Scalar(_)) => unreachable!("infer takes every Scalar"),
+            (Some(_), Element::Scalar(_) | Element::Missing(_)) => {
+                unreachable!("infer takes every Scalar, and no Python value is missing")
+            }
         };
         return Ok((a, None));
     }
     if let Ok(it) = obj.cast::<crate::flat::FlatIter>() {
         return it.borrow().ravel(py);
+    }
+    // A NumPy array of variable-width strings, which has no buffer to share.
+    if let Some(of) = obj.getattr_opt("dtype")?
+        && let Some(kind) = of.getattr_opt("kind")?
+        && kind.extract::<String>().is_ok_and(|k| k == "T")
+    {
+        let of = to_dtype(&of)?;
+        return to_array_kept(&obj.call_method0("tolist")?, Some(of));
     }
     if let Some(a) = foreign(obj)? {
         return Ok((a, Some(obj.clone().unbind())));
@@ -269,6 +285,7 @@ fn gather(
 /// `bytes` or record, a tuple for a structured dtype, a `datetime` object or `None` for a time.
 fn is_leaf(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<bool> {
     let special = match dtype {
+        Some(DType::VString(_)) => return crate::vstring::is_leaf(obj),
         Some(DType::Struct(_)) => obj.is_instance_of::<PyTuple>(),
         Some(d) if d.is_time() => obj.is_none() || time_object(obj)?.is_some(),
         _ => false,
@@ -489,7 +506,7 @@ pub fn resolve(dtype: DType, leaves: &[Bound<'_, PyAny>]) -> PyResult<DType> {
                         n as usize
                     }
                     Some(Element::Scalar(s)) => numers::strings::scalar_text(s).len(),
-                    Some(Element::Record(_)) | None => {
+                    Some(Element::Record(_) | Element::Missing(_)) | None => {
                         return Err(unsupported(format!(
                             "object ({})",
                             crate::error::repr(leaf)
@@ -849,12 +866,13 @@ fn stacked_arrays(
     let Some(first) = arrays.first() else {
         return Ok(None);
     };
-    let numeric = |a: &Array| a.dtype().is_numeric();
+    // Numbers, or variable-width strings, whose dtype their elements alone would not keep.
+    let numeric = |a: &Array| a.dtype().is_numeric() || a.dtype().is_vstring();
     if first.ndim() + 1 > ndmax
         || !arrays
             .iter()
             .all(|a| numeric(a) && a.shape() == first.shape())
-        || dtype.is_some_and(|d| !d.is_numeric())
+        || dtype.is_some_and(|d| !(d.is_numeric() || d.is_vstring()))
     {
         return Ok(None);
     }
@@ -890,6 +908,21 @@ fn from_leaves(
     shape: &[usize],
     leaves: &[Leaf<'_>],
 ) -> PyResult<Array> {
+    if let DType::VString(spec) = dtype {
+        let values = leaves
+            .iter()
+            .map(|leaf| match leaf {
+                Leaf::Obj(o) => crate::vstring::value(o, spec),
+                Leaf::Elem(s) => Ok(Some(numers::strings::scalar_text(*s))),
+                Leaf::Item(Element::Missing(from)) => Ok(from
+                    .na
+                    .map(|na| na.text().to_string())
+                    .filter(|_| spec.na.is_none())),
+                Leaf::Item(e) => e.text().map(Some).map_err(|e| numers_err(py, e)),
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        return crate::vstring::array(py, &values, spec, shape);
+    }
     let objects: Vec<Bound<'_, PyAny>> = leaves
         .iter()
         .filter_map(|l| match l {

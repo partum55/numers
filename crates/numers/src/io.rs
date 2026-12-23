@@ -70,6 +70,12 @@ impl From<io::Error> for NpyError {
 /// Whether [`write_npy`] can write elements of `dtype`: an error for records with overlapping
 /// fields, which NumPy pickles.
 pub fn check_npy(dtype: DType) -> crate::Result<()> {
+    if dtype.is_vstring() {
+        // NumPy pickles them, as it does objects.
+        return Err(crate::Error::value(
+            "Object arrays cannot be saved when allow_pickle=False",
+        ));
+    }
     match descr(dtype) {
         Some(_) => Ok(()),
         None => Err(crate::Error::NotYet {
@@ -205,6 +211,7 @@ fn header(
 /// Writes `a` as `numpy.save` does, byte for byte: format 1.0 if it can hold the header, in the byte order of its dtype. A C- or
 /// F-contiguous array is written as it lies; any other is copied to C order first.
 pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
+    check_npy(a.dtype()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let descr = descr(a.dtype()).ok_or_else(overlapping)?;
     // Test C first: 0-d, 1-d and empty arrays are both, and NumPy writes them as C.
     let fortran = !a.is_c_contiguous() && a.is_f_contiguous();

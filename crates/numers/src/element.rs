@@ -2,10 +2,11 @@
 //! without numeric kernels leave the numeric code: each entry point of the library that cannot go
 //! on with them calls a function here, which hands over to the family of the dtype.
 //!
-//! The families are [`crate::strings`] (`Str`, `Bytes`), [`crate::datetime`] (`Datetime`,
-//! `Timedelta`) and [`crate::structured`] (`Struct`, `Opaque`). Each has functions of the same
-//! names: `cast`, `promote`, `cast_safety`, `ufunc`, `reduce`, `cumulate`, `ranks`, `words`. Of two
-//! dtypes the last in this order decides: datetimes, strings, records.
+//! The families are [`crate::strings`] (`Str`, `Bytes`), [`crate::vstring`] (`VString`),
+//! [`crate::datetime`] (`Datetime`, `Timedelta`) and [`crate::structured`] (`Struct`, `Opaque`).
+//! Each has functions of the same names: `cast`, `promote`, `cast_safety`, `ufunc`, `reduce`,
+//! `cumulate`, `ranks`, `words`. Of two dtypes the last in this order decides: datetimes,
+//! fixed-width strings, records, variable-width strings.
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +18,8 @@ use crate::print::PrintOptions;
 use crate::reduce::{ReduceOptions, Reduction};
 use crate::sort::{SearchSide, SortKind, UniqueOptions, UniqueResult};
 use crate::ufunc::{Done, Input, Ufunc};
-use crate::{Array, INTP, Scalar, datetime, strings, structured};
+use crate::vstring::VString;
+use crate::{Array, INTP, Scalar, datetime, strings, structured, vstring};
 
 /// One element of any dtype, owned. Numbers, datetimes and timedeltas are [`Scalar`]s, which stay
 /// small enough to pass around; strings and records are not.
@@ -39,12 +41,15 @@ pub enum Element {
     Bytes(Vec<u8>),
     /// A 0-d array of a structured or opaque dtype.
     Record(Array),
+    /// The missing value of a `StringDType` with an `na_object`.
+    Missing(VString),
 }
 
 impl PartialEq for Element {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Element::Scalar(a), Element::Scalar(b)) => a == b,
+            (Element::Missing(a), Element::Missing(b)) => a == b,
             (Element::Str(a), Element::Str(b)) => a == b,
             (Element::Bytes(a), Element::Bytes(b)) => a == b,
             (Element::Record(a), Element::Record(b)) => {
@@ -83,6 +88,7 @@ impl Element {
             Element::Str(s) => DType::Str(width(s.chars().count())),
             Element::Bytes(b) => DType::Bytes(width(b.len())),
             Element::Record(r) => r.dtype(),
+            Element::Missing(spec) => DType::VString(*spec),
         }
     }
 
@@ -98,6 +104,11 @@ impl Element {
             }
             DType::Struct(_) | DType::Opaque { .. } => structured::write(self, to, out),
             DType::Str(_) | DType::Bytes(_) => strings::write(self, to, out),
+            // The bytes of its elements mean nothing without the array that has the strings.
+            DType::VString(_) => Err(Error::NotYet {
+                op: "the bytes of an element",
+                dtype: to,
+            }),
             DType::Datetime(_) | DType::Timedelta(_) => {
                 out.extend(datetime::from_element(self, to)?.to_ne_bytes());
                 Ok(())
@@ -116,6 +127,9 @@ impl Element {
                     op: "numbers made of records",
                     dtype: r.dtype(),
                 }),
+                Element::Missing(spec) => {
+                    Element::Scalar(strings::number(&spec.na_text(), to)?).write(to, out)
+                }
             },
         }
     }
@@ -123,6 +137,12 @@ impl Element {
     /// `self` as a new 0-d array of dtype `to`.
     pub fn to_array(&self, to: DType) -> Result<Array> {
         let to = to.allocated();
+        if let DType::VString(spec) = to {
+            return vstring::scalar_array(self, spec);
+        }
+        if let Element::Missing(spec) = self {
+            return Element::Str(spec.na_text().to_string()).to_array(to);
+        }
         let mut bytes = Vec::with_capacity(to.size());
         self.write(to, &mut bytes)?;
         Array::from_bytes(to, &[], &bytes)
@@ -135,6 +155,7 @@ impl Element {
             Element::Str(s) => Ok(s.clone()),
             Element::Bytes(b) => Ok(strings::quote_bytes(b)),
             Element::Record(r) => structured::text(r),
+            Element::Missing(spec) => Ok(spec.na_text().to_string()),
         }
     }
 }
@@ -146,6 +167,10 @@ impl Array {
         Ok(match self.dtype() {
             DType::Swapped(_) => view.to_native()?.element(&[])?,
             DType::Str(_) => Element::Str(strings::decode(view.element_bytes()[0])?),
+            DType::VString(spec) => match vstring::values(&view)?.pop().flatten() {
+                Some(s) => Element::Str(s.to_string()),
+                None => Element::Missing(spec),
+            },
             DType::Bytes(_) => Element::Bytes(strings::trimmed(view.element_bytes()[0]).to_vec()),
             DType::Struct(_) | DType::Opaque { .. } => Element::Record(view.try_copy(Order::C)?),
             _ => Element::Scalar(view.get_scalar(&[])?),
@@ -170,6 +195,7 @@ impl Array {
 /// The family that decides for `dtypes`, as the one dtype of them to dispatch on.
 fn leader(dtypes: impl IntoIterator<Item = DType>) -> DType {
     let rank = |d: &DType| match d {
+        DType::VString(_) => 4,
         DType::Struct(_) | DType::Opaque { .. } => 3,
         DType::Str(_) | DType::Bytes(_) => 2,
         DType::Datetime(_) | DType::Timedelta(_) => 1,
@@ -184,6 +210,7 @@ macro_rules! family {
         match leader($dtypes) {
             DType::Struct(_) | DType::Opaque { .. } => structured::$f($($arg),*),
             DType::Str(_) | DType::Bytes(_) => strings::$f($($arg),*),
+            DType::VString(_) => vstring::$f($($arg),*),
             _ => datetime::$f($($arg),*),
         }
     };
@@ -224,6 +251,7 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Option<Casting> {
     match leader([from, to]) {
         DType::Struct(_) | DType::Opaque { .. } => structured::cast_safety(from, to),
         DType::Str(_) | DType::Bytes(_) => Some(strings::cast_safety(from, to)),
+        DType::VString(_) => Some(vstring::cast_safety(from, to)),
         _ => Some(datetime::cast_safety(from, to)),
     }
 }

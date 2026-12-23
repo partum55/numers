@@ -18,7 +18,7 @@ use pyo3::types::{
 use std::cell::Cell;
 
 use numers::structured::MAX_DTYPE_DEPTH;
-use numers::{DType, Field, INTP, StructLayout};
+use numers::{DType, Field, INTP, StructLayout, VString};
 
 use crate::convert::{check_len, sized};
 use crate::error::{deprecated, repr};
@@ -280,6 +280,10 @@ pub(crate) fn shaped_dtype(obj: &Bound<'_, PyAny>, align: bool) -> PyResult<(DTy
         && let Ok(d) = d.cast::<PyDType>()
     {
         Some(d.get().0)
+    } else if let Ok(kind) = obj.getattr("kind")
+        && kind.extract::<String>().is_ok_and(|k| k == "T")
+    {
+        return one(crate::vstring::from_numpy(obj)?); // numpy.dtypes.StringDType()
     } else if let Ok(names) = obj.getattr("names")
         && let Ok(names) = names.cast::<PyTuple>()
     {
@@ -622,6 +626,16 @@ fn spec<'py>(
 /// `numpy.dtype` for `d`; `numpy` is the module.
 pub fn to_numpy<'py>(numpy: &Bound<'py, PyAny>, d: DType) -> PyResult<Bound<'py, PyAny>> {
     let dtype = numpy.getattr("dtype")?;
+    if let DType::VString(spec) = d {
+        let of = PyDict::new(numpy.py());
+        of.set_item("coerce", spec.coerce)?;
+        if let Some(na) = spec.na {
+            of.set_item("na_object", crate::vstring::object(numpy.py(), na))?;
+        }
+        return numpy
+            .getattr("dtypes")?
+            .call_method("StringDType", (), Some(&of));
+    }
     match d.fields() {
         None => dtype.call1((d.typestr(),)),
         Some(layout) => dtype.call1((spec(numpy.py(), layout, &|f| to_numpy(numpy, f))?,)),
@@ -913,7 +927,7 @@ impl PyDType {
 
     #[getter]
     fn hasobject(&self) -> bool {
-        false
+        self.0.is_vstring()
     }
 
     /// NumPy's documented bits: `NEEDS_INIT` (8), `USE_GETITEM` (16) and, for `align=True`, 128.
@@ -929,7 +943,28 @@ impl PyDType {
                 _ => 0,
             }
         }
+        if self.0.is_vstring() {
+            return 107;
+        }
         of(self.0.native())
+    }
+
+    /// The missing value of a `StringDType` that has one.
+    #[getter]
+    fn na_object(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self.0 {
+            DType::VString(VString { na: Some(na), .. }) => Ok(crate::vstring::object(py, na)),
+            _ => Err(PyAttributeError::new_err("na_object")),
+        }
+    }
+
+    /// Whether a `StringDType` makes strings of other values.
+    #[getter]
+    fn coerce(&self) -> PyResult<bool> {
+        match self.0 {
+            DType::VString(spec) => Ok(spec.coerce),
+            _ => Err(PyAttributeError::new_err("coerce")),
+        }
     }
 
     #[getter]
@@ -1110,6 +1145,9 @@ impl PyDType {
     }
 
     fn __repr__(&self) -> String {
+        if self.0.is_vstring() {
+            return self.0.repr_text();
+        }
         match self.2[..] {
             [] => format!("dtype({})", self.0.repr_text()),
             _ => format!("dtype({})", self.__str__()),
@@ -1130,7 +1168,14 @@ impl PyDType {
     fn __reduce__<'py>(
         &self,
         py: Python<'py>,
-    ) -> PyResult<(Bound<'py, PyType>, Bound<'py, PyTuple>)> {
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
+        if let DType::VString(spec) = self.0 {
+            let make = py
+                .import("numers.dtypes")?
+                .getattr("_restore_string_dtype")?;
+            let na = spec.na.map(|na| (crate::vstring::object(py, na),));
+            return Ok((make, (spec.coerce, na).into_pyobject(py)?));
+        }
         let s = match self.0.fields() {
             None => PyString::new(py, &self.0.typestr()).into_any(),
             Some(layout) => {
@@ -1146,7 +1191,7 @@ impl PyDType {
             Some(m) => (s, false, false, m).into_pyobject(py)?,
             None => (s,).into_pyobject(py)?,
         };
-        Ok((py.get_type::<PyDType>(), args))
+        Ok((py.get_type::<PyDType>().into_any(), args))
     }
 }
 

@@ -35,6 +35,9 @@ fn scalars(py: Python<'_>) -> PyResult<&(Py<PyType>, Py<PyDict>)> {
 
 /// The numers scalar type of `dtype` (`numers.float64`).
 pub fn class_of(py: Python<'_>, dtype: DType) -> PyResult<Bound<'_, PyAny>> {
+    if dtype.is_vstring() {
+        return Ok(py.get_type::<PyString>().into_any());
+    }
     scalars(py)?
         .1
         .bind(py)
@@ -221,6 +224,13 @@ pub fn element_to_py(
     a: Array,
     parent: Option<&Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
+    if a.dtype().is_vstring() {
+        // NumPy gives a `str`, or the `na_object`.
+        let e = a
+            .element(&[])
+            .map_err(|e| crate::error::to_py(py, e, "item"))?;
+        return Ok(element_builtin(py, e)?.unbind());
+    }
     let class = class_of(py, a.dtype())?;
     let e = match a.dtype() {
         DType::Struct(_) | DType::Opaque { .. } => {
@@ -239,6 +249,7 @@ pub fn element_to_py(
         Element::Str(s) => Ok(class.call1((s,))?.unbind()),
         Element::Bytes(b) => Ok(class.call1((PyBytes::new(py, &b),))?.unbind()),
         Element::Record(_) => Err(crate::error::unsupported("record")),
+        e @ Element::Missing(_) => Ok(element_builtin(py, e)?.unbind()),
     }
 }
 
@@ -246,6 +257,10 @@ pub fn element_to_py(
 pub fn element_builtin(py: Python<'_>, e: Element) -> PyResult<Bound<'_, PyAny>> {
     Ok(match e {
         Element::Scalar(s) => builtin(py, s)?,
+        Element::Missing(spec) => match spec.na {
+            Some(na) => crate::vstring::object(py, na).into_bound(py),
+            None => PyString::new(py, "").into_any(),
+        },
         Element::Str(s) => PyString::new(py, &s).into_any(),
         Element::Bytes(b) => PyBytes::new(py, &b).into_any(),
         Element::Record(r) if r.dtype().fields().is_none() => {

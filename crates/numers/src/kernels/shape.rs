@@ -367,6 +367,14 @@ pub(crate) fn copy_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
     if dst.is_empty() || dst.same_layout(src) {
         return Ok(());
     }
+    // Strings move into the table of `dst`.
+    let rehomed;
+    let src = if dst.dtype().is_vstring() {
+        rehomed = crate::vstring::rehome(src, dst)?;
+        &rehomed
+    } else {
+        src
+    };
     if let Some(done) = crate::structured::copy_fields(src, dst) {
         return done;
     }
@@ -410,6 +418,7 @@ pub(crate) fn roll_into(src: &crate::Array, dst: &crate::Array, shifts: &[isize]
     if dst.is_empty() {
         return Ok(());
     }
+    crate::vstring::adopt(dst, src);
     let owned;
     let safe_src = if dst.may_overlap(src) {
         owned = src.copy(crate::Order::C);
@@ -510,6 +519,7 @@ pub(crate) fn repeat_into(
     if dst.is_empty() {
         return Ok(());
     }
+    crate::vstring::adopt(dst, src);
     let owned;
     let safe_src = if dst.may_overlap(src) {
         owned = src.copy(crate::Order::C);
@@ -559,6 +569,7 @@ pub(crate) fn tile_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
     if dst.is_empty() {
         return Ok(());
     }
+    crate::vstring::adopt(dst, src);
     let owned;
     let safe_src = if dst.may_overlap(src) {
         owned = src.copy(crate::Order::C);
@@ -651,6 +662,7 @@ pub(crate) fn choose_flat(out: &crate::Array, which: &[u8], choices: &[crate::Ar
         *p = c.as_ptr().cast_const();
     }
     assert!(which.iter().all(|&w| (w as usize) < choices.len()));
+    choices.iter().for_each(|c| crate::vstring::adopt(out, c));
     let d = out.as_ptr();
     // SAFETY: every array holds `which.len()` elements (checked), each `which` names one of them,
     // and `out` overlaps none.

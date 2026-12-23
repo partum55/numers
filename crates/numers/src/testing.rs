@@ -22,7 +22,7 @@ use crate::io_text::{format_printf, scalar_str};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
 use crate::layout::Order;
-use crate::print::{array_repr, array2string, get_printoptions};
+use crate::print::{array_repr, array_str, array2string, get_printoptions};
 use crate::scalar::Scalar;
 use crate::ufunc::{Arg, Ufunc};
 
@@ -33,8 +33,10 @@ pub enum Reason {
     Shapes(Vec<usize>, Vec<usize>),
     /// A strict comparison of arrays of different dtypes.
     DTypes(DType, DType),
-    /// NaNs (`"nan"`) or infinities (`"+inf"`, `"-inf"`) are at different positions.
+    /// NaNs (`"nan"`) or infinities (`"inf"`) are at different positions.
     Location(&'static str),
+    /// Infinities at the same positions differ; the elements there.
+    InfValues,
     Mismatch(Mismatch),
     /// [`assert_array_max_ulp`]: the largest distance found, in units in the last place.
     Ulp {
@@ -54,6 +56,8 @@ pub struct Mismatch {
     pub total: usize,
     /// The C-order index of the first failing element.
     pub first_index: Vec<usize>,
+    /// NumPy's lines that show the first failing elements; empty for scalars.
+    pub at: String,
     /// The largest `|x - y|` among the failures, in the arithmetic of the operands; `None` for booleans.
     pub max_abs: Option<Scalar>,
     /// The largest `|x - y| / |y|` among the failures.
@@ -81,6 +85,7 @@ impl fmt::Display for Reason {
             Reason::Shapes(a, b) => write!(f, "(shapes {}, {} mismatch)", tuple(a), tuple(b)),
             Reason::DTypes(a, b) => write!(f, "(dtypes {a}, {b} mismatch)"),
             Reason::Location(what) => write!(f, "{what} location mismatch:"),
+            Reason::InfValues => write!(f, "inf values mismatch:"),
             Reason::Invalid(e) => write!(f, "{e}"),
             Reason::Mismatch(m) => {
                 let pct = 100.0 * m.mismatched as f64 / m.total as f64;
@@ -90,6 +95,7 @@ impl fmt::Display for Reason {
                     "Mismatched elements: {} / {} ({pct}%)",
                     m.mismatched, m.total
                 )?;
+                f.write_str(&m.at)?;
                 if let Some(abs) = m.max_abs {
                     write!(
                         f,
@@ -187,11 +193,11 @@ impl V {
         }
     }
 
-    fn equals(self, inf: f64) -> bool {
+    fn is_inf(self) -> bool {
         match self {
             V::I(_) => false,
-            V::F(x) => x == inf,
-            V::C(z) => z.re == inf && z.im == 0.0,
+            V::F(x) => x.is_infinite(),
+            V::C(z) => z.re.is_infinite() || z.im.is_infinite(),
         }
     }
 
@@ -258,30 +264,33 @@ fn pairs(x: &Array, y: &Array, mode: Mode) -> Result<(Vec<usize>, Vec<(V, V)>), 
     Ok((shape, pairs))
 }
 
-/// Where both operands have a NaN (`equal_nan`) or the same infinity (`equal_inf`); the error names
-/// the one that is at different places.
-fn same_places(
-    pairs: &[(V, V)],
-    equal_nan: bool,
-    equal_inf: bool,
-) -> Result<Vec<bool>, &'static str> {
+/// Where both operands have a NaN (`equal_nan`) or an infinity (`equal_inf`), which must be the same;
+/// the error says which of these does not hold.
+fn same_places(pairs: &[(V, V)], equal_nan: bool, equal_inf: bool) -> Result<Vec<bool>, Reason> {
     let mut flagged = vec![false; pairs.len()];
-    let mut locate = |what: &'static str, test: &dyn Fn(V) -> bool| {
-        for (i, &(a, b)) in pairs.iter().enumerate() {
-            match (test(a), test(b)) {
-                (true, true) => flagged[i] = true,
-                (false, false) => {}
-                _ => return Err(what),
-            }
-        }
-        Ok(())
-    };
     if equal_nan {
-        locate("nan", &|v| v.is_nan())?;
+        for (i, &(a, b)) in pairs.iter().enumerate() {
+            if a.is_nan() != b.is_nan() {
+                return Err(Reason::Location("nan"));
+            }
+            flagged[i] = a.is_nan();
+        }
     }
     if equal_inf {
-        locate("+inf", &|v| v.equals(f64::INFINITY))?;
-        locate("-inf", &|v| v.equals(f64::NEG_INFINITY))?;
+        let inf: Vec<bool> = pairs.iter().map(|&(a, _)| a.is_inf()).collect();
+        for (i, &(_, b)) in pairs.iter().enumerate() {
+            if !flagged[i] && inf[i] != b.is_inf() {
+                return Err(Reason::Location("inf"));
+            }
+        }
+        for (i, &(a, b)) in pairs.iter().enumerate() {
+            if !flagged[i] && inf[i] {
+                if a != b {
+                    return Err(Reason::InfValues);
+                }
+                flagged[i] = true;
+            }
+        }
     }
     Ok(flagged)
 }
@@ -314,7 +323,7 @@ pub fn same_locations(
         let complex = x.dtype().native().is_complex() || y.dtype().native().is_complex();
         let mode = if complex { Mode::Complex } else { Mode::Float };
         let (_, pairs) = pairs(x, y, mode).map_err(Reason::Invalid)?;
-        same_places(&pairs, equal_nan, equal_inf).map_err(Reason::Location)?
+        same_places(&pairs, equal_nan, equal_inf)?
     } else {
         vec![false; shape.iter().product()]
     };
@@ -343,6 +352,57 @@ impl Check<'_> {
                 (self.names[0], array_repr(self.x, &o)),
                 (self.names[1], array_repr(self.y, &o)),
             ],
+        }
+    }
+
+    /// The mismatch of the elements at `failing` (C order, not empty) of `total`.
+    fn mismatch(&self, failing: &[usize], total: usize) -> Mismatch {
+        let shape = self.shape();
+        let index = |mut i: usize| {
+            let mut at = vec![0; shape.len()];
+            for (k, &d) in shape.iter().enumerate().rev() {
+                at[k] = i % d;
+                i /= d;
+            }
+            at
+        };
+        let mut at = String::new();
+        if !shape.is_empty() {
+            at.push_str(match failing.len() {
+                1 => "\nMismatch at index:",
+                2..=5 => "\nMismatch at indices:",
+                _ => "\nFirst 5 mismatches are at indices:",
+            });
+            let o = get_printoptions();
+            // `str()` of the element of `a` at `i`; a 0-d operand is the same everywhere.
+            let element = |a: &Array, i: &[usize]| -> Result<String, Error> {
+                let full = a.broadcast_to(shape)?;
+                let offset = i
+                    .iter()
+                    .zip(full.strides())
+                    .map(|(&i, &s)| i as isize * s)
+                    .sum();
+                let element = full.view_with_dtype(a.dtype(), offset, &[], &[])?;
+                Ok(match a.dtype().native().is_numeric() {
+                    true => scalar_str(element.get_scalar(&[])?),
+                    false => array_str(&element, &o),
+                })
+            };
+            for &i in failing.iter().take(5) {
+                let i = index(i);
+                if let (Ok(x), Ok(y)) = (element(self.x, &i), element(self.y, &i)) {
+                    let [x_name, y_name] = self.names;
+                    at.push_str(&format!("\n {i:?}: {x} ({x_name}), {y} ({y_name})"));
+                }
+            }
+        }
+        Mismatch {
+            mismatched: failing.len(),
+            total,
+            first_index: index(failing[0]),
+            at,
+            max_abs: None,
+            max_rel: None,
         }
     }
 
@@ -389,23 +449,10 @@ impl Check<'_> {
             }
         }
         let failing: Vec<usize> = (0..held.len()).filter(|&i| !bool::from(held[i])).collect();
-        let Some(&first) = failing.first() else {
+        if failing.is_empty() {
             return Ok(());
-        };
-        let shape = self.shape();
-        let mut first_index = vec![0; shape.len()];
-        let mut rem = first;
-        for (k, &d) in shape.iter().enumerate().rev() {
-            first_index[k] = rem % d;
-            rem /= d;
         }
-        Err(self.fail(Reason::Mismatch(Mismatch {
-            mismatched: failing.len(),
-            total: held.len(),
-            first_index,
-            max_abs: None,
-            max_rel: None,
-        })))
+        Err(self.fail(Reason::Mismatch(self.mismatch(&failing, held.len()))))
     }
 
     /// NumPy's `assert_array_compare`.
@@ -428,17 +475,32 @@ impl Check<'_> {
                 "ordering complex numbers",
             ))));
         }
-        let (shape, pairs) = pairs(x, y, mode).map_err(|e| self.fail(Reason::Invalid(e)))?;
+        let (_, pairs) = pairs(x, y, mode).map_err(|e| self.fail(Reason::Invalid(e)))?;
         let n = pairs.len();
-        let flagged = same_places(&pairs, self.equal_nan, self.equal_inf)
-            .map_err(|what| self.fail(Reason::Location(what)))?;
+        let flagged = same_places(&pairs, self.equal_nan, self.equal_inf).map_err(|reason| {
+            if reason == Reason::InfValues && x.ndim() > 0 && y.ndim() > 0 {
+                let mask: Vec<RawBool> =
+                    pairs.iter().map(|p| RawBool::from(p.0.is_inf())).collect();
+                let mut failed = self.fail(reason);
+                if let Ok(mask) = Array::from_vec(mask, &[n]) {
+                    for (operand, a) in failed.operands.iter_mut().zip([x, y]) {
+                        if let Ok(held) = crate::manip::compress(&mask, a, None) {
+                            operand.1 = array_repr(&held, &get_printoptions());
+                        }
+                    }
+                }
+                failed
+            } else {
+                self.fail(reason)
+            }
+        })?;
 
         let failing: Vec<usize> = (0..n)
             .filter(|&i| !flagged[i] && !passes(self.test, pairs[i].0, pairs[i].1))
             .collect();
-        let Some(&first) = failing.first() else {
+        if failing.is_empty() {
             return Ok(());
-        };
+        }
         let numeric = !(x.dtype() == DType::Bool && y.dtype() == DType::Bool);
         let max_abs = failing
             .iter()
@@ -448,26 +510,27 @@ impl Check<'_> {
                     .partial_cmp(&b.to_f64())
                     .unwrap_or(std::cmp::Ordering::Less)
             });
+        // Integers differ by an integer, whatever the comparison computes in.
+        let integers = !complex && !float(xd) && !float(yd);
+        let max_abs = max_abs.map(|d| match d {
+            Scalar::F64(v) if integers => Scalar::I64(v as i64),
+            d => d,
+        });
+        // NumPy divides by the elements that are not zero; without one the difference is infinite.
         let max_rel = failing
             .iter()
+            .filter(|&&i| pairs[i].1.magnitude() != 0.0)
             .map(|&i| {
                 pairs[i].0.distance(pairs[i].1).to_f64().expect("real") / pairs[i].1.magnitude()
             })
             .fold(None, |m: Option<f64>, r| {
                 Some(m.map_or(r, |m| if r > m || r.is_nan() { r } else { m }))
-            });
-        let mut first_index = vec![0; shape.len()];
-        let mut rem = first;
-        for (k, &d) in shape.iter().enumerate().rev() {
-            first_index[k] = rem % d;
-            rem /= d;
-        }
+            })
+            .or(Some(f64::INFINITY));
         Err(self.fail(Reason::Mismatch(Mismatch {
-            mismatched: failing.len(),
-            total: n,
-            first_index,
             max_abs: max_abs.filter(|_| numeric),
             max_rel: max_rel.filter(|_| numeric),
+            ..self.mismatch(&failing, n)
         })))
     }
 }
@@ -764,7 +827,8 @@ mod tests {
         let inf = f64::INFINITY;
         let places =
             |a: f64, b: f64| same_locations(&arr(&[a]), &arr(&[b]), true, true, false).map(drop);
-        assert_eq!(places(-inf, inf), Err(Reason::Location("+inf")));
+        assert_eq!(places(-inf, inf), Err(Reason::InfValues));
+        assert_eq!(places(inf, 1.0), Err(Reason::Location("inf")));
         assert_eq!(places(f64::NAN, 1.0), Err(Reason::Location("nan")));
         assert_eq!(places(-inf, -inf), Ok(()));
     }

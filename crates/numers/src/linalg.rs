@@ -3130,10 +3130,15 @@ pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
                 if low <= m as f64 * f64::EPSILON * high {
                     return Err(Error::NotPositiveDefinite);
                 }
+                let start = res.len();
                 if upper {
                     push_adjoint_row_major(&mut res, l);
                 } else {
                     push_mat_row_major(&mut res, l);
+                }
+                // The diagonal is real, as LAPACK leaves it.
+                for d in res[start..].iter_mut().step_by(m + 1) {
+                    *d = T::from_real(d.real_part());
                 }
             }
             Ok(res)

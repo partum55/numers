@@ -187,6 +187,41 @@ impl PyArray {
         Py::new(slf.py(), view)
     }
 
+    /// `view` as an array of the subclass `kind`, which takes over what it needs from `parent`.
+    fn of_kind<'py>(
+        parent: &Bound<'py, Self>,
+        kind: &Bound<'py, PyAny>,
+        view: &Self,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = parent.py();
+        let out = py
+            .get_type::<PyArray>()
+            .call_method1("__new__", (kind, (0,)))?;
+        let mut me = out.cast::<PyArray>()?.borrow_mut();
+        me.inner = view.inner.clone();
+        me.base = view.base.as_ref().map(|b| b.clone_ref(py));
+        drop(me);
+        // A subclass written in Python takes over what it needs from `parent`.
+        let hook = pyo3::intern!(py, "__array_finalize__");
+        if !kind
+            .getattr(hook)?
+            .is(&py.get_type::<PyArray>().getattr(hook)?)
+        {
+            out.call_method1(hook, (parent,))?;
+        }
+        Ok(out)
+    }
+
+    /// `inner`, the real or imaginary part of `slf`, as an array of the class of `slf`.
+    fn part(slf: &Bound<'_, Self>, inner: Array) -> PyResult<Py<PyArray>> {
+        if slf.is_exact_instance_of::<PyArray>() || slf.cast::<Memmap>().is_ok() {
+            return Self::wrap_view(slf, inner);
+        }
+        let view = PyArray::derived(slf, inner);
+        let out = Self::of_kind(slf, slf.get_type().as_any(), &view)?;
+        Ok(out.cast_into::<PyArray>()?.unbind())
+    }
+
     pub fn set_writeable(&mut self, py: Python<'_>, on: bool) -> PyResult<()> {
         if !on {
             self.inner.set_read_only();
@@ -1351,10 +1386,10 @@ impl PyArray {
     fn real(slf: &Bound<'_, Self>) -> PyResult<Py<PyArray>> {
         let a = slf.borrow().inner.clone();
         // As in NumPy, an array that is not complex is its own real part.
-        if !a.dtype().is_complex() {
+        if !a.dtype().native().is_complex() {
             return Ok(slf.clone().unbind());
         }
-        Self::wrap_view(slf, guard(slf.py(), "real", || numers::complex::real(&a))?)
+        Self::part(slf, guard(slf.py(), "real", || numers::complex::real(&a))?)
     }
 
     /// The imaginary part of the array.
@@ -1363,7 +1398,7 @@ impl PyArray {
     #[getter]
     fn imag(slf: &Bound<'_, Self>) -> PyResult<Py<PyArray>> {
         let a = slf.borrow().inner.clone();
-        Self::wrap_view(slf, guard(slf.py(), "imag", || numers::complex::imag(&a))?)
+        Self::part(slf, guard(slf.py(), "imag", || numers::complex::imag(&a))?)
     }
 
     /// A memoryview of the array's data.
@@ -1682,23 +1717,7 @@ impl PyArray {
         if !is_type(kind) {
             return Err(PyTypeError::new_err("Cannot specify output type."));
         }
-        let out = py
-            .get_type::<PyArray>()
-            .call_method1("__new__", (kind, (0,)))?;
-        let view = view.bind(py).borrow();
-        let mut me = out.cast::<PyArray>()?.borrow_mut();
-        me.inner = view.inner.clone();
-        me.base = view.base.as_ref().map(|b| b.clone_ref(py));
-        drop(me);
-        // A subclass written in Python takes over what it needs from `slf`.
-        let hook = pyo3::intern!(py, "__array_finalize__");
-        if !kind
-            .getattr(hook)?
-            .is(&py.get_type::<PyArray>().getattr(hook)?)
-        {
-            out.call_method1(hook, (slf,))?;
-        }
-        Ok(out.unbind())
+        Ok(Self::of_kind(slf, kind, &view.bind(py).borrow())?.unbind())
     }
 
     /// Called on a new array of a subclass with the array it was made from; does nothing here.

@@ -252,12 +252,19 @@ pub fn promote_types<'py>(type1: &Obj<'py>, type2: &Obj<'py>) -> PyResult<Bound<
     let (a, b) = (to_dtype(type1)?, to_dtype(type2)?);
     let out = numers::promote_types(a, b)
         .map_err(|e| crate::error::to_py(type1.py(), e, "promote_types"))?;
-    // NumPy returns an argument that already is the result; only flexible dtypes keep metadata.
+    // NumPy returns an argument that already is the result, in native byte order; only flexible
+    // dtypes keep metadata.
     for t in [type1, type2] {
-        if let Ok(d) = t.cast::<PyDType>()
-            && d.get().is_promotion(out)
-        {
-            return Ok(d.clone());
+        if let Ok(d) = t.cast::<PyDType>() {
+            if d.get().is_promotion(out) {
+                return Ok(d.clone());
+            }
+            if out.is_text() && !d.get().0.is_native() {
+                let native = d.get().native();
+                if native.is_promotion(out) {
+                    return Bound::new(type1.py(), native);
+                }
+            }
         }
     }
     Bound::new(type1.py(), PyDType::from(out))

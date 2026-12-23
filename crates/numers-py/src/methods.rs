@@ -4,7 +4,7 @@
 
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyInt, PyTuple};
+use pyo3::types::{PyInt, PyString, PyTuple};
 
 use numers::reduce::{ReduceOptions, Reduction};
 use numers::sort::{SearchSide, SortKind};
@@ -554,8 +554,19 @@ macro_rules! arg_extreme {
                     Some(ax) => numers::reduce::reduce_with(&a, $what, Some(&[ax]), opts),
                     // The flat index: over the C-order ravel, kept as ndim ones.
                     None => {
+                        // `keepdims` with `out`: `out` holds one element in `ndim` axes of 1.
+                        let one = match o.as_ref() {
+                            Some(o) if keepdims => {
+                                if o.shape() != vec![1; ndim] {
+                                    return Err(numers::Error::ShapeMismatch);
+                                }
+                                o.reshape(&[])
+                            }
+                            o => o.cloned(),
+                        };
                         let opts = ReduceOptions {
                             keepdims: false,
+                            out: one.as_ref(),
                             ..opts
                         };
                         let r = numers::reduce::reduce_with(
@@ -1219,7 +1230,15 @@ impl PyArray {
     fn tofile(slf: &Bound<'_, Self>, fid: &Obj<'_>, sep: &str, format: &str) -> PyResult<()> {
         let py = slf.py();
         let a = inner(slf);
+        if !sep.is_empty() {
+            // NumPy writes an ASCII format only.
+            PyString::new(py, format).call_method1("encode", ("ascii",))?;
+        }
         if fid.hasattr("write")? {
+            // As NumPy, which writes to the file's descriptor: `io.BytesIO` has none.
+            if fid.hasattr("fileno")? {
+                fid.call_method0("fileno")?;
+            }
             let mut buf = Vec::new();
             guard(py, "tofile", || {
                 numers::io_binary::tofile(&mut buf, &a, sep, format)

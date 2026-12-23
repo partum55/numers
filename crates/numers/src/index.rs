@@ -183,6 +183,16 @@ fn expand_ellipsis<'a>(ndim: usize, key: &'a [IndexItem]) -> Result<(Vec<Expande
         )));
     }
     let fill = ndim - used_axes;
+    // NumPy's iterator takes fewer than 64 arrays, and no result has more than 64 axes.
+    let count = |f: fn(&IndexItem) -> bool| key.iter().filter(|k| f(k)).count();
+    if count(|k| matches!(k, IndexItem::BoolMask(_) | IndexItem::IntArray(_))) >= MAX_NDIM {
+        return Err(Error::index("too many advanced (array) indices"));
+    }
+    let added = count(|k| matches!(k, IndexItem::NewAxis));
+    let dropped = count(|k| matches!(k, IndexItem::Int(_)));
+    if !is_advanced && ndim + added - dropped > MAX_NDIM {
+        return Err(Error::index("number of dimensions must be within [0, 64]"));
+    }
     let mut out = Vec::with_capacity(key.len() + fill);
     let full_slice = || ExpandedItem::Slice {
         start: None,
@@ -516,7 +526,7 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
     let bcast_ndim = bcast_shape.len();
     let final_ndim = bcast_ndim + tail_shape.len();
     if final_ndim > MAX_NDIM {
-        return Err(Error::TooManyDims(final_ndim));
+        return Err(Error::index("number of dimensions must be within [0, 64]"));
     }
 
     let mut final_out_shape = Vec::with_capacity(final_ndim);
@@ -913,6 +923,12 @@ pub fn take(a: &Array, indices: &Array, axis: Option<isize>) -> Result<Array> {
         Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
     };
     if src.shape()[ax] == 0 && !indices.is_empty() {
+        let mut shape = src.shape().to_vec();
+        shape.splice(ax..=ax, indices.shape().iter().copied());
+        // An empty result takes no element, so there is nothing to refuse.
+        if shape.iter().product::<usize>() == 0 {
+            return Array::zeros(src.dtype(), &shape, Order::C);
+        }
         return Err(Error::index(
             "cannot do a non-empty take from an empty axes.",
         ));

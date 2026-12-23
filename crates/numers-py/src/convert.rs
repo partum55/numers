@@ -1418,10 +1418,20 @@ pub fn arange(
                 .map_err(|e| crate::error::to_py(py, e, "arange"))?;
             return Ok(Scalar::Datetime(v, unit));
         }
-        let s = infer(o).map_err(|e| match e.is_instance_of::<PyOverflowError>(py) {
-            true => PyValueError::new_err("Maximum allowed size exceeded"),
-            false => e,
-        })?;
+        // A 0-d array stands for its element, a datetime one too.
+        let element = o.cast::<PyArray>().ok().and_then(|a| {
+            let a = a.borrow();
+            (a.inner.ndim() == 0)
+                .then(|| a.inner.get_scalar(&[]).ok())
+                .flatten()
+        });
+        let s = match element {
+            Some(s) => Some(s),
+            None => infer(o).map_err(|e| match e.is_instance_of::<PyOverflowError>(py) {
+                true => PyValueError::new_err("Maximum allowed size exceeded"),
+                false => e,
+            })?,
+        };
         s.ok_or_else(|| {
             PyTypeError::new_err(format!(
                 "unsupported arange value {}",

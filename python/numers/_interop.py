@@ -6,15 +6,18 @@ every call that NumPy can do still works. numers never imports NumPy here: NumPy
 """
 
 import abc as _abc
+import functools as _functools
 import gc as _gc
 import inspect as _inspect
 import sys as _sys
 
 from ._config import errstate, geterr
 from ._numers import Array
+from ._numers import ufunc as _ufunc
 from ._scalars import generic
 
 _OURS = (Array, generic)
+_BUILTIN = {str, bytes, int, float, complex, bool, list, tuple, dict, type(None)}
 # An error numers raises before it writes anything; NumPy then computes the result or raises its own error.
 _RETRY = (TypeError, ValueError, NotImplementedError, AttributeError, IndexError, OverflowError)
 # These return a dtype, which callers of NumPy compare with NumPy's dtypes.
@@ -88,6 +91,29 @@ def _like(func, like, args, kwargs):
     return r
 
 
+def _overridable(f, protocol):
+    """``f`` that hands the call to an argument of another library with ``protocol`` (``__array_ufunc__`` or
+    ``__array_function__``), as NumPy's functions do."""
+    @_functools.wraps(f)
+    def g(*args, **kwargs):
+        numpy = _sys.modules.get("numpy")
+        for x in args:
+            if type(x) in _BUILTIN or isinstance(x, _OURS):
+                continue
+            override = getattr(type(x), protocol, None)
+            if override is None or (numpy is not None and override is getattr(numpy.ndarray, protocol)):
+                continue
+            if protocol == "__array_ufunc__":
+                r = override(x, g, "__call__", *args, **kwargs)
+            else:
+                r = override(x, g, (type(x),), args, kwargs)
+            if r is NotImplemented:
+                raise TypeError(f"operand type(s) all returned NotImplemented from {protocol}: {type(x).__name__!r}")
+            return r
+        return f(*args, **kwargs)
+    return g
+
+
 def register_as_ndarray(on=True):
     """Makes ``isinstance(a, numpy.ndarray)`` true for numers arrays, or with ``on=False`` undoes that; off by default.
 
@@ -115,6 +141,12 @@ def register_as_ndarray(on=True):
 
 
 def _array_ufunc(self, ufunc, method, *inputs, **kwargs):
+    if isinstance(ufunc, _ufunc):  # ``super()`` of a subclass with its own ``__array_ufunc__``
+        # As NumPy's, which leaves an operand with an override of its own to that: no recursion.
+        for x in (*inputs, *(kwargs.get("out") or ()), kwargs.get("where")):
+            if getattr(type(x), "__array_ufunc__", _array_ufunc) is not _array_ufunc:
+                return NotImplemented
+        return getattr(ufunc, method)(*inputs, **kwargs)
     ndarray = _sys.modules["numpy"].ndarray
     out = kwargs.get("out") or ()
     subclass = False

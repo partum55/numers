@@ -726,6 +726,7 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
     b: (*const B, &[isize]),
     out: (*mut O, &[isize]),
     f: impl Fn(A, B) -> O + Sync,
+    block: Option<crate::kernels::avx512::Pair<A, B, O>>,
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, B, O) -> u8 + Sync,
     grain: usize,
@@ -735,21 +736,81 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
     unsafe {
         walk_par_grain(shape, [out.1, a.1, b.1], 1, grain, |at, len, step| {
             let (o, a, b) = (out.0.offset(at[0]), a.0.offset(at[1]), b.0.offset(at[2]));
-            let fl = simd(
-                #[inline(always)]
-                || match step {
-                    [1, 1, 1] => binary_fp_run(o, a, b, len, [1, 1, 1], &f, &quiet, &fp),
-                    [1, 1, 0] => binary_fp_run(o, a, b, len, [1, 1, 0], &f, &quiet, &fp),
-                    [1, 0, 1] => binary_fp_run(o, a, b, len, [1, 0, 1], &f, &quiet, &fp),
-                    s => binary_fp_run(o, a, b, len, s, &f, &quiet, &fp),
-                },
-            );
+            let fl = match (step, block) {
+                ([1, sa @ (0 | 1), sb @ (0 | 1)], Some(block)) if sa + sb > 0 => simd(
+                    #[inline(always)]
+                    || binary_fp_block_run(o, a, b, len, [sa, sb], block, &quiet, &fp),
+                ),
+                _ => simd(
+                    #[inline(always)]
+                    || match step {
+                        [1, 1, 1] => binary_fp_run(o, a, b, len, [1, 1, 1], &f, &quiet, &fp),
+                        [1, 1, 0] => binary_fp_run(o, a, b, len, [1, 1, 0], &f, &quiet, &fp),
+                        [1, 0, 1] => binary_fp_run(o, a, b, len, [1, 0, 1], &f, &quiet, &fp),
+                        s => binary_fp_run(o, a, b, len, s, &f, &quiet, &fp),
+                    },
+                ),
+            };
             if fl != 0 {
                 flags.fetch_or(fl, std::sync::atomic::Ordering::Relaxed);
             }
         })
     }
     flags.into_inner()
+}
+
+/// The loop of [`binary_fp`] for contiguous elements (an input may be one element, step 0) with
+/// a kernel of whole vectors: the kernel writes a block of results, which are then checked as in
+/// [`binary_fp_run`].
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn binary_fp_block_run<A: Copy, B: Copy, O: Copy>(
+    o: *mut O,
+    a: *const A,
+    b: *const B,
+    len: usize,
+    [sa, sb]: [isize; 2],
+    block: crate::kernels::avx512::Pair<A, B, O>,
+    quiet: &impl Fn(O) -> bool,
+    fp: &impl Fn(A, B, O) -> u8,
+) -> u8 {
+    let mut flags = 0;
+    let out = o.cast_const().cast::<u8>();
+    let in_place = out == a.cast::<u8>() || out == b.cast::<u8>();
+    let mut i = 0;
+    while i < len {
+        let n = FP_BLOCK.min(len - i);
+        // SAFETY: the caller's promises: elements `i..i + n` are valid in all three. In place,
+        // the inputs are copied first, for the checks.
+        unsafe {
+            let (pa, pb) = (a.offset(i as isize * sa), b.offset(i as isize * sb));
+            let (mut xs, mut zs) = ([*pa; FP_BLOCK], [*pb; FP_BLOCK]);
+            let (src_a, src_b) = if in_place {
+                if sa == 1 {
+                    std::ptr::copy_nonoverlapping(pa, xs.as_mut_ptr(), n);
+                }
+                if sb == 1 {
+                    std::ptr::copy_nonoverlapping(pb, zs.as_mut_ptr(), n);
+                }
+                (xs.as_ptr(), zs.as_ptr())
+            } else {
+                (pa, pb)
+            };
+            block(src_a, sa as usize, src_b, sb as usize, o.add(i), n);
+            let mut ok = true;
+            for k in 0..n {
+                ok &= quiet(*o.add(i + k));
+            }
+            if !ok {
+                for k in 0..n {
+                    let (x, z) = (*src_a.add(k * sa as usize), *src_b.add(k * sb as usize));
+                    flags |= fp(x, z, *o.add(i + k));
+                }
+            }
+        }
+        i += n;
+    }
+    flags
 }
 
 #[inline(always)]

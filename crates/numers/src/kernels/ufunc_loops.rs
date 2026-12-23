@@ -586,10 +586,45 @@ pub(crate) fn two_fp_grain<A: Item, O: Item>(
     fp: impl Fn(A, A, O) -> u8 + Sync,
     grain: usize,
 ) -> (bool, u8) {
+    two_fp_with(c, f, None, quiet, fp, grain)
+}
+
+/// [`two_fp`] for a slow function (some 3 ns an element even with a kernel), with a kernel of
+/// whole vectors for contiguous runs when there is one, in pieces of
+/// [`crate::kernels::walk::SLOW_GRAIN`] for threads; of [`crate::kernels::walk::GRAIN`] where
+/// `b` is one value for which the kernel is `cheap`.
+pub(crate) fn two_fp_block<A: Item, O: Item>(
+    c: &Call,
+    f: impl Fn(A, A) -> O + Sync,
+    block: Option<crate::kernels::avx512::Pair<A, A, O>>,
+    cheap: impl Fn(A) -> bool,
+    quiet: impl Fn(O) -> bool + Sync,
+    fp: impl Fn(A, A, O) -> u8 + Sync,
+) -> (bool, u8) {
     c.check::<A, O>();
-    if !c.track_fp {
+    let one_b = c.shape.iter().all(|&n| n > 0) && c.b.1.iter().all(|&s| s == 0);
+    // SAFETY: the shape is not empty, so `b` holds the element it points at.
+    let grain = if block.is_some() && one_b && cheap(unsafe { *c.b.0.cast::<A>() }) {
+        crate::kernels::walk::GRAIN
+    } else {
+        crate::kernels::walk::SLOW_GRAIN
+    };
+    two_fp_with(c, f, block, quiet, fp, grain)
+}
+
+fn two_fp_with<A: Item, O: Item>(
+    c: &Call,
+    f: impl Fn(A, A) -> O + Sync,
+    block: Option<crate::kernels::avx512::Pair<A, A, O>>,
+    quiet: impl Fn(O) -> bool + Sync,
+    fp: impl Fn(A, A, O) -> u8 + Sync,
+    grain: usize,
+) -> (bool, u8) {
+    c.check::<A, O>();
+    if !c.track_fp && block.is_none() {
         return two::<A, O>(c, f);
     }
+    let track = c.track_fp;
     let flags = AtomicU8::new(0);
     if let Some(m) = c.mask {
         unsafe {
@@ -615,7 +650,7 @@ pub(crate) fn two_fp_grain<A: Item, O: Item>(
                 }
             });
         }
-        return (true, flags.into_inner());
+        return (true, if track { flags.into_inner() } else { 0 });
     }
     // SAFETY: `run_loop` validated shapes, strides and output; `check` the dtypes.
     let flags = unsafe {
@@ -625,12 +660,14 @@ pub(crate) fn two_fp_grain<A: Item, O: Item>(
             (c.b.0.cast(), c.b.1),
             (c.out.0.cast::<O>(), c.out.1),
             f,
-            quiet,
+            block,
+            #[inline(always)]
+            move |o| !track | quiet(o),
             fp,
             grain,
         )
     };
-    (true, flags)
+    (true, if track { flags } else { 0 })
 }
 
 /// A binary loop that checks integer or float failure conditions and records FP flags.

@@ -27,7 +27,8 @@ use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
 use crate::kernels::element::{Bits, Cast, Element, Float, Integer, Number, RawBool};
 use crate::kernels::ufunc_loops::{
     Loop, Operand, Slot, binary2_into, checked, one, one_fp, one_fp_block, one_fp_split, run_loop,
-    slot_get, slot_put, slot_put_scalar, two, two_fp, two_fp_grain, unary2_into, with_real,
+    slot_get, slot_put, slot_put_scalar, two, two_fp, two_fp_block, two_fp_grain, unary2_into,
+    with_real,
 };
 use crate::layout::{
     Dims, MAX_NDIM, Order, axis_order, broadcast_many, broadcast_strides, normalize_axes,
@@ -558,7 +559,7 @@ macro_rules! ufuncs {
     (@loop $op:ident power $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp_block::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), crate::kernels::avx512::power_block::<T>(), crate::kernels::avx512::power_shortcut::<T>, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_power_flag, $f)
             }
@@ -618,7 +619,7 @@ ufuncs! {
     FloatLoop float {
         Divide = c"divide" two_fp Same, float, reports: T::divide;
         TrueDivide = c"true_divide" two_fp Same, float, reports: T::divide;
-        FloatPower = c"float_power" two_fp_slow Same, float, reports: T::power;
+        FloatPower = c"float_power" power Same, float, reports: T::power;
         Arctan2 = c"arctan2" two_fp Same, float, reports: T::arctan2;
         Hypot = c"hypot" two_fp Same, float, reports: T::hypot;
         Copysign = c"copysign" two Same, float: T::copysign;

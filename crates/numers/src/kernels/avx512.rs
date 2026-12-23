@@ -60,6 +60,36 @@ impl Blocks for f64 {
     }
 }
 
+/// A kernel of two inputs: `out[i] = f(a[i * sa], b[i * sb])` for `i < n`, where `sa` and `sb`
+/// are 0 or 1. `out` may be `a` or `b`.
+pub type Pair<A, B = A, O = A> = unsafe fn(*const A, usize, *const B, usize, *mut O, usize);
+
+/// The kernel of `power` for `T`, if there is one and the processor can run it.
+#[inline]
+pub fn power_block<T: 'static>() -> Option<Pair<T>> {
+    #[cfg(target_arch = "x86_64")]
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>()
+        && crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512
+    {
+        let f: Pair<f64> = x86::pow_f64;
+        // SAFETY: `T` is `f64`, so the two are the same type.
+        return Some(unsafe { std::mem::transmute_copy::<Pair<f64>, Pair<T>>(&f) });
+    }
+    None
+}
+
+/// Whether [`power_block`] takes a shortcut for the exponent `y` when it is one value for all:
+/// NumPy's, `x * x` and the like.
+#[inline]
+pub fn power_shortcut<T: 'static + Copy>(y: T) -> bool {
+    if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
+        return false;
+    }
+    // SAFETY: `T` is `f64`.
+    let y = unsafe { std::mem::transmute_copy::<T, f64>(&y) };
+    [2.0, 1.0, -1.0, 0.5].contains(&y)
+}
+
 /// `sum(a[i] * b[i])` for `i < n` as [`crate::kernels::reduce`]'s `dot_piece` sums it, in 32
 /// lanes of partial sums, products then sums (no fused multiply-add), the lanes added pairwise
 /// and the rest one by one: the same result, bit for bit, in whole AVX-512 vectors. `None`
@@ -510,6 +540,313 @@ mod x86 {
         }
     }
 
+    // log(x) for `power`: x = 2^k z with z in [0.7056, 1.4112), cut into 32 pieces by the top
+    // bits of `bits(x) - POW_OFF`; for piece i, 1/c rounded (1 for the piece holding 1, so that
+    // nothing cancels near it) and -log of that in two parts.
+    const POW_OFF: i64 = 0x3fe6955500000000;
+    // max |r| 0.015306127215366727
+    static POW_INVC: [f64; 32] = [
+        f(0x3ff66c617ec77f0c),
+        f(0x3ff5f15f6630e7dc),
+        f(0x3ff57b8690f1c529),
+        f(0x3ff50a858c6b08f0),
+        f(0x3ff49e11753c5e5a),
+        f(0x3ff435e5518d1f64),
+        f(0x3ff3d1c17e93d6b1),
+        f(0x3ff3716b2ecd8236),
+        f(0x3ff314abf6b7673d),
+        f(0x3ff2bb51662fd26b),
+        f(0x3ff2652cace679a4),
+        f(0x3ff21212487eb58f),
+        f(0x3ff1c1d9bb364f1d),
+        f(0x3ff1745d4a0cb24c),
+        f(0x3ff12979c18939f0),
+        f(0x3ff0e10e405cfde5),
+        f(0x3ff09afc0735ecb4),
+        f(0x3ff057264d2eb491),
+        f(0x3ff0000000000000),
+        f(0x3fef58d19e8c1d5c),
+        f(0x3fee6a75324438c2),
+        f(0x3fed89d92ef5684a),
+        f(0x3fecb5d578a1e58b),
+        f(0x3febed6240d33db0),
+        f(0x3feb2f93bce0a1ed),
+        f(0x3fea7b96868b6c40),
+        f(0x3fe9d0ac88e2a17e),
+        f(0x3fe92e2a614809fd),
+        f(0x3fe8937521144e5a),
+        f(0x3fe8000060000180),
+        f(0x3fe7734c925ef877),
+        f(0x3fe6ece5988cfaa3),
+    ];
+    static POW_LOGC_HI: [f64; 32] = [
+        f(0xbfd599d720457272),
+        f(0xbfd436f03414e00f),
+        f(0xbfd2db8fae0e4040),
+        f(0xbfd187658ec78ac5),
+        f(0xbfd03a26b89bb3fa),
+        f(0xbfcde71918000b67),
+        f(0xbfcb66a91b2e84af),
+        f(0xbfc8f28029c75c93),
+        f(0xbfc68a28053dc70e),
+        f(0xbfc42d30fbbd0dd9),
+        f(0xbfc1db316e90fc54),
+        f(0xbfbf278ac6c38325),
+        f(0xbfbaad1c3e40b15d),
+        f(0xbfb64663934718f0),
+        f(0xbfb1f2b63227e8f9),
+        f(0xbfab62e4117e2a77),
+        f(0xbfa303f9f0112aa6),
+        f(0xbf958f1144a983bd),
+        f(0x0000000000000000),
+        f(0x3f951d240aee9399),
+        f(0x3fa9feca668e4fe7),
+        f(0x3fb47da8df6ee975),
+        f(0x3fbbc55e64efbad9),
+        f(0x3fc16cc51e8bfc68),
+        f(0x3fc4de794184d72e),
+        f(0x3fc83912bec5e15f),
+        f(0x3fcb7dbfa98d248d),
+        f(0x3fcead9784139bf5),
+        f(0x3fd0e4ceb8836fa0),
+        f(0x3fd269611134d992),
+        f(0x3fd3e4f2c78f07c8),
+        f(0x3fd557ec3b71a7fe),
+    ];
+    static POW_LOGC_LO: [f64; 32] = [
+        f(0x3c73513da1b34740),
+        f(0x3c71c785ead2ade3),
+        f(0xbc7bd521c7e1eaec),
+        f(0xbc47246983dc0732),
+        f(0xbc393ed0693d9c0a),
+        f(0xbc62481cac014a5e),
+        f(0x3c596a48ea5cae70),
+        f(0xbc5466e3f7369560),
+        f(0x3c5502cb18530f0e),
+        f(0x3c614f2d08dd5241),
+        f(0x3c317231c4b6ac70),
+        f(0x3c52f50a9213acc4),
+        f(0xbc5927d8436ed690),
+        f(0x3c3169ce5b392571),
+        f(0x3c5b905b2080512c),
+        f(0xbc3079d817d13707),
+        f(0xbc3ce99e34e48923),
+        f(0xbbebcf47bf00746c),
+        f(0x0000000000000000),
+        f(0xbc26a1c5b09b3565),
+        f(0x3c30dcc616ba5ee0),
+        f(0x3c53a93355b95ee9),
+        f(0xbc546b3db5e9d2ac),
+        f(0xbc30d4e8f9d297e9),
+        f(0xbc6f63de92295887),
+        f(0x3c6ae3bbb37a9875),
+        f(0x3c6538e7a299799b),
+        f(0x3c602a651e77dc37),
+        f(0xbc71b4e62021b015),
+        f(0x3c7e11a588445ad5),
+        f(0x3c677a249672a291),
+        f(0x3c61affe856e1318),
+    ];
+
+    /// One of 32 table entries for each lane, by the low 5 bits of `idx`.
+    #[inline(always)]
+    unsafe fn lookup32(table: &[f64; 32], idx: __m512i) -> __m512d {
+        // SAFETY: 32 elements are four vectors of 8.
+        unsafe {
+            let p = table.as_ptr();
+            let lo = _mm512_permutex2var_pd(_mm512_loadu_pd(p), idx, _mm512_loadu_pd(p.add(8)));
+            let hi =
+                _mm512_permutex2var_pd(_mm512_loadu_pd(p.add(16)), idx, _mm512_loadu_pd(p.add(24)));
+            _mm512_mask_blend_pd(_mm512_test_epi64_mask(idx, _mm512_set1_epi64(16)), lo, hi)
+        }
+    }
+
+    /// `x^y` for `x > 0` (or `x < 0` and an integer `y`) normal, and the lanes where it is not
+    /// computed here: other `x`, `x = 1`, NaN or infinite `y`, and results near or past the ends
+    /// of the normal range. `log x` in two parts to some 2^-69 of its size: `k ln 2 + log c +
+    /// log1p(r)` with `r = z / c - 1` exact in two parts, `|r| < 0.0154`, the sums of the large
+    /// terms exact by TwoSum, `r^3 / 3` in two parts and the rest of `log1p(r)` from its series
+    /// up to `r^12`; then `y log x` in two parts and `e^` that as in [`exp_vec`], with the low
+    /// part added to the reduced argument.
+    #[inline(always)]
+    unsafe fn pow_vec(x: __m512d, y: __m512d) -> (__m512d, __mmask8) {
+        const LN2_HI: f64 = f(0x3fe62e42fefa3800);
+        const LN2_LO: f64 = f(0x3d2ef35793c76730);
+        const THIRD_HI: f64 = f(0x3fd5555555555555);
+        const THIRD_LO: f64 = f(0x3c75555555555555);
+        const INV_LN2_16: f64 = f(0x40371547652b82fe);
+        const LN2_16_HI: f64 = f(0x3fa62e42fefa39ef);
+        const LN2_16_LO: f64 = f(0x3c3abc9e3b39803f);
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let ci = |v: i64| _mm512_set1_epi64(v);
+            let two_sum = |a: __m512d, b: __m512d| {
+                let s = _mm512_add_pd(a, b);
+                let bb = _mm512_sub_pd(s, a);
+                let e = _mm512_add_pd(_mm512_sub_pd(a, _mm512_sub_pd(s, bb)), _mm512_sub_pd(b, bb));
+                (s, e)
+            };
+            // The same, for `|a| >= |b|` (or `a = 0`).
+            let fast_two_sum = |a: __m512d, b: __m512d| {
+                let s = _mm512_add_pd(a, b);
+                (s, _mm512_sub_pd(b, _mm512_sub_pd(s, a)))
+            };
+            let ax = _mm512_abs_pd(x);
+            let ix = _mm512_castpd_si512(ax);
+            // Negative x: only for an integer y, odd y giving a negative result.
+            let neg = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(x, c(0.0));
+            let (mut yint, mut odd) = (0xff, 0);
+            if neg != 0 {
+                yint = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(_mm512_roundscale_pd::<0x08>(y), y);
+                let half = _mm512_mul_pd(y, c(0.5));
+                odd = yint
+                    & _mm512_cmp_pd_mask::<_CMP_NEQ_UQ>(_mm512_roundscale_pd::<0x08>(half), half);
+            }
+            let normal = _mm512_cmplt_epu64_mask(
+                _mm512_sub_epi64(ix, ci(0x0010_0000_0000_0000)),
+                ci(0x7fe0_0000_0000_0000),
+            );
+            let one = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(ax, c(1.0));
+            let tmp = _mm512_sub_epi64(ix, ci(POW_OFF));
+            let i = _mm512_srli_epi64::<47>(tmp);
+            let k = _mm512_srai_epi64::<52>(tmp);
+            let z =
+                _mm512_castsi512_pd(_mm512_sub_epi64(ix, _mm512_and_si512(tmp, ci(0xfff << 52))));
+            let kd = _mm512_cvtepi64_pd(k);
+            let invc = lookup32(&POW_INVC, i);
+            let lc_hi = lookup32(&POW_LOGC_HI, i);
+            let lc_lo = lookup32(&POW_LOGC_LO, i);
+            // z / c = 1 + r + p_lo exactly.
+            let p_hi = _mm512_mul_pd(z, invc);
+            let p_lo = _mm512_fmsub_pd(z, invc, p_hi);
+            let r = _mm512_sub_pd(p_hi, c(1.0));
+            // |k ln 2| >= |log c| unless k = 0, where the sum is exact anyway.
+            let (t1, e1) = fast_two_sum(_mm512_mul_pd(kd, c(LN2_HI)), lc_hi);
+            let (t2, e2) = two_sum(t1, r);
+            let ar = _mm512_mul_pd(r, c(-0.5));
+            let ar2 = _mm512_mul_pd(ar, r);
+            let e3 = _mm512_fmsub_pd(ar, r, ar2);
+            // |t2| > r^2 / 2: t2 is r where c = 1, and of the size of log x elsewhere.
+            let (hi, e4) = fast_two_sum(t2, ar2);
+            // r^3 / 3 in two parts, into `hi`.
+            let rr = _mm512_mul_pd(r, r);
+            let rr_lo = _mm512_fmsub_pd(r, r, rr);
+            let r3 = _mm512_mul_pd(r, rr);
+            let r3_lo = _mm512_fmadd_pd(r, rr_lo, _mm512_fmsub_pd(r, rr, r3));
+            let t = _mm512_mul_pd(r3, c(THIRD_HI));
+            let t_lo = _mm512_fmadd_pd(r3, c(THIRD_LO), _mm512_fmsub_pd(r3, c(THIRD_HI), t));
+            let t_lo = _mm512_fmadd_pd(r3_lo, c(THIRD_HI), t_lo);
+            let (hi, e5) = fast_two_sum(hi, t);
+            // log1p(r) - r + r^2 / 2 - r^3 / 3.
+            let mut q = c(-1.0 / 12.0);
+            for k in [11.0, -10.0, 9.0, -8.0, 7.0, -6.0, 5.0, -4.0] {
+                q = _mm512_fmadd_pd(q, r, c(1.0 / k));
+            }
+            let p = _mm512_mul_pd(q, _mm512_mul_pd(rr, rr));
+            // log1p(r + p_lo) - log1p(r) = p_lo / (1 + r) = p_lo (1 - r + r^2 - r^3), within.
+            let u = _mm512_fmsub_pd(_mm512_fnmadd_pd(r, r, r), r, r);
+            let lo = _mm512_fmadd_pd(kd, c(LN2_LO), lc_lo);
+            let lo = _mm512_add_pd(lo, _mm512_add_pd(e1, e2));
+            let lo = _mm512_add_pd(lo, _mm512_add_pd(e3, e4));
+            let lo = _mm512_add_pd(lo, _mm512_fmadd_pd(p_lo, u, p_lo));
+            let lo = _mm512_add_pd(lo, _mm512_add_pd(e5, t_lo));
+            let lo = _mm512_add_pd(lo, p);
+            let l_hi = _mm512_add_pd(hi, lo);
+            let l_lo = _mm512_add_pd(_mm512_sub_pd(hi, l_hi), lo);
+            // y log x = e_hi + e_lo.
+            let e_hi = _mm512_mul_pd(y, l_hi);
+            let e_lo = _mm512_fmadd_pd(y, l_lo, _mm512_fmsub_pd(y, l_hi, e_hi));
+            let inside = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(_mm512_abs_pd(e_hi), c(708.0));
+            let e = _mm512_min_pd(c(708.0), _mm512_max_pd(c(-708.0), e_hi));
+            let zz = _mm512_fmadd_pd(e, c(INV_LN2_16), c(MAGIC));
+            let n = _mm512_sub_pd(zz, c(MAGIC));
+            let r = _mm512_fnmadd_pd(n, c(LN2_16_HI), e);
+            let r = _mm512_fnmadd_pd(n, c(LN2_16_LO), r);
+            let r = _mm512_add_pd(r, e_lo);
+            let out = exp_tail(zz, n, r);
+            let flip = _mm512_maskz_mov_pd(neg & odd, c(-0.0));
+            let out = _mm512_xor_pd(out, flip);
+            let good = normal & !one & inside & (!neg | yint);
+            (out, !good)
+        }
+    }
+
+    /// `power` over a run: see [`super::Pair`]. Lanes that [`pow_vec`] leaves are computed by
+    /// `powf`, as the portable loop computes them all. `x^2`, `x^1`, `x^0.5` and `x^-1` are
+    /// `x * x`, `x`, `sqrt(x)` and `1 / x`, correctly rounded like `powf`.
+    ///
+    /// # Safety
+    /// The processor has AVX-512 F and DQ; `n` elements are valid at `out`, and at `a` and `b`
+    /// where their steps are 1, one where they are 0.
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn pow_f64(
+        a: *const f64,
+        sa: usize,
+        b: *const f64,
+        sb: usize,
+        out: *mut f64,
+        n: usize,
+    ) {
+        // SAFETY: the caller's promises; masked lanes are not touched.
+        unsafe {
+            // NumPy's shortcuts for these exponents, which `powf` agrees with where they apply:
+            // `square`, `reciprocal` and `sqrt` (but -0 and -inf, where `powf` differs).
+            if sb == 0 {
+                let each = |f: &dyn Fn(f64) -> f64| {
+                    for i in 0..n {
+                        *out.add(i) = f(*a.add(i * sa));
+                    }
+                };
+                match *b {
+                    2.0 => return each(&|x| x * x),
+                    1.0 => return each(&|x| x),
+                    -1.0 => return each(&|x| 1.0 / x),
+                    0.5 => {
+                        return each(&|x| {
+                            if x.is_sign_negative() {
+                                x.powf(0.5)
+                            } else {
+                                x.sqrt()
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let load = |p: *const f64, s: usize, i: usize, m: __mmask8| {
+                if s == 0 {
+                    _mm512_set1_pd(*p)
+                } else {
+                    _mm512_maskz_loadu_pd(m, p.add(i))
+                }
+            };
+            let mut i = 0;
+            while i < n {
+                let m: __mmask8 = if n - i >= 8 {
+                    0xff
+                } else {
+                    (1u8 << (n - i)) - 1
+                };
+                let (x, y) = (load(a, sa, i, m), load(b, sb, i, m));
+                let (r, special) = pow_vec(x, y);
+                _mm512_mask_storeu_pd(out.add(i), m, r);
+                let mut left = special & m;
+                if left != 0 {
+                    let (mut xs, mut ys) = ([0.0; 8], [0.0; 8]);
+                    _mm512_storeu_pd(xs.as_mut_ptr(), x);
+                    _mm512_storeu_pd(ys.as_mut_ptr(), y);
+                    while left != 0 {
+                        let j = left.trailing_zeros() as usize;
+                        *out.add(i + j) = xs[j].powf(ys[j]);
+                        left &= left - 1;
+                    }
+                }
+                i += 8;
+            }
+        }
+    }
+
     // c = 3/4 + i/20 for i in 0..16: 1/c rounded, and ln(c) = -ln(1/c rounded) in two parts.
     const LOG_INVC: [f64; 16] = [
         f(0x3ff5555555555555),
@@ -896,6 +1233,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn power_matches_powf() {
+        let Some(block) = super::power_block::<f64>() else {
+            return; // no AVX-512 here
+        };
+        let x = inputs();
+        let mut ys = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            3.0,
+            0.5,
+            -0.5,
+            1.5,
+            7.0,
+            1e-3,
+            100.0,
+            -100.0,
+            1e10,
+            1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..40 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let u = (s >> 11) as f64 / (1u64 << 53) as f64;
+            ys.push((u * 40.0 - 20.0) * if s & 1 == 0 { 1.0 } else { 30.0 });
+        }
+        let (mut worst, mut off) = (0.0f64, 0usize);
+        for &y in &ys {
+            let yv = vec![y; x.len()];
+            let mut out = vec![0.0; x.len()];
+            let mut out2 = vec![0.0; x.len()];
+            // SAFETY: all hold `x.len()` elements; a step of 0 reads one.
+            unsafe {
+                block(x.as_ptr(), 1, yv.as_ptr(), 1, out.as_mut_ptr(), x.len());
+                block(x.as_ptr(), 1, &y, 0, out2.as_mut_ptr(), x.len());
+            }
+            for ((&xi, &zi), &zi2) in x.iter().zip(&out).zip(&out2) {
+                let want = xi.powf(y);
+                let d = ulps(zi, want);
+                assert!(d <= 1.0, "{xi:e} ** {y:e} = {zi:e}, powf {want:e}");
+                // A scalar exponent of 2, 1, -1 or 0.5 takes NumPy's shortcuts instead, correctly
+                // rounded where `powf` may not be.
+                let shortcut = [2.0, 1.0, -1.0, 0.5].contains(&y);
+                assert!(
+                    ulps(zi2, want) <= 1.0,
+                    "{xi:e} ** {y:e} = {zi2:e}, powf {want:e}"
+                );
+                assert!(shortcut || zi.to_bits() == zi2.to_bits() || zi.is_nan() && zi2.is_nan());
+                worst = worst.max(d);
+                off += usize::from(d > 0.0);
+            }
+        }
+        // Every tail length, a scalar base, and in place.
+        for n in 0..17 {
+            let mut buf: Vec<f64> = x[..n].to_vec();
+            let mut sep = vec![0.0; n];
+            let y = 2.5;
+            // SAFETY: both hold `n` elements; in place is allowed.
+            unsafe {
+                block(&y, 0, buf.as_ptr(), 1, sep.as_mut_ptr(), n);
+                block(&y, 0, buf.as_ptr(), 1, buf.as_mut_ptr(), n);
+            }
+            for k in 0..n {
+                assert!(buf[k].to_bits() == sep[k].to_bits() || buf[k].is_nan() && sep[k].is_nan());
+            }
+        }
+        println!("power: worst {worst} ULP from powf, {off} results differ");
     }
 
     #[test]

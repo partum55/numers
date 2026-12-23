@@ -6,6 +6,7 @@ Python's ``float`` and ``complex``, as in NumPy.
 """
 
 import builtins as _b
+import decimal as _decimal
 import inspect as _inspect
 import numbers as _numbers
 import operator as _operator
@@ -27,6 +28,7 @@ __all__ = [
     "float16",
     "float32",
     "float64",
+    "float128",
     "floating",
     "generic",
     "inexact",
@@ -409,6 +411,67 @@ class floating(inexact):
         return self._v.as_integer_ratio()
 
 
+class float128(floating):
+    """IEEE 754 binary128 on every machine: 113 bits of precision, about 34 digits.
+
+    Not NumPy's ``longdouble`` (80 bits on x86), which numers keeps as ``float64``."""
+
+    __slots__ = ("_a",)
+    dtype = _n.dtype("float128")
+
+    def __new__(cls, value=0):
+        if _is_sequence(value):
+            return _array_of(value, cls.dtype)
+        a = _n._asarray(value, cls.dtype)  # text keeps every digit
+        return a.copy() if a.ndim else cls._of(a.copy())
+
+    @classmethod
+    def _of(cls, array):
+        self = object.__new__(cls)
+        self._a = array
+        return self
+
+    def item(self, *args):
+        return self._a.item(*args) if args else self
+
+    def __float__(self):
+        return float(self._a.astype("float64").item())
+
+    def __int__(self):
+        # ponytail: the shortest digits, which are exact below 10**34 only.
+        return int(_decimal.Decimal(str(self)))
+
+    __trunc__ = __int__
+
+    def __round__(self, ndigits=None):
+        if ndigits is not None:
+            raise NotImplementedError("numers does not support round for dtype float128 yet")
+        return round(_decimal.Decimal(str(self)))  # half to even, as float does
+
+    @property
+    def imag(self):
+        return float128()
+
+    def __complex__(self):
+        return complex(float(self))
+
+    def __bool__(self):
+        return _b.bool(self._a.astype("?").item())
+
+    def __hash__(self):
+        x = float(self)
+        return hash(x) if x == self else hash(str(self))
+
+    def __repr__(self):
+        return f"numers.float128('{self}')"
+
+    def __format__(self, spec):
+        return format(_decimal.Decimal(str(self)), spec) if spec else str(self)
+
+    def __reduce__(self):
+        return type(self), (str(self),)
+
+
 class complexfloating(inexact):
     """Base of the complex scalar types."""
 
@@ -681,7 +744,7 @@ for _cls in (generic, number, integer, signedinteger, unsignedinteger, inexact, 
     _cls.__module__ = "numers"
 
 _n._register_scalars(generic, {c.__name__: c for c in (bool, int8, int16, int32, int64, uint8, uint16, uint32,
-                                                       uint64, float16, float32, float64, complex64,
+                                                       uint64, float16, float32, float64, float128, complex64,
                                                        complex128)}
                      | {"str": str_, "bytes": bytes_, "void": void, "datetime64": datetime64,
                         "timedelta64": timedelta64})

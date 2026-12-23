@@ -37,7 +37,7 @@ fn dtype(name: &str) -> DType {
 fn text(d: DType) -> String {
     match d {
         DType::Struct(_) => d.to_string(),
-        d if d.is_numeric() => d.name().into(),
+        d if d.is_numeric() || d == DType::F128 => d.name().into(),
         d => d.typestr(),
     }
 }

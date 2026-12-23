@@ -17,7 +17,7 @@ use crate::print::PrintOptions;
 use crate::reduce::{ReduceOptions, Reduction};
 use crate::sort::{SearchSide, SortKind, UniqueOptions, UniqueResult};
 use crate::ufunc::{Done, Input, Ufunc};
-use crate::{Array, INTP, Scalar, datetime, strings, structured};
+use crate::{Array, INTP, Scalar, datetime, f128, float128, strings, structured};
 
 /// One element of any dtype, owned. Numbers, datetimes and timedeltas are [`Scalar`]s, which stay
 /// small enough to pass around; strings and records are not.
@@ -35,6 +35,7 @@ use crate::{Array, INTP, Scalar, datetime, strings, structured};
 pub enum Element {
     Scalar(Scalar),
     Str(String),
+    Float128(f128),
     /// A byte string without its padding.
     Bytes(Vec<u8>),
     /// A 0-d array of a structured or opaque dtype.
@@ -46,6 +47,7 @@ impl PartialEq for Element {
         match (self, other) {
             (Element::Scalar(a), Element::Scalar(b)) => a == b,
             (Element::Str(a), Element::Str(b)) => a == b,
+            (Element::Float128(a), Element::Float128(b)) => a == b,
             (Element::Bytes(a), Element::Bytes(b)) => a == b,
             (Element::Record(a), Element::Record(b)) => {
                 a.dtype() == b.dtype()
@@ -80,6 +82,7 @@ impl Element {
         let width = |n: usize| u32::try_from(n.max(1)).unwrap_or(u32::MAX);
         match self {
             Element::Scalar(s) => s.dtype(),
+            Element::Float128(_) => DType::F128,
             Element::Str(s) => DType::Str(width(s.chars().count())),
             Element::Bytes(b) => DType::Bytes(width(b.len())),
             Element::Record(r) => r.dtype(),
@@ -97,6 +100,7 @@ impl Element {
                 Ok(())
             }
             DType::Struct(_) | DType::Opaque { .. } => structured::write(self, to, out),
+            DType::F128 => float128::write(self, out),
             DType::Str(_) | DType::Bytes(_) => strings::write(self, to, out),
             DType::Datetime(_) | DType::Timedelta(_) => {
                 out.extend(datetime::from_element(self, to)?.to_ne_bytes());
@@ -111,6 +115,11 @@ impl Element {
                 Element::Str(s) => Element::Scalar(strings::number(s, to)?).write(to, out),
                 Element::Bytes(b) => {
                     Element::Scalar(strings::number(&strings::ascii(b)?, to)?).write(to, out)
+                }
+                Element::Float128(x) => {
+                    let one = Array::from_vec(vec![*x], &[])?.astype(to)?;
+                    out.extend_from_slice(one.element_bytes()[0]);
+                    Ok(())
                 }
                 Element::Record(r) => Err(Error::NotYet {
                     op: "numbers made of records",
@@ -133,6 +142,7 @@ impl Element {
         match self {
             Element::Scalar(s) => Ok(strings::scalar_text(*s)),
             Element::Str(s) => Ok(s.clone()),
+            Element::Float128(x) => Ok(float128::text(*x)),
             Element::Bytes(b) => Ok(strings::quote_bytes(b)),
             Element::Record(r) => structured::text(r),
         }
@@ -148,6 +158,7 @@ impl Array {
             DType::Str(_) => Element::Str(strings::decode(view.element_bytes()[0])?),
             DType::Bytes(_) => Element::Bytes(strings::trimmed(view.element_bytes()[0]).to_vec()),
             DType::Struct(_) | DType::Opaque { .. } => Element::Record(view.try_copy(Order::C)?),
+            DType::F128 => Element::Float128(float128::values(&view)?[0]),
             _ => Element::Scalar(view.get_scalar(&[])?),
         })
     }
@@ -170,9 +181,10 @@ impl Array {
 /// The family that decides for `dtypes`, as the one dtype of them to dispatch on.
 fn leader(dtypes: impl IntoIterator<Item = DType>) -> DType {
     let rank = |d: &DType| match d {
-        DType::Struct(_) | DType::Opaque { .. } => 3,
-        DType::Str(_) | DType::Bytes(_) => 2,
-        DType::Datetime(_) | DType::Timedelta(_) => 1,
+        DType::Struct(_) | DType::Opaque { .. } => 4,
+        DType::Str(_) | DType::Bytes(_) => 3,
+        DType::Datetime(_) | DType::Timedelta(_) => 2,
+        DType::F128 => 1,
         _ => 0,
     };
     dtypes.into_iter().max_by_key(rank).unwrap_or(DType::F64)
@@ -184,6 +196,7 @@ macro_rules! family {
         match leader($dtypes) {
             DType::Struct(_) | DType::Opaque { .. } => structured::$f($($arg),*),
             DType::Str(_) | DType::Bytes(_) => strings::$f($($arg),*),
+            DType::F128 => float128::$f($($arg),*),
             _ => datetime::$f($($arg),*),
         }
     };
@@ -198,12 +211,19 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         let out = src.to_native()?.astype(to.native())?;
         return out.in_order_of(to);
     }
+    if quad([src.dtype(), to]) {
+        return float128::cast(src, to);
+    }
     family!([src.dtype(), to], cast(src, to))
 }
 
 /// `promote_types` where one of the two dtypes is not numeric.
 pub(crate) fn promote(a: DType, b: DType) -> Result<DType> {
-    family!([a, b], promote(a, b))?.ok_or_else(|| {
+    let found = match quad([a, b]) {
+        true => float128::promote(a, b),
+        false => family!([a, b], promote(a, b)),
+    };
+    found?.ok_or_else(|| {
         Error::Promotion(format!(
             "The DTypes {a} and {b} do not have a common DType."
         ))
@@ -221,11 +241,20 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Option<Casting> {
         ];
         return rules.into_iter().find(|&r| can_cast(from, to, r));
     }
+    if quad([from, to]) {
+        return Some(float128::cast_safety(from, to));
+    }
     match leader([from, to]) {
         DType::Struct(_) | DType::Opaque { .. } => structured::cast_safety(from, to),
         DType::Str(_) | DType::Bytes(_) => Some(strings::cast_safety(from, to)),
         _ => Some(datetime::cast_safety(from, to)),
     }
+}
+
+/// Whether one of two dtypes is `float128` and the other has no fields: records decide their own.
+fn quad(dtypes: [DType; 2]) -> bool {
+    dtypes.contains(&DType::F128)
+        && !matches!(leader(dtypes), DType::Struct(_) | DType::Opaque { .. })
 }
 
 fn input_dtype(a: &Input) -> Option<DType> {

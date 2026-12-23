@@ -26,6 +26,13 @@ fn matches_exact_arithmetic() {
             "mul" => show(q(f[1]) * q(f[2])),
             "div" => show(q(f[1]) / q(f[2])),
             "sqrt" => show(q(f[1]).sqrt()),
+            "trunc" => show(q(f[1]).trunc()),
+            "floor" => show(q(f[1]).floor()),
+            "ceil" => show(q(f[1]).ceil()),
+            "rint" => show(q(f[1]).rint()),
+            "toint" => q(f[1])
+                .to_i128()
+                .map_or("none".to_string(), |n| n.to_string()),
             "print" => format!("{:e}", q(f[1])),
             "parse" => show(f[1].parse::<f128>().unwrap()),
             "tof64" => {

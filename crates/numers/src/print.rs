@@ -204,7 +204,7 @@ pub fn array_repr(a: &Array, o: &PrintOptions) -> String {
     if !implied || a.is_empty() {
         let name = match a.dtype() {
             d @ DType::Struct(_) => d.to_string(),
-            d if d.is_numeric() => d.name().to_string(),
+            d if d.is_numeric() || d == DType::F128 => d.name().to_string(),
             d @ (DType::Datetime(u) | DType::Timedelta(u)) if u.is_generic() => d.to_string(),
             d => format!("'{d}'"),
         };

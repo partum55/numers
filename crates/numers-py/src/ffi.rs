@@ -8,7 +8,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
 use pyo3::buffer::PyUntypedBuffer;
-use pyo3::exceptions::{PyBufferError, PyValueError};
+use pyo3::exceptions::{PyBufferError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyMemoryView};
@@ -652,6 +652,12 @@ fn on_memory(
     owner: Box<dyn Any + Send + Sync>,
 ) -> PyResult<Array> {
     let err = |e| crate::error::to_py(py, e, "array");
+    // A 16-byte float from outside is a long double or unknown, never numers' binary128.
+    if dtype.holds_float128() {
+        return Err(PyTypeError::new_err(
+            "numers cannot read NumPy's long double: convert with astype('float64')",
+        ));
+    }
     if shape.contains(&0) {
         return Array::zeros(dtype, shape, Order::C).map_err(err);
     }

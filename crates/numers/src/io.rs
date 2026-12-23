@@ -205,6 +205,10 @@ fn header(
 /// Writes `a` as `numpy.save` does, byte for byte: format 1.0 if it can hold the header, in the byte order of its dtype. A C- or
 /// F-contiguous array is written as it lies; any other is copied to C order first.
 pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
+    if a.dtype().holds_float128() {
+        let refused = crate::Error::NotImplemented(FLOAT128_NPY);
+        return Err(io::Error::new(io::ErrorKind::Unsupported, refused));
+    }
     let descr = descr(a.dtype()).ok_or_else(overlapping)?;
     // Test C first: 0-d, 1-d and empty arrays are both, and NumPy writes them as C.
     let fortran = !a.is_c_contiguous() && a.is_f_contiguous();
@@ -303,6 +307,10 @@ pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
     )
     .map_err(NpyError::Array)
 }
+
+/// NumPy writes its 80-bit `longdouble` as `<f16`, which is not binary128: a file either way
+/// would be read as other numbers.
+const FLOAT128_NPY: &str = "float128 in .npy files";
 
 /// NumPy's `dtype.descr` as a Python literal: `'<f8'`, or a list of fields and padding for
 /// records, `[('x', '<i4'), ('', '|V4'), ('y', '<f8', (2,))]`. `None` for records with
@@ -427,7 +435,7 @@ impl NpyHeader {
 pub fn parse_npy_descr(text: &str) -> Option<DType> {
     let mut p = Parser(text.as_bytes());
     let dtype = p.descr().ok()?;
-    p.peek().is_none().then_some(dtype)
+    (p.peek().is_none() && !dtype.holds_float128()).then_some(dtype)
 }
 
 /// Reads the dict of a `.npy` header, the text after its length. Only the literals NumPy writes are
@@ -457,6 +465,9 @@ pub fn parse_npy_header(text: &str) -> Result<NpyHeader, NpyError> {
         return Err(bad());
     }
     match (descr, fortran, shape) {
+        (Some(dtype), ..) if dtype.holds_float128() => {
+            Err(NpyError::Array(crate::Error::NotImplemented(FLOAT128_NPY)))
+        }
         (Some(dtype), Some(fortran), Some(shape)) => Ok(NpyHeader {
             dtype,
             fortran,

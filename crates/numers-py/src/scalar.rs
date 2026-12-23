@@ -230,6 +230,13 @@ pub fn element_to_py(
             };
             return Ok(class.call_method1("_of", (held,))?.unbind());
         }
+        // A scalar of its own, as NumPy's numbers: not a view.
+        DType::F128 => {
+            let held = a
+                .try_copy(numers::Order::C)
+                .map_err(|e| crate::error::to_py(py, e, "item"))?;
+            return Ok(class.call_method1("_of", (PyArray::new(held),))?.unbind());
+        }
         _ => a
             .element(&[])
             .map_err(|e| crate::error::to_py(py, e, "item"))?,
@@ -238,7 +245,7 @@ pub fn element_to_py(
         Element::Scalar(s) => to_py(py, s),
         Element::Str(s) => Ok(class.call1((s,))?.unbind()),
         Element::Bytes(b) => Ok(class.call1((PyBytes::new(py, &b),))?.unbind()),
-        Element::Record(_) => Err(crate::error::unsupported("record")),
+        Element::Record(_) | Element::Float128(_) => Err(crate::error::unsupported("record")),
     }
 }
 
@@ -248,6 +255,12 @@ pub fn element_builtin(py: Python<'_>, e: Element) -> PyResult<Bound<'_, PyAny>>
         Element::Scalar(s) => builtin(py, s)?,
         Element::Str(s) => PyString::new(py, &s).into_any(),
         Element::Bytes(b) => PyBytes::new(py, &b).into_any(),
+        // No Python number holds it: `item()` gives the scalar, as NumPy's long double does.
+        Element::Float128(x) => {
+            let held = numers::Array::from_vec(vec![x], &[])
+                .map_err(|e| crate::error::to_py(py, e, "item"))?;
+            class_of(py, DType::F128)?.call_method1("_of", (PyArray::new(held),))?
+        }
         Element::Record(r) if r.dtype().fields().is_none() => {
             PyBytes::new(py, &r.element_bytes().concat()).into_any()
         }
@@ -286,9 +299,26 @@ fn scalar_of(obj: &Bound<'_, PyAny>) -> PyResult<Option<Scalar>> {
     })
 }
 
+/// The 0-d array of a float128 scalar.
+fn float128_array(obj: &Bound<'_, PyAny>) -> PyResult<Option<numers::Array>> {
+    if !is_scalar(obj)? || obj.getattr("dtype")?.cast_into::<PyDType>()?.get().0 != DType::F128 {
+        return Ok(None);
+    }
+    let a = obj.getattr("_a")?.cast_into::<PyArray>()?;
+    let a = a.borrow().inner.clone();
+    Ok(Some(a))
+}
+
 /// The value of a Python or numers scalar of any dtype: a number, `str`, `bytes`, a numers record.
 /// `None` for anything else, sequences and foreign arrays included.
 pub fn element_of(obj: &Bound<'_, PyAny>) -> PyResult<Option<Element>> {
+    // Before `infer`: a float128 is no `Scalar`.
+    if let Some(a) = float128_array(obj)? {
+        let value = a.element(&[]);
+        return value
+            .map(Some)
+            .map_err(|e| crate::error::to_py(obj.py(), e, "array"));
+    }
     if let Some(s) = infer(obj)? {
         return Ok(Some(Element::Scalar(s)));
     }
@@ -373,6 +403,14 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
             dtype,
         };
         return Err(crate::error::to_py(obj.py(), e, "setitem"));
+    }
+    // Cast from the array: an integer keeps every digit.
+    if let Some(a) = float128_array(obj)? {
+        let value = a.astype(dtype).and_then(|a| a.element(&[]));
+        return match value.map_err(|e| crate::error::to_py(obj.py(), e, "setitem"))? {
+            Element::Scalar(s) => Ok(s),
+            _ => unreachable!("a numeric dtype gives a Scalar"),
+        };
     }
     let s = if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() && !is_scalar(obj)?
     {

@@ -84,6 +84,9 @@ pub fn to_array_kept(
                 guard(py, "array", || Array::from_scalar(s))?
             }
             (_, Element::Record(r)) => r,
+            (Some(d), e @ Element::Float128(_)) => {
+                guard(py, "array", || e.to_array(DType::F128)?.astype(d))?
+            }
             (None, e) => guard(py, "array", || e.to_array(e.dtype()))?,
             (Some(_), Element::Scalar(_)) => unreachable!("infer takes every Scalar"),
         };
@@ -386,6 +389,7 @@ pub fn resolve(dtype: DType, leaves: &[Bound<'_, PyAny>]) -> PyResult<DType> {
                         n as usize
                     }
                     Some(Element::Scalar(s)) => numers::strings::scalar_text(s).len(),
+                    Some(Element::Float128(_)) => 48,
                     Some(Element::Record(_)) | None => {
                         return Err(unsupported(format!(
                             "object ({})",

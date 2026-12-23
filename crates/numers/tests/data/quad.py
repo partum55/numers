@@ -111,6 +111,22 @@ def sqrt(a):
     return rnd(False, (r + inexact) / Fraction(2) ** k)
 
 
+def whole(a, how):
+    """trunc, floor, ceil and rint keep the sign of a zero result."""
+    if nan(a):
+        return "nan"
+    if inf(a) or zero(a):
+        return a
+    return rnd(neg(a), Fraction(abs(how(signed(a)))))
+
+
+def toint(a):
+    if nan(a) or inf(a):
+        return "none"
+    n = math.trunc(signed(a))
+    return str(n) if -(2**127) < n < 2**127 else "none"
+
+
 def shortest(x):
     """Rust's `{:e}`: the fewest digits that read back as x, the closest of those."""
     if nan(x):
@@ -227,6 +243,12 @@ ONES = SPECIAL + [x for p in [pair() for _ in range(200)] for x in p]
 for a in ONES:
     row("sqrt", h(a), h(sqrt(a)))
     row("sqrt", h(a & ~SIGN), h(sqrt(a & ~SIGN)))
+HALVES = [rnd(n < 0, abs(Fraction(n, 2))) for n in range(-9, 10) if n] + [SIGN | rnd(False, Fraction(1, 4))]
+BIG = [field(rng.randrange(0x3FFF - 3, 0x3FFF + 130), mantissa()) for _ in range(300)]
+for a in SPECIAL + HALVES + BIG:
+    for name, how in [("trunc", math.trunc), ("floor", math.floor), ("ceil", math.ceil), ("rint", round)]:
+        row(name, h(a), h(whole(a, how)))
+    row("toint", h(a), toint(a))
 for a in ONES[:240]:
     row("print", h(a), shortest(a))
     row("tof64", h(a), to_f64(a))

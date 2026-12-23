@@ -51,6 +51,7 @@ mod overlap;
 pub mod busday;
 pub mod complex;
 pub mod fft;
+pub mod float128;
 pub mod half;
 pub mod linalg;
 pub mod quad;

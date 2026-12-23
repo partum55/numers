@@ -193,6 +193,60 @@ impl f128 {
         f64::from_bits(sign | (((lsb + 1074) as u64) << 52).wrapping_add(kept).min(inf))
     }
 
+    /// Rounded towards zero to a whole number.
+    pub const fn trunc(self) -> Self {
+        let power = (self.0 >> 112 & 0x7fff) as i32 - 16383;
+        if power < 0 {
+            f128(self.0 & SIGN)
+        } else if power >= 112 {
+            self // whole already, infinite or NaN
+        } else {
+            f128(self.0 & !((1 << (112 - power)) - 1))
+        }
+    }
+
+    /// Rounded down to a whole number.
+    pub fn floor(self) -> Self {
+        let t = self.trunc();
+        if self < t { t - f128::from(1u64) } else { t }
+    }
+
+    /// Rounded up to a whole number.
+    pub fn ceil(self) -> Self {
+        let t = self.trunc();
+        if self > t { t + f128::from(1u64) } else { t }
+    }
+
+    /// The nearest whole number, halves to the even one.
+    pub fn rint(self) -> Self {
+        // From 2^112 on there is no bit left below one.
+        let big = f128((16383 + 112) << 112 | self.0 & SIGN);
+        if !self.is_finite() || self.abs() >= big.abs() {
+            return self;
+        }
+        let r = self + big - big;
+        f128(r.0 & !SIGN | self.0 & SIGN)
+    }
+
+    /// The whole part, if it is finite and fits.
+    pub fn to_i128(self) -> Option<i128> {
+        if !self.is_finite() {
+            return None;
+        }
+        let (sig, exp) = self.trunc().parts();
+        let magnitude = match exp {
+            _ if sig == 0 => 0,
+            0.. if exp >= sig.leading_zeros() as i32 => return None,
+            0.. => sig << exp,
+            _ => sig >> -exp,
+        } as i128;
+        Some(if self.is_sign_negative() {
+            -magnitude
+        } else {
+            magnitude
+        })
+    }
+
     /// The square root, correctly rounded; NaN below zero.
     pub fn sqrt(self) -> Self {
         if self.is_zero() || self.0 == INF {

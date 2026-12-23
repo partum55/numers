@@ -31,7 +31,7 @@ enum Kind {
 
 /// The `__array_ufunc__` of the type of `o` that takes calls over (NEP 13): `None`, which refuses
 /// them, or one written in Python that is not numers' own.
-fn own_ufunc<'py>(o: &Obj<'py>) -> Option<Obj<'py>> {
+pub(crate) fn own_ufunc<'py>(o: &Obj<'py>) -> Option<Obj<'py>> {
     if o.is_exact_instance_of::<PyArray>()
         || o.is_none()
         || o.is_exact_instance_of::<PyFloat>()

@@ -623,7 +623,25 @@ fn binary(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<
     if outranks(b, a)? {
         return Ok(py.NotImplemented());
     }
+    if let Some(r) = handed_over(py, op, &[a, b])? {
+        return Ok(r);
+    }
     Ok(ufunc(py, op, &[a, b], None)?.unwrap_or_else(|| py.NotImplemented()))
+}
+
+/// NumPy's operators call the ufunc for an operand with an `__array_ufunc__` of its own, which
+/// hands the call to it (NEP 13). `None` if no operand has one.
+fn handed_over(
+    py: Python<'_>,
+    op: Ufunc,
+    args: &[&Bound<'_, PyAny>],
+) -> PyResult<Option<Py<PyAny>>> {
+    let own = |a: &&Bound<'_, PyAny>| crate::ufunc::own_ufunc(a).is_some_and(|f| !f.is_none());
+    if !args.iter().any(own) {
+        return Ok(None);
+    }
+    let ufunc = py.import("numers")?.getattr(ufunc_name(op))?;
+    Ok(Some(ufunc.call1(PyTuple::new(py, args)?)?.unbind()))
 }
 
 /// NumPy's operators leave an object that is no array to its own reflected operator where its
@@ -759,6 +777,9 @@ pub fn _ufunc(py: Python<'_>, name: &str, args: &Bound<'_, PyTuple>) -> PyResult
         .ok_or_else(|| PyValueError::new_err(format!("no ufunc {name}")))?;
     let args: Vec<Bound<'_, PyAny>> = args.iter().collect();
     let refs: Vec<&Bound<'_, PyAny>> = args.iter().collect();
+    if let Some(r) = handed_over(py, op, &refs)? {
+        return Ok(r);
+    }
     let r = ufunc(py, op, &refs, None)?.unwrap_or_else(|| py.NotImplemented());
     scalar_overflow(py, op, &refs, r.bind(py))?;
     Ok(r)

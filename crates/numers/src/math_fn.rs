@@ -403,6 +403,45 @@ pub fn allclose(a: &Array, b: &Array, rtol: f64, atol: f64, equal_nan: bool) -> 
     Ok(all)
 }
 
+/// [`equal_broadcast_check`] for two contiguous arrays of one shape and one dtype, compared in
+/// place a block at a time, stopping at the first block with a difference: no casts and no array
+/// of flags. None for anything else.
+fn equal_in_place(a: &Array, b: &Array, equal_nan: bool) -> Option<bool> {
+    const BLOCK: usize = 4096;
+    if a.dtype() != b.dtype() || a.shape() != b.shape() {
+        return None;
+    }
+    macro_rules! exact {
+        ($t:ty) => {{
+            let (x, y) = (a.as_slice::<$t>()?, b.as_slice::<$t>()?);
+            Some(x.chunks(BLOCK).zip(y.chunks(BLOCK)).all(|(p, q)| p == q))
+        }};
+    }
+    macro_rules! float {
+        ($t:ty) => {{
+            let (x, y) = (a.as_slice::<$t>()?, b.as_slice::<$t>()?);
+            Some(x.chunks(BLOCK).zip(y.chunks(BLOCK)).all(|(p, q)| {
+                p.iter().zip(q).fold(true, |all, (&u, &v)| {
+                    all & (u == v || equal_nan & u.is_nan() & v.is_nan())
+                })
+            }))
+        }};
+    }
+    match a.dtype() {
+        DType::I8 => exact!(i8),
+        DType::U8 => exact!(u8),
+        DType::I16 => exact!(i16),
+        DType::U16 => exact!(u16),
+        DType::I32 => exact!(i32),
+        DType::U32 => exact!(u32),
+        DType::I64 => exact!(i64),
+        DType::U64 => exact!(u64),
+        DType::F32 => float!(f32),
+        DType::F64 => float!(f64),
+        _ => None,
+    }
+}
+
 fn equal_broadcast_check(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> {
     if a.dtype().is_time() || b.dtype().is_time() {
         return crate::datetime::all_equal(a, b, equal_nan);
@@ -421,6 +460,9 @@ fn equal_broadcast_check(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> 
     }
     a.dtype().numeric("array_equal")?;
     b.dtype().numeric("array_equal")?;
+    if let Some(all) = equal_in_place(a, b, equal_nan) {
+        return Ok(all);
+    }
     if (a.dtype() == DType::I64 && b.dtype() == DType::U64)
         || (a.dtype() == DType::U64 && b.dtype() == DType::I64)
     {

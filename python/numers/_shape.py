@@ -105,15 +105,15 @@ def atleast_3d(*arys):
 
 
 def fliplr(m):
-    if _n._asarray(m, None, None, None).ndim < 2:
+    if (m.ndim if type(m) is _n.Array else _n._asarray(m, None, None, None).ndim) < 2:
         raise ValueError("Input must be >= 2-d.")
-    return flip(m, 1)
+    return _n.flip(m, 1) if type(m) is _n.Array else flip(m, 1)
 
 
 def flipud(m):
-    if _n._asarray(m, None, None, None).ndim < 1:
+    if (m.ndim if type(m) is _n.Array else _n._asarray(m, None, None, None).ndim) < 1:
         raise ValueError("Input must be >= 1-d.")
-    return flip(m, 0)
+    return _n.flip(m, 0) if type(m) is _n.Array else flip(m, 0)
 
 
 def trim_zeros(filt, trim="fb", axis=None):

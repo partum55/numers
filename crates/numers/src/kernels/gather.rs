@@ -403,6 +403,7 @@ pub(crate) fn gather(
     if dst.is_empty() {
         return Ok(());
     }
+    crate::vstring::adopt(dst, src);
     let (ss, ds) = (src.strides(), dst.strides());
     let (outer, inner) = split(tail, &ss[k..], &ds[..insert], &ds[insert + b..], insert);
     let sa = fancy_at(coords, &ss[..k]);
@@ -459,6 +460,14 @@ pub(crate) fn scatter(
     if dst.is_empty() || src.is_empty() {
         return Ok(());
     }
+    // `a[index] = b` moves the strings into the table of `a`, as `copy_into` does.
+    let rehomed;
+    let src = if dst.dtype().is_vstring() {
+        rehomed = crate::vstring::rehome(src, dst)?;
+        &rehomed
+    } else {
+        src
+    };
     let (ss, ds) = (src.strides(), dst.strides());
     let outer = Axes::new(&tail[..insert], &ss[..insert], &ds[k..k + insert]);
     let inner = Axes::new(&tail[insert..], &ss[insert + b..], &ds[k + insert..]);

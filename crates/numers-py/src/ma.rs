@@ -678,7 +678,12 @@ pub fn _ma_check_fill(
         };
         return new(py, r);
     }
-    if text && !matches!(d, DType::Str(_) | DType::Bytes(_) | DType::Opaque { .. }) {
+    if text
+        && !matches!(
+            d,
+            DType::Str(_) | DType::Bytes(_) | DType::Opaque { .. } | DType::VString(_)
+        )
+    {
         return Err(PyTypeError::new_err(format!(
             "Cannot set fill value of string with array of dtype {}",
             dtype.str()?

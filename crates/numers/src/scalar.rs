@@ -275,6 +275,21 @@ impl Scalar {
         }
     }
 
+    /// The integer that NumPy reads from a time assigned to an integer element: the count of a
+    /// timedelta or datetime whose unit is nanoseconds or finer, or generic. `None` for NaT, a
+    /// coarser unit (their values are `datetime` objects) and anything else.
+    pub fn time_count(self) -> Option<i64> {
+        use crate::datetime::{NAT, TimeBase};
+        let (Scalar::Datetime(v, unit) | Scalar::Timedelta(v, unit)) = self else {
+            return None;
+        };
+        let counts = matches!(
+            unit.base(),
+            TimeBase::Nano | TimeBase::Pico | TimeBase::Femto | TimeBase::Atto | TimeBase::Generic
+        );
+        (counts && v != NAT).then_some(v)
+    }
+
     /// Casts `self` to `to`, checking float-to-integer NaN/Inf/range and complex-to-real.
     pub fn cast_checked(self, to: DType) -> Result<Self> {
         let from = self.dtype();

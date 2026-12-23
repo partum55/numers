@@ -35,6 +35,9 @@ fn scalars(py: Python<'_>) -> PyResult<&(Py<PyType>, Py<PyDict>)> {
 
 /// The numers scalar type of `dtype` (`numers.float64`).
 pub fn class_of(py: Python<'_>, dtype: DType) -> PyResult<Bound<'_, PyAny>> {
+    if dtype.is_vstring() {
+        return Ok(py.get_type::<PyString>().into_any());
+    }
     scalars(py)?
         .1
         .bind(py)
@@ -221,6 +224,13 @@ pub fn element_to_py(
     a: Array,
     parent: Option<&Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
+    if a.dtype().is_vstring() {
+        // NumPy gives a `str`, or the `na_object`.
+        let e = a
+            .element(&[])
+            .map_err(|e| crate::error::to_py(py, e, "item"))?;
+        return Ok(element_builtin(py, e)?.unbind());
+    }
     let class = class_of(py, a.dtype())?;
     let e = match a.dtype() {
         DType::Struct(_) | DType::Opaque { .. } => {
@@ -246,6 +256,7 @@ pub fn element_to_py(
         Element::Str(s) => Ok(class.call1((s,))?.unbind()),
         Element::Bytes(b) => Ok(class.call1((PyBytes::new(py, &b),))?.unbind()),
         Element::Record(_) | Element::Float128(_) => Err(crate::error::unsupported("record")),
+        e @ Element::Missing(_) => Ok(element_builtin(py, e)?.unbind()),
     }
 }
 
@@ -253,6 +264,10 @@ pub fn element_to_py(
 pub fn element_builtin(py: Python<'_>, e: Element) -> PyResult<Bound<'_, PyAny>> {
     Ok(match e {
         Element::Scalar(s) => builtin(py, s)?,
+        Element::Missing(spec) => match spec.na {
+            Some(na) => crate::vstring::object(py, na).into_bound(py),
+            None => PyString::new(py, "").into_any(),
+        },
         Element::Str(s) => PyString::new(py, &s).into_any(),
         Element::Bytes(b) => PyBytes::new(py, &b).into_any(),
         // No Python number holds it: `item()` gives the scalar, as NumPy's long double does.
@@ -434,14 +449,14 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
         s
     } else if let Some(s) = infer(obj)? {
         s
-    } else if let Ok(text) = obj.cast::<PyString>() {
+    } else if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
         let kind = match dtype.kind_char() {
             'b' => "bool",
             'i' | 'u' => "int",
             'c' => "complex",
             _ => "float",
         };
-        let parsed = obj.py().import("builtins")?.getattr(kind)?.call1((text,))?;
+        let parsed = obj.py().import("builtins")?.getattr(kind)?.call1((obj,))?;
         return coerce(&parsed, dtype);
     } else {
         let a = to_array(obj, None)?.0;
@@ -453,6 +468,21 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
         a.item_flat(0)
             .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"))?
     };
+    // A time goes into a number as its count, and into an integer only where NumPy's `int()`
+    // reads it.
+    if let Scalar::Datetime(count, _) | Scalar::Timedelta(count, _) = s
+        && dtype.is_numeric()
+    {
+        if dtype.is_integer() && s.time_count().is_none() {
+            return Err(PyTypeError::new_err(
+                "int() argument must be a string, a bytes-like object or a real number, not a \
+                 datetime object",
+            ));
+        }
+        return Scalar::I64(count)
+            .cast_unsafe(dtype)
+            .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"));
+    }
     match s {
         Scalar::F16(_) | Scalar::F32(_) | Scalar::F64(_)
             if dtype.is_integer()
@@ -480,6 +510,23 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
                 .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"))
         }
     }
+}
+
+/// [`coerce`] for `a[i] = obj`: a numers scalar goes into a signed integer only if it fits,
+/// while into an unsigned one it wraps, as NumPy's scalars do.
+pub fn assigned_scalar(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
+    if dtype.kind_char() == 'i'
+        && is_scalar(obj)?
+        && let Some(s) = infer(obj)?
+        && (s.dtype().is_integer() || s.dtype().is_float() && s.is_finite())
+        && s.cast_checked(dtype).is_err()
+    {
+        return Err(PyOverflowError::new_err(format!(
+            "Python integer too large for {}",
+            dtype.name()
+        )));
+    }
+    coerce(obj, dtype)
 }
 
 /// An operand of a ufunc, as NEP 50 sees it.

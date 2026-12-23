@@ -2,10 +2,11 @@
 //! without numeric kernels leave the numeric code: each entry point of the library that cannot go
 //! on with them calls a function here, which hands over to the family of the dtype.
 //!
-//! The families are [`crate::strings`] (`Str`, `Bytes`), [`crate::datetime`] (`Datetime`,
-//! `Timedelta`) and [`crate::structured`] (`Struct`, `Opaque`). Each has functions of the same
-//! names: `cast`, `promote`, `cast_safety`, `ufunc`, `reduce`, `cumulate`, `ranks`, `words`. Of two
-//! dtypes the last in this order decides: datetimes, strings, records.
+//! The families are [`crate::strings`] (`Str`, `Bytes`), [`crate::vstring`] (`VString`),
+//! [`crate::datetime`] (`Datetime`, `Timedelta`) and [`crate::structured`] (`Struct`, `Opaque`).
+//! Each has functions of the same names: `cast`, `promote`, `cast_safety`, `ufunc`, `reduce`,
+//! `cumulate`, `ranks`, `words`. Of two dtypes the last in this order decides: float128, datetimes,
+//! fixed-width strings, records, variable-width strings.
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +18,8 @@ use crate::print::PrintOptions;
 use crate::reduce::{ReduceOptions, Reduction};
 use crate::sort::{SearchSide, SortKind, UniqueOptions, UniqueResult};
 use crate::ufunc::{Done, Input, Ufunc};
-use crate::{Array, INTP, Scalar, datetime, f128, float128, strings, structured};
+use crate::vstring::VString;
+use crate::{Array, INTP, Scalar, datetime, f128, float128, strings, structured, vstring};
 
 /// One element of any dtype, owned. Numbers, datetimes and timedeltas are [`Scalar`]s, which stay
 /// small enough to pass around; strings and records are not.
@@ -40,12 +42,15 @@ pub enum Element {
     Bytes(Vec<u8>),
     /// A 0-d array of a structured or opaque dtype.
     Record(Array),
+    /// The missing value of a `StringDType` with an `na_object`.
+    Missing(VString),
 }
 
 impl PartialEq for Element {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Element::Scalar(a), Element::Scalar(b)) => a == b,
+            (Element::Missing(a), Element::Missing(b)) => a == b,
             (Element::Str(a), Element::Str(b)) => a == b,
             (Element::Float128(a), Element::Float128(b)) => a == b,
             (Element::Bytes(a), Element::Bytes(b)) => a == b,
@@ -86,6 +91,7 @@ impl Element {
             Element::Str(s) => DType::Str(width(s.chars().count())),
             Element::Bytes(b) => DType::Bytes(width(b.len())),
             Element::Record(r) => r.dtype(),
+            Element::Missing(spec) => DType::VString(*spec),
         }
     }
 
@@ -102,6 +108,11 @@ impl Element {
             DType::Struct(_) | DType::Opaque { .. } => structured::write(self, to, out),
             DType::F128 => float128::write(self, out),
             DType::Str(_) | DType::Bytes(_) => strings::write(self, to, out),
+            // The bytes of its elements mean nothing without the array that has the strings.
+            DType::VString(_) => Err(Error::NotYet {
+                op: "the bytes of an element",
+                dtype: to,
+            }),
             DType::Datetime(_) | DType::Timedelta(_) => {
                 out.extend(datetime::from_element(self, to)?.to_ne_bytes());
                 Ok(())
@@ -125,6 +136,9 @@ impl Element {
                     op: "numbers made of records",
                     dtype: r.dtype(),
                 }),
+                Element::Missing(spec) => {
+                    Element::Scalar(strings::number(&spec.na_text(), to)?).write(to, out)
+                }
             },
         }
     }
@@ -132,6 +146,12 @@ impl Element {
     /// `self` as a new 0-d array of dtype `to`.
     pub fn to_array(&self, to: DType) -> Result<Array> {
         let to = to.allocated();
+        if let DType::VString(spec) = to {
+            return vstring::scalar_array(self, spec);
+        }
+        if let Element::Missing(spec) = self {
+            return Element::Str(spec.na_text().to_string()).to_array(to);
+        }
         let mut bytes = Vec::with_capacity(to.size());
         self.write(to, &mut bytes)?;
         Array::from_bytes(to, &[], &bytes)
@@ -145,6 +165,7 @@ impl Element {
             Element::Float128(x) => Ok(float128::text(*x)),
             Element::Bytes(b) => Ok(strings::quote_bytes(b)),
             Element::Record(r) => structured::text(r),
+            Element::Missing(spec) => Ok(spec.na_text().to_string()),
         }
     }
 }
@@ -156,6 +177,10 @@ impl Array {
         Ok(match self.dtype() {
             DType::Swapped(_) => view.to_native()?.element(&[])?,
             DType::Str(_) => Element::Str(strings::decode(view.element_bytes()[0])?),
+            DType::VString(spec) => match vstring::values(&view)?.pop().flatten() {
+                Some(s) => Element::Str(s.to_string()),
+                None => Element::Missing(spec),
+            },
             DType::Bytes(_) => Element::Bytes(strings::trimmed(view.element_bytes()[0]).to_vec()),
             DType::Struct(_) | DType::Opaque { .. } => Element::Record(view.try_copy(Order::C)?),
             DType::F128 => Element::Float128(float128::values(&view)?[0]),
@@ -181,6 +206,7 @@ impl Array {
 /// The family that decides for `dtypes`, as the one dtype of them to dispatch on.
 fn leader(dtypes: impl IntoIterator<Item = DType>) -> DType {
     let rank = |d: &DType| match d {
+        DType::VString(_) => 5,
         DType::Struct(_) | DType::Opaque { .. } => 4,
         DType::Str(_) | DType::Bytes(_) => 3,
         DType::Datetime(_) | DType::Timedelta(_) => 2,
@@ -197,6 +223,7 @@ macro_rules! family {
             DType::Struct(_) | DType::Opaque { .. } => structured::$f($($arg),*),
             DType::Str(_) | DType::Bytes(_) => strings::$f($($arg),*),
             DType::F128 => float128::$f($($arg),*),
+            DType::VString(_) => vstring::$f($($arg),*),
             _ => datetime::$f($($arg),*),
         }
     };
@@ -247,14 +274,19 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Option<Casting> {
     match leader([from, to]) {
         DType::Struct(_) | DType::Opaque { .. } => structured::cast_safety(from, to),
         DType::Str(_) | DType::Bytes(_) => Some(strings::cast_safety(from, to)),
+        DType::VString(_) => Some(vstring::cast_safety(from, to)),
         _ => Some(datetime::cast_safety(from, to)),
     }
 }
 
-/// Whether one of two dtypes is `float128` and the other has no fields: records decide their own.
+/// Whether one of two dtypes is `float128` and the other has no fields or variable-width strings,
+/// which decide their own.
 fn quad(dtypes: [DType; 2]) -> bool {
     dtypes.contains(&DType::F128)
-        && !matches!(leader(dtypes), DType::Struct(_) | DType::Opaque { .. })
+        && !matches!(
+            leader(dtypes),
+            DType::Struct(_) | DType::Opaque { .. } | DType::VString(_)
+        )
 }
 
 fn input_dtype(a: &Input) -> Option<DType> {
@@ -328,11 +360,22 @@ pub(crate) fn ufunc(
     })
 }
 
-/// The error of an `op` that a family does not have yet.
+/// NumPy's `TypeError` for a ufunc that has no loop for the dtypes of its operands.
+pub(crate) fn no_loop(name: &str) -> Error {
+    Error::Type(format!(
+        "ufunc '{name}' not supported for the input types, and the inputs could not be safely \
+         coerced to any supported types according to the casting rule ''safe''"
+    ))
+}
+
+/// The error of an `op` that a family does not have.
 pub(crate) fn no_ufunc(op: Ufunc, args: &[Input]) -> Result<Array> {
-    Err(Error::NotYet {
-        op: op.name().to_str().unwrap_or("this ufunc"),
-        dtype: leader(args.iter().filter_map(input_dtype)),
+    let name = op.name().to_str().unwrap_or("this ufunc");
+    let dtype = leader(args.iter().filter_map(input_dtype));
+    Err(match dtype {
+        // NumPy has no loops for records and void either.
+        DType::Struct(_) | DType::Opaque { .. } => no_loop(name),
+        _ => Error::NotYet { op: name, dtype },
     })
 }
 
@@ -396,7 +439,19 @@ pub(crate) fn argsort(
     descending: bool,
 ) -> Result<Array> {
     let rank = ranks(&[a])?.remove(0);
-    if descending {
+    if descending && a.dtype().is_time() {
+        // NaT, the greatest rank, stays last when the others turn around.
+        let flat = rank.ravel(Order::C)?.to_vec::<u64>();
+        let turned = flat
+            .ok_or(Error::InvalidValue)?
+            .into_iter()
+            .map(|r| match r {
+                u64::MAX => r,
+                r => u64::MAX - 1 - r,
+            });
+        let turned = Array::from_vec(turned.collect::<Vec<_>>(), a.shape())?;
+        crate::sort::argsort(&turned, axis, kind)
+    } else if descending {
         crate::sort::argsort_descending(&rank, axis, kind)
     } else {
         crate::sort::argsort(&rank, axis, kind)

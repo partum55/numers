@@ -183,6 +183,16 @@ fn expand_ellipsis<'a>(ndim: usize, key: &'a [IndexItem]) -> Result<(Vec<Expande
         )));
     }
     let fill = ndim - used_axes;
+    // NumPy's iterator takes fewer than 64 arrays, and no result has more than 64 axes.
+    let count = |f: fn(&IndexItem) -> bool| key.iter().filter(|k| f(k)).count();
+    if count(|k| matches!(k, IndexItem::BoolMask(_) | IndexItem::IntArray(_))) >= MAX_NDIM {
+        return Err(Error::index("too many advanced (array) indices"));
+    }
+    let added = count(|k| matches!(k, IndexItem::NewAxis));
+    let dropped = count(|k| matches!(k, IndexItem::Int(_)));
+    if !is_advanced && ndim + added - dropped > MAX_NDIM {
+        return Err(Error::index("number of dimensions must be within [0, 64]"));
+    }
     let mut out = Vec::with_capacity(key.len() + fill);
     let full_slice = || ExpandedItem::Slice {
         start: None,
@@ -516,7 +526,7 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
     let bcast_ndim = bcast_shape.len();
     let final_ndim = bcast_ndim + tail_shape.len();
     if final_ndim > MAX_NDIM {
-        return Err(Error::TooManyDims(final_ndim));
+        return Err(Error::index("number of dimensions must be within [0, 64]"));
     }
 
     let mut final_out_shape = Vec::with_capacity(final_ndim);
@@ -582,6 +592,17 @@ impl Array {
     /// array following NumPy's broadcasting and subspace placement rules.
     pub fn get(&self, key: &[IndexItem]) -> Result<IndexOutput> {
         let (expanded, is_advanced) = expand_ellipsis(self.ndim(), key)?;
+        // Text without a width has no bytes to gather: only the shape matters.
+        if is_advanced && matches!(self.dtype(), DType::Str(0) | DType::Bytes(0)) {
+            return Ok(
+                match Array::zeros(DType::Bool, self.shape(), Order::C)?.get(key)? {
+                    IndexOutput::Array(picked) => {
+                        IndexOutput::Array(Array::zeros(self.dtype(), picked.shape(), Order::C)?)
+                    }
+                    other => other,
+                },
+            );
+        }
         if !is_advanced {
             let (view, used_int) = basic_view(self, &expanded)?;
             // NumPy: `a[()]` on a 0-d array (empty key) yields a scalar too; `a[...]` and `a[0, ...]`
@@ -645,6 +666,15 @@ impl Array {
     pub fn set(&self, key: &[IndexItem], value: IndexValue<'_>) -> Result<()> {
         if !self.is_writeable() {
             return Err(Error::ReadOnly);
+        }
+        // Text without a width has no bytes to write: only the shapes must fit.
+        if let (DType::Str(0) | DType::Bytes(0), IndexValue::Array(src)) = (self.dtype(), &value) {
+            let shape = match self.get(key)? {
+                IndexOutput::Array(target) => target.shape().to_vec(),
+                _ => Vec::new(),
+            };
+            broadcast_value(src, &shape).map_err(|_| Error::no_broadcast(src.shape(), &shape))?;
+            return Ok(());
         }
         let (expanded, is_advanced) = expand_ellipsis(self.ndim(), key)?;
         if !is_advanced {
@@ -913,6 +943,12 @@ pub fn take(a: &Array, indices: &Array, axis: Option<isize>) -> Result<Array> {
         Some(ax) => (a.clone(), resolve_axis(ax, a.ndim())?),
     };
     if src.shape()[ax] == 0 && !indices.is_empty() {
+        let mut shape = src.shape().to_vec();
+        shape.splice(ax..=ax, indices.shape().iter().copied());
+        // An empty result takes no element, so there is nothing to refuse.
+        if shape.iter().product::<usize>() == 0 {
+            return Array::zeros(src.dtype(), &shape, Order::C);
+        }
         return Err(Error::index(
             "cannot do a non-empty take from an empty axes.",
         ));
@@ -970,6 +1006,9 @@ pub fn take_with(
 
 /// Counts how many elements of `a` are non-zero (truthy).
 pub fn count_nonzero(a: &Array) -> Result<usize> {
+    if a.dtype().fields().is_some() {
+        return count_nonzero(&crate::structured::truth(a)?);
+    }
     if !a.dtype().is_numeric() {
         return count_nonzero(&a.astype(DType::Bool)?);
     }

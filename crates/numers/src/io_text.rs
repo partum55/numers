@@ -18,9 +18,14 @@ use crate::structured::{Field, StructLayout};
 
 // Parsing
 
-/// A float, written as NumPy's text readers accept it: `1`, `-2.5e3`, `.5`, `inf`, `NaN`.
+/// A float, written as NumPy's text readers accept it: `1`, `-2.5e3`, `.5`, `inf`, `NaN`, and C's
+/// `nan(chars)`.
 fn real(t: &str) -> Option<f64> {
-    t.parse().ok()
+    t.parse().ok().or_else(|| {
+        let (number, rest) = t.strip_suffix(')')?.split_once('(')?;
+        let payload = rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        number.parse::<f64>().ok().filter(|x| x.is_nan() && payload)
+    })
 }
 
 /// `1`, `2j`, `1+2j`, `(1-2.5e3j)`, as Python's `complex()` reads them.
@@ -558,6 +563,17 @@ fn text_table(mut items: Vec<Element>, dtype: DType, shape: &[usize]) -> Result<
                 })?);
             }
         }
+    }
+    if let DType::VString(spec) = dtype {
+        let values = items
+            .iter()
+            // A converter of `encoding='bytes'` gives latin-1 bytes back.
+            .map(|e| match e {
+                Element::Bytes(b) => Ok(Some(b.iter().map(|&c| char::from(c)).collect())),
+                e => e.text().map(Some),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Array::from_vstrings(spec, &values, shape);
     }
     let widest = |items: &[Element]| -> Result<u32> {
         let mut widest = 1;

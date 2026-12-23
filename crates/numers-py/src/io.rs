@@ -16,11 +16,11 @@ use numers::io::FileKind;
 use numers::io_text::{
     self, Converter, ElementConverter, Encoding, Fmt, GenFromTxt, LoadTxt, SaveTxt,
 };
-use numers::{Array, DType, Element, Error, Scalar, io_binary, io_npz};
+use numers::{Array, DType, Element, Error, Order, Scalar, io_binary, io_npz};
 
 use crate::array::PyArray;
 use crate::convert::{like_call, other_like, sized, to_array, to_array_kept};
-use crate::dtype::to_dtype;
+use crate::dtype::{array_dtype, to_dtype};
 use crate::error::guard;
 use crate::scalar::{coerce, element_of, infer};
 
@@ -32,6 +32,25 @@ fn new(py: Python<'_>, a: Array) -> PyResult<Py<PyAny>> {
 
 fn dtype_or_f64(d: Option<&Obj<'_>>) -> PyResult<DType> {
     d.filter(|d| !d.is_none()).map_or(Ok(DType::F64), to_dtype)
+}
+
+/// [`dtype_or_f64`] with the shape of a subarray dtype, whose axes the array takes after its own,
+/// and the number of elements that shape holds.
+fn item_dtype(d: Option<&Obj<'_>>) -> PyResult<(DType, Vec<usize>, usize)> {
+    let mut shape = Vec::new();
+    let d = array_dtype(d.filter(|d| !d.is_none()), &mut shape)?;
+    let count = shape.iter().product();
+    Ok((d, shape, count))
+}
+
+/// The 1-d `a`, the elements of whole subarrays of `shape`, with the axes of those.
+fn grouped(a: Array, count: usize, shape: &[usize]) -> PyResult<Array> {
+    if shape.is_empty() {
+        return Ok(a);
+    }
+    let full = [&[a.len() / count.max(1)], shape].concat();
+    a.reshape(&full)
+        .ok_or_else(|| PyValueError::new_err("cannot reshape into the subarray dtype"))
 }
 
 fn encoding(e: Option<&str>) -> PyResult<Encoding> {
@@ -465,7 +484,12 @@ pub fn fromstring(
             "The binary mode of fromstring is removed, use frombuffer instead",
         ));
     }
-    let d = dtype_or_f64(dtype)?;
+    let (d, shape, _) = item_dtype(dtype)?;
+    if !shape.is_empty() {
+        return Err(PyValueError::new_err(
+            "don't know how to read character strings with that array type",
+        ));
+    }
     new(
         py,
         guard(py, "fromstring", || {
@@ -484,13 +508,28 @@ pub fn _fromfile(
     sep: &str,
     offset: usize,
 ) -> PyResult<Py<PyAny>> {
-    let d = dtype_or_f64(dtype)?;
-    new(
-        py,
-        guard(py, "fromfile", || {
-            io_binary::fromfile(data, d, self::count(count), sep, offset)
-        })?,
-    )
+    let (d, shape, per) = item_dtype(dtype)?;
+    if !sep.is_empty() && offset != 0 {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "'offset' argument only permitted for binary files",
+        ));
+    }
+    let mut n = self::count(count);
+    if !shape.is_empty() {
+        if !sep.is_empty() {
+            return Err(PyValueError::new_err(
+                "Unable to read character files of that array type",
+            ));
+        }
+        // Whole subarrays only.
+        let size = d.size().saturating_mul(per).max(1);
+        let held = data.len().saturating_sub(offset) / size;
+        n = Some(n.map_or(held, |n| n.min(held)) * per);
+    }
+    let a = guard(py, "fromfile", || {
+        io_binary::fromfile(data, d, n, sep, offset)
+    })?;
+    new(py, grouped(a, per, &shape)?)
 }
 
 /// `frombuffer`: a view of `buffer`'s memory (read-only if the buffer is), `base` set to it.
@@ -511,7 +550,7 @@ pub fn frombuffer(
         kw.set_item("offset", (offset != 0).then_some(offset))?;
         return like_call("frombuffer", like, (buffer,), &kw);
     }
-    let d = dtype_or_f64(dtype)?;
+    let (d, shape, per) = item_dtype(dtype)?;
     let raw = crate::ffi::from_buffer(buffer)?
         .ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("a bytes-like object is required"))?;
     if !raw.is_c_contiguous() {
@@ -523,7 +562,17 @@ pub fn frombuffer(
             "offset must be non-negative and no greater than buffer length",
         ));
     }
-    let size = d.size();
+    let size = d.size().saturating_mul(per);
+    // Records without fields take no bytes: a count says how many.
+    if size == 0
+        && d.fields().is_some()
+        && let Some(n) = self::count(count)
+    {
+        return new(
+            py,
+            guard(py, "frombuffer", || Array::zeros(d, &[n], Order::C))?,
+        );
+    }
     if size == 0 {
         return Err(PyValueError::new_err("itemsize cannot be zero in type"));
     }
@@ -543,8 +592,9 @@ pub fn frombuffer(
     }
     let inner = guard(py, "frombuffer", || {
         raw.view_with_dtype(DType::U8, 0, &[nbytes], &[1])?
-            .view_with_dtype(d, offset as isize, &[n], &[size as isize])
+            .view_with_dtype(d, offset as isize, &[n * per], &[d.size() as isize])
     })?;
+    let inner = grouped(inner, per, &shape)?;
     Ok(Py::new(
         py,
         PyArray {

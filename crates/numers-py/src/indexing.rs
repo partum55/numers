@@ -275,6 +275,13 @@ pub fn putmask(
         )));
     }
     let (m, v) = (arr(mask)?, to_array(values, Some(x.dtype()))?.0);
+    // Raw bytes read as truth values, but NumPy takes no mask of them.
+    if m.dtype().kind_char() == 'V' {
+        return Err(PyTypeError::new_err(format!(
+            "Cannot cast array data from dtype({}) to dtype('bool') according to the rule 'safe'",
+            m.dtype().repr_text()
+        )));
+    }
     guard(py, "putmask", || manip::putmask(&x, &m, &v))
 }
 

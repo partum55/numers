@@ -41,6 +41,13 @@ class IgnoreException(Exception):
 _PLAIN = (dict, str, bytes, type, type(None), _n.dtype)  # compared as a whole, never as arrays
 
 
+def _plain(x, other):
+    """Whether ``x`` is compared as a whole: a string is not when ``other`` is an array of strings."""
+    if isinstance(x, (str, bytes)) and getattr(getattr(other, "dtype", None), "kind", None) in ("S", "U"):
+        return False
+    return isinstance(x, _PLAIN)
+
+
 def _is_array(x):
     """Whether ``x`` is an array, of numers or of another library (and not a class of arrays)."""
     if isinstance(x, type):
@@ -53,9 +60,21 @@ def _check(msg, err_msg):
         raise AssertionError(msg if not err_msg else f"{msg}\n {err_msg}")
 
 
+def _assert_arrays(kind, actual, desired, *args, strict=False, **kwargs):
+    """The message of a failed comparison of the core, or ``None``. As in NumPy, what is masked in either
+    masked array is not compared."""
+    ma = _sys.modules.get("numers.ma")
+    if ma is not None and (isinstance(actual, ma.MaskedArray) or isinstance(desired, ma.MaskedArray)):
+        from . import asarray, broadcast_arrays
+        hidden = ma.getmaskarray(actual) | ma.getmaskarray(desired)
+        actual, desired, hidden = broadcast_arrays(asarray(ma.getdata(actual)), asarray(ma.getdata(desired)), hidden)
+        actual, desired = actual[~hidden], desired[~hidden]
+    return _n._assert(kind, actual, desired, *args, strict=strict, **kwargs)
+
+
 def assert_array_equal(actual, desired, err_msg="", verbose=True, *, strict=False):
     """Raises ``AssertionError`` unless the arrays are equal; NaNs equal each other."""
-    _check(_n._assert("array_equal", actual, desired, strict=strict), err_msg)
+    _check(_assert_arrays("array_equal", actual, desired, strict=strict), err_msg)
 
 
 def _equal_scalars(actual, desired):
@@ -98,7 +117,7 @@ def assert_equal(actual, desired, err_msg="", verbose=True, *, strict=False):
         for k, (a, d) in enumerate(zip(actual, desired)):
             assert_equal(a, d, f"item={k!r}\n{err_msg}", verbose)
     elif ((_is_array(actual) or _is_array(desired))
-          and not isinstance(actual, _PLAIN) and not isinstance(desired, _PLAIN)):
+          and not _plain(actual, desired) and not _plain(desired, actual)):
         assert_array_equal(actual, desired, err_msg, verbose, strict=strict)
     elif not _equal_scalars(actual, desired):
         raise AssertionError(build_err_msg([actual, desired], err_msg, verbose=verbose))
@@ -106,22 +125,21 @@ def assert_equal(actual, desired, err_msg="", verbose=True, *, strict=False):
 
 def assert_allclose(actual, desired, rtol=1e-07, atol=0, equal_nan=True, err_msg="", verbose=True, *, strict=False):
     """Raises ``AssertionError`` unless ``|actual - desired| <= atol + rtol * |desired|`` everywhere."""
-    _check(_n._assert("allclose", actual, desired, rtol, atol, equal_nan, strict), err_msg)
+    _check(_assert_arrays("allclose", actual, desired, rtol, atol, equal_nan, strict=strict), err_msg)
 
 
 def assert_almost_equal(actual, desired, decimal=7, err_msg="", verbose=True):
     """Raises ``AssertionError`` unless the values agree to about ``decimal`` decimal places."""
-    if isinstance(actual, complex) or isinstance(desired, complex):
-        # Part by part, so that a NaN in one does not excuse the other.
-        parts = [(x.real, x.imag) if hasattr(x, "imag") else None for x in (actual, desired)]
-        if None not in parts and not _is_array(actual) and not _is_array(desired):
-            actual, desired = parts
-    _check(_n._assert("almost_equal", actual, desired, decimal=decimal), err_msg)
+    from . import imag, iscomplexobj, real
+    # Part by part, as NumPy does, so that a NaN in one does not excuse the other.
+    complex_ = iscomplexobj(actual) or iscomplexobj(desired)
+    for part in (real, imag) if complex_ else (lambda x: x,):
+        _check(_assert_arrays("almost_equal", part(actual), part(desired), decimal=decimal), err_msg)
 
 
 def assert_array_almost_equal(actual, desired, decimal=6, err_msg="", verbose=True):
     """Raises ``AssertionError`` unless the arrays agree to about ``decimal`` decimal places."""
-    _check(_n._assert("almost_equal", actual, desired, decimal=decimal), err_msg)
+    _check(_assert_arrays("almost_equal", actual, desired, decimal=decimal), err_msg)
 
 
 def assert_array_less(x, y, err_msg="", verbose=True, *, strict=False):

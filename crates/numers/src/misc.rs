@@ -274,7 +274,8 @@ fn is(dtype: DType, kind: Kind) -> bool {
         Kind::RealFloating => k == 'f',
         Kind::ComplexFloating => k == 'c',
         Kind::Numeric => matches!(k, 'i' | 'u' | 'f' | 'c'),
-        Kind::Exact(d) => d == dtype,
+        // Every `StringDType` is one kind, whatever its `na_object`.
+        Kind::Exact(d) => d == dtype || (d.is_vstring() && dtype.is_vstring()),
     }
 }
 

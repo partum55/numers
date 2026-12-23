@@ -90,8 +90,18 @@ impl Array {
         if matches!(dtype, DType::Opaque { size: 0, .. }) {
             return Self::zeros(dtype, shape, order);
         }
-        if matches!(dtype, DType::Opaque { .. }) {
-            return Err(Error::UnsupportedDType { op: "ones", dtype });
+        if !dtype.is_native() {
+            return Self::ones(dtype.native(), shape, order)?.in_order_of(dtype);
+        }
+        // NumPy makes ones of generic datetimes, though no integer converts to one.
+        if let DType::Datetime(unit) = dtype
+            && unit.is_generic()
+        {
+            return Self::filled(dtype, shape, &Scalar::Datetime(1, unit).into(), order);
+        }
+        // Ones of void are the bytes of an integer one.
+        if let DType::Opaque { .. } = dtype {
+            return Self::filled(DType::I64, shape, &Scalar::I64(1).into(), order)?.astype(dtype);
         }
         if !dtype.is_numeric() {
             return Self::filled(dtype, shape, &Scalar::I64(1).into(), order);
@@ -505,6 +515,12 @@ impl Array {
         shape: &[usize],
         strides: &[isize],
     ) -> Result<Self> {
+        // Elements that name strings are not bytes to be read as something else, nor the reverse.
+        if self.dtype.is_vstring() != dtype.is_vstring() {
+            return Err(Error::dtype(
+                "Cannot change data-type for array of references.",
+            ));
+        }
         let offset = (self.offset as isize)
             .checked_add(delta)
             .ok_or(Error::InvalidValue)?;
@@ -738,6 +754,7 @@ impl Array {
             return Ok(out);
         }
         let out = Self::zeros(self.dtype, self.shape(), order)?;
+        crate::vstring::adopt(&out, self);
         let copy_fn = match order {
             Order::C => crate::kernels::shape::copy_strided_c,
             Order::F => crate::kernels::shape::copy_strided_f,
@@ -838,6 +855,11 @@ impl Array {
     /// # Ok::<(), numers::Error>(())
     /// ```
     pub fn from_bytes(dtype: DType, shape: &[usize], bytes: &[u8]) -> Result<Self> {
+        if dtype.is_vstring() {
+            return Err(Error::value(
+                "cannot create an OBJECT array from memory buffer",
+            ));
+        }
         let storage = checked_count(shape)
             .and_then(|n| n.checked_mul(dtype.size()))
             .filter(|&n| n == bytes.len())

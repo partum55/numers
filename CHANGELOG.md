@@ -33,13 +33,29 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - Subarray dtypes on their own (`dtype(('i4', (2, 3)))`, `dtype * n`), taken by `zeros`, `ones`, `empty` and `full`;
   `dtype()` of `bytes` and of `ctypes` types; `var(mean=)` and `std(mean=)` (`numers::reduce::moment_about`);
   `conjugate(out)`, `astype(subok=)`, `shares_memory(max_work=None)`.
+- `numers.dtypes.StringDType` (`dtype('T')`), strings of any length, with `na_object=` and `coerce=`: casts,
+  comparisons, `+`, `*`, sorting, `numers.strings`, pickling (`numers::VString` in Rust). `.npy`, structured fields
+  and `savetxt`, `eye`, `pad`, `genfromtxt` do not take it.
 
 ### Changed
 
 - The `AttributeError` for `object_`, `f2py`, `core`, `get_include` and `test` says why numers leaves them out.
+- Arrays pickle in native byte order, as NumPy's do.
 
 ### Fixed
 
+- Subarray dtypes in `array`, `asarray`, `astype`, `promote_types`, `frombuffer`, `fromfile`, `fromiter` and
+  `zeros_like` and its kin; `numers::structured::parse_subarray` and `into_subarray` in Rust.
+- `array(dtype="c")` splits text into characters, `array(x, "M8[s]")` takes a numers float or bool scalar,
+  `dtype("int0")` says the alias was removed, assignment to `S0`/`U0` fields, `putmask` of raw bytes into bools,
+  `can_cast` of a record of one subarray of records.
+- Strings, raw bytes and records: `dtype=str` in `concatenate`; casts and assignment to `V`; `ones`, `eye`, `nonzero`,
+  `count_nonzero`, logical ufuncs and reductions; `tofile` as text; `bytes_` of a `str`; comparison of a number array
+  with records raises.
+- Times: `gradient`, `clip`, descending `argsort`, assignment of a time to a number, generic `dtype=` of ufuncs.
+- `dtype()` of mapping proxies, `(void, fields)`, byte-swapped and instance `ctypes` types and `__numpy_dtype__`;
+  field lists take names, not titles; `result_type` does not depend on the order of its arguments.
+- `np.rec` arrays iterate as records, `fromrecords` takes nested lists, a record's `flags` are those of its view.
 - `a['x'] = value` drops leading axes of length 1 of `value`, and builds nothing as large as `a` for a value that
   is broadcast.
 - `numers.testing.assert_array_equal` takes NaT as equal to NaT, `shuffle` works on strings and records, `byteswap`
@@ -136,6 +152,16 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `tri`, `tril`, `triu` and the triangle indices count a float size or diagonal as NumPy does, and `rot90` takes a
   `k` of any size. A datetime parsing error shows at most 100 characters of the text.
 - `linspace` into `float16` no longer rounds its values down to whole numbers.
+- `numers.testing` failure messages list where the mismatches are and name `inf` mismatches, as NumPy 2.5 does;
+  masked elements are skipped, and `assert_almost_equal` checks the real and imaginary parts apart.
+- NEP 13 overrides: the arguments are asked in NumPy's order, `__array_ufunc__ = None` refuses ufuncs, and the
+  functions of `numers.strings` can be overridden.
+- As in NumPy: `real`/`imag` of any dtype and of big-endian complex arrays, keeping subclasses; `cholesky` gives a
+  real diagonal; `fromfile` of a file object reads from its position; `tofile(format=)` must be ASCII; `loadtxt`
+  parses `nan(...)`; `arange` takes 0-d arrays and refuses months with days; long datetime years parse;
+  `subtract.reduce` of datetimes is a `TypeError`; `count_nonzero(axis=)` of strings; an empty `take` from an empty
+  axis; too many index dimensions raise `IndexError`; `argmax`/`argmin` with `keepdims=True` and `out=` over the
+  flattened array.
 
 ## [1.1.0] - 2026-12-21
 

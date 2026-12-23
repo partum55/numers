@@ -63,11 +63,17 @@ def _defers(b):
 
 
 def _binary(name):
+    def repeats(a, b):
+        # An integer times text repeats the text, as in NumPy.
+        return name == "multiply" and isinstance(b, (str, _b.bytes)) and isinstance(a, integer)
+
     def op(a, b):
+        if repeats(a, b):
+            return b * a.__index__()
         return NotImplemented if _defers(b) else _n._ufunc(name, a, b)
 
     def rop(a, b):
-        return _n._ufunc(name, b, a)
+        return b * a.__index__() if repeats(a, b) else _n._ufunc(name, b, a)
 
     return op, rop
 
@@ -76,8 +82,8 @@ def _equality(name):
     ufunc = _binary(name)[0]
 
     def op(a, b):
-        if isinstance(b, (str, _b.bytes)) and not isinstance(a, (str, _b.bytes)):
-            return bool(name == "not_equal")  # text never equals a number, as in NumPy
+        if b is None or isinstance(b, (str, _b.bytes)) and not isinstance(a, (str, _b.bytes)):
+            return bool(name == "not_equal")  # text and None never equal a number, as in NumPy
         return ufunc(a, b)
 
     return op
@@ -547,6 +553,8 @@ class bytes_(bytes, character):
     __slots__ = ()
 
     def __new__(cls, *args, **kwargs):
+        if len(args) == 1 and isinstance(args[0], str) and not kwargs:
+            args = (args[0].encode("ascii"),)
         try:
             return bytes.__new__(cls, *args, **kwargs)
         except (TypeError, ValueError):  # not what `bytes` takes: an array of a sequence, as in NumPy
@@ -668,6 +676,8 @@ class void(flexible):
     def _v(self):
         return self._a.item()
 
+    flags = property(lambda self: self._a.flags)  # a record of an array is a view of it, writeable as it is
+
     def item(self, *args):
         return self._a.item(*args)
 
@@ -701,6 +711,11 @@ class void(flexible):
         if isinstance(key, list):
             return v[()]
         return v[()] if v.ndim == 0 else v
+
+    def __delitem__(self, key):
+        if self.dtype.names is None:
+            raise IndexError("can't index void scalar without fields")
+        raise ValueError("cannot delete scalar field")
 
     def __setitem__(self, key, value):
         self._a[self._name(key)] = value

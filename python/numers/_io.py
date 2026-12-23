@@ -264,4 +264,22 @@ def fromfile(file, dtype=float, count=-1, sep="", offset=0, *, like=None):
     if like is not None:
         kwargs = {"dtype": dtype, "count": count, "sep": sep, "offset": offset}
         return _interop._like(fromfile, like, (file,), kwargs)
-    return _n._fromfile(_read(file), dtype, count, sep, offset)
+    if not hasattr(file, "fileno"):
+        return _n._fromfile(_read(file), dtype, count, sep, offset)
+    file.fileno()  # NumPy reads the descriptor, so ``io.BytesIO``, which has none, raises an ``OSError``
+    want = -1
+    if not sep:
+        start = file.tell()  # unseekable files raise, as in NumPy
+        if offset:
+            file.seek(start + offset)
+            offset = 0
+        if count >= 0:
+            want = count * _n.dtype(dtype if dtype is not None else float).itemsize
+    data = file.read(want)
+    while 0 <= len(data) < want:  # an unbuffered file may give less than asked for
+        more = file.read(want - len(data))
+        if not more:
+            break
+        data += more
+    data = data.encode() if isinstance(data, str) else data
+    return _n._fromfile(data, dtype, count, sep, offset)

@@ -153,7 +153,7 @@ impl fmt::Display for Error {
             Error::CastError { from, to } => {
                 write!(f, "cannot cast {from} to {to}")
             }
-            Error::Overflow => write!(f, "integer or size overflow"),
+            Error::Overflow => write!(f, "Overflow: an integer or size is too large"),
             Error::FloatingPointError(flags) => {
                 write!(f, "floating-point error encountered: {flags}")
             }

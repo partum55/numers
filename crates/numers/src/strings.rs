@@ -211,6 +211,10 @@ pub(crate) fn write(e: &Element, to: DType, out: &mut Vec<u8>) -> Result<()> {
             held = crate::float128::text(*x);
             &held
         }
+        Element::Missing(spec) => {
+            held = spec.na_text().to_string();
+            &held
+        }
         Element::Record(r) => {
             return Err(Error::NotYet {
                 op: "strings made of records",

@@ -146,6 +146,8 @@ def ascontiguousarray(a, dtype=None, *, like=None):
 
 def _reconstruct(shape, typestr, data):
     """Unpickles an ``Array``."""
+    if isinstance(data, list):  # variable-width strings, whose bytes mean nothing apart
+        return array(data, dtype=typestr).reshape(shape)
     return _numers._frombytes(data, typestr, shape)
 
 

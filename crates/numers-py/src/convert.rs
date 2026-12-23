@@ -5,22 +5,26 @@
 
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::{
-    PyIndexError, PyMemoryError, PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError,
-    PyZeroDivisionError,
+    PyIndexError, PyMemoryError, PyNotImplementedError, PyOverflowError, PyRuntimeError,
+    PyTypeError, PyValueError, PyZeroDivisionError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySequence, PySlice, PyString, PyTuple,
-    PyType,
+    PyBytes, PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySequence, PySlice, PyString,
+    PyTuple, PyType,
 };
 
 use numers::index::IndexItem;
-use numers::{Array, CopyOrder, DType, Element, INTP, MAX_NDIM, Order, Scalar, TimeUnit};
+use numers::{
+    Array, CopyOrder, DType, Element, Field, INTP, MAX_NDIM, Order, Scalar, StructLayout, TimeUnit,
+};
 
 use crate::array::PyArray;
-use crate::dtype::{array_dtype, to_dtype};
+use crate::dtype::{array_dtype, shaped_dtype, to_dtype};
 use crate::error::{check_imaginary, guard, guard_casts, guard_sized, unsupported};
-use crate::scalar::{builtin, coerce, element_builtin, element_of, infer, is_number, is_scalar};
+use crate::scalar::{
+    assigned_scalar, builtin, coerce, element_builtin, element_of, infer, is_number, is_scalar,
+};
 
 /// `obj` as an array to compute with: [`to_array_kept`], with elements in the other byte order
 /// converted to native (a copy, which nothing owns).
@@ -53,7 +57,23 @@ pub fn to_array_kept(
     if let Ok(a) = obj.cast::<PyArray>() {
         return Ok((a.borrow().inner.clone(), Some(obj.clone().unbind())));
     }
+    if let Some(DType::VString(spec)) = dtype
+        && crate::vstring::is_leaf(obj)?
+    {
+        let value = crate::vstring::value(obj, spec)?;
+        return Ok((crate::vstring::array(py, &[value], spec, &[])?, None));
+    }
     if let Some(a) = plain_numbers(obj, dtype)? {
+        return Ok((a, None));
+    }
+    // `array(scalar, dtype)` of a numers scalar casts it, as `astype` does.
+    if let Some(d) = dtype.filter(|d| d.is_numeric() || d.is_time())
+        && is_scalar(obj)?
+        && let Some(s) = infer(obj)?
+        && (d.is_numeric() || s.dtype().is_numeric())
+    {
+        check_imaginary(py, s.dtype(), d)?;
+        let a = guard_casts(py, "astype", 1, || Array::from_scalar(s)?.astype(d))?;
         return Ok((a, None));
     }
     if let Some(d) = dtype.filter(|d| !d.is_numeric())
@@ -66,6 +86,15 @@ pub fn to_array_kept(
             guard(py, "array", || Array::from_bytes(d, &[], &bytes))?,
             None,
         ));
+    }
+    // A numers scalar goes into raw bytes as it is laid out.
+    if let Some(d) = dtype.filter(|d| is_raw(*d) && d.size() > 0)
+        && is_scalar(obj)?
+    {
+        let mut bytes = Vec::new();
+        write_value(obj, d, &mut bytes)?;
+        let a = guard(py, "array", || Array::from_bytes(d, &[], &bytes))?;
+        return Ok((a, None));
     }
     let number = match dtype {
         Some(d) if is_number(obj)? => Some(coerce(obj, d)?),
@@ -88,12 +117,22 @@ pub fn to_array_kept(
                 guard(py, "array", || e.to_array(DType::F128)?.astype(d))?
             }
             (None, e) => guard(py, "array", || e.to_array(e.dtype()))?,
-            (Some(_), Element::Scalar(_)) => unreachable!("infer takes every Scalar"),
+            (Some(_), Element::Scalar(_) | Element::Missing(_)) => {
+                unreachable!("infer takes every Scalar, and no Python value is missing")
+            }
         };
         return Ok((a, None));
     }
     if let Ok(it) = obj.cast::<crate::flat::FlatIter>() {
         return it.borrow().ravel(py);
+    }
+    // A NumPy array of variable-width strings, which has no buffer to share.
+    if let Some(of) = obj.getattr_opt("dtype")?
+        && let Some(kind) = of.getattr_opt("kind")?
+        && kind.extract::<String>().is_ok_and(|k| k == "T")
+    {
+        let of = to_dtype(&of)?;
+        return to_array_kept(&obj.call_method0("tolist")?, Some(of));
     }
     if let Some(a) = foreign(obj)? {
         return Ok((a, Some(obj.clone().unbind())));
@@ -112,6 +151,12 @@ pub fn to_array_kept(
         && (obj.cast::<PySequence>().is_ok()
             || kind.hasattr("__len__")? && kind.hasattr("__getitem__")?)
     {
+        // Without a length its items would be read for ever.
+        if obj.len().is_err() {
+            return Err(PyValueError::new_err(
+                "setting an array element with a sequence.",
+            ));
+        }
         return Ok((from_sequence(obj, dtype, MAX_NDIM)?, None));
     }
     Err(PyTypeError::new_err(format!(
@@ -243,6 +288,7 @@ fn gather(
 /// `bytes` or record, a tuple for a structured dtype, a `datetime` object or `None` for a time.
 fn is_leaf(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<bool> {
     let special = match dtype {
+        Some(DType::VString(_)) => return crate::vstring::is_leaf(obj),
         Some(DType::Struct(_)) => obj.is_instance_of::<PyTuple>(),
         Some(d) if d.is_time() => obj.is_none() || time_object(obj)?.is_some(),
         _ => false,
@@ -317,21 +363,20 @@ pub fn write_value(obj: &Bound<'_, PyAny>, dtype: DType, out: &mut Vec<u8>) -> P
                 None => obj.clone(),
             };
             let mut part = Vec::with_capacity(f.size());
-            if f.shape.is_empty() || is_leaf(&item, Some(f.dtype))? {
-                write_value(&item, f.dtype, &mut part)?;
-                part = part.repeat(f.shape.iter().product());
-            } else {
-                let a = to_array(&item, Some(f.dtype))?.0;
-                let a = guard(py, "setitem", || a.astype(f.dtype)?.broadcast_to(&f.shape))?;
-                part.extend(a.element_bytes().concat());
-            }
+            write_subarray(&item, f.dtype, &f.shape, &mut part)?;
             parts.push(part);
         }
         return numers::structured::write_record(layout, &parts, out).map_err(err);
     }
     if dtype.is_numeric() {
-        let s = coerce(obj, dtype)?;
+        let s = assigned_scalar(obj, dtype)?;
         return Element::Scalar(s).write(dtype, out).map_err(err);
+    }
+    if is_raw(dtype) && is_scalar(obj)? {
+        let a = to_array(obj, None)?.0;
+        return Element::Bytes(a.element_bytes().concat())
+            .write(dtype, out)
+            .map_err(err);
     }
     let e = match element_of(obj)? {
         Some(e) => e,
@@ -365,6 +410,81 @@ pub fn write_value(obj: &Bound<'_, PyAny>, dtype: DType, out: &mut Vec<u8>) -> P
     e.write(dtype, out).map_err(err)
 }
 
+/// Raw bytes without fields (`V8`).
+fn is_raw(d: DType) -> bool {
+    d.kind_char() == 'V' && d.fields().is_none()
+}
+
+/// Appends the bytes of a subarray of `shape` with the value `obj`: one element in every place,
+/// or a sequence broadcast over them.
+fn write_subarray(
+    obj: &Bound<'_, PyAny>,
+    dtype: DType,
+    shape: &[usize],
+    out: &mut Vec<u8>,
+) -> PyResult<()> {
+    if shape.is_empty() || is_leaf(obj, Some(dtype))? {
+        let mut one = Vec::with_capacity(dtype.size());
+        write_value(obj, dtype, &mut one)?;
+        out.extend(one.repeat(shape.iter().product()));
+    } else {
+        let a = to_array(obj, Some(dtype))?.0;
+        let a = guard(obj.py(), "setitem", || a.astype(dtype)?.broadcast_to(shape))?;
+        out.extend(a.element_bytes().concat());
+    }
+    Ok(())
+}
+
+/// A new array for the subarray dtype `(dtype, sub)`: each element of `obj`, where a tuple is one
+/// element, fills a subarray, whose axes come last.
+fn subarrays(obj: &Bound<'_, PyAny>, dtype: DType, sub: &[usize], ndmax: usize) -> PyResult<Array> {
+    let py = obj.py();
+    let err = |e| numers_err(py, e);
+    if !(obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>()) {
+        let a = to_array(obj, None)?.0;
+        check_imaginary(py, a.dtype(), dtype)?;
+        return guard_casts(py, "array", a.len(), || {
+            numers::structured::into_subarray(&a, dtype, sub)
+        });
+    }
+    // Read as records are, so that a tuple is an element and not a dimension.
+    let element = Field {
+        shape: sub.to_vec(),
+        ..Field::new("", dtype)
+    };
+    let record = StructLayout::packed(vec![element], false).map_err(err)?;
+    let (mut shape, mut leaf_depth, mut leaves) = (Vec::new(), None, Vec::new());
+    discover(
+        obj,
+        Some(record),
+        0,
+        ndmax,
+        &mut shape,
+        &mut leaf_depth,
+        &mut leaves,
+    )?;
+    let count = sub.iter().product();
+    let mut bytes = Vec::new();
+    for leaf in &leaves {
+        let element = match leaf {
+            Leaf::Obj(o) => {
+                write_subarray(o, dtype, sub, &mut bytes)?;
+                continue;
+            }
+            Leaf::Elem(s) => Element::Scalar(*s),
+            Leaf::Item(e) => e.clone(),
+        };
+        let mut one = Vec::with_capacity(dtype.size());
+        element.write(dtype, &mut one).map_err(err)?;
+        bytes.extend(one.repeat(count));
+    }
+    shape.extend_from_slice(sub);
+    if bytes.is_empty() {
+        return guard(py, "array", || Array::zeros(dtype, &shape, Order::C));
+    }
+    guard(py, "array", || Array::from_bytes(dtype, &shape, &bytes))
+}
+
 /// `dtype` with the width or unit that NumPy finds in `leaves`, where it has none itself.
 pub fn resolve(dtype: DType, leaves: &[Bound<'_, PyAny>]) -> PyResult<DType> {
     let Some(first) = leaves.first() else {
@@ -390,7 +510,7 @@ pub fn resolve(dtype: DType, leaves: &[Bound<'_, PyAny>]) -> PyResult<DType> {
                     }
                     Some(Element::Scalar(s)) => numers::strings::scalar_text(s).len(),
                     Some(Element::Float128(_)) => 48,
-                    Some(Element::Record(_)) | None => {
+                    Some(Element::Record(_) | Element::Missing(_)) | None => {
                         return Err(unsupported(format!(
                             "object ({})",
                             crate::error::repr(leaf)
@@ -520,11 +640,11 @@ fn discover<'py>(
     if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() && !record {
         let seq = obj.cast::<PySequence>()?;
         let n = seq.len()?;
-        if depth == MAX_NDIM {
-            return Err(numers_err(obj.py(), numers::Error::TooManyDims(depth + 1)));
-        }
         if depth == ndmax {
             return Err(too_deep());
+        }
+        if depth == MAX_NDIM {
+            return Err(numers_err(obj.py(), numers::Error::TooManyDims(depth + 1)));
         }
         if leaf_depth.is_some_and(|d| d <= depth) {
             return Err(ragged(shape, depth));
@@ -540,6 +660,12 @@ fn discover<'py>(
         }
         for item in seq.try_iter()? {
             discover(&item?, want, depth + 1, ndmax, shape, leaf_depth, leaves)?;
+            // An item may change the list it is in while it is read.
+            if seq.len()? != n {
+                return Err(PyRuntimeError::new_err(
+                    "a sequence changed its length while an array was made from it",
+                ));
+            }
         }
         return Ok(());
     }
@@ -554,7 +680,7 @@ fn discover<'py>(
         return Ok(());
     }
     let a = to_array(obj, None)?.0;
-    if depth + a.ndim() > ndmax && ndmax < MAX_NDIM {
+    if depth + a.ndim() > ndmax {
         return Err(too_deep());
     }
     check_leaf(depth, a.shape(), shape, leaf_depth)?;
@@ -704,7 +830,7 @@ fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>, ndmax: usize) -> 
         .expect("a new array is contiguous");
     for (i, leaf) in leaves.iter().enumerate() {
         let s = match leaf {
-            Leaf::Obj(o) => coerce(o, dtype)?,
+            Leaf::Obj(o) => assigned_scalar(o, dtype)?,
             Leaf::Elem(s) => s.cast_unsafe(dtype).map_err(|e| numers_err(py, e))?,
             Leaf::Item(e) => {
                 let mut bytes = Vec::new();
@@ -744,12 +870,13 @@ fn stacked_arrays(
     let Some(first) = arrays.first() else {
         return Ok(None);
     };
-    let numeric = |a: &Array| a.dtype().is_numeric();
+    // Numbers, or variable-width strings, whose dtype their elements alone would not keep.
+    let numeric = |a: &Array| a.dtype().is_numeric() || a.dtype().is_vstring();
     if first.ndim() + 1 > ndmax
         || !arrays
             .iter()
             .all(|a| numeric(a) && a.shape() == first.shape())
-        || dtype.is_some_and(|d| !d.is_numeric())
+        || dtype.is_some_and(|d| !(d.is_numeric() || d.is_vstring()))
     {
         return Ok(None);
     }
@@ -785,6 +912,21 @@ fn from_leaves(
     shape: &[usize],
     leaves: &[Leaf<'_>],
 ) -> PyResult<Array> {
+    if let DType::VString(spec) = dtype {
+        let values = leaves
+            .iter()
+            .map(|leaf| match leaf {
+                Leaf::Obj(o) => crate::vstring::value(o, spec),
+                Leaf::Elem(s) => Ok(Some(numers::strings::scalar_text(*s))),
+                Leaf::Item(Element::Missing(from)) => Ok(from
+                    .na
+                    .map(|na| na.text().to_string())
+                    .filter(|_| spec.na.is_none())),
+                Leaf::Item(e) => e.text().map(Some).map_err(|e| numers_err(py, e)),
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        return crate::vstring::array(py, &values, spec, shape);
+    }
     let objects: Vec<Bound<'_, PyAny>> = leaves
         .iter()
         .filter_map(|l| match l {
@@ -792,7 +934,13 @@ fn from_leaves(
             _ => None,
         })
         .collect();
-    let mut dtype = resolve(dtype, &objects)?;
+    // `array([], dtype="V")` has NumPy's default width.
+    let mut dtype = match dtype {
+        DType::Opaque { size: 0, .. } if leaves.is_empty() => {
+            DType::opaque(8, 1).map_err(|e| numers_err(py, e))?
+        }
+        _ => resolve(dtype, &objects)?,
+    };
     for leaf in leaves {
         // Elements of arrays have their own widths and units.
         let d = match leaf {
@@ -863,7 +1011,21 @@ pub fn _asarray<'py>(
     subok: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = obj.py();
-    let want = dtype.map(to_dtype).transpose()?;
+    // NumPy's legacy `c`: a text is a sequence of its characters, each a `S1`.
+    let (obj, dtype) = match dtype {
+        Some(d) if d.cast::<PyString>().is_ok_and(|d| d == "c") => (
+            &characters(obj, 0)?,
+            Some(&PyString::new(py, "S1").into_any()),
+        ),
+        _ => (obj, dtype),
+    };
+    let (want, sub) = match dtype {
+        Some(d) => {
+            let (d, sub) = shaped_dtype(d, false)?;
+            (Some(d), sub)
+        }
+        None => (None, Vec::new()),
+    };
     let order = parse_order(order)?;
     let ndmax = usize::try_from(ndmax)
         .ok()
@@ -880,7 +1042,9 @@ pub fn _asarray<'py>(
     }
     let record = want.is_some_and(|d| d.fields().is_some());
     let nested = obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() && !record;
-    let (a, base) = if nested && ndmax < MAX_NDIM {
+    let (a, base) = if let Some(d) = want.filter(|_| !sub.is_empty()) {
+        (subarrays(obj, d.native(), &sub, ndmax)?, None)
+    } else if nested && ndmax < MAX_NDIM {
         (from_sequence(obj, want.map(DType::native), ndmax)?, None)
     } else {
         to_array_kept(obj, want)?
@@ -900,7 +1064,7 @@ pub fn _asarray<'py>(
         CopyOrder::F => !a.is_f_contiguous(),
         _ => false,
     };
-    if copy == Some(false) && (cast || reorder) {
+    if copy == Some(false) && (cast || reorder || !sub.is_empty()) {
         return Err(PyValueError::new_err(
             "Unable to avoid copy while creating an array as requested.",
         ));
@@ -922,7 +1086,11 @@ pub fn _asarray<'py>(
     if reorder || (copy == Some(true) && base.is_some() && !cast) {
         out = guard(py, "array", || out.try_copy_with(order))?;
     }
-    let changed = cast || reorder || (copy == Some(true) && base.is_some()) || out.ndim() < ndmin;
+    let changed = cast
+        || !sub.is_empty()
+        || reorder
+        || (copy == Some(true) && base.is_some())
+        || out.ndim() < ndmin;
     if out.ndim() < ndmin {
         let pad = ndmin - out.ndim();
         let shape: Vec<usize> = std::iter::repeat_n(1, pad)
@@ -1311,7 +1479,7 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
     let held = masked_element(value, Some(a.dtype()))?;
     let value = held.as_ref().unwrap_or(value);
     if a.dtype().is_numeric() && is_number(value)? {
-        let s = coerce(value, a.dtype())?;
+        let s = assigned_scalar(value, a.dtype())?;
         return guard_sized(py, "setitem", a.len(), || a.set(key, IndexValue::Scalar(s)));
     }
     let v = assigned(py, a, key, value, a.dtype())?;
@@ -1334,7 +1502,9 @@ pub fn assigned(
     let nested = !element
         && (value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() && !record);
     let check = |depth| guard(py, "setitem", || a.check_sequence_assignment(key, depth));
-    let v = match to_array(value, Some(dtype)) {
+    // Text without a width takes any value and holds none of it.
+    let empty = matches!(dtype, DType::Str(0) | DType::Bytes(0));
+    let v = match to_array(value, (!empty).then_some(dtype)) {
         Ok(v) => v.0,
         Err(e) => {
             if nested {
@@ -1342,6 +1512,13 @@ pub fn assigned(
             }
             return Err(e);
         }
+    };
+    // A record takes an array of one record, as NumPy broadcasts it.
+    let v = match element && record && v.ndim() > 0 && v.len() == 1 {
+        true => guard(py, "setitem", || {
+            v.reshape(&[]).ok_or(numers::Error::InvalidValue)
+        })?,
+        false => v,
     };
     if v.ndim() > 0 && element {
         return Err(PyValueError::new_err(
@@ -1357,6 +1534,27 @@ pub fn assigned(
         true => guard_casts(py, "setitem", v.len(), || v.astype(dtype))?,
         false => v,
     })
+}
+
+/// `obj` with every `str` and `bytes` that is not one character made a list of its characters.
+fn characters<'py>(obj: &Bound<'py, PyAny>, depth: usize) -> PyResult<Bound<'py, PyAny>> {
+    let py = obj.py();
+    let text = obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>();
+    let items = if text && obj.len()? != 1 {
+        (0..obj.len()?)
+            .map(|i| obj.get_item(PySlice::new(py, i as isize, i as isize + 1, 1)))
+            .collect::<PyResult<Vec<_>>>()?
+    } else if (obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>())
+        // Past the most dimensions the array refuses it, and a list may hold itself.
+        && depth <= MAX_NDIM
+    {
+        obj.try_iter()?
+            .map(|item| characters(&item?, depth + 1))
+            .collect::<PyResult<_>>()?
+    } else {
+        return Ok(obj.clone());
+    };
+    Ok(PyList::new(py, items)?.into_any())
 }
 
 /// How many axes nested lists and tuples reach, counting those of arrays inside them: deeper
@@ -1413,7 +1611,15 @@ pub fn arange(
         return like_call("arange", like, args, &kw);
     }
     let _ = device;
-    let dtype = dtype.map(to_dtype).transpose()?;
+    let dtype = match dtype.map(|d| shaped_dtype(d, false)).transpose()? {
+        Some((d, sub)) if sub.is_empty() => Some(d),
+        Some(_) => {
+            return Err(PyTypeError::new_err(
+                "arange() not supported for inputs with DType <class 'numers.dtype'>",
+            ));
+        }
+        None => None,
+    };
     let number = |o: &Bound<'_, PyAny>, dated: bool| {
         // Dates as text, for a datetime dtype or after a datetime start.
         let dated = dated || matches!(dtype, Some(DType::Datetime(_)));
@@ -1422,11 +1628,26 @@ pub fn arange(
                 .map_err(|e| crate::error::to_py(py, e, "arange"))?;
             return Ok(Scalar::Datetime(v, unit));
         }
-        let s = infer(o).map_err(|e| match e.is_instance_of::<PyOverflowError>(py) {
-            true => PyValueError::new_err("Maximum allowed size exceeded"),
-            false => e,
-        })?;
+        // A 0-d array stands for its element, a datetime one too.
+        let element = o.cast::<PyArray>().ok().and_then(|a| {
+            let a = a.borrow();
+            (a.inner.ndim() == 0)
+                .then(|| a.inner.get_scalar(&[]).ok())
+                .flatten()
+        });
+        let s = match element {
+            Some(s) => Some(s),
+            None => infer(o).map_err(|e| match e.is_instance_of::<PyOverflowError>(py) {
+                true => PyValueError::new_err("Maximum allowed size exceeded"),
+                false => e,
+            })?,
+        };
         s.ok_or_else(|| {
+            if o.is_instance_of::<PyString>() || o.is_instance_of::<PyBytes>() {
+                return PyTypeError::new_err(
+                    "arange() not supported for inputs with DType <class 'numers.dtype'>",
+                );
+            }
             PyTypeError::new_err(format!(
                 "unsupported arange value {}",
                 crate::error::repr(o)

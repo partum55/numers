@@ -110,16 +110,15 @@ fn complex_part(a: &Array, at: usize) -> Result<Array> {
 
 /// `numpy.real`: returns a zero-copy view of the real part for complex arrays, or a view/clone for real arrays.
 pub fn real(a: &Array) -> Result<Array> {
-    a.dtype().native().numeric("real")?;
     match real_dtype(a.dtype().native()) {
         Some(_) => complex_part(a, 0),
         None => Ok(a.clone()),
     }
 }
 
-/// `numpy.imag`: returns a zero-copy view of the imaginary part for complex arrays, or read-only zeros for real arrays.
+/// `numpy.imag`: returns a zero-copy view of the imaginary part for complex arrays, or read-only zeros
+/// (empty strings, say) of the same dtype for others.
 pub fn imag(a: &Array) -> Result<Array> {
-    a.dtype().native().numeric("imag")?;
     match real_dtype(a.dtype().native()) {
         Some(_) => complex_part(a, 1),
         None => {
@@ -185,7 +184,9 @@ pub fn real_if_close(a: &Array, tol: f64) -> Result<Option<Array>> {
 /// `numpy.conjugate`: complex conjugate for complex arrays, or value copy for real numeric arrays.
 pub fn conj(a: &Array, out: Option<&Array>) -> Result<Array> {
     let d = a.dtype();
-    d.numeric("conj")?;
+    if !d.is_numeric() {
+        return Err(Error::Type("cannot conjugate non-numeric dtype".into()));
+    }
     let target = match out {
         Some(o) => {
             if !o.is_writeable() {
@@ -604,7 +605,7 @@ mod tests {
         let z0 = Array::from_scalar(Scalar::F64(1.0)).unwrap();
         assert!(sort_complex(&z0).is_err());
         let op = Array::zeros(DType::opaque(8, 8).unwrap(), &[2], Order::C).unwrap();
-        assert!(matches!(real(&op).unwrap_err(), Error::NotYet { .. }));
-        assert!(matches!(conj(&op, None).unwrap_err(), Error::NotYet { .. }));
+        assert_eq!(real(&op).unwrap().dtype(), op.dtype());
+        assert!(matches!(conj(&op, None).unwrap_err(), Error::Type(_)));
     }
 }

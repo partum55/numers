@@ -86,6 +86,11 @@ fn join<const N: usize, const H: usize>(re: [u8; H], im: [u8; H]) -> [u8; N] {
 /// The elements of `a` in C order as native-endian bytes.
 pub(crate) fn encode(a: &Array) -> Result<Vec<u8>> {
     crate::memory::check(a.len(), a.itemsize().max(16))?;
+    if a.dtype().is_vstring() {
+        return Err(Error::value(
+            "cannot write StringDType elements as raw bytes, which mean nothing without their array",
+        ));
+    }
     Ok(match a.dtype() {
         DType::Bool => encode_as(a, |b: RawBool| [b.0]),
         DType::I8 => encode_as(a, i8::to_ne_bytes),
@@ -203,14 +208,21 @@ pub fn tofile(mut w: impl Write, a: &Array, sep: &str, format: &str) -> Result<(
     if sep.is_empty() {
         return w.write_all(&encode(a)?).map_err(io_err);
     }
-    if !a.dtype().is_time() {
+    let flat = a.try_copy(crate::layout::Order::C)?;
+    // Text is written as it is; `format` can only say so again.
+    let text = matches!(a.dtype(), DType::Str(_)) && matches!(format, "" | "%s");
+    let mut strings = if text { flat.to_strings()? } else { Vec::new() }.into_iter();
+    if !text && !a.dtype().is_time() {
         a.dtype().numeric("writing as text")?;
     }
-    let flat = a.try_copy(crate::layout::Order::C)?;
     let mut out = String::new();
     for i in 0..flat.len() {
         if i > 0 {
             out.push_str(sep);
+        }
+        if let Some(s) = strings.next() {
+            out.push_str(&s);
+            continue;
         }
         let x = flat.item_flat(i)?;
         out += &if format.is_empty() {
@@ -218,6 +230,17 @@ pub fn tofile(mut w: impl Write, a: &Array, sep: &str, format: &str) -> Result<(
         } else {
             format_printf(format, &[x])?
         };
+    }
+    // NumPy writes text files in ASCII.
+    if let Some(at) = out.chars().position(|c| !c.is_ascii()) {
+        return Err(Error::Codec {
+            encode: true,
+            encoding: "ascii",
+            input: out.chars().map(u32::from).collect(),
+            start: at,
+            end: at + 1,
+            reason: "ordinal not in range(128)".into(),
+        });
     }
     w.write_all(out.as_bytes()).map_err(io_err)
 }

@@ -205,7 +205,7 @@ def test_emath_two_arguments():
 
 def test_dtype_classes():
     for name in np.dtypes.__all__:
-        if name in ("ObjectDType", "StringDType", "register_dlpack_dtype"):
+        if name in ("ObjectDType", "register_dlpack_dtype"):
             assert not hasattr(nr.dtypes, name)
             continue
         cls = getattr(nr.dtypes, name)

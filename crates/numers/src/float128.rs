@@ -212,6 +212,7 @@ pub(crate) fn write(value: &Element, out: &mut Vec<u8>) -> Result<()> {
         Element::Str(s) => parse(s)?,
         Element::Bytes(b) => parse(&String::from_utf8_lossy(b))?,
         Element::Scalar(s) => values(&cast(&Array::from_scalar(*s)?, DType::F128)?)?[0],
+        Element::Missing(spec) => parse(&spec.na_text())?,
         Element::Record(_) => return Err(Error::InvalidValue),
     };
     out.extend_from_slice(&x.to_bits().to_ne_bytes());

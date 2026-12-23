@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 
 use crate::Array;
 use crate::create::{ScalarConv, cast_checked_array, cast_into_array, intp_from_isize};
+use crate::datetime::{NAT, TimeUnit};
 use crate::dtype::{Casting, DType, INTP, can_cast, promote_types};
 use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
@@ -412,6 +413,9 @@ fn equal_broadcast_check(a: &Array, b: &Array, equal_nan: bool) -> Result<bool> 
             .for_each_strided::<RawBool>(|v| all &= bool::from(v))?;
         return Ok(all);
     }
+    if equal_nan && (a.dtype().is_vstring() || b.dtype().is_vstring()) {
+        return all_equal_nan(a, b);
+    }
     if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
         return all_equal(a, b);
     }
@@ -499,6 +503,20 @@ fn all_equal(a: &Array, b: &Array) -> Result<bool> {
     let mut all = true;
     eq.for_each_strided::<RawBool>(|v| all &= bool::from(v))?;
     Ok(all)
+}
+
+/// [`all_equal`] with `equal_nan`: missing strings that are like NaN equal each other.
+fn all_equal_nan(a: &Array, b: &Array) -> Result<bool> {
+    let shape = crate::layout::broadcast_many(&[a.shape(), b.shape()])?;
+    let x = crate::vstring::nan_places(a, &shape)?;
+    let y = crate::vstring::nan_places(b, &shape)?;
+    let eq = call(Ufunc::Equal, &[Arg::Array(a), Arg::Array(b)], None)?.array;
+    let mut held = Vec::with_capacity(eq.len());
+    eq.for_each_strided::<RawBool>(|v| held.push(bool::from(v)))?;
+    Ok(held
+        .iter()
+        .zip(x.iter().zip(&y))
+        .all(|(&h, (&x, &y))| h || (x && y)))
 }
 
 /// The numeric set routine `f` run on the ranks of `a` and `b`, of which one is not numeric
@@ -943,6 +961,34 @@ impl GradCoeffs {
     }
 }
 
+/// [`gradient`] of datetimes or timedeltas: timedeltas of the same unit, cut towards zero.
+fn time_gradient(
+    f: &Array,
+    unit: TimeUnit,
+    spacing: &[Spacing],
+    axes: &[isize],
+    edge_order: usize,
+) -> Result<Vec<Array>> {
+    let counts: Vec<i64> = (f.view_as(DType::I64)?.to_vec()).ok_or(Error::InvalidValue)?;
+    // Counted from one of them, so that double precision holds the differences.
+    let origin = counts.iter().copied().find(|&v| v != NAT).unwrap_or(0);
+    let shifted = counts.iter().map(|&v| match v {
+        NAT => f64::NAN,
+        v => v.wrapping_sub(origin) as f64,
+    });
+    let shifted = Array::from_vec(shifted.collect::<Vec<_>>(), f.shape())?;
+    let parts = gradient(&shifted, spacing, axes, edge_order)?;
+    let back = |part: Array| -> Result<Array> {
+        let v: Vec<f64> = part.ravel(Order::C)?.to_vec().ok_or(Error::InvalidValue)?;
+        let v: Vec<i64> = v
+            .into_iter()
+            .map(|x| if x.is_nan() { NAT } else { x as i64 })
+            .collect();
+        Array::from_vec(v, part.shape())?.view_as(DType::Timedelta(unit))
+    };
+    parts.into_iter().map(back).collect()
+}
+
 /// Numerical gradient along `axes` with `spacing` and `edge_order` (`1` or `2`, `numpy.gradient`).
 pub fn gradient(
     f: &Array,
@@ -966,6 +1012,9 @@ pub fn gradient(
     if f.dtype() == DType::F16 {
         let wide = gradient(&widen(f)?, spacing, axes, edge_order)?;
         return wide.into_iter().map(narrow).collect();
+    }
+    if let DType::Datetime(unit) | DType::Timedelta(unit) = f.dtype() {
+        return time_gradient(f, unit, spacing, axes, edge_order);
     }
     if f.dtype() == DType::Bool || !f.dtype().is_numeric() {
         return Err(Error::InvalidValue);

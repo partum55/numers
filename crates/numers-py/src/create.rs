@@ -14,7 +14,7 @@ use crate::array::{PyArray, result};
 use crate::convert::{
     fill_scalar, like_call, other_like, parse_order, sized, to_array, to_array_kept,
 };
-use crate::dtype::to_dtype;
+use crate::dtype::{shaped_dtype, to_dtype};
 use crate::error::{Lenient, deprecated, guard};
 use crate::scalar::infer;
 
@@ -66,7 +66,18 @@ pub fn _like(
     fill_value: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let x = to_array_kept(a, None)?.0;
-    let (dtype, order, shape) = (dt(dtype)?, parse_order(Some(order))?, dims(shape)?);
+    let (order, shape) = (parse_order(Some(order))?, dims(shape)?);
+    // A subarray dtype adds its axes to those of `a`.
+    let (dtype, shape) = match dtype.filter(|d| !d.is_none()) {
+        Some(d) => match shaped_dtype(d, false)? {
+            (_, sub) if sub.is_empty() => (dt(Some(d))?, shape),
+            (d, sub) => {
+                let full = [shape.unwrap_or_else(|| x.shape().to_vec()), sub].concat();
+                (Some(d), Some(full))
+            }
+        },
+        None => (None, shape),
+    };
     if !dtype.unwrap_or(x.dtype()).is_numeric()
         && let Some(v) = fill_value
     {

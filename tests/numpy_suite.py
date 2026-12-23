@@ -40,7 +40,7 @@ SKIPPED = {
     "_core/test_arraymethod": "a private C helper",
     "_core/test_custom_dtypes": "NumPy's C API for new dtypes",
     "_core/test_extint128": "a private C helper",
-    "_core/test_stringdtype": "numers has no StringDType",
+    "_core/test_stringdtype": "not all of it passes yet (run it by name): object arrays, NumPy's allocators",
     "tests/test_public_api": "walks NumPy's own package",
     "tests/test_configtool": "NumPy's packaging",
     "tests/test_numpy_config": "NumPy's packaging",
@@ -74,8 +74,15 @@ _lenient = os.environ.get("NUMERS_SHIM_LENIENT") == "1"
 # import like numpy._core's `sctypes`, or a lenient collection) becomes numers': `type(x) is np.bool`
 # must not compare numpy with numers. Parametrize values, module globals and class attributes change
 # together, so that one still finds the other. Ids are already made, so they stay NumPy's.
+# NumPy's private `obj2sctype`, which tests import to turn typecodes into scalar types: numers' types.
+def _obj2sctype(rep):
+    return _ported(numpy._core.numerictypes.obj2sctype(rep))
+
+
 def _ported(value):
-    if isinstance(value, type):
+    if value is numpy._core.numerictypes.obj2sctype:
+        return _obj2sctype
+    elif isinstance(value, type):
         if issubclass(value, numpy.generic) and value.__module__ == "numpy":
             return getattr(numers, value.__name__, value)
     elif isinstance(value, numpy.ufunc):
@@ -85,6 +92,10 @@ def _ported(value):
             return numers.dtype(value.str)
     elif isinstance(value, numpy.generic) and value.dtype.kind in "?biufc" and value.dtype.char not in "gG":
         return getattr(numers, value.dtype.name)(value.item())
+    elif isinstance(value, (numpy.datetime64, numpy.timedelta64)):
+        unit, n = numpy.datetime_data(value.dtype)
+        if unit != "generic":
+            return getattr(numers, type(value).__name__)(int(value.astype("i8")), f"{n}{unit}")
     elif type(value) in (list, tuple):
         ported = [_ported(v) for v in value]
         if any(a is not b for a, b in zip(ported, value)):
@@ -122,6 +133,14 @@ def pytest_collection_modifyitems(items):
 def pytest_collection_finish(session):
     global _collecting
     _collecting = False
+
+
+# NumPy's private helper makes the arrays a test computes into: they must be the library under test's.
+_utils = importlib.import_module("numpy.testing._private.utils")
+_utils._gen_alignment_data = numpy.testing._gen_alignment_data = types.FunctionType(
+    _utils._gen_alignment_data.__code__,
+    {**vars(_utils), "empty": numers.empty, "arange": numers.arange},
+    "_gen_alignment_data", _utils._gen_alignment_data.__defaults__)
 
 
 class _Missing(type):

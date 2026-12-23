@@ -680,6 +680,11 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
         Some(dt) => dt,
         None => promote_types(promote_types(start.dtype(), stop.dtype())?, step.dtype())?,
     };
+    if target.is_text() {
+        return Err(Error::dtype(
+            "arange() not supported for inputs with DType <class 'numers.dtype'>",
+        ));
+    }
     target.numeric("arange")?;
     for s in [start, stop, step] {
         s.dtype().numeric("arange")?;
@@ -1256,11 +1261,24 @@ pub fn eye(n: usize, m: Option<usize>, k: isize, dtype: DType, order: Order) -> 
     if !dtype.is_native() {
         return eye(n, m, k, dtype.native(), order)?.in_order_of(dtype);
     }
-    if dtype == DType::F128 {
-        return eye(n, m, k, DType::F64, order)?.astype(dtype);
-    }
-    dtype.numeric("eye")?;
     let m = m.unwrap_or(n);
+    // NumPy writes the integer 1 into the diagonal, which raw bytes take no more than records.
+    if matches!(dtype, DType::Opaque { .. } | DType::Struct(_)) {
+        return Err(Error::dtype("a bytes-like object is required, not 'int'"));
+    }
+    // Text and times: zeros, then the element that `ones` makes, along the diagonal.
+    if !dtype.is_numeric() {
+        let dtype = match dtype {
+            DType::Str(0) => DType::Str(1),
+            DType::Bytes(0) => DType::Bytes(1),
+            sized => sized,
+        };
+        let out = Array::zeros(dtype, &[n, m], order)?;
+        let diagonal = eye(n, Some(m), k, DType::Bool, order)?;
+        let one = Array::ones(dtype, &[], Order::C)?;
+        crate::manip::copyto(&out, &one, crate::dtype::Casting::Unsafe, Some(&diagonal))?;
+        return Ok(out);
+    }
     let out = Array::zeros(dtype, &[n, m], order)?;
     let one = Scalar::one(dtype)?;
     if out.is_empty() {
@@ -1824,7 +1842,11 @@ mod tests {
         let op_zero = zeros_like(&op, None, CopyOrder::C, Some(&[4])).unwrap();
         assert_eq!(op_zero.dtype(), op_dt);
         assert_eq!(op_zero.shape(), &[4]);
-        assert!(ones_like(&op, None, CopyOrder::C, None).is_err());
+        // Ones of raw bytes are the bytes of the integer one.
+        assert_eq!(
+            ones_like(&op, None, CopyOrder::C, None).unwrap().dtype(),
+            op_dt
+        );
 
         let shape64 = [1usize; MAX_NDIM];
         let a64 = Array::zeros(DType::F32, &shape64, Order::C).unwrap();

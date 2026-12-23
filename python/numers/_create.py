@@ -144,11 +144,19 @@ def fromiter(iter, dtype, count=-1, *, like=None):
     if like is not None:
         return _interop._like(fromiter, like, (iter, dtype), {"count": count})
     import itertools
-    from . import array
+    from . import array, dtype as _dtype
     if type(iter) is list and (count < 0 or count == len(iter)):
         items = iter  # read as it is, as `array` reads it
     else:
         items = list(iter if count < 0 else itertools.islice(iter, count))
     if 0 <= count != len(items):
         raise ValueError(f"iterator too short: Expected {count} but iterator had only {len(items)} items.")
+    made = _dtype(dtype)  # after the items: what the iterable raises comes first
+    if made.kind in "SUV" and made.itemsize == 0 and made.names is None:
+        raise ValueError("Must specify length when using variable-size data-type.")
+    if made.shape:  # a subarray dtype: each item is one subarray
+        out = _n.empty((len(items), *made.shape), made.base)
+        for i, item in enumerate(items):
+            out[i] = item
+        return out
     return array(items, dtype=dtype)

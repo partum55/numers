@@ -106,4 +106,4 @@ def count_nonzero(a, axis=None, *, keepdims=False):
     if axis is None and not keepdims:
         return _n._count_nonzero(a)
     from . import asarray
-    return (asarray(a) != 0).sum(axis=axis, keepdims=keepdims)
+    return asarray(a).astype(bool).sum(axis=axis, keepdims=keepdims)

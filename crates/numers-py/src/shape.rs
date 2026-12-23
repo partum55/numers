@@ -13,6 +13,7 @@ use numers::{Array, Casting, Error};
 
 use crate::array::{PyArray, axes_of, result};
 use crate::convert::{check_len, sized, to_array, to_array_kept};
+use crate::dtype::shaped_dtype;
 use crate::error::{
     broadcast_error, cast_error, check_imaginary, deprecated, guard, guard_sized, run,
 };
@@ -120,6 +121,14 @@ pub fn _join(
     }
     let all = arrays(seq)?;
     let refs: Vec<&Array> = all.iter().collect();
+    if let Some(d) = dtype.filter(|d| !d.is_none())
+        && !shaped_dtype(d, false)?.1.is_empty()
+    {
+        return Err(PyTypeError::new_err(format!(
+            "The dtype `{}` is not a valid dtype for concatenation since it is a subarray dtype.",
+            d.repr()?
+        )));
+    }
     let dtype = dtype_opt(dtype)?;
     let out = out
         .filter(|o| !o.is_none())

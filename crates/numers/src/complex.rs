@@ -185,7 +185,9 @@ pub fn real_if_close(a: &Array, tol: f64) -> Result<Option<Array>> {
 /// `numpy.conjugate`: complex conjugate for complex arrays, or value copy for real numeric arrays.
 pub fn conj(a: &Array, out: Option<&Array>) -> Result<Array> {
     let d = a.dtype();
-    d.numeric("conj")?;
+    if !d.is_numeric() {
+        return Err(Error::Type("cannot conjugate non-numeric dtype".into()));
+    }
     let target = match out {
         Some(o) => {
             if !o.is_writeable() {
@@ -605,6 +607,6 @@ mod tests {
         assert!(sort_complex(&z0).is_err());
         let op = Array::zeros(DType::opaque(8, 8).unwrap(), &[2], Order::C).unwrap();
         assert!(matches!(real(&op).unwrap_err(), Error::NotYet { .. }));
-        assert!(matches!(conj(&op, None).unwrap_err(), Error::NotYet { .. }));
+        assert!(matches!(conj(&op, None).unwrap_err(), Error::Type(_)));
     }
 }

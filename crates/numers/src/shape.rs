@@ -793,7 +793,20 @@ pub fn join_with(
     if dtype.is_some() && out.is_some() {
         return Err(Error::InvalidValue);
     }
-    let target = dtype.or(out.map(Array::dtype));
+    let target = match dtype.or(out.map(Array::dtype)) {
+        // `dtype=str` asks for text as wide as the widest of the arrays needs.
+        Some(d @ (DType::Str(0) | DType::Bytes(0))) => {
+            let mut widest = d;
+            for a in arrays {
+                let cast = Array::zeros(a.dtype(), &[0], Order::C)?.astype(d)?.dtype();
+                if cast.size() > widest.size() {
+                    widest = cast;
+                }
+            }
+            Some(widest)
+        }
+        target => target,
+    };
     let common = match target {
         Some(d) => d,
         None => common_join_dtype(arrays)?,

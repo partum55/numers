@@ -165,7 +165,11 @@ fn c_order(a: &Array) -> Result<Array> {
 
 /// The flat C-order positions where `a` is true.
 pub(crate) fn true_positions(a: &Array) -> Result<Vec<usize>> {
-    Ok(mask::positions(bools(&truths(a)?)))
+    let truth = match a.dtype().fields() {
+        Some(_) => crate::structured::truth(a)?,
+        None => truths(a)?,
+    };
+    Ok(mask::positions(bools(&truth)))
 }
 
 /// The coordinates of the flat C-order `positions` in `shape`, one column per axis.
@@ -1611,7 +1615,9 @@ pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
         return Err(Error::value("putmask: mask and data must be the same size"));
     };
     let safe_mask = detach_if_shares(a, &b_mask)?;
-    if vals.dtype().is_time() && !a.dtype().is_time() {
+    // Times and raw bytes do not cast safely into another kind, though `astype` casts them.
+    let raw = a.dtype() == DType::Bool && matches!(vals.dtype(), DType::Opaque { .. });
+    if raw || vals.dtype().is_time() && !a.dtype().is_time() {
         return Err(Error::Type(format!(
             "Cannot cast array data from dtype('{}') to dtype('{}') according to the rule 'safe'",
             vals.dtype().typestr(),

@@ -299,11 +299,22 @@ pub(crate) fn ufunc(
     })
 }
 
-/// The error of an `op` that a family does not have yet.
+/// NumPy's `TypeError` for a ufunc that has no loop for the dtypes of its operands.
+pub(crate) fn no_loop(name: &str) -> Error {
+    Error::Type(format!(
+        "ufunc '{name}' not supported for the input types, and the inputs could not be safely \
+         coerced to any supported types according to the casting rule ''safe''"
+    ))
+}
+
+/// The error of an `op` that a family does not have.
 pub(crate) fn no_ufunc(op: Ufunc, args: &[Input]) -> Result<Array> {
-    Err(Error::NotYet {
-        op: op.name().to_str().unwrap_or("this ufunc"),
-        dtype: leader(args.iter().filter_map(input_dtype)),
+    let name = op.name().to_str().unwrap_or("this ufunc");
+    let dtype = leader(args.iter().filter_map(input_dtype));
+    Err(match dtype {
+        // NumPy has no loops for records and void either.
+        DType::Struct(_) | DType::Opaque { .. } => no_loop(name),
+        _ => Error::NotYet { op: name, dtype },
     })
 }
 
@@ -367,7 +378,19 @@ pub(crate) fn argsort(
     descending: bool,
 ) -> Result<Array> {
     let rank = ranks(&[a])?.remove(0);
-    if descending {
+    if descending && a.dtype().is_time() {
+        // NaT, the greatest rank, stays last when the others turn around.
+        let flat = rank.ravel(Order::C)?.to_vec::<u64>();
+        let turned = flat
+            .ok_or(Error::InvalidValue)?
+            .into_iter()
+            .map(|r| match r {
+                u64::MAX => r,
+                r => u64::MAX - 1 - r,
+            });
+        let turned = Array::from_vec(turned.collect::<Vec<_>>(), a.shape())?;
+        crate::sort::argsort(&turned, axis, kind)
+    } else if descending {
         crate::sort::argsort_descending(&rank, axis, kind)
     } else {
         crate::sort::argsort(&rank, axis, kind)

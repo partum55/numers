@@ -776,359 +776,7 @@ suite._core.tests.test_nep50_promotions::test_integer_integer_comparison[greater
 suite._core.tests.test_ufunc.TestUfunc::test_cast_safety_scalar[add]
 suite._core.tests.test_ufunc.TestUfunc::test_cast_safety_scalar[equal]
 
-# str/bytes/void/structured dtypes (postponed to 1.1): 272
-suite._core.tests.test_array_coercion.TestArrayLikes::test_array_interface_descr_optional
-suite._core.tests.test_array_coercion.TestScalarDiscovery::test_default_dtype_instance[S]
-suite._core.tests.test_array_coercion.TestScalarDiscovery::test_default_dtype_instance[U]
-suite._core.tests.test_array_coercion.TestScalarDiscovery::test_default_dtype_instance[V]
-suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[bytes]
-suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[unicode]
-suite._core.tests.test_array_coercion.TestStringDiscovery::test_basic_stringlength[1.2]
-suite._core.tests.test_array_coercion.TestStringDiscovery::test_basic_stringlength[10**43]
-suite._core.tests.test_array_coercion.TestStringDiscovery::test_basic_stringlength[None]
-suite._core.tests.test_array_coercion.TestStringDiscovery::test_basic_stringlength[object]
-suite._core.tests.test_array_coercion.TestStringDiscovery::test_basic_stringlength[string]
-suite._core.tests.test_array_coercion.TestStringDiscovery::test_nested_arrays_stringlength[1.2]
-suite._core.tests.test_array_coercion.TestStringDiscovery::test_nested_arrays_stringlength[10**43]
-suite._core.tests.test_array_coercion.TestStringDiscovery::test_nested_arrays_stringlength[None]
-suite._core.tests.test_array_coercion.TestStringDiscovery::test_nested_arrays_stringlength[object]
-suite._core.tests.test_array_coercion.TestStringDiscovery::test_nested_arrays_stringlength[string]
-suite._core.tests.test_array_coercion::test_empty_string
-suite._core.tests.test_array_coercion::test_string_to_float_coercion_errors[float16-1e30-S]
-suite._core.tests.test_array_coercion::test_string_to_float_coercion_errors[float16-1e30-U]
-suite._core.tests.test_array_coercion::test_string_to_float_coercion_errors[float32-1e200-S]
-suite._core.tests.test_array_coercion::test_string_to_float_coercion_errors[float32-1e200-U]
-suite._core.tests.test_half.TestHalf::test_half_conversion_from_string[S]
-suite._core.tests.test_half.TestHalf::test_half_conversion_from_string[U]
-suite._core.tests.test_half.TestHalf::test_half_conversion_to_string[S]
-suite._core.tests.test_half.TestHalf::test_half_conversion_to_string[U]
-suite._core.tests.test_half.TestHalf::test_to_half_cast_error[S]
-suite._core.tests.test_half.TestHalf::test_to_half_cast_error[U]
-suite._core.tests.test_indexing.TestFancyIndexingEquivalence::test_cast_equivalence
-suite._core.tests.test_indexing.TestFieldIndexing::test_scalar_return_type
-suite._core.tests.test_indexing.TestFlatiterIndexing::test_empty_string_flat_index_on_flatiter
-suite._core.tests.test_indexing.TestFlatiterIndexing::test_nonempty_string_flat_index_on_flatiter
-suite._core.tests.test_indexing.TestIndexing::test_broken_sequence_not_nd_index
-suite._core.tests.test_indexing.TestIndexing::test_subclass_writeable[False]
-suite._core.tests.test_indexing.TestIndexing::test_subclass_writeable[True]
-suite._core.tests.test_indexing.TestIndexing::test_unaligned
-suite._core.tests.test_indexing.TestIndexing::test_void_scalar_empty_tuple
-suite._core.tests.test_item_selection.TestPut::test_empty[clip-S]
-suite._core.tests.test_item_selection.TestPut::test_empty[clip-U]
-suite._core.tests.test_item_selection.TestPut::test_empty[clip-V]
-suite._core.tests.test_item_selection.TestPut::test_empty[raise-S]
-suite._core.tests.test_item_selection.TestPut::test_empty[raise-U]
-suite._core.tests.test_item_selection.TestPut::test_empty[raise-V]
-suite._core.tests.test_item_selection.TestPut::test_empty[wrap-S]
-suite._core.tests.test_item_selection.TestPut::test_empty[wrap-U]
-suite._core.tests.test_item_selection.TestPut::test_empty[wrap-V]
-suite._core.tests.test_item_selection.TestPut::test_simple[clip-S]
-suite._core.tests.test_item_selection.TestPut::test_simple[clip-U]
-suite._core.tests.test_item_selection.TestPut::test_simple[clip-V]
-suite._core.tests.test_item_selection.TestPut::test_simple[raise-S]
-suite._core.tests.test_item_selection.TestPut::test_simple[raise-U]
-suite._core.tests.test_item_selection.TestPut::test_simple[raise-V]
-suite._core.tests.test_item_selection.TestPut::test_simple[wrap-S]
-suite._core.tests.test_item_selection.TestPut::test_simple[wrap-U]
-suite._core.tests.test_item_selection.TestPut::test_simple[wrap-V]
-suite._core.tests.test_item_selection.TestPutMask::test_empty[clip-S]
-suite._core.tests.test_item_selection.TestPutMask::test_empty[clip-U]
-suite._core.tests.test_item_selection.TestPutMask::test_empty[clip-V]
-suite._core.tests.test_item_selection.TestPutMask::test_empty[raise-S]
-suite._core.tests.test_item_selection.TestPutMask::test_empty[raise-U]
-suite._core.tests.test_item_selection.TestPutMask::test_empty[raise-V]
-suite._core.tests.test_item_selection.TestPutMask::test_empty[wrap-S]
-suite._core.tests.test_item_selection.TestPutMask::test_empty[wrap-U]
-suite._core.tests.test_item_selection.TestPutMask::test_empty[wrap-V]
-suite._core.tests.test_item_selection.TestPutMask::test_simple[S]
-suite._core.tests.test_item_selection.TestPutMask::test_simple[U]
-suite._core.tests.test_item_selection.TestPutMask::test_simple[V]
-suite._core.tests.test_item_selection.TestTake::test_simple
-suite._core.tests.test_multiarray.TestArange::test_rejects_bad_dtypes[S3]
-suite._core.tests.test_multiarray.TestArange::test_rejects_bad_dtypes[U]
-suite._core.tests.test_multiarray.TestArange::test_rejects_strings
-suite._core.tests.test_multiarray.TestAssignment::test_cast_to_string
-suite._core.tests.test_multiarray.TestAssignment::test_stringlike_empty_list
-suite._core.tests.test_multiarray.TestAssignment::test_unicode_assignment
-suite._core.tests.test_multiarray.TestBinop::test_pos_array_ufunc_override
-suite._core.tests.test_multiarray.TestBinop::test_pow_calls_square_structured_dtype
-suite._core.tests.test_multiarray.TestBool::test_cast_from_bytes
-suite._core.tests.test_multiarray.TestBool::test_cast_from_unicode
-suite._core.tests.test_multiarray.TestBool::test_cast_from_void
-suite._core.tests.test_multiarray.TestClip::test_record_array
-suite._core.tests.test_multiarray.TestConversion::test_to_float_scalar
-suite._core.tests.test_multiarray.TestConversion::test_to_int_scalar
-suite._core.tests.test_multiarray.TestCreation::test_empty_unicode
-suite._core.tests.test_multiarray.TestCreation::test_void
-suite._core.tests.test_multiarray.TestCreation::test_zeros_obj_obj
-suite._core.tests.test_multiarray.TestFlags::test_void_align
-suite._core.tests.test_multiarray.TestFlat::test_assignment_structured_with_objects
-suite._core.tests.test_multiarray.TestFormat::test_0d
-suite._core.tests.test_multiarray.TestFormat::test_1d_no_format
-suite._core.tests.test_multiarray.TestIO::test_tofile_non_ascii_element_with_ascii_format_raises_unicodeencodeerror[path_obj]
-suite._core.tests.test_multiarray.TestIO::test_tofile_non_ascii_element_with_ascii_format_raises_unicodeencodeerror[string]
-suite._core.tests.test_multiarray.TestIO::test_tofile_non_ascii_element_without_format_raises_unicodeencodeerror[path_obj]
-suite._core.tests.test_multiarray.TestIO::test_tofile_non_ascii_element_without_format_raises_unicodeencodeerror[string]
-suite._core.tests.test_multiarray.TestMatmulOperator::test_array_priority_override
-suite._core.tests.test_multiarray.TestMatmulOperator::test_matmul_raises
-suite._core.tests.test_multiarray.TestMethods::test__deepcopy___void_scalar
-suite._core.tests.test_multiarray.TestMethods::test_any_and_all_result_dtype[U10]
-suite._core.tests.test_multiarray.TestMethods::test_argpartition_out_of_range[S]
-suite._core.tests.test_multiarray.TestMethods::test_argpartition_out_of_range[U]
-suite._core.tests.test_multiarray.TestMethods::test_argpartition_out_of_range[V]
-suite._core.tests.test_multiarray.TestMethods::test_choose
-suite._core.tests.test_multiarray.TestMethods::test_conjugate_error[S]
-suite._core.tests.test_multiarray.TestMethods::test_conjugate_error[U]
-suite._core.tests.test_multiarray.TestMethods::test_conjugate_scalar
-suite._core.tests.test_multiarray.TestMethods::test_partition_cdtype
-suite._core.tests.test_multiarray.TestMethods::test_partition_out_of_range[S]
-suite._core.tests.test_multiarray.TestMethods::test_partition_out_of_range[U]
-suite._core.tests.test_multiarray.TestMethods::test_partition_out_of_range[V]
-suite._core.tests.test_multiarray.TestMethods::test_sort_order
-suite._core.tests.test_multiarray.TestNewBufferProtocol::test_export_discontiguous
-suite._core.tests.test_multiarray.TestNewBufferProtocol::test_export_record
-suite._core.tests.test_multiarray.TestNewBufferProtocol::test_export_simple_1d
-suite._core.tests.test_multiarray.TestNewBufferProtocol::test_export_simple_nd
-suite._core.tests.test_multiarray.TestNewBufferProtocol::test_export_subarray
-suite._core.tests.test_multiarray.TestNewBufferProtocol::test_invalid_buffer_format
-suite._core.tests.test_multiarray.TestPEP3118Dtype::test_field_order
-suite._core.tests.test_multiarray.TestPEP3118Dtype::test_unnamed_fields
-suite._core.tests.test_multiarray.TestPickling::test_record_array_with_object_dtype
-suite._core.tests.test_multiarray.TestPickling::test_roundtrip
-suite._core.tests.test_multiarray.TestPickling::test_subarray_int_shape
-suite._core.tests.test_multiarray.TestPutmask::test_record_array
-suite._core.tests.test_multiarray.TestRecord::test_bytes_fields
-suite._core.tests.test_multiarray.TestRecord::test_field_names
-suite._core.tests.test_multiarray.TestRecord::test_field_rename
-suite._core.tests.test_multiarray.TestRecord::test_multifield_indexing_view
-suite._core.tests.test_multiarray.TestRecord::test_multiple_field_name_occurrence
-suite._core.tests.test_multiarray.TestRecord::test_multiple_field_name_unicode
-suite._core.tests.test_multiarray.TestRecord::test_unicode_order
-suite._core.tests.test_multiarray.TestResize::test_obj_obj
-suite._core.tests.test_multiarray.TestStringCompare::test_mixed
-suite._core.tests.test_multiarray.TestStringCompare::test_string
-suite._core.tests.test_multiarray.TestStringCompare::test_unicode
-suite._core.tests.test_multiarray.TestStructured::test_assignment
-suite._core.tests.test_multiarray.TestStructured::test_casting
-suite._core.tests.test_multiarray.TestStructured::test_empty_structured_array_comparison
-suite._core.tests.test_multiarray.TestStructured::test_multiindex_titles
-suite._core.tests.test_multiarray.TestStructured::test_objview
-suite._core.tests.test_multiarray.TestStructured::test_setfield
-suite._core.tests.test_multiarray.TestStructured::test_setfield_object
-suite._core.tests.test_multiarray.TestStructured::test_structured_cast_promotion_fieldorder
-suite._core.tests.test_multiarray.TestStructured::test_structured_comparisons_with_promotion
-suite._core.tests.test_multiarray.TestStructured::test_subarray_comparison
-suite._core.tests.test_multiarray.TestStructured::test_subarray_field_access
-suite._core.tests.test_multiarray.TestStructured::test_void_comparison_failures[<lambda>0]
-suite._core.tests.test_multiarray.TestStructured::test_void_comparison_failures[<lambda>1]
-suite._core.tests.test_multiarray.TestStructured::test_void_comparison_failures[eq]
-suite._core.tests.test_multiarray.TestStructured::test_void_comparison_failures[ne]
-suite._core.tests.test_multiarray.TestStructured::test_zero_width_string
-suite._core.tests.test_multiarray.TestTake::test_record_array
-suite._core.tests.test_multiarray.TestUnicodeEncoding::test_assign_scalar
-suite._core.tests.test_multiarray.TestUnicodeEncoding::test_fill_scalar
-suite._core.tests.test_multiarray.TestUnicodeEncoding::test_round_trip
-suite._core.tests.test_multiarray.TestView::test_basic
-suite._core.tests.test_multiarray.TestViewDtype::test_larger_dtype_not_multiple
-suite._core.tests.test_multiarray.TestViewDtype::test_smaller_dtype_not_multiple
-suite._core.tests.test_multiarray.TestWhere::test_string
-suite._core.tests.test_multiarray.TestZeroSizeFlexible::test_dumps
-suite._core.tests.test_multiarray::test_equal_subclass_no_override[dt10-dt20-eq]
-suite._core.tests.test_multiarray::test_equal_subclass_no_override[dt10-dt20-ne]
-suite._core.tests.test_multiarray::test_scalar_element_deletion
-suite._core.tests.test_numeric.TestArrayComparisons::test_array_equal_different_scalar_types
-suite._core.tests.test_numeric.TestArrayComparisons::test_compare_unstructured_voids[V0]
-suite._core.tests.test_numeric.TestArrayComparisons::test_compare_unstructured_voids[V10]
-suite._core.tests.test_numeric.TestArrayComparisons::test_compare_unstructured_voids[V3]
-suite._core.tests.test_numeric.TestBaseRepr::test_base3
-suite._core.tests.test_numeric.TestBaseRepr::test_minimal_signed_int
-suite._core.tests.test_numeric.TestBaseRepr::test_negative
-suite._core.tests.test_numeric.TestBaseRepr::test_positive
-suite._core.tests.test_numeric.TestBinaryRepr::test_large_neg_int64
-suite._core.tests.test_numeric.TestBinaryRepr::test_neg_width_boundaries
-suite._core.tests.test_numeric.TestBinaryRepr::test_negative
-suite._core.tests.test_numeric.TestBinaryRepr::test_positive
-suite._core.tests.test_numeric.TestBinaryRepr::test_sufficient_width
-suite._core.tests.test_numeric.TestBinaryRepr::test_zero
-suite._core.tests.test_numeric.TestFromiter::test_empty_not_structured[S0]
-suite._core.tests.test_numeric.TestFromiter::test_empty_not_structured[S]
-suite._core.tests.test_numeric.TestFromiter::test_empty_not_structured[U0]
-suite._core.tests.test_numeric.TestFromiter::test_empty_not_structured[V0]
-suite._core.tests.test_numeric.TestFromiter::test_failed_itemsetting
-suite._core.tests.test_numeric.TestNonzero::test_count_nonzero_character_axis[S5]
-suite._core.tests.test_numeric.TestNonzero::test_count_nonzero_character_axis[U5]
-suite._core.tests.test_numeric.TestNonzero::test_nonzero_onedim
-suite._core.tests.test_numeric.TestNonzero::test_nonzero_twodim
-suite._core.tests.test_numeric.TestRequire::test_C_and_F_simul
-suite._core.tests.test_numeric.TestRequire::test_require_each
-suite._core.tests.test_numeric.TestRequire::test_unknown_requirement
-suite._core.tests.test_numeric.TestResize::test_reshape_from_zero
-suite._core.tests.test_numeric.TestTypes::test_can_cast
-suite._core.tests.test_numeric.TestTypes::test_can_cast_structured_to_simple
-suite._core.tests.test_numeric.TestTypes::test_promote_types_strings[S-]
-suite._core.tests.test_numeric.TestTypes::test_promote_types_strings[S-swap]
-suite._core.tests.test_numeric.TestTypes::test_promote_types_strings[U-]
-suite._core.tests.test_numeric.TestTypes::test_promote_types_strings[U-swap]
-suite._core.tests.test_scalarmath.TestComparison::test_comparison_different_types
-suite._core.tests.test_scalarmath.TestConversion::test_scalar_comparison_to_none
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs0-S-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs0-S-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs0-S0-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs0-S0-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs0-U-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs0-U-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs0-U0-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs0-U0-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs1-S-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs1-S-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs1-S0-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs1-S0-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs1-U-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs1-U-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs1-U0-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs1-U0-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs2-S-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs2-S-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs2-S0-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs2-S0-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs2-U-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs2-U-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs2-U0-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_dtype_with_promotion[arrs2-U0-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_out_and_dtype[equiv-S4-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_out_and_dtype[equiv-S4-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_out_and_dtype[no-S4-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_out_and_dtype[no-S4-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_out_and_dtype[safe-S4-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_out_and_dtype[safe-S4-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_out_and_dtype[same_kind-S4-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_out_and_dtype[same_kind-S4-None]
-suite._core.tests.test_shape_base.TestConcatenate::test_out_and_dtype[unsafe-S4-0]
-suite._core.tests.test_shape_base.TestConcatenate::test_out_and_dtype[unsafe-S4-None]
-suite._core.tests.test_ufunc.TestLowlevelAPIAccess::test_weird_dtypes
-suite._core.tests.test_ufunc.TestUfunc::test_NotImplemented_not_returned
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_out_cast_check[logical_and]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_out_cast_check[logical_or]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_out_cast_check[logical_xor]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_support_anything[logical_and]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_support_anything[logical_or]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_support_anything[logical_xor]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values0-S-logical_and]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values0-S-logical_or]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values0-S-logical_xor]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values0-U-logical_and]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values0-U-logical_or]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values0-U-logical_xor]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values1-S-logical_and]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values1-S-logical_or]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values1-S-logical_xor]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values1-U-logical_and]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values1-U-logical_or]
-suite._core.tests.test_ufunc.TestUfunc::test_logical_ufuncs_supports_string[values1-U-logical_xor]
-suite._core.tests.test_ufunc.TestUfunc::test_reduceat_and_accumulate_out_dtype_resolution_failure
-suite._core.tests.test_ufunc.TestUfunc::test_scalar_equal
-suite._core.tests.test_ufunc::test_addition_string_types[S-U]
-suite._core.tests.test_ufunc::test_addition_string_types[S-V]
-suite._core.tests.test_ufunc::test_addition_string_types[S-d]
-suite._core.tests.test_ufunc::test_addition_string_types[U-S]
-suite._core.tests.test_ufunc::test_addition_string_types[U-l]
-suite._core.tests.test_ufunc::test_find_access_past_buffer
-suite._core.tests.test_ufunc::test_find_non_long_args[int16]
-suite._core.tests.test_ufunc::test_find_non_long_args[int32]
-suite._core.tests.test_ufunc::test_find_non_long_args[int64]
-suite._core.tests.test_ufunc::test_find_non_long_args[int8]
-suite._core.tests.test_umath.TestAdd::test_reduce_alignment
-suite._core.tests.test_umath.TestAttributes::test_attributes
-suite._core.tests.test_umath::test_reduceat
-suite.lib.tests.test_function_base.TestInsert::test_structured_array
-suite.lib.tests.test_function_base.TestUnique::test_simple
-suite.lib.tests.test_function_base.TestVectorize::test_assigning_docstring
-suite.lib.tests.test_function_base.TestVectorize::test_parse_gufunc_signature
-suite.lib.tests.test_function_base.TestVectorize::test_string_ticket_1892
-suite.lib.tests.test_function_base::test_any_and_all_result_dtype[U10]
-suite.lib.tests.test_twodim_base.TestEye::test_strings
-suite.random.tests.test_generator_mt19937.TestRandomDist::test_bytes
-suite.random.tests.test_generator_mt19937.TestRandomDist::test_choice_noninteger
-
-# datetime64/timedelta64 (postponed to 1.1): 76
-suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[datetime64[D](NaT)]
-suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[datetime64[ms]]
-suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[timedelta64[ns]]
-suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[timedelta64[s](NaT)]
-suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[timedelta64[s]]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_assignment_datetime[[D]-S6]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_assignment_datetime[[D]-U6]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_assignment_datetime[[s]-S6]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_assignment_datetime[[s]-U6]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_assignment_timedelta[[D]]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_assignment_timedelta[[s]]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_basic[datetime64[D](NaT)-float32]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_basic[datetime64[D](NaT)-int64]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_basic[datetime64[D]-float32]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_basic[datetime64[D]-int64]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_basic[timedelta64[s](NaT)-float32]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_basic[timedelta64[s](NaT)-int64]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_basic[timedelta64[s]-float32]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_basic[timedelta64[s]-int64]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_timedelta_convert_to_number[timedelta64[ns]-float32]
-suite._core.tests.test_array_coercion.TestTimeScalars::test_coercion_timedelta_convert_to_number[timedelta64[ns]-int64]
-suite._core.tests.test_multiarray.TestArgmax::test_combinations[data82]
-suite._core.tests.test_multiarray.TestArgmax::test_combinations[data83]
-suite._core.tests.test_multiarray.TestArgmax::test_combinations[data84]
-suite._core.tests.test_multiarray.TestArgmax::test_combinations[data85]
-suite._core.tests.test_multiarray.TestArgmax::test_combinations[data86]
-suite._core.tests.test_multiarray.TestArgmax::test_combinations[data87]
-suite._core.tests.test_multiarray.TestArgmin::test_combinations[data82]
-suite._core.tests.test_multiarray.TestArgmin::test_combinations[data83]
-suite._core.tests.test_multiarray.TestArgmin::test_combinations[data84]
-suite._core.tests.test_multiarray.TestArgmin::test_combinations[data85]
-suite._core.tests.test_multiarray.TestArgmin::test_combinations[data86]
-suite._core.tests.test_multiarray.TestArgmin::test_combinations[data87]
-suite._core.tests.test_multiarray.TestLexsort::test_datetime
-suite._core.tests.test_multiarray.TestLexsort::test_mixed
-suite._core.tests.test_multiarray.TestMethods::test_any_and_all_result_dtype[datetime64[ms]]
-suite._core.tests.test_multiarray.TestMethods::test_argsort_descending_datetime[False-False-datetime64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_argsort_descending_datetime[False-False-timedelta64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_argsort_descending_datetime[False-True-datetime64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_argsort_descending_datetime[False-True-timedelta64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_argsort_descending_datetime[True-False-datetime64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_argsort_descending_datetime[True-False-timedelta64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_argsort_descending_datetime[True-True-datetime64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_argsort_descending_datetime[True-True-timedelta64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_sort_descending_datetime[False-False-datetime64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_sort_descending_datetime[False-False-timedelta64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_sort_descending_datetime[False-True-datetime64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_sort_descending_datetime[False-True-timedelta64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_sort_descending_datetime[True-False-datetime64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_sort_descending_datetime[True-False-timedelta64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_sort_descending_datetime[True-True-datetime64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_sort_descending_datetime[True-True-timedelta64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_sort_time[datetime64[D]]
-suite._core.tests.test_multiarray.TestMethods::test_sort_time[timedelta64[D]]
-suite._core.tests.test_multiarray.TestPickling::test_datetime64_byteorder
-suite._core.tests.test_numeric.TestArrayComparisons::test_array_equal_equal_nan[bx40-by40-None-False]
-suite._core.tests.test_numeric.TestArrayComparisons::test_array_equal_equal_nan[bx41-by41-False-False]
-suite._core.tests.test_numeric.TestArrayComparisons::test_array_equal_equal_nan[bx42-by42-True-True]
-suite._core.tests.test_numeric.TestArrayComparisons::test_array_equal_equal_nan[bx43-by43-None-False]
-suite._core.tests.test_numeric.TestArrayComparisons::test_array_equal_equal_nan[bx44-by44-False-False]
-suite._core.tests.test_numeric.TestArrayComparisons::test_array_equal_equal_nan[bx45-by45-True-True]
-suite._core.tests.test_numeric.TestArrayComparisons::test_array_equal_equal_nan[bx46-by46-None-False]
-suite._core.tests.test_numeric.TestArrayComparisons::test_array_equal_equal_nan[bx47-by47-False-False]
-suite._core.tests.test_numeric.TestArrayComparisons::test_array_equal_equal_nan[bx48-by48-True-False]
-suite._core.tests.test_numeric.TestClip::test_clip_problem_cases[arr1-amin1-amax1-exp1]
-suite._core.tests.test_ufunc.TestUfunc::test_signature_dtype_instances_allowed[dtype]
-suite._core.tests.test_umath.TestDivision::test_division_int_timedelta[dividend0-divisor0-12]
-suite._core.tests.test_umath.TestDivision::test_division_int_timedelta[dividend1-divisor1--12]
-suite._core.tests.test_umath.TestDivision::test_division_int_timedelta[dividend2-divisor2--12]
-suite._core.tests.test_umath.TestDivision::test_division_int_timedelta[dividend3-divisor3-12]
-suite._core.tests.test_umath.TestDivision::test_division_int_timedelta[dividend4-divisor4--1]
-suite._core.tests.test_umath.TestPositive::test_invalid
-suite.lib.tests.test_function_base.TestGradient::test_datetime64
-suite.lib.tests.test_function_base.TestGradient::test_timedelta64
-suite.lib.tests.test_function_base.TestVectorize::test_datetime_conversion
-suite.lib.tests.test_function_base::test_any_and_all_result_dtype[datetime64[ms]]
-
-# longdouble/clongdouble (numers has no extended precision): 434
+# longdouble/clongdouble (numers has no extended precision): 441
 suite._core.tests.test_array_coercion.TestScalarDiscovery::test_default_dtype_instance[G]
 suite._core.tests.test_array_coercion.TestScalarDiscovery::test_default_dtype_instance[g]
 suite._core.tests.test_array_coercion.TestScalarDiscovery::test_scalar[clongdouble]
@@ -1563,8 +1211,15 @@ suite.lib.tests.test_function_base.TestSinc::test_float_dtypes[longdouble]
 suite.lib.tests.test_function_base.TestSortComplex::test_sort_real[g-G]
 suite.lib.tests.test_index_tricks.TestGrid::test_accepts_longdouble
 suite._core.tests.test_numerictypes.TestScalarTypeNames::test_names_are_unique
+suite._core.tests.test_multiarray.TestNewBufferProtocol::test_export_record
+suite._core.tests.test_dtype.TestPromotion::test_complex_other_value_based[other4-clongdouble]
+suite._core.tests.test_dtype.TestPromotion::test_complex_other_value_based[other5-clongdouble]
+suite._core.tests.test_dtype.TestPromotion::test_complex_other_value_based[other6-clongdouble]
+suite._core.tests.test_dtype.TestPromotion::test_complex_other_value_based[other8-clongdouble]
+suite._core.tests.test_dtype.TestPromotion::test_complex_other_value_based[other9-clongdouble]
+suite._core.tests.test_dtype.TestPromotion::test_complex_other_value_based[other10-clongdouble]
 
-# numpy.ndarray / subclass identity (numers.Array is not an ndarray): 177
+# numpy.ndarray / subclass identity (numers.Array is not an ndarray): 179
 suite._core.tests.test_multiarray.TestArrayConstruction::test_array_copy_str
 suite._core.tests.test_multiarray.TestArrayCreationCopyArgument::test_buffer_interface
 suite._core.tests.test_multiarray.TestArrayCreationCopyArgument::test_order_mismatch[A-C-arr0]
@@ -1742,6 +1397,8 @@ suite.lib.tests.test_shape_base.TestMayShareMemory::test_basic
 suite.lib.tests.test_twodim_base.TestHistogram2d::test_asym
 suite.random.tests.test_generator_mt19937.TestRandomDist::test_shuffle_masked
 suite.random.tests.test_random.TestRandomDist::test_shuffle_masked
+suite._core.tests.test_multiarray::test_equal_subclass_no_override[dt10-dt20-eq]
+suite._core.tests.test_multiarray::test_equal_subclass_no_override[dt10-dt20-ne]
 
 # private numpy internals (numpy._core, C test helpers): 10
 suite._core.tests.test_function_base.TestAdd_newdoc::test_add_doc
@@ -2231,7 +1888,7 @@ suite.testing.tests.test_utils.TestArrayAlmostEqual::test_objarray
 suite.testing.tests.test_utils.TestArrayEqual::test_objarray
 suite.testing.tests.test_utils.TestEqual::test_objarray
 
-# NumPy's C test dtypes (rational): numers has no user-defined dtypes: 159
+# NumPy's C test dtypes (rational): numers has no user-defined dtypes: 160
 suite._core.tests.test_arrayobject::test_real_imag_attributes_non_complex[rational2]
 suite._core.tests.test_arrayobject::test_real_imag_attributes_non_complex[rational]
 suite._core.tests.test_arrayprint::test_array_dtype_short_repr[rational2]
@@ -2391,6 +2048,7 @@ suite._core.tests.test_numeric.TestTypes::test_promote_types_metadata[rational2-
 suite._core.tests.test_numeric.TestTypes::test_promote_types_metadata[rational2-rational]
 suite._core.tests.test_ufunc.TestUfunc::test_custom_ufunc
 suite._core.tests.test_ufunc.TestUfunc::test_ufunc_custom_out
+suite._core.tests.test_dtype.TestDtypeAttributes::test_name_dtype_subclass
 
 # NumPy's private casting implementations: 140
 suite._core.tests.test_casting_unittests.TestCasting::test_numeric_to_times[BoolDType]
@@ -3264,6 +2922,7 @@ suite._core.tests.test_datetime.TestDateTime::test_datetime_scalar_construction_
 suite._core.tests.test_datetime.TestDateTime::test_string_parser_variants
 suite._core.tests.test_datetime.TestDateTime::test_string_parser_error_check
 suite._core.tests.test_datetime.TestDateTime::test_datetime_y2038
+
 # numers has no unaligned arrays: 11
 suite._core.tests.test_casting_unittests.TestCasting::test_unicode_byteswapped_cast[<->]
 suite._core.tests.test_casting_unittests.TestCasting::test_unicode_byteswapped_cast[>-<]
@@ -3286,7 +2945,8 @@ suite._core.tests.test_casting_unittests.TestCasting::test_time_to_time[>m8[ns]-
 # a native dtype is always "=", never an explicit "<" or ">": 2
 suite._core.tests.test_dtype.TestBuiltin::test_dtype[float]
 suite._core.tests.test_dtype.TestBuiltin::test_dtype[int]
-# numers arrays are always aligned: no unaligned views or buffers: 43
+
+# numers arrays are always aligned: no unaligned views or buffers: 44
 suite._core.tests.test_casting_unittests.TestCasting::test_unicode_byteswapped_cast[<-<]
 suite._core.tests.test_multiarray.TestDot::test_accelerate_framework_sgemv_fix
 suite._core.tests.test_multiarray.TestFlat::test_unaligned_values
@@ -3330,8 +2990,9 @@ suite._core.tests.test_strings::test_string_comparisons[False-dtypes6-lt-less-<]
 suite._core.tests.test_strings::test_string_comparisons[False-dtypes6-ne-not_equal-!=]
 suite._core.tests.test_umath.TestAbsoluteNegative::test_lower_align
 suite._core.tests.test_umath.TestMinMax::test_lower_align
+suite._core.tests.test_numeric.TestNonzero::test_nonzero_twodim
 
-# object arrays (the dtype numers leaves out): 598
+# object arrays (the dtype numers leaves out): 614
 suite._core.tests.test_api::test_array_array
 suite._core.tests.test_api::test_none_to_nan_cast[D]
 suite._core.tests.test_api::test_none_to_nan_cast[F]
@@ -3930,8 +3591,24 @@ suite.ma.tests.test_core.TestMaskedObjectArray::test_nested_ma
 suite.ma.tests.test_core.TestUfuncs::test_treatment_of_NotImplemented
 suite.ma.tests.test_subclassing.TestSubclassing::test_subclass_items
 suite.testing.tests.test_utils.TestEqual::test_object
+suite._core.tests.test_multiarray.TestConversion::test_to_int_scalar
+suite._core.tests.test_multiarray.TestCreation::test_zeros_obj_obj
+suite._core.tests.test_multiarray.TestFlat::test_assignment_structured_with_objects
+suite._core.tests.test_multiarray.TestMethods::test__deepcopy___void_scalar
+suite._core.tests.test_multiarray.TestPickling::test_record_array_with_object_dtype
+suite._core.tests.test_multiarray.TestResize::test_obj_obj
+suite._core.tests.test_multiarray.TestStructured::test_objview
+suite._core.tests.test_multiarray.TestStructured::test_setfield_object
+suite._core.tests.test_multiarray.TestStructured::test_subarray_comparison
+suite._core.tests.test_numeric.TestTypes::test_promote_types_strings[S-]
+suite._core.tests.test_numeric.TestTypes::test_promote_types_strings[S-swap]
+suite._core.tests.test_numeric.TestTypes::test_promote_types_strings[U-]
+suite._core.tests.test_numeric.TestTypes::test_promote_types_strings[U-swap]
+suite._core.tests.test_dtype.TestBuiltin::test_dtype_from_bytes
+suite._core.tests.test_dtype.TestPromotion::test_subarray_promotion_base_size[i4-O-O-shape1]
+suite._core.tests.test_dtype.TestFromDTypeProtocol::test_type_object
 
-# numers.char.chararray is a plain Array, without the string methods of NumPy's subclass: 72
+# chararray is deprecated in NumPy 2.5; numers.char returns a plain Array: 72
 suite._core.tests.test_defchararray.TestChar::test_it
 suite._core.tests.test_defchararray.TestComparisons::test_equal
 suite._core.tests.test_defchararray.TestComparisons::test_greater
@@ -4005,7 +3682,7 @@ suite._core.tests.test_defchararray.TestOperations::test_rmul
 suite._core.tests.test_defchararray.TestOperations::test_slice
 suite._core.tests.test_defchararray.TestWhitespace::test1
 
-# one dtype class: type(dtype) is numers.dtype, the classes of numers.dtypes are for isinstance: 59
+# one dtype class: type(dtype) is numers.dtype, the classes of numers.dtypes are for isinstance: 65
 suite._core.tests.test_dtype.TestDTypeClasses::test_basic_dtypes_subclass_properties[?]
 suite._core.tests.test_dtype.TestDTypeClasses::test_basic_dtypes_subclass_properties[B]
 suite._core.tests.test_dtype.TestDTypeClasses::test_basic_dtypes_subclass_properties[D]
@@ -4065,8 +3742,14 @@ suite._core.tests.test_dtype.TestDTypeSignatures::test_signature_dtypes_classes[
 suite._core.tests.test_dtype.TestDTypeSignatures::test_signature_dtypes_classes[ULongLongDType]
 suite._core.tests.test_dtype.TestDTypeSignatures::test_signature_dtypes_classes[UShortDType]
 suite._core.tests.test_dtype.TestDTypeSignatures::test_signature_dtypes_classes[VoidDType]
+suite._core.tests.test_dtype.TestBuiltin::test_create_string_dtypes_directly[U-4-str_]
+suite._core.tests.test_dtype.TestBuiltin::test_create_string_dtypes_directly[S-1-bytes_]
+suite._core.tests.test_dtype.TestBuiltin::test_create_invalid_string_errors
+suite._core.tests.test_dtype.TestDTypeMakeCanonical::test_make_canonical_hypothesis
+suite._core.tests.test_dtype.TestDTypeMakeCanonical::test_structured
+suite._core.tests.test_dtype.TestFromCTypes::test_size_t
 
-# NumPy's private insides (numpy._core, casting implementations, C test helpers): 59
+# NumPy's private insides (numpy._core, casting implementations, C test helpers): 61
 suite._core.tests.test_api::test_astype_copyflag
 suite._core.tests.test_dlpack.TestRegisterDlpackDtype::test_buffererror_bad_dtype
 suite._core.tests.test_dlpack.TestRegisterDlpackDtype::test_register_bad_code_or_bits[key0-dtype0]
@@ -4126,6 +3809,8 @@ suite._core.tests.test_ufunc.TestLowlevelAPIAccess::test_loop_access
 suite._core.tests.test_ufunc.TestUfunc::test_at_no_loop_for_op
 suite.ma.tests.test_core.TestFillingValues::test_fill_value_datetime_structured_integer
 suite.testing.tests.test_utils::test_suppress_warnings_module
+suite._core.tests.test_dtype.TestDTypeClasses::test_dtype_superclass
+suite._core.tests.test_dtype.TestDTypeClasses::test_is_numeric
 
 # legacy print modes are not supported: 33
 suite._core.tests.test_arrayprint.TestArray2String::test_basic
@@ -4219,6 +3904,7 @@ suite._core.tests.test_numerictypes.TestScalarTypeNames::test_names_are_unique
 suite._core.tests.test_numerictypes::test_issctype[rep4-True]
 suite._core.tests.test_numerictypes::test_issctype[rep5-True]
 suite._core.tests.test_numerictypes::test_issctype[rep6-True]
+
 # object dtype (no object arrays): the tests of lib, random and nditer make some: 82
 suite._core.tests.test_nditer::test_object_iter_cleanup_large_reduce[arr0]
 suite._core.tests.test_nditer::test_object_iter_cleanup_large_reduce[arr1]
@@ -4359,11 +4045,11 @@ suite._core.tests.test_memmap.TestMemmap::test_attributes
 # shares_memory is always exact: max_work never raises TooHardError: 1
 suite._core.tests.test_mem_overlap::test_shares_memory_api
 
-# longdouble is float64: 2
+# longdouble is float64: 3
 suite.lib.tests.test_function_base.TestCorrCoef::test_corrcoef_dtype[longdouble]
 suite.lib.tests.test_function_base.TestCov::test_cov_dtype[longdouble]
-
 # numers maps a file in Rust: there is no Python mmap object (NumPy's private _mmap), and computed results
+
 # of memmap subclasses are plain arrays: 2
 suite._core.tests.test_memmap.TestMemmap::test_memmap_subclass
 suite._core.tests.test_memmap.TestMemmap::test_slicing_keeps_references
@@ -4372,3 +4058,24 @@ suite._core.tests.test_memmap.TestMemmap::test_slicing_keeps_references
 suite.random.tests.test_direct.TestSFC64::test_legacy_pickle
 suite.random.tests.test_generator_mt19937::test_legacy_pickle[121]
 suite.random.tests.test_generator_mt19937::test_legacy_pickle[126]
+
+# a buffer format states the standard size with '=', an equivalent of NumPy's: 1
+suite._core.tests.test_multiarray.TestNewBufferProtocol::test_export_subarray
+
+# field titles are str: 1
+suite._core.tests.test_multiarray.TestRecord::test_bytes_fields
+
+# numers dtypes are immutable values: fields are not renamed, no __setstate__: 3
+suite._core.tests.test_multiarray.TestRecord::test_field_rename
+suite._core.tests.test_dtype.TestRecord::test_mutate
+suite._core.tests.test_dtype.TestPickling::test_setstate_invalid_tuple_size_for_version
+
+# numers strings are valid Unicode: no lone surrogates: 1
+suite._core.tests.test_multiarray.TestUnicodeEncoding::test_round_trip
+
+# a subarray of subarrays is one subarray: numers.dtype keeps one shape: 2
+suite._core.tests.test_dtype.TestString::test_complex_dtype_str
+suite._core.tests.test_dtype.TestString::test_repr_structured
+
+# setting arr.dtype is deprecated in NumPy 2.5; view() does it: 1
+suite._core.tests.test_dtype.TestDtypeAttributes::test_zero_stride

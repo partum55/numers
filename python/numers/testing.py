@@ -41,6 +41,13 @@ class IgnoreException(Exception):
 _PLAIN = (dict, str, bytes, type, type(None), _n.dtype)  # compared as a whole, never as arrays
 
 
+def _plain(x, other):
+    """Whether ``x`` is compared as a whole: a string is not when ``other`` is an array of strings."""
+    if isinstance(x, (str, bytes)) and getattr(getattr(other, "dtype", None), "kind", None) in ("S", "U"):
+        return False
+    return isinstance(x, _PLAIN)
+
+
 def _is_array(x):
     """Whether ``x`` is an array, of numers or of another library (and not a class of arrays)."""
     if isinstance(x, type):
@@ -98,7 +105,7 @@ def assert_equal(actual, desired, err_msg="", verbose=True, *, strict=False):
         for k, (a, d) in enumerate(zip(actual, desired)):
             assert_equal(a, d, f"item={k!r}\n{err_msg}", verbose)
     elif ((_is_array(actual) or _is_array(desired))
-          and not isinstance(actual, _PLAIN) and not isinstance(desired, _PLAIN)):
+          and not _plain(actual, desired) and not _plain(desired, actual)):
         assert_array_equal(actual, desired, err_msg, verbose, strict=strict)
     elif not _equal_scalars(actual, desired):
         raise AssertionError(build_err_msg([actual, desired], err_msg, verbose=verbose))

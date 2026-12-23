@@ -970,6 +970,9 @@ pub fn take_with(
 
 /// Counts how many elements of `a` are non-zero (truthy).
 pub fn count_nonzero(a: &Array) -> Result<usize> {
+    if a.dtype().fields().is_some() {
+        return count_nonzero(&crate::structured::truth(a)?);
+    }
     if !a.dtype().is_numeric() {
         return count_nonzero(&a.astype(DType::Bool)?);
     }

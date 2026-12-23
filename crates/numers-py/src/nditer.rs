@@ -44,12 +44,14 @@ fn items<'py>(obj: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
 }
 
 fn names(obj: &Obj<'_>, what: &str) -> PyResult<Vec<String>> {
+    let bad = || PyValueError::new_err(format!("{what} must be a list or tuple of strings"));
     if !is_list(obj) {
-        return Err(PyValueError::new_err(format!(
-            "{what} must be a list or tuple of strings"
-        )));
+        return Err(bad());
     }
-    items(obj)?.iter().map(|s| s.extract()).collect()
+    items(obj)?
+        .iter()
+        .map(|s| s.extract().map_err(|_| bad()))
+        .collect()
 }
 
 /// `op_flags`: one list of names for each operand, or one for all of them.
@@ -429,6 +431,10 @@ impl PyNdIter {
             .map(|i| self.element(py, i))
             .collect::<PyResult<Vec<_>>>()?;
         Ok(PyTuple::new(py, all)?.into_any().unbind())
+    }
+
+    fn __delitem__(&self, _key: &Obj<'_>) -> PyResult<()> {
+        Err(PyTypeError::new_err("Cannot delete iterator elements"))
     }
 
     fn __setitem__(&mut self, py: Python<'_>, key: &Obj<'_>, value: &Obj<'_>) -> PyResult<()> {

@@ -586,7 +586,16 @@ fn strong(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
 /// A zero-copy array on the PEP 3118 buffer or the `__array_interface__` of `obj`.
 pub fn foreign(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
     // NumPy's dtypes without a buffer format, and records, whose format loses things.
-    let kind = obj.getattr("dtype").and_then(|d| d.getattr("kind"));
+    let dtype = obj.getattr("dtype");
+    // A dtype another library registered in NumPy's C code (`rational`) is not just its bytes.
+    let registered = dtype
+        .as_ref()
+        .ok()
+        .and_then(|d| d.getattr("isbuiltin").ok());
+    if registered.is_some_and(|n| n.extract::<u8>().is_ok_and(|n| n == 2)) {
+        return Err(unsupported("user-defined dtypes"));
+    }
+    let kind = dtype.and_then(|d| d.getattr("kind"));
     if kind.is_ok_and(|k| k.extract::<char>().is_ok_and(|k| "MmV".contains(k))) {
         if obj.hasattr("ctypes")? {
             return crate::ffi::from_interface(obj);

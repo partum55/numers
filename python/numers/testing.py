@@ -64,7 +64,8 @@ def _assert_arrays(kind, actual, desired, *args, strict=False, **kwargs):
     """The message of a failed comparison of the core, or ``None``. As in NumPy, what is masked in either
     masked array is not compared."""
     ma = _sys.modules.get("numers.ma")
-    if ma is not None and (isinstance(actual, ma.MaskedArray) or isinstance(desired, ma.MaskedArray)):
+    records = any(getattr(getattr(x, "dtype", None), "names", None) for x in (actual, desired))  # a mask per field
+    if ma is not None and not records and (isinstance(actual, ma.MaskedArray) or isinstance(desired, ma.MaskedArray)):
         from . import asarray, broadcast_arrays
         hidden = ma.getmaskarray(actual) | ma.getmaskarray(desired)
         actual, desired, hidden = broadcast_arrays(asarray(ma.getdata(actual)), asarray(ma.getdata(desired)), hidden)

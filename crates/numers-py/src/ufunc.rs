@@ -29,6 +29,101 @@ enum Kind {
     Product(Gufunc),
 }
 
+/// The `__array_ufunc__` of the type of `o` that takes calls over (NEP 13): `None`, which refuses
+/// them, or one written in Python that is not numers' own.
+fn own_ufunc<'py>(o: &Obj<'py>) -> Option<Obj<'py>> {
+    if o.is_exact_instance_of::<PyArray>()
+        || o.is_none()
+        || o.is_exact_instance_of::<PyFloat>()
+        || o.is_exact_instance_of::<PyInt>()
+    {
+        return None;
+    }
+    let f = o
+        .get_type()
+        .getattr(pyo3::intern!(o.py(), "__array_ufunc__"))
+        .ok()?;
+    let takes = f.is_none()
+        || f.is_instance_of::<pyo3::types::PyFunction>()
+            && !f
+                .getattr("__module__")
+                .is_ok_and(|m| m.extract::<&str>().is_ok_and(|m| m == "numers._interop"));
+    takes.then_some(f)
+}
+
+/// NEP 13 as NumPy does it: the `__array_ufunc__` of the operands, subclasses before their base
+/// classes and else left to right, until one gives something else than `NotImplemented`. `None` if
+/// no operand (`inputs`, `outs`, `where=`) has one.
+fn dispatch<'py>(
+    name: &str,
+    py: Python<'py>,
+    inputs: &[Obj<'py>],
+    outs: &[Obj<'py>],
+    kw: &Bound<'py, PyDict>,
+) -> PyResult<Option<Py<PyAny>>> {
+    let operands: Vec<Obj<'py>> = inputs
+        .iter()
+        .chain(outs)
+        .cloned()
+        .chain(kw.get_item("where")?)
+        .collect();
+    let mut hooks: Vec<(Obj<'py>, Obj<'py>)> = Vec::new();
+    for o in &operands {
+        let Some(f) = own_ufunc(o) else {
+            continue;
+        };
+        if f.is_none() {
+            return Err(PyTypeError::new_err(format!(
+                "operand '{}' does not support ufuncs (__array_ufunc__=None)",
+                o.get_type().name()?
+            )));
+        }
+        let kind = o.get_type();
+        if hooks.iter().any(|(_, seen)| seen.get_type().is(&kind)) {
+            continue;
+        }
+        let at = hooks
+            .iter()
+            .position(|(_, seen)| kind.is_subclass(&seen.get_type()).unwrap_or(false))
+            .unwrap_or(hooks.len());
+        hooks.insert(at, (f, o.clone()));
+    }
+    if hooks.is_empty() {
+        return Ok(None);
+    }
+    if !outs.is_empty() && !outs.iter().all(|o| o.is_none()) {
+        kw.set_item("out", PyTuple::new(py, outs)?)?;
+    }
+    let ufunc = py.import("numers")?.getattr(name)?;
+    for (f, o) in &hooks {
+        let mut all = vec![
+            o.clone(),
+            ufunc.clone(),
+            PyString::new(py, "__call__").into_any(),
+        ];
+        all.extend(inputs.iter().cloned());
+        let r = f.call(PyTuple::new(py, all)?, Some(kw))?;
+        if !r.is(py.NotImplemented()) {
+            return Ok(Some(r.unbind()));
+        }
+    }
+    let list = |v: &[Obj<'py>]| -> Vec<String> { v.iter().map(crate::error::repr).collect() };
+    let mut called = list(inputs);
+    if let Some(out) = kw.get_item("out")? {
+        called.push(format!("out={}", crate::error::repr(&out)));
+    }
+    let kinds = operands
+        .iter()
+        .map(|o| Ok(format!("'{}'", o.get_type().name()?)))
+        .collect::<PyResult<Vec<_>>>()?;
+    Err(PyTypeError::new_err(format!(
+        "operand type(s) all returned NotImplemented from __array_ufunc__({}, '__call__', {}): {}",
+        crate::error::repr(&ufunc),
+        called.join(", "),
+        kinds.join(", ")
+    )))
+}
+
 /// NEP 13 for `numers` ufuncs: the first operand or `out` whose type has
 /// `__numers_ufunc__(name, args, kwargs)` (`numers.ma.MaskedArray`) takes the call; `None`
 /// if there is none or it gives `NotImplemented`.
@@ -43,27 +138,10 @@ fn overridden<'py>(
     let all_of = || args.iter().chain(&outs);
     // NEP 13: an object of another library, before the masked arrays it may be computed with.
     let others = || all_of().filter(|o| !o.is_instance_of::<PyArray>());
-    // `NDArrayOperatorsMixin` has the hook, which orders several of them and raises NumPy's error;
-    // a bare `__array_ufunc__` is called as it is.
-    let foreign = others().find_map(|o| {
-        let u = o.get_type().getattr("__array_ufunc__").ok()?;
-        u.is_instance_of::<pyo3::types::PyFunction>()
-            .then_some((u, o))
-    });
     if others().find_map(hook).is_none()
-        && let Some((u, o)) = foreign
+        && let Some(r) = dispatch(name, py, args, &outs, kw)?
     {
-        if !outs.is_empty() {
-            kw.set_item("out", PyTuple::new(py, &outs)?)?;
-        }
-        let mut all = vec![
-            o.clone(),
-            py.import("numers")?.getattr(name)?,
-            PyString::new(py, "__call__").into_any(),
-        ];
-        all.extend(args.iter().cloned());
-        let r = u.call(PyTuple::new(py, all)?, Some(kw))?;
-        return Ok((!r.is(py.NotImplemented())).then(|| r.unbind()));
+        return Ok(Some(r));
     }
     let Some(h) = others().find_map(hook).or_else(|| all_of().find_map(hook)) else {
         return Ok(None);
@@ -728,6 +806,7 @@ impl PyUfunc {
         if let (Kind::Plain(op), OutArg::Missing, None, None, None) =
             (self.0, &out, &r#where, &dtype, kwargs)
             && args.len() == op.inputs()
+            && !args.iter().any(|a| own_ufunc(a).is_some())
         {
             let refs: Vec<&Obj<'py>> = args.iter().collect();
             let done = ufunc_with(py, op, &refs, None, None, casting_of(casting)?, None)?;
@@ -778,11 +857,43 @@ impl PyUfunc {
                 PyTuple::new(py, given)?.into_any()
             });
         }
+        let takes = |a: &Obj<'py>| hook(a).is_some() || own_ufunc(a).is_some();
         if args
             .iter()
             .chain(&outputs(out.given()))
-            .any(|a| hook(a).is_some())
+            .chain(&r#where)
+            .any(takes)
         {
+            // NumPy knows the names of the keywords before it hands them over.
+            let product = matches!(self.0, Kind::Product(_));
+            let mut signatures = 0;
+            for (k, _) in kwargs.into_iter().flatten() {
+                match k.extract::<String>()?.as_str() {
+                    "subok" | "order" => {}
+                    "sig" | "signature" => signatures += 1,
+                    "axes" | "axis" | "keepdims" if product => {}
+                    k => return Err(unexpected(name, k)),
+                }
+            }
+            if signatures > 1 {
+                return Err(PyTypeError::new_err(
+                    "cannot specify both 'sig' and 'signature'",
+                ));
+            }
+            if let OutArg::Given(o) = &out
+                && !o.is_none()
+                && !o.is_instance_of::<PyEllipsis>()
+            {
+                let (len, nout) = (outputs(Some(o)).len(), nargs - nin);
+                if nout > 1 && !o.is_instance_of::<PyTuple>() {
+                    return Err(PyTypeError::new_err("'out' must be a tuple of arrays"));
+                }
+                if len != nout {
+                    return Err(PyValueError::new_err(
+                        "The 'out' tuple must have exactly one entry per ufunc output",
+                    ));
+                }
+            }
             let kw = match kwargs {
                 Some(k) => k.copy()?,
                 None => PyDict::new(py),
@@ -903,6 +1014,16 @@ fn axis_error(py: Python<'_>, msg: String) -> PyErr {
         .and_then(|m| m.getattr("AxisError"))
         .and_then(|c| Ok(c.cast_into::<PyType>()?));
     class.map_or_else(|e| e, |c| PyErr::from_type(c, msg))
+}
+
+/// Differences of datetimes are timedeltas, so `subtract` cannot go on from them.
+fn subtractable(op: Ufunc, a: &Array, method: &str) -> PyResult<()> {
+    if op == Ufunc::Subtract && matches!(a.dtype(), DType::Datetime(_)) {
+        return Err(PyTypeError::new_err(format!(
+            "the resolved dtypes are not compatible with subtract.{method}"
+        )));
+    }
+    Ok(())
 }
 
 /// The error of `reduce`, `accumulate` and `reduceat`; `chosen`: the caller gave the dtype.
@@ -1080,6 +1201,7 @@ impl PyUfunc {
             Some(AxisArg::Many(v)) => Some(v),
             None => None,
         };
+        subtractable(op, &a, "reduce")?;
         let dtype = dtype_of(dtype.as_ref())?;
         let ([out], keep) = out.one()?;
         let wrap = wrapper(array).filter(|_| out.is_none());
@@ -1135,6 +1257,7 @@ impl PyUfunc {
             return Err(PyTypeError::new_err("cannot accumulate on a scalar"));
         }
         let axis = one_axis(axis, "accumulate", a.ndim())?;
+        subtractable(op, &a, "accumulate")?;
         let dtype = dtype_of(dtype.as_ref())?;
         let ([out], _) = out.one()?;
         let wrap = wrapper(array).filter(|_| out.is_none());
@@ -1166,6 +1289,7 @@ impl PyUfunc {
             return Err(PyTypeError::new_err("cannot reduceat on a scalar"));
         }
         let axis = one_axis(axis, "reduceat", a.ndim())?;
+        subtractable(op, &a, "reduceat")?;
         let dtype = dtype_of(dtype.as_ref())?;
         let ([out], _) = out.one()?;
         let wrap = wrapper(array).filter(|_| out.is_none());

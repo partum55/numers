@@ -5,6 +5,7 @@ import functools as _functools
 import sys as _sys
 
 from . import _numers as _n
+from ._interop import _overridable
 
 _ufuncs = _n._ufuncs()
 add = _ufuncs["add"]
@@ -239,9 +240,13 @@ def _with_mask(f):
 
 # As in NumPy, these give plain arrays.
 _UNMASKED = {"upper", "lower", "swapcase", "capitalize", "title", "translate", "encode", "decode", "mod"}
+# NumPy's functions, which hand a call to ``__array_function__``; the others are ufuncs there.
+_FUNCTIONS = _UNMASKED | {"center", "expandtabs", "ljust", "multiply", "partition", "replace", "rjust",
+                          "rpartition", "slice", "zfill"}
 for _name, _f in list(globals().items()):
-    if not _name.startswith("_") and _name not in _UNMASKED and not isinstance(_f, type(add)):
-        globals()[_name] = _with_mask(_f)
+    if not _name.startswith("_") and not isinstance(_f, type(add)):
+        _f = _f if _name in _UNMASKED else _with_mask(_f)
+        globals()[_name] = _overridable(_f, "__array_function__" if _name in _FUNCTIONS else "__array_ufunc__")
 
 
 def __getattr__(name):

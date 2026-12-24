@@ -505,7 +505,10 @@ macro_rules! ufuncs {
     };
     // sin, cos and tan: ($medium, $full), the medium version for blocks without huge inputs.
     (@loop $op:ident trig $f:expr) => {
-        |c| one_fp_split::<T, _>(
+        |c| match if Ufunc::$op == Ufunc::Tan { T::block(BlockOp::Tan) } else { None } {
+            // The kernel does the medium reduction itself and leaves the rest to the full one.
+            Some(block) => crate::kernels::ufunc_loops::one_fp_grain::<T, _>(c, #[inline(always)] |x| (($f).1)(x), Some(block), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o), crate::kernels::walk::SLOW_GRAIN),
+            None => one_fp_split::<T, _>(
             c,
             #[inline(always)] |x| (($f).0)(x),
             #[inline(always)] |x| (($f).1)(x),
@@ -514,7 +517,8 @@ macro_rules! ufuncs {
             |a, o| T::check_unary_fp(Ufunc::$op, a, o),
             // tan, some 5 ns an element, takes threads sooner than sin and cos.
             if Ufunc::$op == Ufunc::Tan { crate::kernels::walk::SLOW_GRAIN } else { crate::kernels::walk::GRAIN },
-        )
+        ),
+        }
     };
     // Functions of some 2 to 10 ns an element: threads from fewer elements.
     (@loop $op:ident one_fp_slow $f:expr) => {

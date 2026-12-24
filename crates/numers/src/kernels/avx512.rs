@@ -28,6 +28,7 @@ pub enum Op {
     Arccos,
     Arctan,
     Cbrt,
+    Tan,
 }
 
 /// A kernel: `out[i] = f(a[i])` for `i < n`. `out` may be `a`.
@@ -53,6 +54,7 @@ impl Blocks for f64 {
         if crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512 {
             return Some(match op {
                 Op::Cbrt => x86::cbrt_f64,
+                Op::Tan => x86::tan_f64,
                 Op::Arctan => x86::arctan_f64,
                 Op::Arcsin => x86::arcsin_f64,
                 Op::Arccos => x86::arccos_f64,
@@ -1791,6 +1793,164 @@ mod x86 {
         // SAFETY: the caller's promises.
         unsafe { each(a, out, n, |x| cbrt_vec(x)) }
     }
+    /// The low 32 bits of each lane cleared.
+    #[inline(always)]
+    unsafe fn high_word(v: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            _mm512_castsi512_pd(_mm512_and_si512(
+                _mm512_castpd_si512(v),
+                _mm512_set1_epi64(0xffff_ffff_0000_0000_u64 as i64),
+            ))
+        }
+    }
+
+    /// `tan x` as [`crate::kernels::math::tan`] for `|x|` below
+    /// [`crate::kernels::math::TRIG_MEDIUM`]: fdlibm's reduction by pi/2 in four parts and its
+    /// `__kernel_tan`. Lanes at or above it (finite) come back in the mask, for the full reduction.
+    #[inline(always)]
+    unsafe fn tan_vec(x: __m512d) -> (__m512d, __mmask8) {
+        const INVPIO2: f64 = std::f64::consts::FRAC_2_PI;
+        const PIO2_1: f64 = 1.5707963267341256;
+        const PIO2_2: f64 = 6.077100506303966e-11;
+        const PIO2_3: f64 = 2.0222662487111665e-21;
+        const PIO2_3T: f64 = 8.4784276603689e-32;
+        const T: [f64; 13] = [
+            0.3333333333333341,
+            0.13333333333320124,
+            0.05396825397622605,
+            0.021869488294859542,
+            0.0088632398235993,
+            0.0035920791075913124,
+            0.0014562094543252903,
+            0.0005880412408202641,
+            0.0002464631348184699,
+            7.817944429395571e-5,
+            7.140724913826082e-5,
+            -1.8558637485527546e-5,
+            2.590730518636337e-5,
+        ];
+        const PIO4: f64 = std::f64::consts::FRAC_PI_4;
+        const PIO4LO: f64 = 3.061616997868383e-17;
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let abs = _mm512_abs_pd(x);
+            let medium = c(f(crate::kernels::math::TRIG_MEDIUM));
+            let full = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(abs, medium)
+                & _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, c(f64::INFINITY));
+            // Below 2^-27: 2^-27 of the sign for the arithmetic, x itself at the end.
+            let tiny = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, c(f(0x3e40_0000_0000_0000)));
+            let xs = _mm512_mask_blend_pd(tiny, x, with_sign(c(f(0x3e40_0000_0000_0000)), x));
+            // Lanes for the full reduction and infinities compute with 1.
+            let usable = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, medium);
+            let xs = _mm512_mask_blend_pd(usable, c(1.0), xs);
+            let k = _mm512_add_pd(_mm512_mul_pd(xs, c(INVPIO2)), c(MAGIC));
+            let n = _mm512_castpd_si512(k);
+            let fk = _mm512_sub_pd(k, c(MAGIC));
+            let r = _mm512_fnmadd_pd(fk, c(PIO2_1), xs);
+            let w = _mm512_mul_pd(fk, c(PIO2_2));
+            let t = r;
+            let r = _mm512_sub_pd(t, w);
+            let e2 = _mm512_sub_pd(_mm512_sub_pd(t, r), w);
+            let w = _mm512_mul_pd(fk, c(PIO2_3));
+            let t = r;
+            let r = _mm512_sub_pd(t, w);
+            let e3 = _mm512_sub_pd(_mm512_sub_pd(t, r), w);
+            let w = _mm512_sub_pd(_mm512_sub_pd(_mm512_mul_pd(fk, c(PIO2_3T)), e3), e2);
+            let y0 = _mm512_sub_pd(r, w);
+            let y1 = _mm512_sub_pd(_mm512_sub_pd(r, y0), w);
+            let odd = _mm512_test_epi64_mask(n, _mm512_set1_epi64(1));
+            // __kernel_tan of y0 + y1.
+            let negative = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(y0, _mm512_setzero_pd());
+            let big =
+                _mm512_cmp_pd_mask::<_CMP_GE_OQ>(_mm512_abs_pd(y0), c(f(0x3fe5_9428_0000_0000)));
+            let neg = |v: __m512d| _mm512_mask_sub_pd(v, negative, _mm512_setzero_pd(), v);
+            let (xa, ya) = (neg(y0), neg(y1));
+            let xb = _mm512_add_pd(_mm512_sub_pd(c(PIO4), xa), _mm512_sub_pd(c(PIO4LO), ya));
+            let x0 = _mm512_mask_blend_pd(big, y0, xb);
+            let y = _mm512_mask_blend_pd(big, y1, _mm512_setzero_pd());
+            let z = _mm512_mul_pd(x0, x0);
+            let w = _mm512_mul_pd(z, z);
+            let mut rr = c(T[11]);
+            for kk in [9, 7, 5, 3, 1] {
+                rr = _mm512_add_pd(c(T[kk]), _mm512_mul_pd(w, rr));
+            }
+            let mut vv = c(T[12]);
+            for kk in [10, 8, 6, 4, 2] {
+                vv = _mm512_add_pd(c(T[kk]), _mm512_mul_pd(w, vv));
+            }
+            let vv = _mm512_mul_pd(z, vv);
+            let s = _mm512_mul_pd(z, x0);
+            let rr = _mm512_add_pd(
+                y,
+                _mm512_mul_pd(z, _mm512_add_pd(_mm512_mul_pd(s, _mm512_add_pd(rr, vv)), y)),
+            );
+            let rr = _mm512_add_pd(rr, _mm512_mul_pd(c(T[0]), s));
+            let ww = _mm512_add_pd(x0, rr);
+            let iy = _mm512_mask_blend_pd(odd, c(1.0), c(-1.0));
+            let sign = _mm512_mask_blend_pd(negative, c(1.0), c(-1.0));
+            let num = _mm512_mask_blend_pd(big, c(-1.0), _mm512_mul_pd(ww, ww));
+            let den = _mm512_mask_blend_pd(big, ww, _mm512_add_pd(ww, iy));
+            let qv = _mm512_div_pd(num, den);
+            let far = _mm512_mul_pd(
+                sign,
+                _mm512_sub_pd(
+                    iy,
+                    _mm512_mul_pd(c(2.0), _mm512_sub_pd(x0, _mm512_sub_pd(qv, rr))),
+                ),
+            );
+            // -1 / (x + r), with the error of the division corrected.
+            let zh = high_word(_mm512_mask_blend_pd(big, ww, c(1.0)));
+            let v_ = _mm512_sub_pd(rr, _mm512_sub_pd(zh, x0));
+            let tt = high_word(qv);
+            let s2 = _mm512_add_pd(c(1.0), _mm512_mul_pd(tt, zh));
+            let inverse = _mm512_add_pd(
+                tt,
+                _mm512_mul_pd(qv, _mm512_add_pd(s2, _mm512_mul_pd(tt, v_))),
+            );
+            let near = _mm512_mask_blend_pd(odd, ww, inverse);
+            let v = _mm512_mask_blend_pd(big, near, far);
+            // Tiny lanes: x itself; infinities and NaN: x * 0, NaN.
+            let v = _mm512_mask_blend_pd(tiny, v, x);
+            let v = _mm512_mask_blend_pd(usable | full, _mm512_mul_pd(x, _mm512_setzero_pd()), v);
+            (v, full)
+        }
+    }
+
+    /// `tan` over a run, lanes beyond [`crate::kernels::math::TRIG_MEDIUM`] by the portable
+    /// function with the full reduction.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn tan_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises; masked lanes are not touched.
+        unsafe {
+            let mut i = 0;
+            while i < n {
+                let m: __mmask8 = if n - i >= 8 {
+                    0xff
+                } else {
+                    (1u8 << (n - i)) - 1
+                };
+                let x = _mm512_maskz_loadu_pd(m, a.add(i));
+                let (v, full) = tan_vec(x);
+                _mm512_mask_storeu_pd(out.add(i), m, v);
+                let mut rest = full & m;
+                if rest != 0 {
+                    let mut xs = [0.0; 8];
+                    _mm512_storeu_pd(xs.as_mut_ptr(), x);
+                    while rest != 0 {
+                        let j = rest.trailing_zeros() as usize;
+                        *out.add(i + j) = crate::kernels::math::tan(xs[j]);
+                        rest &= rest - 1;
+                    }
+                }
+                i += 8;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1861,7 +2021,7 @@ mod tests {
     fn kernels_match_the_portable_functions() {
         // The kernel, the portable function and how far apart they may be, in ULPs.
         type Case = (Op, fn(f64) -> f64, f64);
-        let cases: [Case; 17] = [
+        let cases: [Case; 18] = [
             (Op::Exp, math::exp, 2.0),
             (Op::Exp2, math::exp2, 2.0),
             (Op::Log, math::log, 2.0),
@@ -1879,6 +2039,7 @@ mod tests {
             (Op::Arccos, math::arccos, 2.0),
             (Op::Arctan, math::arctan, 2.0),
             (Op::Cbrt, math::cbrt, 2.0),
+            (Op::Tan, math::tan, 2.0),
         ];
         let x = inputs();
         for (op, portable, limit) in cases {

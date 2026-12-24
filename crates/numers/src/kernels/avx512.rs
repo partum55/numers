@@ -52,14 +52,11 @@ impl Blocks for f64 {
         #[cfg(target_arch = "x86_64")]
         if crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512 {
             return Some(match op {
-                Op::Tanh
-                | Op::Arcsinh
-                | Op::Arccosh
-                | Op::Arctanh
-                | Op::Arcsin
-                | Op::Arccos
-                | Op::Arctan
-                | Op::Cbrt => return None,
+                Op::Arcsin | Op::Arccos | Op::Arctan | Op::Cbrt => return None,
+                Op::Tanh => x86::tanh_f64,
+                Op::Arcsinh => x86::arcsinh_f64,
+                Op::Arccosh => x86::arccosh_f64,
+                Op::Arctanh => x86::arctanh_f64,
                 Op::Exp => x86::exp_f64,
                 Op::Exp2 => x86::exp2_f64,
                 Op::Log => x86::log_f64,
@@ -1136,6 +1133,194 @@ mod x86 {
         // SAFETY: the caller's promises.
         unsafe { each(a, out, n, |x| log_base::<true>(x)) }
     }
+    /// The sign of `from` on `v`, whose sign bit is clear.
+    #[inline(always)]
+    unsafe fn with_sign(v: __m512d, from: __m512d) -> __m512d {
+        // SAFETY: AVX-512 DQ, which the caller has.
+        unsafe { _mm512_or_pd(v, _mm512_and_pd(from, _mm512_set1_pd(-0.0))) }
+    }
+
+    /// `tanh x` as [`crate::kernels::math::tanh`]: its polynomial below 0.625 and
+    /// `1 - 2 / (e^2|x| + 1)` above, with [`exp_vec`]; `x` itself below 2^-28 and for NaN.
+    #[inline(always)]
+    unsafe fn tanh_vec(x: __m512d) -> __m512d {
+        const P: [f64; 12] = [
+            -0.3333333333333333,
+            0.1333333333333305,
+            -0.05396825396790577,
+            0.02186948851935735,
+            -0.00886323511036136,
+            0.003592121835933438,
+            -0.0014557760415549023,
+            0.000589663660532036,
+            -0.00023759985285443604,
+            9.258867998788127e-05,
+            -3.121994989253582e-05,
+            6.493921966644326e-06,
+        ];
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let a = _mm512_abs_pd(x);
+            let s = _mm512_min_pd(a, c(300.0));
+            let z = _mm512_mul_pd(s, s);
+            let mut p = c(P[11]);
+            for k in (0..11).rev() {
+                p = _mm512_fmadd_pd(p, z, c(P[k]));
+            }
+            let near = _mm512_fmadd_pd(_mm512_mul_pd(s, z), p, s);
+            let e = exp_vec(_mm512_add_pd(s, s));
+            let far = _mm512_sub_pd(c(1.0), _mm512_div_pd(c(2.0), _mm512_add_pd(e, c(1.0))));
+            let small = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(a, c(0.625));
+            let v = with_sign(_mm512_mask_blend_pd(small, far, near), x);
+            // NaN and below 2^-28: x.
+            let keep =
+                _mm512_cmp_pd_mask::<_CMP_NGE_UQ>(a, c(f64::from_bits(0x3e30_0000_0000_0000)));
+            _mm512_mask_blend_pd(keep, v, x)
+        }
+    }
+
+    /// `artanh x` as [`crate::kernels::math::arctanh`]: `0.5 log1p(2b + 2b^2 / (1 - b))` below
+    /// 0.5 and `0.5 log1p(2b / (1 - b))` above, `b = |x|`, with [`log1p_vec`]. ±1 give ±inf,
+    /// beyond them NaN; `x` itself below 2^-54 and for NaN.
+    #[inline(always)]
+    unsafe fn arctanh_vec(x: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let b = _mm512_abs_pd(x);
+            let small = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(b, c(0.5));
+            let b2 = _mm512_add_pd(b, b);
+            let num = _mm512_mask_mul_pd(b2, small, b2, b);
+            let d = _mm512_div_pd(num, _mm512_sub_pd(c(1.0), b));
+            let arg = _mm512_mask_add_pd(d, small, b2, d);
+            let v = with_sign(_mm512_mul_pd(c(0.5), log1p_vec(arg)), x);
+            let keep =
+                _mm512_cmp_pd_mask::<_CMP_NGE_UQ>(b, c(f64::from_bits(0x3c90_0000_0000_0000)));
+            _mm512_mask_blend_pd(keep, v, x)
+        }
+    }
+
+    /// `arsinh x` as [`crate::kernels::math::arcsinh`]: `log1p(u + u^2 / (1 + sqrt(1 + u^2)))` up
+    /// to 2, `log1p(2u + 1 / (sqrt(u^2 + 1) + u) - 1)` up to 2^28 and `log1p(u - 1) + ln 2`
+    /// above, `u = |x|`; `x` itself below 2^-54, for infinities and NaN.
+    #[inline(always)]
+    unsafe fn arcsinh_vec(x: __m512d) -> __m512d {
+        const BIG: f64 = 268435456.0;
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let a = _mm512_abs_pd(x);
+            let finite = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(a, c(f64::INFINITY));
+            let a = _mm512_mask_blend_pd(finite, c(1.0), a);
+            let near = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(a, c(2.0));
+            let large = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(a, c(BIG));
+            let u = _mm512_min_pd(a, c(BIG));
+            let uu = _mm512_mul_pd(u, u);
+            let r = _mm512_sqrt_pd(_mm512_add_pd(uu, c(1.0)));
+            let num = _mm512_mask_blend_pd(near, c(1.0), uu);
+            let den = _mm512_mask_blend_pd(near, _mm512_add_pd(r, u), _mm512_add_pd(c(1.0), r));
+            let d = _mm512_div_pd(num, den);
+            let mid = _mm512_sub_pd(_mm512_add_pd(_mm512_add_pd(u, u), d), c(1.0));
+            let arg = _mm512_mask_blend_pd(near, mid, _mm512_add_pd(u, d));
+            let arg = _mm512_mask_blend_pd(large, arg, _mm512_sub_pd(a, c(1.0)));
+            let v = log1p_vec(arg);
+            let v = _mm512_mask_add_pd(v, large, v, c(std::f64::consts::LN_2));
+            let v = with_sign(v, x);
+            let tiny = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(
+                _mm512_abs_pd(x),
+                c(f64::from_bits(0x3c90_0000_0000_0000)),
+            );
+            _mm512_mask_blend_pd(tiny | !finite, v, x)
+        }
+    }
+
+    /// `arcosh x` as [`crate::kernels::math::arccosh`]: `log1p(t + sqrt(2t + t^2))`, `t = x - 1`,
+    /// with the root and the sum in two parts, up to 2; `log1p(2x - 1 / (x + sqrt(x^2 - 1)) - 1)`
+    /// up to 2^28 and `log1p(x - 1) + ln 2` above. Below 1 NaN, +inf itself.
+    #[inline(always)]
+    unsafe fn arccosh_vec(x: __m512d) -> __m512d {
+        const BIG: f64 = 268435456.0;
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            // 1 and above, finite (NaN is not).
+            let ok = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(x, c(1.0))
+                & _mm512_cmp_pd_mask::<_CMP_LT_OQ>(x, c(f64::INFINITY));
+            let a = _mm512_mask_blend_pd(ok, c(1.0), x);
+            let near = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(a, c(2.0));
+            let large = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(a, c(BIG));
+            let t = _mm512_sub_pd(_mm512_min_pd(a, c(2.0)), c(1.0));
+            let q = _mm512_fmadd_pd(t, t, _mm512_add_pd(t, t));
+            let m = _mm512_min_pd(_mm512_max_pd(a, c(2.0)), c(BIG));
+            let sq = _mm512_mask_blend_pd(near, _mm512_fmsub_pd(m, m, c(1.0)), q);
+            let r = _mm512_sqrt_pd(sq);
+            let num = _mm512_mask_blend_pd(near, c(1.0), _mm512_fnmadd_pd(r, r, q));
+            let den = _mm512_mask_blend_pd(
+                near,
+                _mm512_add_pd(m, r),
+                _mm512_max_pd(_mm512_add_pd(r, r), c(f64::MIN_POSITIVE)),
+            );
+            let quot = _mm512_div_pd(num, den);
+            let hi = _mm512_add_pd(t, r);
+            let lo = _mm512_add_pd(_mm512_sub_pd(r, _mm512_sub_pd(hi, t)), quot);
+            let mid = _mm512_sub_pd(_mm512_sub_pd(_mm512_add_pd(m, m), quot), c(1.0));
+            let arg = _mm512_mask_blend_pd(near, mid, hi);
+            let arg = _mm512_mask_blend_pd(large, arg, _mm512_sub_pd(a, c(1.0)));
+            let v = log1p_vec(arg);
+            let corr = _mm512_div_pd(lo, _mm512_add_pd(c(1.0), hi));
+            let v = _mm512_mask_add_pd(v, near, v, corr);
+            let v = _mm512_mask_add_pd(v, large, v, c(std::f64::consts::LN_2));
+            // NaN stays itself, +inf too; anything else below 1 is NaN.
+            let edge = _mm512_mask_blend_pd(
+                _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(x, x)
+                    | _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(x, c(f64::INFINITY)),
+                c(f64::from_bits(0xfff8_0000_0000_0000)),
+                _mm512_add_pd(x, x),
+            );
+            _mm512_mask_blend_pd(ok, edge, v)
+        }
+    }
+
+    /// `tanh` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn tanh_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| tanh_vec(x)) }
+    }
+
+    /// `arctanh` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arctanh_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| arctanh_vec(x)) }
+    }
+
+    /// `arcsinh` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arcsinh_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| arcsinh_vec(x)) }
+    }
+
+    /// `arccosh` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arccosh_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| arccosh_vec(x)) }
+    }
 }
 
 #[cfg(test)]
@@ -1206,7 +1391,7 @@ mod tests {
     fn kernels_match_the_portable_functions() {
         // The kernel, the portable function and how far apart they may be, in ULPs.
         type Case = (Op, fn(f64) -> f64, f64);
-        let cases: [Case; 9] = [
+        let cases: [Case; 13] = [
             (Op::Exp, math::exp, 2.0),
             (Op::Exp2, math::exp2, 2.0),
             (Op::Log, math::log, 2.0),
@@ -1216,6 +1401,10 @@ mod tests {
             (Op::Cosh, math::cosh, 2.0),
             (Op::Expm1, math::expm1, 2.5),
             (Op::Log1p, math::log1p, 2.0),
+            (Op::Tanh, math::tanh, 2.0),
+            (Op::Arcsinh, math::arcsinh, 2.0),
+            (Op::Arccosh, math::arccosh, 2.0),
+            (Op::Arctanh, math::arctanh, 2.0),
         ];
         let x = inputs();
         for (op, portable, limit) in cases {

@@ -52,7 +52,7 @@ impl Blocks for f64 {
         #[cfg(target_arch = "x86_64")]
         if crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512 {
             return Some(match op {
-                Op::Cbrt => return None,
+                Op::Cbrt => x86::cbrt_f64,
                 Op::Arctan => x86::arctan_f64,
                 Op::Arcsin => x86::arcsin_f64,
                 Op::Arccos => x86::arccos_f64,
@@ -1699,6 +1699,98 @@ mod x86 {
         // SAFETY: the caller's promises.
         unsafe { each(a, out, n, |x| arctan_vec(x)) }
     }
+    // m^(-1/3) on [1, 2) in 16 pieces, as A + B m: the tangent at each middle, within 2.1e-4.
+    const CBRT_A: [f64; 16] = [
+        1.319726941759874,
+        1.2940946683747128,
+        1.270344430946058,
+        1.2482469887376806,
+        1.2276110165974794,
+        1.2082753369589778,
+        1.1901030223683013,
+        1.1729768567158307,
+        1.1567957988097761,
+        1.141472195859549,
+        1.126929565238307,
+        1.1131008119590569,
+        1.0999267838361806,
+        1.087355090966775,
+        1.0753391340113472,
+        1.0638372988241342,
+    ];
+    const CBRT_B: [f64; 16] = [
+        -0.31993380406299976,
+        -0.2957930670570772,
+        -0.274669066150499,
+        -0.2560506643564473,
+        -0.23953385689706913,
+        -0.2247954115272517,
+        -0.21157387064325356,
+        -0.1996556351856733,
+        -0.188864620213841,
+        -0.17905446209561554,
+        -0.17010257588502745,
+        -0.1619055726485901,
+        -0.15437568895946394,
+        -0.1474379784361729,
+        -0.14102808314902915,
+        -0.1350904506443345,
+    ];
+
+    /// `x^(1/3)` without a division: `|x| = m 2^e` by `vgetmantpd` and `vgetexppd` (subnormal
+    /// numbers too), `e = 3q + k`, `u = m 2^k`; `m^(-1/3)` from a table and two Newton steps,
+    /// which need no division for the inverse root, then `u^(1/3) = u y^2` and one more step on it
+    /// with `u - t^3` to twice the precision, and `2^q`. Zeros, infinities and NaN are themselves.
+    #[inline(always)]
+    unsafe fn cbrt_vec(x: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let a = _mm512_abs_pd(x);
+            let m = _mm512_getmant_pd::<_MM_MANT_NORM_1_2, _MM_MANT_SIGN_ZERO>(a);
+            let e = _mm512_getexp_pd(a);
+            let q =
+                _mm512_roundscale_pd::<0x09>(_mm512_mul_pd(_mm512_add_pd(e, c(0.5)), c(1.0 / 3.0)));
+            let k = _mm512_fnmadd_pd(c(3.0), q, e);
+            let idx = _mm512_srli_epi64::<48>(_mm512_castpd_si512(m));
+            let mut y = _mm512_fmadd_pd(lookup(&CBRT_B, idx), m, lookup(&CBRT_A, idx));
+            let third = c(1.0 / 3.0);
+            for _ in 0..2 {
+                // y + y (1 - m y^3) / 3.
+                let d = _mm512_fnmadd_pd(_mm512_mul_pd(m, y), _mm512_mul_pd(y, y), c(1.0));
+                y = _mm512_fmadd_pd(_mm512_mul_pd(y, third), d, y);
+            }
+            // u^(-1/3) = m^(-1/3) 2^(-k/3).
+            let k1 = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(k, c(1.0));
+            let k2 = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(k, c(2.0));
+            let kf = _mm512_mask_blend_pd(k1, c(1.0), c(0.7937005259840998));
+            let kf = _mm512_mask_blend_pd(k2, kf, c(0.6299605249474366));
+            let y = _mm512_mul_pd(y, kf);
+            let u = _mm512_scalef_pd(m, k);
+            let y2 = _mm512_mul_pd(y, y);
+            let t = _mm512_mul_pd(u, y2);
+            // t + (u - t^3) y^2 / 3, with t^2 in two parts.
+            let t2 = _mm512_mul_pd(t, t);
+            let t2_lo = _mm512_fmsub_pd(t, t, t2);
+            let r = _mm512_fnmadd_pd(t2_lo, t, _mm512_fnmadd_pd(t2, t, u));
+            let t = _mm512_fmadd_pd(r, _mm512_mul_pd(y2, third), t);
+            let v = with_sign(_mm512_scalef_pd(t, q), x);
+            // 0, infinities and NaN: x.
+            let plain = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(a, c(f64::INFINITY))
+                & _mm512_cmp_pd_mask::<_CMP_GT_OQ>(a, _mm512_setzero_pd());
+            _mm512_mask_blend_pd(plain, x, v)
+        }
+    }
+
+    /// `cbrt` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn cbrt_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| cbrt_vec(x)) }
+    }
 }
 
 #[cfg(test)]
@@ -1769,7 +1861,7 @@ mod tests {
     fn kernels_match_the_portable_functions() {
         // The kernel, the portable function and how far apart they may be, in ULPs.
         type Case = (Op, fn(f64) -> f64, f64);
-        let cases: [Case; 16] = [
+        let cases: [Case; 17] = [
             (Op::Exp, math::exp, 2.0),
             (Op::Exp2, math::exp2, 2.0),
             (Op::Log, math::log, 2.0),
@@ -1786,6 +1878,7 @@ mod tests {
             (Op::Arcsin, math::arcsin, 2.0),
             (Op::Arccos, math::arccos, 2.0),
             (Op::Arctan, math::arctan, 2.0),
+            (Op::Cbrt, math::cbrt, 2.0),
         ];
         let x = inputs();
         for (op, portable, limit) in cases {

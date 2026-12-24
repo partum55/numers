@@ -55,7 +55,10 @@ and `expm1` of complex infinities is not NaN throughout.
 
 ### Architecture
 - **A single `int64`.** NumPy's `long` and `long long` distinction is gone.
-- **No `numpy.matrix`.** Use 2-d arrays.
+- **`numers.matrix` is deprecated, as in NumPy.** Ufuncs, linear algebra, joins, reductions and shape functions keep a
+  matrix a matrix, but `vectorize` and `frompyfunc` give a plain array. Where NumPy's result for a matrix is an accident
+  of its methods, numers does not copy it: `ptp`, `median` and `percentile` of all elements give a scalar, `roll`
+  without an axis does roll, and `append`, `concatenate` with `axis=None` give a row.
 - **No `legacy='1.13'` print options.**
 - **Up to 64 dimensions.** `Layout` keeps up to 8 axes inline and handles up to 64 in total.
 - **Rust-native state.** `ErrState` and `PrintOptions` are thread-local Rust state. Python's `with errstate(...)` and `with printoptions(...)` wrap them.
@@ -74,17 +77,31 @@ and `expm1` of complex infinities is not NaN throughout.
   would not.
 - **`nanvar` and `nanstd` take no `mean=`.** A quantile between two equal infinities is that infinity, not NaN.
 - **`Array.resize` never invalidates another array's memory.** With `refcheck=False`, views and buffers of the array keep the old memory, where NumPy leaves them pointing at freed memory. Weak references are not checked (arrays do not support them). As in NumPy, `refcheck` can refuse a lone array from Python 3.14 on, and cannot always tell a second name for it.
-- **`Array.flat`** has no public type (`numpy.flatiter`), and works for more than 32 dimensions.
-- **`r_`/`c_` make no matrices:** the `'r'`/`'c'` directives and matrix strings raise `NotImplementedError`.
+- **`memmap`** needs an `offset` aligned for the dtype. Only slices and views stay `memmap` instances: copies are plain arrays.
+- **`nditer`** refuses writes to a chunk that repeats one element (the stride-0 chunk of a reduction with `external_loop`), as numers does for every self-overlapping view.
+- **`Array.flat`** works for more than 32 dimensions.
 - **`shares_memory` is always exact:** `max_work` never makes it give up with `TooHardError`.
 - **`typecodes`, `sctypeDict` and `ScalarType` list only the dtypes numers has.** `setbufsize` is accepted and changes nothing but `getbufsize()`.
+- **`longdouble` (`float128`) is `float64` and `clongdouble` (`complex256`) is `complex128`**: numers has no extended precision. Data of 16-byte floats (`'<f16'`) is refused, not misread.
+- **`numers.dtypes` classes** take part in `isinstance` and `issubclass`, but `type(dtype)` is always `numers.dtype`. The C types are other names of the sized ones: `LongLongDType` is `Int64DType`.
+- **`lib.stride_tricks.as_strided` never leaves the memory of its array**: shapes and strides that would raise `ValueError`, whatever `check_bounds` is.
+- **`__array_ufunc__`** of other classes gets the call of a numers ufunc only if they inherit `numers.lib.mixins.NDArrayOperatorsMixin`, and not from methods such as `reduce`.
+- **Non-native byte order** (`>f8`) is kept by buffers, files, views, copies and rearrangements (`roll`, `tile`,
+  `pad`, `delete`, `permutation`, ...), but elements are converted to native order to compute, so `round`, `unique`,
+  `numers.char` and similar give native results where NumPy keeps the order, a reduction refuses a non-native
+  `dtype=`, pickles keep the order (NumPy unpickles native), and there are no unaligned arrays. `einsum` always returns a copy
+  (in native order), also where NumPy returns a view.
 - **`trim_zeros` of nested lists returns an array**; a 1-d list or tuple gives a list or tuple.
 - **`numpy.testing` messages lack NumPy 2.4's `Mismatch at index` block**, and `err_msg` is appended last. `result_type` rejects a Python int that does not fit the other operand's dtype (NumPy keeps the dtype). `frompyfunc` returns a plain function over broadcast arrays (no object dtype).
 - **`linalg`:** `svd(hermitian=True)` is the plain SVD.
-- **I/O:** `load` reads whole files (no `mmap_mode=`, no `memmap`) and `NpzFile` loads every entry at once; text encodings are UTF-8 and Latin-1.
+- **I/O:** `load` without `mmap_mode=` reads whole files and `NpzFile` loads every entry at once; text encodings are UTF-8 and Latin-1.
 - **NumPy interop:** NumPy functions and ufuncs called on numers arrays run in numers, under NumPy's `errstate`, and return numers arrays. What numers lacks runs in NumPy on converted arguments. A NumPy ufunc called with `out=...` on 0-d numers arrays returns a scalar, because NumPy does not pass `out=...` on. `__array_namespace__` returns `numers`. DLPack export is versioned (1.0, with the read-only flag) when the consumer asks for it, else legacy.
 - **NumPy takes numers types as dtypes.** `numpy.dtype(numers.float64)` and `numpy.zeros(3, dtype=numers.dtype('f4'))` work through `__numpy_dtype__`, which looks NumPy up in `sys.modules` and never imports it. `metadata` is not passed on.
-- **`dtype.newbyteorder` raises `NotImplementedError` for a non-native order** of dtypes of several bytes, and `dtype * n` raises too (no subarray dtypes outside structured dtypes).
+- **Subarray dtypes** (`dtype(('i4', (2, 3)))`) exist as dtype objects and fields, and `zeros`, `ones`, `empty` and
+  `full` take their axes; `array`, `asarray`, `astype` and the other functions raise `NotImplementedError` for them.
+- **Arrays are always aligned:** a view or buffer whose elements would not be aligned for its dtype raises
+  `ValueError`; copy the bytes first. Memory of another library that is not aligned (a field of a packed NumPy record)
+  comes in as a read-only copy: NumPy would give a writable view.
 - **Scalars** have no `getfield`, `setfield`, `dump`, `dumps`, `__array_struct__`, `__array_wrap__` or `__setstate__`. Their `__array_interface__["data"]` is a `memoryview`, not a `(pointer, readonly)` tuple. `round` of booleans keeps bool; NumPy gives float16.
 - **`dtype(..., metadata=)` lives on the Python dtype object only.** It survives `dtype(d)`, pickling, copying, `promote_types(d, d)`, `result_type(d)` and `iinfo(d).dtype`. Arrays do not keep it: `zeros(3, dtype=d).dtype.metadata` is `None` (NumPy keeps it on the array, its views, copies and some results), and so `asarray(a, dtype=d)` is `a` itself when only the metadata differs. `copy=` is accepted and has no effect.
 - **Known gaps:** Python-int scalar arithmetic does not warn on overflow beyond what the core reports. `arange` takes no complex endpoints.
@@ -115,8 +132,7 @@ and `expm1` of complex infinities is not NaN throughout.
 - **`fix` follows the `trunc` ufunc**, so it has the same dtype rules.
 
 ### numpy.random
-- **The same seed gives NumPy's numbers**, for `Generator` on `PCG64` or `MT19937`, and for the legacy `RandomState` and the module-level functions (`seed`, `rand`, `randn`, `randint`, `normal`, ...), which share one global `RandomState` that threads can use at once. The exceptions are the `multivariate_normal` methods below.
-- **`PCG64DXSM`, `Philox` and `SFC64` are not ported** (`AttributeError`).
+- **The same seed gives NumPy's numbers**, for `Generator` on `PCG64`, `PCG64DXSM`, `MT19937`, `Philox` or `SFC64`, and for the legacy `RandomState` and the module-level functions (`seed`, `rand`, `randn`, `randint`, `normal`, ...), which share one global `RandomState` that threads can use at once. The exceptions are the `multivariate_normal` methods below.
 - **`multivariate_normal` with `method='svd'` or `'eigh'` can draw differently from NumPy for the same seed.** `'svd'` is the default of `Generator` and the only method of `RandomState`. The factor's singular/eigen-vector signs come from faer, not LAPACK; NumPy's own depend on the LAPACK it was built with. The distribution is the same, and so is the number of draws taken. `method='cholesky'` matches NumPy exactly for 2-d covariances; from 3-d on, NumPy's BLAS `x @ L.T` can round the last bit differently. The `svd` positive-semidefinite check of `Generator` is not NumPy's `allclose` test (that of `RandomState` is).
 - **Not ported:** `BitGenerator.lock`/`capsule`/`ctypes`/`cffi`, reading pickles made by NumPy, and `SeedSequence` objects other than numers' own (`ISeedSequence`).
 - **Object and string arrays** cannot be drawn from or shuffled, as elsewhere in numers; lists of any objects can be shuffled.
@@ -132,10 +148,16 @@ files, and `numers.ma`. What is still missing raises `NotImplementedError` (or `
   date strings; `savetxt` of times. `"today"` is the date in UTC, where NumPy takes the local one;
 - `numers.char.split`, `rsplit` and `splitlines` (they need object arrays), and `encode`/`decode` with encodings other
   than UTF-8, ASCII and Latin-1;
-- `numers.ma`: structured masked arrays, `out=` in masked reductions, and `mr_` with a string directive;
-- `memmap` and `load(mmap_mode=...)`, `nditer`, `longdouble`, and `PCG64DXSM`, `Philox` and `SFC64` in `numers.random`.
+- subclasses of `numers.Array` other than `ma.MaskedArray` and `matrix`: indexing and ufuncs give plain arrays (there is no
+  `__array_wrap__`), so a masked array of such a subclass has plain data after them.
 
-The object dtype, `StringDType` and non-native byte order are not planned.
+`numpy.dtypes.StringDType` (`dtype('T')`) has casts, comparisons, `+`, `*`, sorting, `numers.strings`, `na_object` and
+`coerce`. It does not go into `.npy` files, structured fields, memory maps or `__array_interface__`, and `savetxt`,
+`genfromtxt`, `eye`, `pad`, `triu`, `tril`, `trim_zeros`, `ufunc.at`, `round`, `clip`, `imag` and `nan_to_num` do not
+take it. `isin` and the set operations find a NaN-like missing value equal to another, which NumPy does not.
+
+The object dtype is not planned. `numpy.object_`, `f2py`, `core`,
+`get_include` (numers has no C API) and `test` are left out by design; the `AttributeError` for them says why.
 
 Differences in what works:
 - A dtype without a buffer format (times and raw bytes) goes to NumPy through `__array_interface__`.

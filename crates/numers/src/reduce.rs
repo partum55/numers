@@ -24,6 +24,7 @@
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, INTP, Item, can_cast, promote_types};
 use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
@@ -33,7 +34,8 @@ use crate::kernels::element::{Bits, Cast, Element, Float, Number, RawBool, Reduc
 use crate::kernels::extreme;
 use crate::kernels::reduce::NUMPY_BUFFER;
 use crate::layout::{MAX_NDIM, Order, axis_order, normalize_axes, resolve_axis};
-use crate::ufunc::assign;
+use crate::signals::reporting_arithmetic;
+use crate::ufunc::{assign, through_native};
 use crate::{Array, Scalar};
 
 /// What [`reduce`] computes.
@@ -76,16 +78,55 @@ pub enum NanOp {
     Ptp,
 }
 
+impl NanOp {
+    /// The ufunc that NumPy's version does its arithmetic with, as its warnings name it.
+    pub const fn ufunc_name(self) -> &'static str {
+        match self {
+            NanOp::Var | NanOp::Std => "multiply",
+            _ => "reduce",
+        }
+    }
+
+    /// NumPy's `RuntimeWarning` for a slice without a result, which `errstate` does not govern;
+    /// `None` for the reductions that have one for every slice.
+    pub const fn empty_slice_warning(self) -> Option<&'static str> {
+        match self {
+            NanOp::Min | NanOp::Max => Some("All-NaN slice encountered"),
+            NanOp::Mean => Some("Mean of empty slice"),
+            NanOp::Var | NanOp::Std => Some("Degrees of freedom <= 0 for slice."),
+            NanOp::Sum | NanOp::Prod | NanOp::Ptp => None,
+        }
+    }
+}
+
 /// Optional parameters for [`reduce_with`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct ReduceOptions<'a> {
     pub keepdims: bool,
     /// What `Var` and `Std` subtract from the count before they divide by it.
     pub ddof: f64,
     pub dtype: Option<DType>,
-    pub out: Option<&'a Array>,
+    pub out: Option<ArrayMut<'a>>,
     pub initial: Option<Scalar>,
     pub where_: Option<&'a Array>,
+}
+
+impl<'a> ReduceOptions<'a> {
+    pub(crate) fn out(&self) -> Option<&'a Array> {
+        self.out.as_ref().map(ArrayMut::peek)
+    }
+
+    /// A copy, for the library to call itself with.
+    pub(crate) fn dup(&self) -> Self {
+        ReduceOptions {
+            out: self.out().map(ArrayMut::alias),
+            keepdims: self.keepdims,
+            ddof: self.ddof,
+            dtype: self.dtype,
+            initial: self.initial,
+            where_: self.where_,
+        }
+    }
 }
 
 /// Alias for [`ReduceOptions`].
@@ -365,11 +406,20 @@ pub fn reduce_with(
     axes: Option<&[isize]>,
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
+    if let Some(out) = opts.out().filter(|o| !o.dtype().is_native()) {
+        return through_native(out, |out| {
+            let out = Some(ArrayMut::alias(out));
+            reduce_with(a, what, axes, ReduceOptions { out, ..opts.dup() })
+        });
+    }
+    if !a.dtype().is_native() {
+        return reduce_with(&a.to_native()?, what, axes, opts.dup());
+    }
     if !a.dtype().is_numeric() {
-        return crate::element::reduce(a, what, axes, opts);
+        return crate::element::reduce(a, what, axes, opts.dup());
     }
     crate::element::numbers_only("dtype=", [opts.dtype])?;
-    crate::element::numbers_only("out=", [opts.out.map(Array::dtype)])?;
+    crate::element::numbers_only("out=", [opts.out().map(Array::dtype)])?;
     let to_f16 = opts.dtype == Some(DType::F16)
         && !a.dtype().is_complex()
         && matches!(what, Sum | Prod | Mean | Var | Std);
@@ -415,20 +465,20 @@ fn reduce_f16(
                 axes,
                 ReduceOptions {
                     dtype: None,
-                    ..keep
+                    ..keep.dup()
                 },
             )?;
-            let mean = divide_f16(&reduce_with(a, Sum, axes, keep)?, &count)?;
+            let mean = divide_f16(&reduce_with(a, Sum, axes, keep.dup())?, &count)?;
             let dev = ufunc(Ufunc::Subtract, &[Input::Array(a), Input::Array(&mean)])?;
             let sq = ufunc(Ufunc::Multiply, &[Input::Array(&dev), Input::Array(&dev)])?;
-            let total = reduce_with(&sq, Sum, axes, keep)?;
+            let total = reduce_with(&sq, Sum, axes, keep.dup())?;
             let free = ufunc(
                 Ufunc::Subtract,
                 &[Input::Array(&count), Input::Float(opts.ddof)],
             )?;
             let free = ufunc(Ufunc::Maximum, &[Input::Array(&free), Input::Float(0.0)])?;
             let var = divide_f16(&total, &free)?
-                .copy(Order::C)
+                .try_copy(Order::C)?
                 .reshape(&shape)
                 .ok_or(Error::InvalidValue)?;
             if what == Var {
@@ -446,7 +496,7 @@ fn reduce_f16(
             };
             let sum = ReduceOptions {
                 dtype: opts.dtype,
-                ..keep
+                ..keep.dup()
             };
             divide_f16(
                 &reduce_with(a, Sum, axes, sum)?,
@@ -470,7 +520,7 @@ fn reduce_f16(
                     dtype: None,
                     out: None,
                     initial,
-                    ..opts
+                    ..opts.dup()
                 },
             )?;
             let mut flags = 0u8;
@@ -483,13 +533,68 @@ fn reduce_f16(
             narrow(wide)?
         }
     };
-    write_out_or_return(r, opts.out, what)
+    write_out_or_return(r, opts.out(), what)
 }
 
 /// The number of elements of `a` that each result of a reduction with `opts` includes.
 fn count_included(a: &Array, axes: Option<&[isize]>, opts: ReduceOptions<'_>) -> Result<Array> {
     let ones = Array::from_scalar(Scalar::I64(1))?.broadcast_to(a.shape())?;
-    reduce_with(&ones, Sum, axes, opts)
+    reduce_with(&ones, Sum, axes, opts.dup())
+}
+
+/// `numpy.var(a, mean=mean)` over `axes`, from `dev`, the `a - mean` that the subtraction ufunc
+/// gives (so `mean` broadcasts and promotes as it does there); `std` with `what`
+/// [`Reduction::Std`]. As in NumPy, the divisor counts the elements of `a`, not those of `dev`.
+/// The flag says that a slice had no degrees of freedom left, which NumPy warns about.
+pub fn moment_about(
+    a: &Array,
+    dev: &Array,
+    what: Reduction,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+) -> Result<(Array, bool)> {
+    use crate::ufunc::{Input, Ufunc, call_inputs};
+    let ufunc =
+        |op, x: &[Input]| call_inputs(op, x, None, None, Casting::SameKind).map(|d| d.array);
+    let real = a.dtype().is_integer() || a.dtype().is_float();
+    let sq = if dev.dtype().is_complex() && !real {
+        let conj = crate::complex::conj(dev, None)?;
+        let sq = ufunc(Ufunc::Multiply, &[Input::Array(dev), Input::Array(&conj)])?;
+        crate::complex::real(&sq)?
+    } else {
+        // Integers are squared in their own dtype, wrapping as NumPy's do; timedelta has no square.
+        ufunc(Ufunc::Multiply, &[Input::Array(dev), Input::Array(dev)])?
+    };
+    let keep = ReduceOptions {
+        keepdims: opts.keepdims,
+        where_: opts.where_,
+        ..Default::default()
+    };
+    let exact = a.dtype().is_integer() || a.dtype() == DType::Bool;
+    let total = reduce_with(
+        &sq,
+        Sum,
+        axes,
+        ReduceOptions {
+            dtype: opts.dtype.or(exact.then_some(DType::F64)),
+            ..keep.dup()
+        },
+    )?;
+    let count = count_included(a, axes, keep)?;
+    let free = ufunc(
+        Ufunc::Subtract,
+        &[Input::Array(&count), Input::Float(opts.ddof)],
+    )?;
+    let bad = ufunc(Ufunc::LessEqual, &[Input::Array(&free), Input::Float(0.0)])?
+        .to_vec::<RawBool>()
+        .is_some_and(|b| b.contains(&RawBool::from(true)));
+    let free = ufunc(Ufunc::Maximum, &[Input::Array(&free), Input::Float(0.0)])?;
+    let mut r = ufunc(Ufunc::Divide, &[Input::Array(&total), Input::Array(&free)])?
+        .astype(total.dtype())?;
+    if what == Std {
+        r = ufunc(Ufunc::Sqrt, &[Input::Array(&r)])?;
+    }
+    Ok((write_out_or_return(r, opts.out(), what)?, bad))
 }
 
 /// float16 `sums` divided by int64 `counts`: in float64, as NumPy promotes the two.
@@ -518,7 +623,7 @@ fn reduce_cast_dtype(
                     axes,
                     ReduceOptions {
                         dtype: None,
-                        ..opts
+                        ..opts.dup()
                     },
                     DType::Bool,
                 );
@@ -534,7 +639,7 @@ fn reduce_cast_dtype(
                     axes,
                     ReduceOptions {
                         dtype: None,
-                        ..opts
+                        ..opts.dup()
                     },
                     dtype,
                 );
@@ -559,12 +664,12 @@ fn reduce_cast_dtype(
                     dtype: None,
                     out: None,
                     initial: wide_init,
-                    ..opts
+                    ..opts.dup()
                 },
                 wide,
             )?;
             let narrowed = tmp.astype(dtype)?;
-            write_out_or_return(narrowed, opts.out, what)
+            write_out_or_return(narrowed, opts.out(), what)
         }
         Mean if matches!(dtype, DType::F32 | DType::F64 | DType::C64 | DType::C128) => {
             let converted = a.astype(dtype)?;
@@ -574,7 +679,7 @@ fn reduce_cast_dtype(
                 axes,
                 ReduceOptions {
                     dtype: None,
-                    ..opts
+                    ..opts.dup()
                 },
                 dtype,
             )
@@ -596,7 +701,7 @@ fn reduce_cast_dtype(
                 axes,
                 ReduceOptions {
                     dtype: None,
-                    ..opts
+                    ..opts.dup()
                 },
                 dtype,
             )
@@ -609,7 +714,7 @@ fn reduce_cast_dtype(
                 axes,
                 ReduceOptions {
                     dtype: None,
-                    ..opts
+                    ..opts.dup()
                 },
                 dtype,
             )
@@ -622,7 +727,7 @@ fn reduce_cast_dtype(
                 axes,
                 ReduceOptions {
                     dtype: None,
-                    ..opts
+                    ..opts.dup()
                 },
                 dtype,
             )
@@ -706,7 +811,7 @@ fn write_out_or_return(result: Array, out: Option<&Array>, what: Reduction) -> R
         return Ok(result);
     };
     check_out(out, result.shape(), what)?;
-    assign(out, &result)?;
+    assign(ArrayMut::alias(out), &result)?;
     Ok(out.clone())
 }
 
@@ -863,7 +968,7 @@ fn reduce_inner(
         })
         .transpose()?;
 
-    if let Some(out) = opts.out {
+    if let Some(out) = opts.out() {
         check_out(out, &left_shape, what)?;
     }
 
@@ -884,13 +989,13 @@ fn reduce_inner(
         let plain = mask_bcast.is_none() && init_scalar.is_none();
         let res = if plain && !matches!(what, Var | Std | Norm) {
             if a.dtype() == dtype {
-                a.copy(Order::C)
+                a.try_copy(Order::C)?
             } else {
                 a.astype(dtype)?
             }
         } else {
             let mask = match &mask_bcast {
-                Some(m) => Some(m.to_vec::<RawBool>().ok_or(Error::InvalidValue)?),
+                Some(m) => Some(m.values::<RawBool>()?),
                 None => None,
             };
             let mut flags = FpFlags::NONE;
@@ -915,7 +1020,7 @@ fn reduce_inner(
             report(flags, op_name(what))?;
             Array::from_scalars(&vals, a.shape(), dtype)?
         };
-        return write_out_or_return(res, opts.out, what);
+        return write_out_or_return(res, opts.out(), what);
     }
 
     let results: usize = left_shape.iter().product();
@@ -931,43 +1036,50 @@ fn reduce_inner(
         let (out_scalar, flags) = reduce_0d(what, val, active, init_scalar, opts.ddof, dtype)?;
         report(flags, op_name(what))?;
         let res = Array::from_scalar(out_scalar.cast_unsafe(dtype)?)?;
-        return write_out_or_return(res, opts.out, what);
+        return write_out_or_return(res, opts.out(), what);
     }
 
     let (perm_a, n_kept, inner_rows) = permute_for_reduction(a, &lost)?;
     let mask_rows = if let Some(m) = &mask_bcast {
         let (perm_m, _, _) = permute_for_reduction(m, &lost)?;
-        Some(perm_m.to_vec::<RawBool>().ok_or(Error::InvalidValue)?)
+        Some(perm_m.values::<RawBool>()?)
     } else {
         None
     };
 
-    let (flat_result, flags) = dispatch_reduce(
-        &perm_a,
-        what,
-        dtype,
-        results,
-        n_kept,
-        inner_rows,
-        opts.ddof,
-        init_scalar,
-        mask_rows.as_deref(),
-    )?;
+    let dispatch = || {
+        dispatch_reduce(
+            &perm_a,
+            what,
+            dtype,
+            results,
+            n_kept,
+            inner_rows,
+            opts.ddof,
+            init_scalar,
+            mask_rows.as_deref(),
+        )
+    };
+    // NumPy's variance squares the deviations with a ufunc of its own, which reports.
+    let (flat_result, flags) = match what {
+        Var | Std => reporting_arithmetic("square", dispatch)?,
+        _ => dispatch()?,
+    };
     report(flags, op_name(what))?;
 
-    // Move flat C-order result into K-order layout (or directly into `opts.out` if safe).
+    // Move flat C-order result into K-order layout (or directly into `opts.out()` if safe).
     let shaped = flat_result
         .reshape(&left_shape)
         .ok_or(Error::InvalidValue)?;
-    if let Some(out) = opts.out {
+    if let Some(out) = opts.out() {
         check_out(out, &left_shape, what)?;
-        assign(out, &shaped)?;
+        assign(ArrayMut::alias(out), &shaped)?;
         return Ok(out.clone());
     }
     if k_out.is_c_contiguous() {
         return Ok(shaped);
     }
-    assign(&k_out, &shaped)?;
+    assign(ArrayMut::alias(&k_out), &shaped)?;
     Ok(k_out)
 }
 
@@ -2588,8 +2700,9 @@ pub fn cumsum(
     a: &Array,
     axis: Option<isize>,
     dtype: Option<DType>,
-    out: Option<&Array>,
+    out: Option<ArrayMut<'_>>,
 ) -> Result<Array> {
+    let out = out.map(ArrayMut::get);
     cumulate_impl(a, axis, false, false, dtype, out, false)
 }
 
@@ -2598,8 +2711,9 @@ pub fn cumprod(
     a: &Array,
     axis: Option<isize>,
     dtype: Option<DType>,
-    out: Option<&Array>,
+    out: Option<ArrayMut<'_>>,
 ) -> Result<Array> {
+    let out = out.map(ArrayMut::get);
     cumulate_impl(a, axis, true, false, dtype, out, false)
 }
 
@@ -2611,15 +2725,17 @@ pub fn cumulative(
     multiply: bool,
     include_initial: bool,
     dtype: Option<DType>,
-    out: Option<&Array>,
+    out: Option<ArrayMut<'_>>,
 ) -> Result<Array> {
+    let out = out.map(ArrayMut::get);
     cumulate_impl(a, Some(axis), multiply, include_initial, dtype, out, false)
 }
 
 /// `numpy.nancumsum` / `numpy.nancumprod` along `axis` (or flattened array when `None`),
 /// replacing NaNs with `0` (sum) or `1` (prod).
 pub fn nan_cumulate(a: &Array, axis: Option<isize>, multiply: bool) -> Result<Array> {
-    cumulate_impl(a, axis, multiply, false, None, None, true)
+    // NumPy does not skip NaT here.
+    cumulate_impl(a, axis, multiply, false, None, None, !a.dtype().is_time())
 }
 
 /// [`nan_cumulate`] in `dtype`, into `out` if given.
@@ -2628,10 +2744,14 @@ pub fn nan_cumulate_with(
     axis: Option<isize>,
     multiply: bool,
     dtype: Option<DType>,
-    out: Option<&Array>,
+    out: Option<ArrayMut<'_>>,
 ) -> Result<Array> {
-    // NaN is replaced before the cast: integers have none.
-    let a = nan_replaced(a, Scalar::I64(i64::from(multiply)))?;
+    let out = out.map(ArrayMut::get);
+    // NaN is replaced before the cast: integers have none. NaT stays, as in NumPy.
+    let a = match a.dtype().is_time() {
+        true => a.clone(),
+        false => nan_replaced(&a.to_native()?, Scalar::I64(i64::from(multiply)))?,
+    };
     cumulate_impl(&a, axis, multiply, false, dtype, out, false)
 }
 
@@ -2654,6 +2774,16 @@ fn cumulate_impl(
     out: Option<&Array>,
     skip_nan: bool,
 ) -> Result<Array> {
+    if let Some(out) = out.filter(|o| !o.dtype().is_native()) {
+        return through_native(out, |out| {
+            let out = Some(out);
+            cumulate_impl(a, axis, multiply, include_initial, dtype, out, skip_nan)
+        });
+    }
+    if !a.dtype().is_native() {
+        let a = a.to_native()?;
+        return cumulate_impl(&a, axis, multiply, include_initial, dtype, out, skip_nan);
+    }
     if !a.dtype().is_numeric() {
         if multiply || include_initial || skip_nan {
             return Err(Error::NotYet {
@@ -2663,7 +2793,7 @@ fn cumulate_impl(
         }
         let opts = ReduceOptions {
             dtype,
-            out,
+            out: out.map(ArrayMut::alias),
             ..Default::default()
         };
         return crate::element::cumulate(a, axis, opts);
@@ -2683,7 +2813,7 @@ fn cumulate_impl(
 
     let (src, ax) = match axis {
         None => {
-            let flat = a.copy(Order::C);
+            let flat = a.try_copy(Order::C)?;
             let n = flat.len();
             let flat = flat.reshape(&[n]).ok_or(Error::InvalidValue)?;
             (flat, 0usize)
@@ -2716,13 +2846,16 @@ fn cumulate_impl(
     let result = Array::alloc_k_order(target_dt, &out_shape, &[&cast_src])?;
     if result.is_empty() {
         if let Some(o) = out {
-            assign(o, &result)?;
+            assign(ArrayMut::alias(o), &result)?;
             return Ok(o.clone());
         }
         return Ok(result);
     }
 
-    if include_initial {
+    reporting_arithmetic("accumulate", || {
+        if !include_initial {
+            return run_cumulate_typed(&cast_src, &result, ax, multiply, skip_nan);
+        }
         // Compute regular cumulative into `result` shifted by 1 along `ax`, and set index 0 to identity.
         let init_val = if multiply {
             Scalar::one(target_dt)?
@@ -2735,12 +2868,11 @@ fn cumulate_impl(
             let tail = result.slice(ax, 1, 1, src.shape()[ax])?;
             run_cumulate_typed(&cast_src, &tail, ax, multiply, skip_nan)?;
         }
-    } else {
-        run_cumulate_typed(&cast_src, &result, ax, multiply, skip_nan)?;
-    }
+        Ok(())
+    })?;
 
     if let Some(o) = out {
-        assign(o, &result)?;
+        assign(ArrayMut::alias(o), &result)?;
         return Ok(o.clone());
     }
     Ok(result)
@@ -2750,7 +2882,7 @@ fn fill_array_scalar(arr: &Array, val: Scalar) -> Result<()> {
     let v = val.cast_unsafe(arr.dtype())?;
     macro_rules! go {
         ($t:ty, $val:expr) => {
-            arr.for_each_strided_mut::<$t>(|slot| *slot = $val)
+            arr.update_each::<$t>(|slot| *slot = $val)
         };
     }
     match v {
@@ -2807,7 +2939,7 @@ fn run_cumulate_typed(
                 rows.push(out_row);
             })?;
             let mut idx = 0usize;
-            dst.for_each_row_mut::<$t>(ax, |_, out_row| {
+            dst.update_rows::<$t>(ax, |_, out_row| {
                 out_row.copy_from_slice(&rows[idx]);
                 idx += 1;
             })
@@ -3045,6 +3177,9 @@ pub fn nan_reduce(
 ) -> Result<Array> {
     let ddof = ddof.into();
     let dtype = a.dtype();
+    if dtype.is_time() {
+        return nan_reduce_time(a, what, axes, keepdims);
+    }
     dtype.numeric("nan functions")?;
     if dtype == DType::F16 {
         return match what {
@@ -3151,8 +3286,44 @@ pub fn nan_reduce(
     if k_out.is_c_contiguous() {
         return Ok(shaped);
     }
-    assign(&k_out, &shaped)?;
+    assign(ArrayMut::alias(&k_out), &shaped)?;
     Ok(k_out)
+}
+
+/// [`nan_reduce`] of times: the minimum and the maximum skip NaT, a sum and a mean do not.
+fn nan_reduce_time(
+    a: &Array,
+    what: NanOp,
+    axes: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<Array> {
+    use crate::ufunc::Ufunc;
+    let op = match what {
+        NanOp::Sum => return reduce(a, Sum, axes, keepdims, 0),
+        NanOp::Mean => return reduce(a, Mean, axes, keepdims, 0),
+        NanOp::Min => Ufunc::Fmin,
+        NanOp::Max => Ufunc::Fmax,
+        NanOp::Ptp => {
+            let hi = reduce(a, Max, axes, keepdims, 0)?;
+            let lo = reduce(a, Min, axes, keepdims, 0)?;
+            return ptp_subtract(&hi, &lo);
+        }
+        _ => {
+            a.dtype().numeric("nan functions")?;
+            return Err(Error::InvalidValue);
+        }
+    };
+    let opts = ReduceOptions {
+        keepdims,
+        ..Default::default()
+    };
+    let r = op.reduce(a, axes, opts.dup())?;
+    let mut all_nat = false;
+    r.for_each_scalar(|_, s| all_nat |= s.is_nan())?;
+    if all_nat {
+        report(FpFlags::INVALID, nan_op_name(what))?;
+    }
+    Ok(r)
 }
 
 /// [`nan_reduce`] with all options of a reduction. `ptp` takes only `out` and `keepdims`, and only
@@ -3175,21 +3346,37 @@ pub fn nan_reduce_with(
     axes: Option<&[isize]>,
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
+    let run = || nan_reduce_opts(a, what, axes, opts);
+    match what {
+        // The others compare with NaN, and report nothing but their empty slices.
+        NanOp::Min | NanOp::Max | NanOp::Ptp => run(),
+        _ => reporting_arithmetic(what.ufunc_name(), run),
+    }
+}
+
+fn nan_reduce_opts(
+    a: &Array,
+    what: NanOp,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+) -> Result<Array> {
     use crate::ufunc::Ufunc;
     let plain = opts.dtype.is_none() && opts.initial.is_none() && opts.where_.is_none();
     let has_nan = a.dtype().is_float() || a.dtype().is_complex();
     let r = match what {
         _ if plain => nan_reduce(a, what, axes, opts.keepdims, opts.ddof)?,
         NanOp::Ptp => return Err(Error::InvalidValue),
-        NanOp::Sum => return reduce_with(&nan_replaced(a, Scalar::I64(0))?, Sum, axes, opts),
-        NanOp::Prod => return reduce_with(&nan_replaced(a, Scalar::I64(1))?, Prod, axes, opts),
+        NanOp::Sum => return reduce_with(&nan_replaced(a, Scalar::I64(0))?, Sum, axes, opts.dup()),
+        NanOp::Prod => {
+            return reduce_with(&nan_replaced(a, Scalar::I64(1))?, Prod, axes, opts.dup());
+        }
         NanOp::Min | NanOp::Max => {
             let op = if what == NanOp::Min {
                 Ufunc::Fmin
             } else {
                 Ufunc::Fmax
             };
-            let r = op.reduce(a, axes, opts)?;
+            let r = op.reduce(a, axes, opts.dup())?;
             let mut all_nan = false;
             r.for_each_scalar(|_, s| all_nan |= s.is_nan())?;
             if all_nan {
@@ -3198,9 +3385,9 @@ pub fn nan_reduce_with(
             return Ok(r);
         }
         _ if opts.initial.is_some() => return Err(Error::InvalidValue),
-        NanOp::Mean if !has_nan => return reduce_with(a, Mean, axes, opts),
-        NanOp::Var if !has_nan => return reduce_with(a, Var, axes, opts),
-        NanOp::Std if !has_nan => return reduce_with(a, Std, axes, opts),
+        NanOp::Mean if !has_nan => return reduce_with(a, Mean, axes, opts.dup()),
+        NanOp::Var if !has_nan => return reduce_with(a, Var, axes, opts.dup()),
+        NanOp::Std if !has_nan => return reduce_with(a, Std, axes, opts.dup()),
         NanOp::Mean | NanOp::Var | NanOp::Std => {
             // Excluded elements are skipped as NaN.
             let mut x = a.clone();
@@ -3224,11 +3411,117 @@ pub fn nan_reduce_with(
             }
         }
     };
-    let Some(out) = opts.out else {
+    let Some(out) = opts.out() else {
         return Ok(r);
     };
-    assign(out, &r)?;
+    assign(ArrayMut::alias(out), &r)?;
     Ok(out.clone())
+}
+
+/// `var`, or with `root` its square root `std`, about a `mean` that is given (NumPy's `mean=`): the
+/// squared distances to it, summed and divided by the count less `ddof`. With `skip_nan` (`nanvar`)
+/// the NaNs of `a` add nothing and are not counted, the distances are rounded to the dtype of `a`,
+/// and a result without degrees of freedom is NaN. Also says whether there is such a result.
+///
+/// ```
+/// use numers::reduce::{ReduceOptions, var_about};
+/// use numers::Array;
+///
+/// let a = Array::from_vec(vec![1.0, f64::NAN, 3.0], &[3])?;
+/// let mean = Array::from_vec(vec![1.0], &[])?;
+/// let (var, bad) = var_about(&a, &mean, None, ReduceOptions::default(), false, true)?;
+/// assert_eq!((var.to_vec::<f64>(), bad), (Some(vec![2.0]), false));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn var_about(
+    a: &Array,
+    mean: &Array,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+    root: bool,
+    skip_nan: bool,
+) -> Result<(Array, bool)> {
+    use crate::ufunc::{Arg, Ufunc, call};
+    a.dtype().numeric("var")?;
+    mean.dtype().numeric("var")?;
+    let inexact = |d: DType| d.is_float() || d.is_complex();
+    let skip_nan = skip_nan && inexact(a.dtype());
+    if skip_nan && opts.dtype.is_some_and(|d| !inexact(d)) {
+        return Err(Error::Type(
+            "If a is inexact, then dtype must be inexact".into(),
+        ));
+    }
+    if skip_nan && opts.out().is_some_and(|o| !inexact(o.dtype())) {
+        return Err(Error::Type(
+            "If a is inexact, then out must be inexact".into(),
+        ));
+    }
+    let binary = |op, x: &Array, y: Arg| Ok::<_, Error>(call(op, &[Arg::Array(x), y], None)?.array);
+    let mut x = binary(Ufunc::Subtract, a, Arg::Array(mean))?;
+    if x.shape() != a.shape() {
+        return Err(Error::ShapeMismatch);
+    }
+    if skip_nan {
+        x = x.astype(a.dtype())?;
+    }
+    let squares = if x.dtype().is_complex() {
+        let conjugate = call(Ufunc::Conjugate, &[Arg::Array(&x)], None)?.array;
+        binary(Ufunc::Multiply, &x, Arg::Array(&conjugate))?.astype(real_of(x.dtype()))?
+    } else {
+        binary(Ufunc::Multiply, &x, Arg::Array(&x))?
+    };
+    let mut keep = opts
+        .where_
+        .map(|m| prepare_where_mask(m, a.shape()))
+        .transpose()?;
+    if skip_nan {
+        // NaN is what does not equal itself.
+        let numbers = binary(Ufunc::Equal, a, Arg::Array(a))?;
+        keep = Some(match keep {
+            Some(m) => binary(Ufunc::LogicalAnd, &m, Arg::Array(&numbers))?,
+            None => numbers,
+        });
+    }
+    let kept = ReduceOptions {
+        keepdims: opts.keepdims,
+        where_: keep.as_ref(),
+        ..Default::default()
+    };
+    // NumPy adds up integers and booleans in float64.
+    let total = reduce_with(
+        &squares,
+        Sum,
+        axes,
+        ReduceOptions {
+            dtype: opts.dtype.or((!inexact(a.dtype())).then_some(DType::F64)),
+            ..kept.dup()
+        },
+    )?;
+    let count = count_included(a, axes, kept)?;
+    let dof = binary(Ufunc::Subtract, &count, Arg::Float(opts.ddof))?;
+    let none_left = binary(Ufunc::LessEqual, &dof, Arg::Int(0))?;
+    let bad = none_left
+        .to_vec::<RawBool>()
+        .is_some_and(|b| b.contains(&RawBool::from(true)));
+    let dof = none_left.where_select(Scalar::F64(0.0), &dof)?;
+    let quiet = crate::ErrState {
+        divide: crate::ErrAction::Ignore,
+        invalid: crate::ErrAction::Ignore,
+        ..crate::get_err()
+    };
+    let mut r = crate::with_errstate(quiet, || binary(Ufunc::Divide, &total, Arg::Array(&dof)))?
+        .astype(total.dtype())?;
+    if bad && skip_nan {
+        r = none_left.where_select(Scalar::from_nan_of(r.dtype())?, &r)?;
+    }
+    if root {
+        r = call(Ufunc::Sqrt, &[Arg::Array(&r)], None)?.array;
+    }
+    let Some(out) = opts.out() else {
+        return Ok((r, bad));
+    };
+    assign(ArrayMut::alias(out), &r)?;
+    Ok((out.clone(), bad))
 }
 
 /// `nanmean`, `nanvar` and `nanstd` of float16, rounding after the same steps as NumPy.
@@ -3253,7 +3546,7 @@ fn nan_moment_f16(
         axes,
         ReduceOptions {
             where_: Some(&included),
-            ..keep
+            ..keep.dup()
         },
     )?;
     let x = nan_replaced(a, Scalar::I64(0))?;
@@ -3264,13 +3557,13 @@ fn nan_moment_f16(
         ..crate::get_err()
     };
     let divide = |x: &Array, n: &Array| crate::with_errstate(quiet, || divide_f16(x, n));
-    let mut r = divide(&reduce_with(&x, Sum, axes, keep)?, &count)?;
+    let mut r = divide(&reduce_with(&x, Sum, axes, keep.dup())?, &count)?;
     if what != NanOp::Mean {
         let dev = binary(Ufunc::Subtract, &x, Arg::Array(&r))?;
         let dev = included.where_select(&dev, Scalar::zero(DType::F16)?)?;
         let sq = binary(Ufunc::Multiply, &dev, Arg::Array(&dev))?;
         count = binary(Ufunc::Subtract, &count, Arg::Float(ddof))?;
-        r = divide(&reduce_with(&sq, Sum, axes, keep)?, &count)?;
+        r = divide(&reduce_with(&sq, Sum, axes, keep.dup())?, &count)?;
     }
     let bad = binary(Ufunc::LessEqual, &count, Arg::Int(0))?;
     if bad
@@ -3283,7 +3576,9 @@ fn nan_moment_f16(
     if what == NanOp::Std {
         r = call(Ufunc::Sqrt, &[Arg::Array(&r)], None)?.array;
     }
-    r.copy(Order::C).reshape(&shape).ok_or(Error::InvalidValue)
+    r.try_copy(Order::C)?
+        .reshape(&shape)
+        .ok_or(Error::InvalidValue)
 }
 
 fn nan_op_name(what: NanOp) -> &'static str {
@@ -3623,11 +3918,13 @@ where
 /// or over the flattened array when `axis` is `None`. Returns [`Error::Empty`] on empty axes or
 /// all-NaN slices.
 pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) -> Result<Array> {
-    a.dtype().numeric("nanargmax and nanargmin")?;
+    if !a.dtype().is_time() {
+        a.dtype().numeric("nanargmax and nanargmin")?;
+    }
     let orig_ndim = a.ndim();
     let (src, ax) = match axis {
         None => {
-            let flat = a.copy(Order::C);
+            let flat = a.try_copy(Order::C)?;
             let n = flat.len();
             if n == 0 {
                 return Err(Error::Empty);
@@ -3662,6 +3959,13 @@ pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) ->
             })
             .collect()
     };
+
+    // NumPy does not skip NaT here.
+    if a.dtype().is_time() {
+        let what = if largest { Argmax } else { Argmin };
+        let r = reduce(&src, what, Some(&[ax as isize]), false, 0)?;
+        return r.reshape(&out_shape).ok_or(Error::ShapeMismatch);
+    }
 
     let mut positions = Vec::new();
     let mut all_valid = true;
@@ -3817,7 +4121,7 @@ pub fn nan_quantile(
     let orig_ndim = a.ndim();
     let (src, ax) = match axis {
         None => {
-            let flat = a.copy(Order::C);
+            let flat = a.try_copy(Order::C)?;
             let n = flat.len();
             if n == 0 {
                 let shape = if keepdims {
@@ -4127,7 +4431,7 @@ mod tests {
 
         let x = arr(vec![1.0_f64, 100.0, 3.0, 200.0], &[4]);
         let mask = arr(vec![RawBool(1), RawBool(0), RawBool(1), RawBool(0)], &[4]);
-        let out = Array::zeros(DType::F64, &[], Order::C).unwrap();
+        let mut out = Array::zeros(DType::F64, &[], Order::C).unwrap();
         let res = reduce_with(
             &x,
             Sum,
@@ -4135,7 +4439,7 @@ mod tests {
             ReduceOptions {
                 initial: Some(Scalar::F64(10.0)),
                 where_: Some(&mask),
-                out: Some(&out),
+                out: Some(out.writer().unwrap()),
                 ..Default::default()
             },
         )

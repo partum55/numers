@@ -14,13 +14,14 @@ def test(*args, **kwargs):
 
 
 def _fill_docs(namespace):
-    """A one-line docstring and NumPy's page for the generated functions that have none."""
-    for name, f in list(namespace.items()):
-        if name.startswith("_") or not callable(f) or isinstance(f, type) or (f.__doc__ or "").strip():
+    """NumPy's page in the docstrings that do not name it, and a line for the functions that have none."""
+    for name in __all__:
+        f = namespace[name]
+        doc = (getattr(f, "__doc__", None) or f"``numpy.ma.{name}`` for masked arrays.").strip()
+        if not callable(f) or isinstance(f, core.MaskedArray) or "https://numpy.org" in doc:
             continue
         try:
-            f.__doc__ = (f"`numpy.ma.{name}` for masked arrays.\n\n"
-                         f"See https://numpy.org/doc/stable/reference/generated/numpy.ma.{name}.html")
+            f.__doc__ = f"{doc}\n\nSee https://numpy.org/doc/stable/reference/generated/numpy.ma.{name}.html"
         except (AttributeError, TypeError):
             pass
 

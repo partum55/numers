@@ -790,10 +790,9 @@ pub fn arctanh(x: f64) -> f64 {
     // On the bits: comparisons with NaN raise the invalid error. At 1, 2b / (1 - b) is inf with
     // the divide error, beyond 1 a negative number or NaN that log1p meets with the invalid error.
     let small = b.to_bits() < 0.5f64.to_bits();
-    let c = if small { b } else { 0.25 };
-    let near = 2.0 * c + 2.0 * c * c / (1.0 - c);
-    let far = 2.0 * b / (1.0 - b);
-    let arg = if small { near } else { far };
+    // One division for both: `2b^2 / (1 - b)`, plus 2b, below 0.5 and `2b / (1 - b)` above.
+    let d = (if small { 2.0 * b * b } else { 2.0 * b }) / (1.0 - b);
+    let arg = if small { 2.0 * b + d } else { d };
     let v = 0.5 * log1p(arg);
     if tiny { x } else { v.copysign(x) }
 }
@@ -808,17 +807,18 @@ pub fn arcsinh(x: f64) -> f64 {
     // One log1p for all three: of `|x| + x^2 / (1 + sqrt(1 + x^2))` up to 2, of
     // `2|x| + 1 / (sqrt(x^2 + 1) + |x|) - 1` (at least 3.2, so the 1 costs nothing) up to 2^28,
     // and of `|x| - 1`, plus ln 2, above.
-    let s = a.min(2.0);
-    let small = s + s * s / (1.0 + (1.0 + s * s).sqrt());
-    let m = a.clamp(2.0, 268435456.0);
-    let mid = (2.0 * m + 1.0 / ((m * m + 1.0).sqrt() + m)) - 1.0;
-    let large = a - 1.0;
-    let arg = if a <= 2.0 {
-        small
+    // One square root and one division for the first two: `sqrt(1 + u^2)` of u = |x| up to 2
+    // and of |x| up to 2^28 above, then `u^2 / (1 + sqrt)` or `1 / (sqrt + u)`.
+    let near = a <= 2.0;
+    let u = if near { a } else { a.min(268435456.0) };
+    let r = (u * u + 1.0).sqrt();
+    let d = if near { u * u } else { 1.0 } / if near { 1.0 + r } else { r + u };
+    let arg = if near {
+        u + d
     } else if a < 268435456.0 {
-        mid
+        (2.0 * u + d) - 1.0
     } else {
-        large
+        a - 1.0
     };
     let v = log1p(arg)
         + if a < 268435456.0 {
@@ -841,16 +841,23 @@ pub fn arccosh(x: f64) -> f64 {
     // One log1p for all three: of `t + sqrt(2t + t^2)` with `t = x - 1` up to 2, with the sum
     // and the square root in two parts each, which the steep start of arcosh would otherwise
     // magnify; of `2x - 1 / (x + sqrt(x^2 - 1)) - 1` up to 2^28; of `x - 1`, plus ln 2, above.
+    // One square root and one division for the first two: of q = 2t + t^2 up to 2, with
+    // `(q - r^2) / 2r` the low part of the root, and of `x^2 - 1` up to 2^28, with `1 / (x + r)`.
+    let near = a <= 2.0;
     let t = a.min(2.0) - 1.0;
     let q = t.mul_add(t, 2.0 * t);
-    let r = q.sqrt();
-    let r_lo = (-r).mul_add(r, q) / (2.0 * r).max(f64::MIN_POSITIVE);
-    let hi = t + r;
-    let lo = (r - (hi - t)) + r_lo;
     let m = a.clamp(2.0, 268435456.0);
-    let mid = (2.0 * m - 1.0 / (m + (m * m - 1.0).sqrt())) - 1.0;
+    let r = (if near { q } else { m * m - 1.0 }).sqrt();
+    let quot = if near { (-r).mul_add(r, q) } else { 1.0 }
+        / if near {
+            (2.0 * r).max(f64::MIN_POSITIVE)
+        } else {
+            m + r
+        };
+    let hi = t + r;
+    let lo = (r - (hi - t)) + quot;
+    let mid = (2.0 * m - quot) - 1.0;
     let large = a - 1.0;
-    let near = a <= 2.0;
     let arg = if near {
         hi
     } else if a < 268435456.0 {
@@ -1121,8 +1128,9 @@ pub fn arctan2(y: f64, x: f64) -> f64 {
     // with the real inputs.
     let (keep, add) = if special { (0.0, fixed) } else { (1.0, 0.0) };
     let v = v * keep + add;
-    // x negative or -0 (and y not NaN): pi minus the angle; both infinite: 3pi/4.
-    let left = negative && !nan;
+    // x negative or -0 (and y not NaN): pi minus the angle; both infinite: 3pi/4. Not where the
+    // angle is pi/2 already: pi minus it would be an ULP above.
+    let left = negative && !nan && !steep;
     let w = if both_inf {
         3.0 * std::f64::consts::FRAC_PI_4
     } else {
@@ -1630,23 +1638,25 @@ pub fn arcsin(x: f64) -> f64 {
     } else {
         0.25
     };
-    let near = s_ + s_ * asin_r(s_ * s_);
+    // One `asin_r`, one square root and one division for both forms: each lane picks its
+    // argument first, so that the values are those of computing every form.
     let b = if small { 0.75 } else { a };
-    let z = (1.0 - b) * 0.5;
-    let s = z.sqrt();
+    let z_far = (1.0 - b) * 0.5;
+    let z = if small { s_ * s_ } else { z_far };
     let r = asin_r(z);
+    // Beyond ±1 the root of 1 - |x|, NaN with the invalid error of sqrt.
+    let root = (if inside { z } else { 1.0 - f64::from_bits(abs) }).sqrt();
+    let near = s_ + s_ * r;
+    let s = root;
     let steep = PIO2_HI - (2.0 * (s + s * r) - PIO2_LO);
     let f = f64::from_bits(s.to_bits() & 0xffff_ffff_0000_0000);
-    let c = (z - f * f) / (s + f);
+    // Small lanes and ±1, where s may be 0, divide by 1 instead: no error from a value not used.
+    let c = (z - f * f) / if small || !inside { 1.0 } else { s + f };
     let mid = 0.5 * PIO2_HI - (2.0 * s * r - (PIO2_LO - 2.0 * c) - (0.5 * PIO2_HI - 2.0 * f));
     let far = if b >= 0.975 { steep } else { mid };
     let v = if small { near } else { far };
-    // ±1 give ±pi/2; beyond, NaN with the invalid error of sqrt, and NaN quietly.
-    let edge = if one {
-        PIO2_HI
-    } else {
-        (1.0 - f64::from_bits(abs)).sqrt()
-    };
+    // ±1 give ±pi/2.
+    let edge = if one { PIO2_HI } else { root };
     let v = if inside { v } else { edge };
     let v = v + if tiny { f64::from_bits(abs) } else { 0.0 };
     f64::from_bits(v.to_bits() | (x.to_bits() & (1 << 63)))
@@ -1671,26 +1681,29 @@ pub fn arccos(x: f64) -> f64 {
     } else {
         0.25
     };
-    let near = PIO2_HI - (s_ - (PIO2_LO - s_ * asin_r(s_ * s_)));
+    // One `asin_r`, one square root and one division for both forms, as in [`arcsin`].
     let b = if small { 0.75 } else { a };
-    let z = (1.0 - b) * 0.5;
-    let s = z.sqrt();
+    let z_far = (1.0 - b) * 0.5;
+    let z = if small { s_ * s_ } else { z_far };
     let r = asin_r(z);
+    // Beyond ±1 the root of 1 - |x|, NaN with the invalid error of sqrt.
+    let s = (if inside { z } else { 1.0 - f64::from_bits(abs) }).sqrt();
+    let near = PIO2_HI - (s_ - (PIO2_LO - s_ * r));
     // x below -1/2: pi - 2 asin(s).
     let w = r * s - PIO2_LO;
     let below = 2.0 * (PIO2_HI - (s + w));
-    // x above 1/2: 2 asin(s), with s in two parts.
+    // x above 1/2: 2 asin(s), with s in two parts; small lanes and ±1 divide by 1 instead.
     let df = f64::from_bits(s.to_bits() & 0xffff_ffff_0000_0000);
-    let c = (z - df * df) / (s + df);
+    let c = (z - df * df) / if small || !inside { 1.0 } else { s + df };
     let w = r * s + c;
     let above = 2.0 * (df + w);
     let far = if negative { below } else { above };
     let v = if small { near } else { far };
-    // 1 gives 0, -1 gives pi; beyond, NaN with the invalid error of sqrt, and NaN quietly.
+    // 1 gives 0, -1 gives pi.
     let edge = if one {
         if negative { 2.0 * PIO2_HI } else { 0.0 }
     } else {
-        (1.0 - f64::from_bits(abs)).sqrt()
+        s
     };
     if inside { v } else { edge }
 }

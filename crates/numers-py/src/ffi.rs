@@ -2,22 +2,28 @@
 //! DLPack both ways. Every export counts itself on the storage it pins.
 
 use std::any::Any;
-use std::ffi::{CString, c_int, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
 use pyo3::buffer::PyUntypedBuffer;
-use pyo3::exceptions::{PyBufferError, PyValueError};
+use pyo3::exceptions::{PyBufferError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyMemoryView, PyTuple};
 
-use numers::{Array, DType, Order, Storage};
+use numers::index::IndexItem;
+use numers::ma::{MaskedArray, Operand};
+use numers::memmap::NewNpy;
+use numers::nditer::{IterOptions, Nested, OpSpec};
+use numers::ufunc::Ufunc;
+use numers::{Array, ArrayMut, DType, MapMode, NdIter, Order, Storage};
 
 use crate::array::PyArray;
+use crate::convert::sized;
 use crate::dtype::from_buffer_format;
-use crate::error::unsupported;
+use crate::error::{guard, unsupported};
 
 /// What a buffer view of an Array holds until it is released: the array, which keeps the storage
 /// alive, and the shape and strides the view points into.
@@ -81,7 +87,12 @@ impl PyArray {
             v.len = a.nbytes() as ffi::Py_ssize_t;
             v.itemsize = a.itemsize() as ffi::Py_ssize_t;
             v.readonly = c_int::from(!a.is_writeable());
-            v.ndim = a.ndim() as c_int;
+            // Without a shape there are no axes: `hashlib` refuses a buffer that has two.
+            v.ndim = if has(ffi::PyBUF_ND) {
+                a.ndim() as c_int
+            } else {
+                0
+            };
             v.format = if has(ffi::PyBUF_FORMAT) {
                 exported.format.as_ptr().cast_mut()
             } else {
@@ -133,7 +144,7 @@ impl PyArray {
         }
         let a = slf.borrow().inner.clone();
         let array = if copy == Some(true) {
-            a.copy(Order::C)
+            guard(slf.py(), "copy", || a.try_copy(Order::C))?
         } else {
             a
         };
@@ -160,51 +171,31 @@ impl PyArray {
                 "DLPack only supports strides which are a multiple of itemsize.",
             ));
         }
-        if versioned {
-            return export_versioned(slf.py(), array, code, bits as u8, copy == Some(true));
-        }
-        let mut dl = Box::new(DlPack {
-            managed: DLManagedTensor {
-                dl_tensor: DLTensor {
-                    data: array.as_ptr().cast(),
-                    device: DLDevice {
-                        device_type: KDL_CPU,
-                        device_id: 0,
-                    },
-                    ndim: array.ndim() as i32,
-                    dtype: DLDataType {
-                        code,
-                        bits: bits as u8,
-                        lanes: 1,
-                    },
-                    shape: ptr::null_mut(),
-                    strides: ptr::null_mut(),
-                    byte_offset: 0,
-                },
+        let (py, bits) = (slf.py(), bits as u8);
+        if !versioned {
+            return export(py, array, code, bits, |dl_tensor| DLManagedTensor {
+                dl_tensor,
                 manager_ctx: ptr::null_mut(),
-                deleter: Some(dl_delete),
-            },
-            shape: array.shape().iter().map(|&n| n as i64).collect(),
-            strides: array.strides().iter().map(|&s| (s / item) as i64).collect(),
-            array,
-        });
-        dl.managed.dl_tensor.shape = dl.shape.as_mut_ptr();
-        dl.managed.dl_tensor.strides = dl.strides.as_mut_ptr();
-        dl.array.storage().retain_export();
-        let raw = Box::into_raw(dl);
-        // SAFETY: `raw` is a live box; the capsule owns it until a consumer renames the capsule
-        // and takes it, or the capsule's destructor deletes it.
-        unsafe {
-            (*raw).managed.manager_ctx = raw.cast();
-            let tensor = NonNull::new_unchecked(ptr::addr_of_mut!((*raw).managed).cast::<c_void>());
-            PyCapsule::new_with_pointer_and_destructor(
-                slf.py(),
-                tensor,
-                c"dltensor",
-                Some(dl_capsule_destructor),
-            )
-            .inspect_err(|_| dl_delete(ptr::addr_of_mut!((*raw).managed)))
+                deleter: Some(delete::<DLManagedTensor>),
+            });
         }
+        let mut flags = if array.is_writeable() {
+            0
+        } else {
+            DLPACK_FLAG_READ_ONLY
+        };
+        if copy == Some(true) {
+            flags |= DLPACK_FLAG_IS_COPIED;
+        }
+        export(py, array, code, bits, |dl_tensor| {
+            DLManagedTensorVersioned {
+                version: DLPackVersion { major: 1, minor: 0 },
+                manager_ctx: ptr::null_mut(),
+                deleter: Some(delete::<DLManagedTensorVersioned>),
+                flags,
+                dl_tensor,
+            }
+        })
     }
 
     fn __dlpack_device__(&self) -> (i32, i32) {
@@ -252,32 +243,6 @@ struct DLManagedTensor {
     deleter: Option<unsafe extern "C" fn(*mut DLManagedTensor)>,
 }
 
-/// A DLPack export: the tensor that consumers see, and what its pointers point into.
-struct DlPack {
-    managed: DLManagedTensor,
-    shape: Vec<i64>,
-    strides: Vec<i64>,
-    array: Array,
-}
-
-unsafe extern "C" fn dl_delete(managed: *mut DLManagedTensor) {
-    // SAFETY: `manager_ctx` is the `DlPack` box that __dlpack__ made; DLPack calls the deleter
-    // once.
-    let dl = unsafe { Box::from_raw((*managed).manager_ctx.cast::<DlPack>()) };
-    dl.array.storage().release();
-}
-
-unsafe extern "C" fn dl_capsule_destructor(capsule: *mut ffi::PyObject) {
-    // SAFETY: CPython calls this with our capsule. A consumer that took the tensor renamed the
-    // capsule to "used_dltensor" and calls the deleter itself; otherwise it is still ours.
-    unsafe {
-        if ffi::PyCapsule_IsValid(capsule, c"dltensor".as_ptr()) == 1 {
-            let managed = ffi::PyCapsule_GetPointer(capsule, c"dltensor".as_ptr());
-            dl_delete(managed.cast());
-        }
-    }
-}
-
 #[repr(C)]
 struct DLPackVersion {
     major: u32,
@@ -296,90 +261,158 @@ struct DLManagedTensorVersioned {
 const DLPACK_FLAG_READ_ONLY: u64 = 1;
 const DLPACK_FLAG_IS_COPIED: u64 = 2;
 
-/// A DLPack 1.x export: unlike the legacy one, it can say that the tensor is read-only.
-struct DlPackV {
-    managed: DLManagedTensorVersioned,
+/// Either version of DLPack's managed tensor.
+trait Managed: 'static {
+    /// The name of the capsule, until a consumer takes the tensor.
+    const NAME: &'static CStr;
+    fn tensor(&mut self) -> &mut DLTensor;
+    fn context(&mut self) -> &mut *mut c_void;
+}
+
+impl Managed for DLManagedTensor {
+    const NAME: &'static CStr = c"dltensor";
+    fn tensor(&mut self) -> &mut DLTensor {
+        &mut self.dl_tensor
+    }
+    fn context(&mut self) -> &mut *mut c_void {
+        &mut self.manager_ctx
+    }
+}
+
+impl Managed for DLManagedTensorVersioned {
+    const NAME: &'static CStr = c"dltensor_versioned";
+    fn tensor(&mut self) -> &mut DLTensor {
+        &mut self.dl_tensor
+    }
+    fn context(&mut self) -> &mut *mut c_void {
+        &mut self.manager_ctx
+    }
+}
+
+/// A DLPack export: the tensor that consumers see, and what its pointers point into.
+struct Export<T> {
+    managed: T,
     shape: Vec<i64>,
     strides: Vec<i64>,
     array: Array,
 }
 
-fn export_versioned(
-    py: Python<'_>,
+/// A capsule with the tensor of `array`, which `wrap` puts in its managed form.
+fn export<'py, T: Managed>(
+    py: Python<'py>,
     array: Array,
     code: u8,
     bits: u8,
-    copied: bool,
-) -> PyResult<Bound<'_, PyCapsule>> {
+    wrap: impl FnOnce(DLTensor) -> T,
+) -> PyResult<Bound<'py, PyCapsule>> {
     let item = array.itemsize() as isize;
-    let mut flags = if array.is_writeable() {
-        0
-    } else {
-        DLPACK_FLAG_READ_ONLY
-    };
-    if copied {
-        flags |= DLPACK_FLAG_IS_COPIED;
-    }
-    let mut dl = Box::new(DlPackV {
-        managed: DLManagedTensorVersioned {
-            version: DLPackVersion { major: 1, minor: 0 },
-            manager_ctx: ptr::null_mut(),
-            deleter: Some(dlv_delete),
-            flags,
-            dl_tensor: DLTensor {
-                data: array.as_ptr().cast(),
-                device: DLDevice {
-                    device_type: KDL_CPU,
-                    device_id: 0,
-                },
-                ndim: array.ndim() as i32,
-                dtype: DLDataType {
-                    code,
-                    bits,
-                    lanes: 1,
-                },
-                shape: ptr::null_mut(),
-                strides: ptr::null_mut(),
-                byte_offset: 0,
-            },
+    let managed = wrap(DLTensor {
+        data: array.as_ptr().cast(),
+        device: DLDevice {
+            device_type: KDL_CPU,
+            device_id: 0,
         },
+        ndim: array.ndim() as i32,
+        dtype: DLDataType {
+            code,
+            bits,
+            lanes: 1,
+        },
+        shape: ptr::null_mut(),
+        strides: ptr::null_mut(),
+        byte_offset: 0,
+    });
+    let mut dl = Box::new(Export {
+        managed,
         shape: array.shape().iter().map(|&n| n as i64).collect(),
         strides: array.strides().iter().map(|&s| (s / item) as i64).collect(),
         array,
     });
-    dl.managed.dl_tensor.shape = dl.shape.as_mut_ptr();
-    dl.managed.dl_tensor.strides = dl.strides.as_mut_ptr();
+    dl.managed.tensor().shape = dl.shape.as_mut_ptr();
+    dl.managed.tensor().strides = dl.strides.as_mut_ptr();
     dl.array.storage().retain_export();
     let raw = Box::into_raw(dl);
-    // SAFETY: as in `__dlpack__`: `raw` is a live box that the capsule owns until a consumer
-    // takes it (renaming the capsule) or the capsule's destructor deletes it.
+    // SAFETY: `raw` is a live box; the capsule owns it until a consumer renames the capsule
+    // and takes it, or the capsule's destructor deletes it.
     unsafe {
-        (*raw).managed.manager_ctx = raw.cast();
+        *(*raw).managed.context() = raw.cast();
         let tensor = NonNull::new_unchecked(ptr::addr_of_mut!((*raw).managed).cast::<c_void>());
-        PyCapsule::new_with_pointer_and_destructor(
-            py,
-            tensor,
-            c"dltensor_versioned",
-            Some(dlv_capsule_destructor),
-        )
-        .inspect_err(|_| dlv_delete(ptr::addr_of_mut!((*raw).managed)))
+        PyCapsule::new_with_pointer_and_destructor(py, tensor, T::NAME, Some(destroy::<T>))
+            .inspect_err(|_| delete::<T>(ptr::addr_of_mut!((*raw).managed)))
     }
 }
 
-unsafe extern "C" fn dlv_delete(managed: *mut DLManagedTensorVersioned) {
-    // SAFETY: `manager_ctx` is the `DlPackV` box that export_versioned made; called once.
-    let dl = unsafe { Box::from_raw((*managed).manager_ctx.cast::<DlPackV>()) };
+unsafe extern "C" fn delete<T: Managed>(managed: *mut T) {
+    // SAFETY: the context is the `Export<T>` box that `export` made; DLPack calls the deleter
+    // once.
+    let dl = unsafe { Box::from_raw((*(*managed).context()).cast::<Export<T>>()) };
     dl.array.storage().release();
 }
 
-unsafe extern "C" fn dlv_capsule_destructor(capsule: *mut ffi::PyObject) {
-    // SAFETY: CPython calls this with our capsule; a consumer that took the tensor renamed it.
+unsafe extern "C" fn destroy<T: Managed>(capsule: *mut ffi::PyObject) {
+    // SAFETY: CPython calls this with our capsule. A consumer that took the tensor renamed the
+    // capsule and calls the deleter itself; otherwise it is still ours.
     unsafe {
-        if ffi::PyCapsule_IsValid(capsule, c"dltensor_versioned".as_ptr()) == 1 {
-            let managed = ffi::PyCapsule_GetPointer(capsule, c"dltensor_versioned".as_ptr());
-            dlv_delete(managed.cast());
+        if ffi::PyCapsule_IsValid(capsule, T::NAME.as_ptr()) == 1 {
+            delete::<T>(ffi::PyCapsule_GetPointer(capsule, T::NAME.as_ptr()).cast());
         }
     }
+}
+
+// numers keeps writes away from memory that safe Rust code shares. Python shares its arrays with
+// NumPy and other objects as a matter of course, so these pass NumPy's behaviour on: a write
+// reaches every view. The kernels copy a source that overlaps their destination, nothing here
+// keeps a slice of elements while another call writes, and two Python threads that write one
+// array race, as they do in NumPy.
+
+/// Write access to an array of Python's.
+pub fn shared_mut(a: &Array) -> ArrayMut<'_> {
+    // SAFETY: see above.
+    unsafe { a.writer_shared() }
+}
+
+pub fn nditer(specs: Vec<OpSpec>, options: &IterOptions) -> numers::Result<NdIter> {
+    // SAFETY: see above.
+    unsafe { NdIter::new(specs, options) }
+}
+
+pub fn nested_iters(
+    specs: Vec<OpSpec>,
+    axes: &[Vec<isize>],
+    options: &IterOptions,
+) -> numers::Result<Nested> {
+    // SAFETY: see above.
+    unsafe { numers::nditer::nested(specs, axes, options) }
+}
+
+pub fn masked_inplace(x: &mut MaskedArray, op: Ufunc, b: Operand<'_>) -> numers::Result<()> {
+    // SAFETY: see above.
+    unsafe { x.apply_inplace_shared(op, b) }
+}
+
+/// `x[key] = value`, where `masked_key` says that `key` came from a masked array.
+pub fn masked_set(
+    x: &mut MaskedArray,
+    key: &[IndexItem],
+    value: Option<&MaskedArray>,
+    masked_key: bool,
+) -> numers::Result<()> {
+    // SAFETY: see above.
+    unsafe {
+        match value {
+            Some(v) if masked_key => x.set_by_masked_key_shared(key, v),
+            _ => x.set_shared(key, value),
+        }
+    }
+}
+
+pub fn masked_putmask(
+    x: &mut MaskedArray,
+    cond: &MaskedArray,
+    values: &MaskedArray,
+) -> numers::Result<()> {
+    // SAFETY: see above.
+    unsafe { x.putmask_shared(cond, values) }
 }
 
 /// How many references `obj` has.
@@ -538,17 +571,48 @@ pub fn from_dlpack_capsule(capsule: &Bound<'_, PyAny>) -> PyResult<Array> {
 
 /// A zero-copy array on the PEP 3118 buffer of `obj`; `None` if it has none.
 pub fn from_buffer(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
-    let Ok(buf) = PyUntypedBuffer::get(obj) else {
-        // Not a buffer (or not one of strided items): try the next protocol.
-        return Ok(None);
+    let mut scalar = None; // the format and item size of a 0-d buffer
+    let mut record = None; // the dtype of ctypes structures and unions
+    let buf = match PyUntypedBuffer::get(obj) {
+        Ok(buf) => buf,
+        // ctypes objects leave out the strides, which a memoryview fills in. 0-d ones leave out the
+        // shape too, so their one item is read as bytes.
+        Err(e) if e.is_instance_of::<PyBufferError>(obj.py()) => {
+            let Ok(mut view) = PyMemoryView::from(obj).map(Bound::into_any) else {
+                return Ok(None);
+            };
+            record = crate::dtype::ctypes_record(obj)?;
+            if view.getattr("ndim")?.extract::<usize>()? == 0 {
+                scalar = Some((
+                    view.getattr("format")?.extract::<String>()?,
+                    view.getattr("itemsize")?.extract::<usize>()?,
+                ));
+                view = view.call_method1("cast", ("B",))?;
+            }
+            match PyUntypedBuffer::get(&view) {
+                Ok(buf) => buf,
+                Err(_) => return Ok(None),
+            }
+        }
+        // Not a buffer: try the next protocol.
+        Err(_) => return Ok(None),
     };
     if buf.suboffsets().is_some() {
         return Err(unsupported("indirect buffers"));
     }
-    let format = buf.format().to_str().unwrap_or("?");
-    let dtype = from_buffer_format(format, buf.item_size())
-        .ok_or_else(|| unsupported(format!("buffer format '{format}'")))?;
-    let (shape, strides) = (buf.shape().to_vec(), buf.strides().to_vec());
+    let (format, itemsize) = match &scalar {
+        Some((format, size)) => (format.as_str(), *size),
+        None => (buf.format().to_str().unwrap_or("?"), buf.item_size()),
+    };
+    let dtype = match record {
+        Some(d) => d,
+        None => from_buffer_format(format, itemsize)
+            .ok_or_else(|| unsupported(format!("buffer format '{format}'")))?,
+    };
+    let (shape, strides) = match scalar {
+        Some(_) => (Vec::new(), Vec::new()),
+        None => (buf.shape().to_vec(), buf.strides().to_vec()),
+    };
     let (ptr, writeable) = (buf.buf_ptr().cast::<u8>(), !buf.readonly());
     on_memory(
         obj.py(),
@@ -588,19 +652,74 @@ pub fn from_interface(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
             None => DType::parse(&typestr).map_err(|_| unsupported(&typestr))?,
         },
     };
-    let shape: Vec<usize> = get("shape")?.extract()?;
+    let shape: Vec<usize> = sized(&get("shape")?)?;
     let strides: Vec<isize> = match iface.get_item("strides")?.filter(|s| !s.is_none()) {
-        Some(s) => s.extract()?,
+        Some(s) => sized(&s)?,
         None => numers::contiguous_strides(&shape, dtype.size(), Order::C)
             .map_err(|e| crate::error::to_py(obj.py(), e, "array"))?
             .to_vec(),
     };
-    let (addr, readonly): (usize, bool) = get("data")?.extract()?;
-    // `offset` applies only when `data` is `None` or a buffer, which numers does not take: an
-    // address in `data` already points at element 0.
-    let ptr = ptr::with_exposed_provenance_mut::<u8>(addr);
-    let owner = Box::new(obj.clone().unbind());
-    on_memory(obj.py(), ptr, dtype, &shape, &strides, !readonly, owner).map(Some)
+    let data = iface.get_item("data")?.filter(|d| !d.is_none());
+    if let Some(pair) = data.as_ref().filter(|d| d.is_instance_of::<PyTuple>()) {
+        let (addr, readonly): (usize, bool) = pair.extract()?;
+        // An address already points at element 0: `offset` is for buffers.
+        let ptr = ptr::with_exposed_provenance_mut::<u8>(addr);
+        let owner = Box::new(obj.clone().unbind());
+        return on_memory(obj.py(), ptr, dtype, &shape, &strides, !readonly, owner).map(Some);
+    }
+    // A buffer, the object's own where there is no `data`: element 0 is `offset` bytes into it.
+    let source = data.unwrap_or_else(|| obj.clone());
+    let view = match PyMemoryView::from(&source) {
+        // As NumPy: a `data` that says `None` and is no buffer is a type error, none at all is not.
+        Err(_) if iface.get_item("data")?.is_none() => {
+            return Err(PyValueError::new_err(
+                "__array_interface__ has no 'data' and its object is no buffer",
+            ));
+        }
+        view => view?,
+    };
+    let bytes = view.call_method1("cast", ("B",))?;
+    let bytes = from_buffer(&bytes)?
+        .ok_or_else(|| PyTypeError::new_err("__array_interface__ 'data' is not a buffer"))?;
+    let offset: isize = match iface.get_item("offset")? {
+        Some(o) => o.extract()?,
+        None => 0,
+    };
+    if strides.len() != shape.len() || !within(bytes.len(), offset, dtype.size(), &shape, &strides)
+    {
+        return Err(PyValueError::new_err(
+            "__array_interface__ describes more than its buffer holds",
+        ));
+    }
+    let ptr = bytes.as_ptr().wrapping_offset(offset);
+    let writeable = bytes.is_writeable();
+    let owner = Box::new(bytes);
+    on_memory(obj.py(), ptr, dtype, &shape, &strides, writeable, owner).map(Some)
+}
+
+/// Whether elements of `size` bytes, the first one `offset` bytes into a buffer of `len`, all
+/// lie inside it.
+fn within(len: usize, offset: isize, size: usize, shape: &[usize], strides: &[isize]) -> bool {
+    if shape.contains(&0) {
+        return true;
+    }
+    let ends = shape
+        .iter()
+        .zip(strides)
+        .try_fold((0isize, 0isize), |(lo, hi), (&n, &s)| {
+            let end = isize::try_from(n - 1).ok()?.checked_mul(s)?;
+            Some(match end < 0 {
+                true => (lo.checked_add(end)?, hi),
+                false => (lo, hi.checked_add(end)?),
+            })
+        });
+    ends.is_some_and(|(lo, hi)| {
+        let first = offset.checked_add(lo);
+        let past = offset
+            .checked_add(hi)
+            .and_then(|h| h.checked_add_unsigned(size));
+        first.is_some_and(|f| f >= 0) && past.is_some_and(|p| p as usize <= len)
+    })
 }
 
 /// An array on foreign memory: `ptr` is element 0, `owner` keeps the memory alive.
@@ -614,6 +733,12 @@ fn on_memory(
     owner: Box<dyn Any + Send + Sync>,
 ) -> PyResult<Array> {
     let err = |e| crate::error::to_py(py, e, "array");
+    // A 16-byte float from outside is a long double or unknown, never numers' binary128.
+    if dtype.holds_float128() {
+        return Err(PyTypeError::new_err(
+            "numers cannot read NumPy's long double: convert with astype('float64')",
+        ));
+    }
     if shape.contains(&0) {
         return Array::zeros(dtype, shape, Order::C).map_err(err);
     }
@@ -638,7 +763,8 @@ fn on_memory(
     {
         return Array::new(storage, offset, dtype, shape, strides, writeable).map_err(err);
     }
-    // Unaligned items: see them as bytes and copy them to aligned memory.
+    // Unaligned items: see them as bytes and copy them to aligned memory. The copy is read-only:
+    // a write to it would never reach the source.
     let bytes_shape: Vec<usize> = shape.iter().copied().chain([dtype.size()]).collect();
     let bytes_strides: Vec<isize> = strides.iter().copied().chain([1]).collect();
     let bytes = Array::new(
@@ -650,11 +776,11 @@ fn on_memory(
         false,
     )
     .map_err(err)?
-    .copy(Order::C);
+    .try_copy(Order::C)
+    .map_err(err)?;
     let strides = numers::contiguous_strides(shape, dtype.size(), Order::C).map_err(err)?;
-    bytes
-        .view_with_dtype(dtype, 0, shape, &strides)
-        .map_err(err)
+    let storage = bytes.storage().clone();
+    Array::new(storage, bytes.offset(), dtype, shape, &strides, false).map_err(err)
 }
 
 /// Whether `obj` gives a writable PEP 3118 buffer.
@@ -671,4 +797,63 @@ pub fn buffer_writable(obj: &Bound<'_, PyAny>) -> bool {
             false
         }
     }
+}
+
+/// The file behind an open Python file object, as a handle of its own.
+fn file_of(file: &Bound<'_, PyAny>) -> PyResult<std::fs::File> {
+    let fd = file.call_method0("fileno")?;
+    #[cfg(unix)]
+    let owned = {
+        // SAFETY: the Python file, alive for this call, keeps the descriptor open.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd.extract()?) };
+        fd.try_clone_to_owned()?
+    };
+    #[cfg(windows)]
+    let owned = {
+        // Python gives the C runtime's descriptor of the handle.
+        let handle = file
+            .py()
+            .import("msvcrt")?
+            .call_method1("get_osfhandle", (fd,))?;
+        let handle: isize = handle.extract()?;
+        // SAFETY: as above, for the handle.
+        let handle = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle as _) };
+        handle.try_clone_to_owned()?
+    };
+    Ok(owned.into())
+}
+
+/// An array on the bytes of an open Python file (`numpy.memmap`).
+pub fn map_file(
+    file: &Bound<'_, PyAny>,
+    dtype: DType,
+    mode: MapMode,
+    offset: u64,
+    shape: Option<&[usize]>,
+    order: Order,
+) -> PyResult<Array> {
+    let handle = file_of(file)?;
+    guard(file.py(), "memmap", || {
+        // SAFETY: as in NumPy, a memmap is only good while no one shrinks its file.
+        unsafe { numers::memmap::map_file(&handle, dtype, mode, offset, shape, order) }
+    })
+}
+
+/// The array of an open `.npy` file, and the offset of its elements; of a file that is written
+/// here if `new` describes one.
+pub fn map_npy(
+    file: &Bound<'_, PyAny>,
+    mode: MapMode,
+    new: Option<NewNpy>,
+) -> PyResult<(Array, u64)> {
+    let mut handle = file_of(file)?;
+    guard(file.py(), "memmap", || {
+        // SAFETY: as in `map_file`.
+        unsafe {
+            match new {
+                Some(new) => numers::memmap::create_npy(&mut handle, &new),
+                None => numers::memmap::map_npy(&mut handle, mode),
+            }
+        }
+    })
 }

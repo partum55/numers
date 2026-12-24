@@ -43,8 +43,8 @@ fn main() -> numers::Result<()> {
     assert_eq!(picked.to_vec::<i64>(), Some(vec![3, 2, 0]));
 
     // Shuffling works in place on the array (and on every view of it).
-    let deck = arange(Scalar::I64(0), Scalar::I64(6), Scalar::I64(1), None)?;
-    rng.shuffle(&deck, 0)?;
+    let mut deck = arange(Scalar::I64(0), Scalar::I64(6), Scalar::I64(1), None)?;
+    rng.shuffle(deck.writer().unwrap(), 0)?;
     assert_eq!(deck.to_vec::<i64>(), Some(vec![5, 0, 2, 4, 3, 1]));
     println!("shuffled: {:?}", deck.to_vec::<i64>().unwrap());
 

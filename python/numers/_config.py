@@ -1,4 +1,4 @@
-"""Floating-point error handling and print options: thread-local state of the Rust core."""
+"""Floating-point error handling and print options: state the Rust core keeps."""
 
 import contextlib as _contextlib
 
@@ -8,7 +8,7 @@ _KINDS = ("divide", "over", "under", "invalid")
 
 
 def geterr():
-    """How floating-point errors are handled on this thread, as a dict."""
+    """How floating-point errors are handled in this thread or task, as a dict."""
     return dict(zip(_KINDS, _n._geterr()))
 
 
@@ -27,9 +27,10 @@ def geterrcall():
 
 
 def seterrcall(func):
-    """Sets the function called as ``func(kind, flag)`` for errors set to ``'call'``; returns the old one."""
+    """Sets the function called as ``func(kind, flag)`` for errors set to ``'call'``, or the object whose
+    ``write`` takes those set to ``'log'``; returns the old one."""
     import numers
-    if func is not None and not callable(func):
+    if func is not None and not callable(func) and not callable(getattr(func, "write", None)):
         raise ValueError("Only callable can be used as callback")
     old, numers._errcall = numers._errcall, func
     return old
@@ -44,8 +45,16 @@ class errstate(_contextlib.ContextDecorator):
     def __init__(self, *, call=_unset, all=None, divide=None, over=None, under=None, invalid=None):
         self._call = call
         self._kw = {"all": all, "divide": divide, "over": over, "under": under, "invalid": invalid}
+        self._entered = False
+
+    def _recreate_cm(self):
+        # A decorator enters a new context at every call.
+        return errstate(call=self._call, **self._kw)
 
     def __enter__(self):
+        if self._entered:
+            raise TypeError("Cannot enter `np.errstate` twice.")
+        self._entered = True
         self._old = seterr(**self._kw)
         if self._call is not _unset:
             self._oldcall = seterrcall(self._call)
@@ -160,13 +169,13 @@ def array2string(a, max_line_width=None, precision=None, suppress_small=None, se
 
 def array_repr(arr, max_line_width=None, precision=None, suppress_small=None):
     """``repr(arr)`` with these print options."""
-    from . import asarray
+    from . import asanyarray
     with _options(precision=precision, linewidth=max_line_width, suppress=suppress_small):
-        return repr(asarray(arr))
+        return repr(asanyarray(arr))
 
 
 def array_str(a, max_line_width=None, precision=None, suppress_small=None):
     """``str(a)`` with these print options."""
-    from . import asarray
+    from . import asanyarray
     with _options(precision=precision, linewidth=max_line_width, suppress=suppress_small):
-        return str(asarray(a))
+        return str(asanyarray(a))

@@ -10,14 +10,17 @@ use std::collections::HashSet;
 use std::f64::consts::PI;
 use std::hash::{BuildHasher, Hasher};
 
-use faer::{Mat, Side};
+use faer::Mat;
 
+use crate::array::ArrayMut;
 use crate::complex::Complex;
+use crate::kernels::decomp;
 use crate::{
     Array, DType, Error, INTP, Item, MAX_NDIM, Order, RawBool, Result, broadcast_many,
     broadcast_shapes, resolve_axis,
 };
 
+pub use crate::random_bitgen::{Pcg64Dxsm, Philox, Sfc64};
 pub use crate::random_legacy::RandomState;
 pub use crate::random_mt19937::Mt19937;
 
@@ -2716,9 +2719,9 @@ const MIX_MULT_R: u32 = 0x4973_f715;
 const XSHIFT: u32 = 16;
 const DEFAULT_POOL_SIZE: usize = 4;
 
-const PCG_MULT: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
+pub(crate) const PCG_MULT: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
 /// NumPy's `PCG64.jumped` step: about `2**128` times the golden ratio.
-const PCG_JUMP: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
+pub(crate) const PCG_JUMP: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
 
 fn hashmix(value: u32, hash_const: &mut u32) -> u32 {
     let mut v = value ^ *hash_const;
@@ -2888,6 +2891,22 @@ pub struct BitBuffer {
     left: u32,
 }
 
+/// The state of a 128-bit LCG `delta` steps ahead, in `O(log delta)` time.
+pub(crate) fn pcg_advance(state: u128, inc: u128, mult: u128, mut delta: u128) -> u128 {
+    let (mut cur_mult, mut cur_plus) = (mult, inc);
+    let (mut acc_mult, mut acc_plus) = (1u128, 0u128);
+    while delta > 0 {
+        if delta & 1 != 0 {
+            acc_mult = acc_mult.wrapping_mul(cur_mult);
+            acc_plus = acc_plus.wrapping_mul(cur_mult).wrapping_add(cur_plus);
+        }
+        cur_plus = cur_mult.wrapping_add(1).wrapping_mul(cur_plus);
+        cur_mult = cur_mult.wrapping_mul(cur_mult);
+        delta >>= 1;
+    }
+    acc_mult.wrapping_mul(state).wrapping_add(acc_plus)
+}
+
 /// Exact NumPy `PCG64` (`PCG-XSL-RR-128/64`) bit generator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pcg64 {
@@ -2963,21 +2982,8 @@ impl Pcg64 {
     }
 
     /// Advances the internal 128-bit LCG state by `delta` steps in `O(log delta)` time.
-    pub fn advance(&mut self, mut delta: u128) {
-        let mut cur_mult = PCG_MULT;
-        let mut cur_plus = self.inc;
-        let mut acc_mult = 1u128;
-        let mut acc_plus = 0u128;
-        while delta > 0 {
-            if delta & 1 != 0 {
-                acc_mult = acc_mult.wrapping_mul(cur_mult);
-                acc_plus = acc_plus.wrapping_mul(cur_mult).wrapping_add(cur_plus);
-            }
-            cur_plus = cur_mult.wrapping_add(1).wrapping_mul(cur_plus);
-            cur_mult = cur_mult.wrapping_mul(cur_mult);
-            delta >>= 1;
-        }
-        self.state = acc_mult.wrapping_mul(self.state).wrapping_add(acc_plus);
+    pub fn advance(&mut self, delta: u128) {
+        self.state = pcg_advance(self.state, self.inc, PCG_MULT, delta);
         self.has_uint32 = false;
         self.uinteger = 0;
     }
@@ -3004,6 +3010,22 @@ impl Pcg64 {
 pub enum BitGenerator {
     Pcg64(Pcg64),
     Mt19937(Box<Mt19937>),
+    Pcg64Dxsm(Pcg64Dxsm),
+    Philox(Box<Philox>),
+    Sfc64(Sfc64),
+}
+
+/// The same expression for whichever bit generator it is.
+macro_rules! each {
+    ($rng:expr, $r:ident => $e:expr) => {
+        match $rng {
+            BitGenerator::Pcg64($r) => $e,
+            BitGenerator::Mt19937($r) => $e,
+            BitGenerator::Pcg64Dxsm($r) => $e,
+            BitGenerator::Philox($r) => $e,
+            BitGenerator::Sfc64($r) => $e,
+        }
+    };
 }
 
 impl From<Pcg64> for BitGenerator {
@@ -3018,40 +3040,46 @@ impl From<Mt19937> for BitGenerator {
     }
 }
 
+impl From<Pcg64Dxsm> for BitGenerator {
+    fn from(rng: Pcg64Dxsm) -> Self {
+        Self::Pcg64Dxsm(rng)
+    }
+}
+
+impl From<Philox> for BitGenerator {
+    fn from(rng: Philox) -> Self {
+        Self::Philox(Box::new(rng))
+    }
+}
+
+impl From<Sfc64> for BitGenerator {
+    fn from(rng: Sfc64) -> Self {
+        Self::Sfc64(rng)
+    }
+}
+
 impl BitGenerator {
     /// The next 64 random bits.
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
-        match self {
-            Self::Pcg64(r) => r.next_u64(),
-            Self::Mt19937(r) => r.next_u64(),
-        }
+        each!(self, r => r.next_u64())
     }
 
     /// The next 32 random bits; of every 64 the low half comes first.
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
-        match self {
-            Self::Pcg64(r) => r.next_u32(),
-            Self::Mt19937(r) => r.next_u32(),
-        }
+        each!(self, r => r.next_u32())
     }
 
     /// `[0.0, 1.0)` with 53 bits.
     #[inline]
     pub fn next_f64(&mut self) -> f64 {
-        match self {
-            Self::Pcg64(r) => r.next_f64(),
-            Self::Mt19937(r) => r.next_f64(),
-        }
+        each!(self, r => r.next_f64())
     }
 
     #[inline]
     fn next_raw(&mut self) -> u64 {
-        match self {
-            Self::Pcg64(r) => r.next_raw(),
-            Self::Mt19937(r) => r.next_raw(),
-        }
+        each!(self, r => r.next_raw())
     }
 
     /// `buffered_bounded` by masked rejection, as the legacy `randint` draws.
@@ -3068,11 +3096,14 @@ impl BitGenerator {
         }
     }
 
-    /// What it was seeded from; `None` after legacy seeding.
+    /// What it was seeded from; `None` after legacy seeding or for a [`Philox`] made of a key.
     pub fn seed_seq(&self) -> Option<&SeedSequence> {
         match self {
             Self::Pcg64(r) => Some(&r.seed_seq),
+            Self::Pcg64Dxsm(r) => Some(&r.seed_seq),
+            Self::Sfc64(r) => Some(&r.seed_seq),
             Self::Mt19937(r) => r.seed_seq.as_ref(),
+            Self::Philox(r) => r.seed_seq.as_ref(),
         }
     }
 }
@@ -3096,7 +3127,7 @@ macro_rules! bit_draws {
             /// assert_eq!(raw.to_vec::<u64>().unwrap(), [14276969152011380360, 8095878257575067585]);
             /// ```
             pub fn random_raw(&mut self, size: &[usize]) -> Result<Array> {
-                let n = size.iter().product();
+                let n = crate::memory::elements::<u64>(size)?;
                 let v: Vec<u64> = (0..n).map(|_| self.next_raw()).collect();
                 Array::from_vec(v, size)
             }
@@ -3230,7 +3261,7 @@ macro_rules! bit_draws {
     )*};
 }
 
-bit_draws!(Pcg64, Mt19937, BitGenerator);
+bit_draws!(Pcg64, Mt19937, Pcg64Dxsm, Philox, Sfc64, BitGenerator);
 
 /// Strategy for decomposing covariance matrix in [`Generator::multivariate_normal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3271,6 +3302,8 @@ pub enum IntParam<'a> {
     Scalar(i64),
     /// A number past `i64`: `2**64` is a valid open upper bound for `uint64`.
     Wide(i128),
+    /// Numbers of which some fit no integer dtype, and their shape.
+    WideArray(&'a [i128], &'a [usize]),
     Array(&'a Array),
 }
 
@@ -3333,6 +3366,7 @@ pub(crate) fn int_param_shape<'a>(p: &'a IntParam<'a>) -> &'a [usize] {
     match p {
         IntParam::Scalar(_) | IntParam::Wide(_) => &[],
         IntParam::Array(a) => a.shape(),
+        IntParam::WideArray(_, shape) => shape,
     }
 }
 
@@ -3365,8 +3399,11 @@ pub(crate) fn resolve_sample_shape(
                 tuple(&all)
             )));
         }
+        // Every draw of this shape, before any of them is made.
+        crate::memory::elements::<f64>(sz)?;
         Ok(sz.to_vec())
     } else {
+        crate::memory::elements::<f64>(&bshape)?;
         Ok(bshape)
     }
 }
@@ -3376,6 +3413,22 @@ fn to_vec_req<T: Item>(a: &Array) -> Result<Vec<T>> {
         expected: T::DTYPE,
         got: a.dtype(),
     })
+}
+
+/// `p` of `choice` as `float64`. A sum of `float16` or `float32` weights is 1 only within their
+/// precision (NumPy's tolerance), so they are scaled to it.
+fn probabilities(p: &Array) -> Result<Vec<f64>> {
+    let mut w = extract_array_as_f64(p)?;
+    let eps = match p.dtype() {
+        DType::F16 => 2f64.powi(-10),
+        DType::F32 => f64::from(f32::EPSILON),
+        _ => return Ok(w),
+    };
+    let sum: f64 = w.iter().sum();
+    if (sum - 1.0).abs() <= eps.sqrt() {
+        w.iter_mut().for_each(|w| *w /= sum);
+    }
+    Ok(w)
 }
 
 pub(crate) fn extract_array_as_f64(a: &Array) -> Result<Vec<f64>> {
@@ -3462,6 +3515,29 @@ pub(crate) fn resolve_f64_param(
     }
 }
 
+/// NumPy reads a count as an `int64` and raises `OverflowError` for a number that is none. Only the
+/// bounds of `integers` may lie past it.
+pub(crate) fn check_counts(params: &[&IntParam<'_>]) -> Result<()> {
+    let fits = |v: &i128| i64::try_from(*v).is_ok();
+    for p in params {
+        let ok = match p {
+            IntParam::Scalar(_) => true,
+            IntParam::Wide(v) => fits(v),
+            IntParam::WideArray(values, _) => values.iter().all(fits),
+            IntParam::Array(a) if a.dtype() == DType::U64 => {
+                extract_array_as_i128(a)?.iter().all(fits)
+            }
+            IntParam::Array(_) => true,
+        };
+        if !ok {
+            return Err(Error::Bounds(
+                "Python int too large to convert to C long".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_i128_param(
     p: IntParam<'_>,
     out_shape: &[usize],
@@ -3478,6 +3554,23 @@ pub(crate) fn resolve_i128_param(
                 return Err(Error::InvalidValue);
             }
             Ok(ResolvedI128::Scalar(v))
+        }
+        IntParam::WideArray(values, shape) => {
+            if values.iter().any(|&v| !check(v)) {
+                return Err(Error::InvalidValue);
+            }
+            let n: usize = out_shape.iter().product();
+            let strides = crate::layout::contiguous_strides(shape, 1, Order::C)?;
+            let strides = crate::layout::broadcast_strides(shape, &strides, out_shape)?;
+            let at = |mut i: usize| {
+                let mut offset = 0;
+                for (&n, &s) in out_shape.iter().zip(strides.iter()).rev() {
+                    offset += (i % n) as isize * s;
+                    i /= n;
+                }
+                values[offset as usize]
+            };
+            Ok(ResolvedI128::Vec((0..n).map(at).collect()))
         }
         IntParam::Array(a) => {
             let raw = extract_array_as_i128(a)?;
@@ -3672,6 +3765,7 @@ pub(crate) fn urns(
     legacy: bool,
 ) -> Result<(Vec<usize>, Vec<[i64; 3]>)> {
     const MAX: i128 = 1_000_000_000;
+    check_counts(&[&ngood, &nbad, &nsample])?;
     let params = [ngood, nbad, nsample];
     // Checked over the parameters alone: an empty `size` does not hide a bad one.
     let own = resolve_sample_shape(&params.each_ref().map(int_param_shape), None)?;
@@ -3833,16 +3927,29 @@ impl Generator {
     /// # Panics
     /// After legacy seeding ([`Mt19937::from_seed`]), which leaves no `SeedSequence` to spawn from.
     pub fn spawn(&mut self, n_children: usize) -> Vec<Generator> {
+        fn kids<R: Into<BitGenerator>>(
+            seq: &mut SeedSequence,
+            n: usize,
+            make: fn(SeedSequence) -> R,
+        ) -> Vec<Generator> {
+            let kids = seq.spawn(n).into_iter();
+            kids.map(|ss| Generator::new(make(ss))).collect()
+        }
+        let (n, none) = (n_children, "a SeedSequence to spawn from");
         match &mut self.rng {
-            BitGenerator::Pcg64(r) => (r.seed_seq.spawn(n_children).into_iter())
-                .map(|ss| Generator::new(Pcg64::from_seed_sequence(ss)))
-                .collect(),
-            BitGenerator::Mt19937(r) => (r.seed_seq.as_mut())
-                .expect("a SeedSequence to spawn from")
-                .spawn(n_children)
-                .into_iter()
-                .map(|ss| Generator::new(Mt19937::from_seed_sequence(ss)))
-                .collect(),
+            BitGenerator::Pcg64(r) => kids(&mut r.seed_seq, n, Pcg64::from_seed_sequence),
+            BitGenerator::Pcg64Dxsm(r) => kids(&mut r.seed_seq, n, Pcg64Dxsm::from_seed_sequence),
+            BitGenerator::Sfc64(r) => kids(&mut r.seed_seq, n, Sfc64::from_seed_sequence),
+            BitGenerator::Mt19937(r) => kids(
+                r.seed_seq.as_mut().expect(none),
+                n,
+                Mt19937::from_seed_sequence,
+            ),
+            BitGenerator::Philox(r) => kids(
+                r.seed_seq.as_mut().expect(none),
+                n,
+                Philox::from_seed_sequence,
+            ),
         }
     }
 
@@ -3984,7 +4091,7 @@ impl Generator {
         if size.len() > MAX_NDIM {
             return Err(Error::TooManyDims(size.len()));
         }
-        let n: usize = size.iter().product();
+        let n = crate::memory::elements::<f64>(size)?;
         match dtype {
             DType::F64 => {
                 let data: Vec<f64> = (0..n).map(|_| draw_f64(self)).collect();
@@ -4024,8 +4131,8 @@ impl Generator {
         }
         if out.is_c_contiguous() || out.is_f_contiguous() {
             match out.dtype() {
-                DType::F64 => out.for_each_strided_mut::<f64>(|slot| *slot = draw_f64(self)),
-                DType::F32 => out.for_each_strided_mut::<f32>(|slot| *slot = draw_f32(self)),
+                DType::F64 => out.update_each::<f64>(|slot| *slot = draw_f64(self)),
+                DType::F32 => out.update_each::<f32>(|slot| *slot = draw_f32(self)),
                 _ => unreachable!(),
             }
         } else {
@@ -4033,11 +4140,13 @@ impl Generator {
             match out.dtype() {
                 DType::F64 => {
                     let vals: Vec<f64> = (0..n).map(|_| draw_f64(self)).collect();
-                    Array::from_vec(vals, out.shape())?.map_unary_into::<f64, f64>(out, |x| x)
+                    Array::from_vec(vals, out.shape())?
+                        .map_unary_into::<f64, f64>(ArrayMut::alias(out), |x| x)
                 }
                 DType::F32 => {
                     let vals: Vec<f32> = (0..n).map(|_| draw_f32(self)).collect();
-                    Array::from_vec(vals, out.shape())?.map_unary_into::<f32, f32>(out, |x| x)
+                    Array::from_vec(vals, out.shape())?
+                        .map_unary_into::<f32, f32>(ArrayMut::alias(out), |x| x)
                 }
                 _ => unreachable!(),
             }
@@ -4050,7 +4159,8 @@ impl Generator {
     }
 
     /// `Generator.random(out=out)`: fills existing writable `F64`/`F32` array in place.
-    pub fn random_into(&mut self, out: &Array) -> Result<()> {
+    pub fn random_into(&mut self, out: ArrayMut<'_>) -> Result<()> {
+        let out = out.get();
         self.fill_float_out(out, |g| g.rng.next_f64(), |g| g.rng.next_f32())
     }
 
@@ -4065,7 +4175,8 @@ impl Generator {
     }
 
     /// `Generator.standard_normal(out=out)`: fills existing writable `F64`/`F32` array in place.
-    pub fn standard_normal_into(&mut self, out: &Array) -> Result<()> {
+    pub fn standard_normal_into(&mut self, out: ArrayMut<'_>) -> Result<()> {
+        let out = out.get();
         self.fill_float_out(out, Self::standard_normal_f64, Self::standard_normal_f32)
     }
 
@@ -4080,7 +4191,8 @@ impl Generator {
     }
 
     /// `Generator.standard_exponential(out=out)`: fills existing writable `F64`/`F32` array in place.
-    pub fn standard_exponential_into(&mut self, out: &Array) -> Result<()> {
+    pub fn standard_exponential_into(&mut self, out: ArrayMut<'_>) -> Result<()> {
+        let out = out.get();
         self.fill_float_out(
             out,
             Self::standard_exponential_f64,
@@ -4094,7 +4206,8 @@ impl Generator {
     }
 
     /// [`Generator::standard_exponential_inv`] into an existing writable `F64`/`F32` array.
-    pub fn standard_exponential_inv_into(&mut self, out: &Array) -> Result<()> {
+    pub fn standard_exponential_inv_into(&mut self, out: ArrayMut<'_>) -> Result<()> {
+        let out = out.get();
         self.fill_float_out(out, Self::inverse_f64, Self::inverse_f32)
     }
 
@@ -4129,6 +4242,12 @@ impl Generator {
         endpoint: bool,
         masked: bool,
     ) -> Result<Array> {
+        if !dtype.is_native() {
+            return value_error(
+                "Providing a dtype with a non-native byteorder is not supported. If you require \
+                 platform-independent byteorder, call byteswap when required.",
+            );
+        }
         let (lo_param, hi_param) = match high {
             Some(hi) => (low, hi),
             None => (IntParam::Scalar(0), low),
@@ -4283,12 +4402,19 @@ impl Generator {
         if n == 0 || (!replace && k > n) {
             return Err(Error::InvalidValue);
         }
+        crate::memory::fits::<usize>(k)?;
+        if !replace {
+            crate::memory::fits::<usize>(n)?;
+        }
         let mut out = Vec::with_capacity(k);
         if let Some(probs) = p {
             if probs.len() != n {
                 return Err(Error::ShapeMismatch);
             }
             let mut sum = 0.0f64;
+            if probs.iter().any(|w| w.is_nan()) {
+                return value_error("Probabilities contain NaN");
+            }
             for &w in probs {
                 if !w.is_finite() || w < 0.0 {
                     return Err(Error::InvalidValue);
@@ -4370,7 +4496,11 @@ impl Generator {
     }
 
     /// `Generator.shuffle(a, axis)`: shuffles sub-arrays along `axis` in place.
-    pub fn shuffle(&mut self, a: &Array, axis: isize) -> Result<()> {
+    pub fn shuffle(&mut self, a: ArrayMut<'_>, axis: isize) -> Result<()> {
+        let a = a.get();
+        if a.ndim() == 0 {
+            return Err(Error::Type("len() of unsized object".into()));
+        }
         let ax = resolve_axis(axis, a.ndim())?;
         if !a.is_writeable() {
             return Err(Error::ReadOnly);
@@ -4387,6 +4517,15 @@ impl Generator {
         let front = a.permute(&perm)?;
         let n = front.shape()[0];
         let row_elems = a.len() / n;
+        // Strings, times, records and the other byte order: move whole rows by their shuffled numbers.
+        if !a.dtype().is_numeric() {
+            let mut order: Vec<i64> = (0..n as i64).collect();
+            for i in (1..n).rev() {
+                order.swap(i, self.rng.random_interval(i as u64) as usize);
+            }
+            let rows = front.take(&Array::from_vec(order, &[n])?, Some(0))?;
+            return crate::ufunc::assign(ArrayMut::alias(&front), &rows);
+        }
         dispatch_item!(a.dtype(), |T| {
             let mut buf = to_vec_req::<T>(&front)?;
             for i in (1..n).rev() {
@@ -4398,7 +4537,7 @@ impl Generator {
                 }
             }
             let src = Array::from_vec(buf, front.shape())?;
-            src.map_unary_into::<T, T>(&front, |x| x)
+            src.map_unary_into::<T, T>(ArrayMut::alias(&front), |x| x)
         })
     }
 
@@ -4408,8 +4547,9 @@ impl Generator {
         &mut self,
         a: &Array,
         axis: Option<isize>,
-        out: Option<&Array>,
+        out: Option<ArrayMut<'_>>,
     ) -> Result<Array> {
+        let out = out.map(ArrayMut::get);
         if a.ndim() == 0 {
             return Err(Error::InvalidValue);
         }
@@ -4422,7 +4562,7 @@ impl Generator {
                 if !o.is_writeable() {
                     return Err(Error::ReadOnly);
                 }
-                if o.dtype() != a.dtype() {
+                if o.dtype().native() != a.dtype().native() {
                     return Err(Error::IncompatibleDType {
                         expected: a.dtype(),
                         got: o.dtype(),
@@ -4439,6 +4579,21 @@ impl Generator {
             None => Array::alloc_k_order(a.dtype(), a.shape(), &[a])?,
         };
         if a.is_empty() {
+            return Ok(target);
+        }
+        // Strings, records and the other byte order: shuffle the positions, then take those.
+        if !a.dtype().is_numeric() || !target.dtype().is_native() {
+            let at = Array::from_vec((0..a.len() as i64).collect(), &[a.len()])?;
+            let at = self.permuted(
+                &crate::shape::reshape(&at, a.shape(), Order::C, None)?,
+                axis,
+                None,
+            )?;
+            let taken = a.ravel(Order::C)?.take(&at, None)?;
+            if out.is_none() {
+                return Ok(taken);
+            }
+            crate::ufunc::assign(ArrayMut::alias(&target), &taken)?;
             return Ok(target);
         }
         dispatch_item!(a.dtype(), |T| {
@@ -4468,20 +4623,23 @@ impl Generator {
                 }
             }
             let src = Array::from_vec(buf, a.shape())?;
-            src.map_unary_into::<T, T>(&target, |x| x)?;
+            src.map_unary_into::<T, T>(ArrayMut::alias(&target), |x| x)?;
             Ok(target)
         })
     }
 
     /// `Generator.permutation(a, axis)`: returns a shuffled copy of `a` along `axis`.
     pub fn permutation(&mut self, a: &Array, axis: isize) -> Result<Array> {
-        let out = a.copy(Order::C);
-        self.shuffle(&out, axis)?;
+        // No axis to go along is an `AxisError` here, a `TypeError` in `shuffle`, as in NumPy.
+        resolve_axis(axis, a.ndim())?;
+        let out = a.try_copy(Order::C)?;
+        self.shuffle(ArrayMut::alias(&out), axis)?;
         Ok(out)
     }
 
     /// `Generator.permutation(n)`: randomly permutes `0..n` into a 1-D `INTP` array.
     pub fn permutation_range(&mut self, n: usize) -> Result<Array> {
+        crate::memory::fits::<i64>(n)?;
         let mut vals: Vec<i64> = (0..n as i64).collect();
         for i in (1..n).rev() {
             let j = self.rng.random_interval(i as u64) as usize;
@@ -4510,31 +4668,18 @@ impl Generator {
                 if pa.ndim() != 1 {
                     return Err(Error::ShapeMismatch);
                 }
-                Some(extract_array_as_f64(pa)?)
+                Some(probabilities(pa)?)
             }
             None => None,
         };
-        let k: usize = size.iter().product();
+        let k = crate::memory::elements::<i64>(size)?;
         let idxs = self.choice_indices(n, k, replace, p_vec.as_deref(), shuffle_result)?;
 
-        let outer: usize = a.shape()[..ax].iter().product();
-        let inner: usize = a.shape()[ax + 1..].iter().product();
-        let mut out_shape = Vec::with_capacity(a.ndim() - 1 + size.len());
-        out_shape.extend_from_slice(&a.shape()[..ax]);
-        out_shape.extend_from_slice(size);
-        out_shape.extend_from_slice(&a.shape()[ax + 1..]);
-
-        dispatch_item!(a.dtype(), |T| {
-            let src = to_vec_req::<T>(a)?;
-            let mut out = Vec::with_capacity(outer * k * inner);
-            for o in 0..outer {
-                for &idx in &idxs {
-                    let start = (o * n + idx) * inner;
-                    out.extend_from_slice(&src[start..start + inner]);
-                }
-            }
-            Array::from_vec(out, &out_shape)
-        })
+        let idxs: Vec<i64> = idxs.into_iter().map(|i| i as i64).collect();
+        // `take` moves elements of any dtype and keeps their byte order.
+        let others = a.len().checked_div(a.shape()[ax]).unwrap_or(0);
+        crate::memory::check(others.saturating_mul(idxs.len()), a.itemsize())?;
+        a.take(&Array::from_vec(idxs, size)?, Some(ax as isize))
     }
 
     /// `Generator.choice(n, size, replace, p, shuffle)`: random sample from `0..n` into `INTP`.
@@ -4554,11 +4699,11 @@ impl Generator {
                 if pa.ndim() != 1 {
                     return Err(Error::ShapeMismatch);
                 }
-                Some(extract_array_as_f64(pa)?)
+                Some(probabilities(pa)?)
             }
             None => None,
         };
-        let k: usize = size.iter().product();
+        let k = crate::memory::elements::<i64>(size)?;
         let idxs = self.choice_indices(n, k, replace, p_vec.as_deref(), shuffle_result)?;
         let vals: Vec<i64> = idxs.into_iter().map(|i| i as i64).collect();
         Array::from_vec(vals, size)
@@ -5536,7 +5681,8 @@ impl Generator {
     }
 
     /// `Generator.standard_gamma(shape, out=out)`: fills a C-contiguous `F64` or `F32` array.
-    pub fn standard_gamma_into(&mut self, shape: Param<'_>, out: &Array) -> Result<()> {
+    pub fn standard_gamma_into(&mut self, shape: Param<'_>, out: ArrayMut<'_>) -> Result<()> {
+        let out = out.get();
         if !out.is_c_contiguous() || !out.is_writeable() {
             return value_error(
                 "Supplied output array must be C-contiguous, writable, aligned, and in machine \
@@ -5545,10 +5691,10 @@ impl Generator {
         }
         if out.dtype() == DType::F32 {
             let a = self.standard_gamma_f32(shape, Some(out.shape()))?;
-            return a.map_unary_into::<f32, f32>(out, |x| x);
+            return a.map_unary_into::<f32, f32>(ArrayMut::alias(out), |x| x);
         }
         let a = self.standard_gamma(shape, Some(out.shape()))?;
-        a.map_unary_into::<f64, f64>(out, |x| x)
+        a.map_unary_into::<f64, f64>(ArrayMut::alias(out), |x| x)
     }
 
     /// Draws from the Student's t distribution, as `numpy.random.Generator.standard_t`.
@@ -5915,7 +6061,8 @@ impl Generator {
         }
         let mut out_shape = batch.to_vec();
         out_shape.push(k);
-        let n_draws: usize = batch.iter().product();
+        let n_draws = batch.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+        crate::memory::check(n_draws.saturating_mul(k), size_of::<f64>())?;
         let mut out = Vec::with_capacity(n_draws * k);
         for _ in 0..n_draws {
             out.extend_from_slice(&self.dirichlet_vec(&alpha_vec)?);
@@ -5941,7 +6088,8 @@ impl Generator {
         }
         let mut out_shape = batch.to_vec();
         out_shape.push(d);
-        let n_samples: usize = batch.iter().product();
+        let n_samples = batch.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+        crate::memory::check(n_samples, d.max(1).saturating_mul(size_of::<f64>()))?;
 
         let mean_vec = extract_array_as_f64(mean)?;
         let cov_vec = extract_array_as_f64(cov)?;
@@ -5978,12 +6126,9 @@ impl Generator {
                 }
             }
             MvNormMethod::Eigh => {
-                let eig = mat
-                    .as_ref()
-                    .self_adjoint_eigen(Side::Lower)
-                    .map_err(|_| Error::NoConvergence)?;
-                let s = eig.S().column_vector();
-                let u = eig.U();
+                let mut u = faer::Mat::<f64>::zeros(d, d);
+                let par = faer::Par::Seq;
+                let s = decomp::self_adjoint_eigen(mat.as_ref(), Some(u.as_mut()), par)?;
                 for i in 0..d {
                     let lam = s[i];
                     if check_psd && lam < -tol {
@@ -5996,10 +6141,8 @@ impl Generator {
                 }
             }
             MvNormMethod::Svd => {
-                let svd = mat.as_ref().svd().map_err(|_| Error::NoConvergence)?;
-                let s = svd.S().column_vector();
-                let u = svd.U();
-                let v = svd.V();
+                let svd = decomp::svd(mat.as_ref(), decomp::Vectors::Full, faer::Par::Seq)?;
+                let (s, u, v) = (&svd.s, &svd.u, &svd.v);
                 if check_psd {
                     for i in 0..d {
                         for j in 0..i {
@@ -6066,6 +6209,7 @@ impl Generator {
         p: Param<'_>,
         size: Option<&[usize]>,
     ) -> Result<Array> {
+        check_counts(&[&n])?;
         let out_shape = resolve_sample_shape(&[int_param_shape(&n), param_shape(&p)], size)?;
         let ns = resolve_i128_param(n, &out_shape, |v| v >= 0).map_err(named("n < 0"))?;
         let ps = checked(p, &out_shape, "p", Cons::Unit)?;
@@ -6179,6 +6323,7 @@ impl Generator {
         }
         let k = pvals.shape()[pvals.ndim() - 1];
         let p_batch = &pvals.shape()[..pvals.ndim() - 1];
+        check_counts(&[&n])?;
         let batch_shape = resolve_sample_shape(&[int_param_shape(&n), p_batch], size)?;
         if batch_shape.len() + 1 > MAX_NDIM {
             return Err(Error::TooManyDims(batch_shape.len() + 1));
@@ -6193,7 +6338,8 @@ impl Generator {
         let ns = resolve_i128_param(n, &batch_shape, |v| v >= 0).map_err(named("n < 0"))?;
         let mut out_shape = batch_shape.clone();
         out_shape.push(k);
-        let n_batches: usize = batch_shape.iter().product();
+        let n_batches = batch_shape.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+        crate::memory::check(n_batches.saturating_mul(k), size_of::<i64>())?;
         if n_batches == 0 || k == 0 {
             return Array::zeros(DType::I64, &out_shape, Order::C);
         }
@@ -6239,6 +6385,7 @@ impl Generator {
             if total == 0 || nsample == 0 {
                 return Ok(out);
             }
+            crate::memory::fits::<usize>(total)?;
             let mut choices: Vec<usize> = (colors.iter().enumerate())
                 .flat_map(|(i, &c)| std::iter::repeat_n(i, c as usize))
                 .collect();
@@ -6297,7 +6444,8 @@ impl Generator {
         }
         let mut out_shape = batch.to_vec();
         out_shape.push(k);
-        let n_draws: usize = batch.iter().product();
+        let n_draws = batch.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+        crate::memory::check(n_draws.saturating_mul(k), size_of::<i64>())?;
         Array::from_vec(draw(self, &cols, n_draws)?, &out_shape)
     }
 }
@@ -6722,8 +6870,10 @@ mod tests {
     fn shuffle_permuted_permutation_choice_layouts_and_errors() {
         let grid = Array::from_vec((0..12i64).collect::<Vec<_>>(), &[3, 4]).unwrap();
 
-        let a = grid.copy(Order::C);
-        Generator::from_u64(7).shuffle(&a, 1).unwrap();
+        let mut a = grid.copy(Order::C);
+        Generator::from_u64(7)
+            .shuffle(a.writer().unwrap(), 1)
+            .unwrap();
         assert_eq!(
             a.to_vec::<i64>().unwrap(),
             [0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11]
@@ -6747,8 +6897,10 @@ mod tests {
         );
 
         // F-order in-place shuffle, complex, and 10D choice
-        let af = grid.copy(Order::F);
-        Generator::from_u64(3).shuffle(&af, -2).unwrap();
+        let mut af = grid.copy(Order::F);
+        Generator::from_u64(3)
+            .shuffle(af.writer().unwrap(), -2)
+            .unwrap();
         for r in 0..3 {
             let row = &af.to_vec::<i64>().unwrap()[r * 4..(r + 1) * 4];
             assert!(row.windows(2).all(|w| w[1] == w[0] + 1));
@@ -6763,9 +6915,9 @@ mod tests {
             &[3],
         )
         .unwrap();
-        let cz_out = Array::zeros(DType::C128, &[3], Order::C).unwrap();
+        let mut cz_out = Array::zeros(DType::C128, &[3], Order::C).unwrap();
         Generator::from_u64(11)
-            .permuted(&cz, None, Some(&cz_out))
+            .permuted(&cz, None, Some(cz_out.writer().unwrap()))
             .unwrap();
         assert_eq!(cz_out.dtype(), DType::C128);
 
@@ -6793,13 +6945,18 @@ mod tests {
         let mut ro = Array::zeros(DType::F64, &[2, 2], Order::C).unwrap();
         ro.set_read_only();
         assert_eq!(
-            Generator::from_u64(1).random_into(&ro),
+            Generator::from_u64(1).random_into(ro.writer().unwrap()),
             Err(Error::ReadOnly)
         );
-        assert_eq!(Generator::from_u64(1).shuffle(&ro, 0), Err(Error::ReadOnly));
+        assert_eq!(
+            Generator::from_u64(1).shuffle(ro.writer().unwrap(), 0),
+            Err(Error::ReadOnly)
+        );
 
-        let f_out = Array::zeros(DType::F64, &[2, 3], Order::F).unwrap();
-        Generator::from_u64(42).random_into(&f_out).unwrap();
+        let mut f_out = Array::zeros(DType::F64, &[2, 3], Order::F).unwrap();
+        Generator::from_u64(42)
+            .random_into(f_out.writer().unwrap())
+            .unwrap();
         let c_ref = Generator::from_u64(42)
             .random(&[6], DType::F64)
             .unwrap()
@@ -6807,9 +6964,9 @@ mod tests {
             .unwrap();
         assert_eq!(f_out.t().to_vec::<f64>().unwrap(), c_ref);
 
-        let bad_out = Array::zeros(DType::C128, &[2], Order::C).unwrap();
+        let mut bad_out = Array::zeros(DType::C128, &[2], Order::C).unwrap();
         assert!(matches!(
-            Generator::from_u64(1).random_into(&bad_out),
+            Generator::from_u64(1).random_into(bad_out.writer().unwrap()),
             Err(Error::IncompatibleDType { .. })
         ));
     }

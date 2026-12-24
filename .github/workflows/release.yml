@@ -62,6 +62,30 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
+  # A crate of its own job: trusted publishing cannot create a crate, so until numers-pyo3 has been
+  # published by hand once and allows this workflow, only this job fails.
+  crates-io-pyo3:
+    needs: crates-io
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Skip a version that is already published
+        id: published
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -A "numers release workflow" "https://crates.io/api/v1/crates/numers-pyo3/${GITHUB_REF_NAME#v}")
+          echo "done=$([ "$code" = 200 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.published.outputs.done == 'false'
+        id: auth
+      - if: steps.published.outputs.done == 'false'
+        run: cargo publish -p numers-pyo3
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
   github-release:
     needs: [pypi, crates-io]
     runs-on: ubuntu-latest

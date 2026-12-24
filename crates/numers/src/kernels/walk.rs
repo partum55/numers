@@ -46,10 +46,30 @@ pub fn axis_order(ndim: usize, strides: &[&[isize]]) -> [usize; MAX_NDIM] {
 pub(crate) fn walk<const N: usize>(
     shape: &[usize],
     strides: [&[isize]; N],
-    run: impl FnMut([isize; N], usize, [isize; N]),
+    mut run: impl FnMut([isize; N], usize, [isize; N]),
 ) {
+    if let Some((n, step)) = flat(shape, strides) {
+        if n > 0 {
+            run([0; N], n, step);
+        }
+        return;
+    }
     if let Some(plan) = Plan::new(shape, strides) {
-        plan.range(0, plan.len(), run);
+        plan.range(0, plan.len(), &mut |at, len, step, rows, next| {
+            each_row(at, len, step, rows, next, &mut run)
+        });
+    }
+}
+
+/// The length and steps of a walk of at most one axis, without a [`Plan`], which sets up room
+/// for every axis there could be; `None` for more axes.
+#[inline(always)]
+fn flat<const N: usize>(shape: &[usize], strides: [&[isize]; N]) -> Option<(usize, [isize; N])> {
+    match *shape {
+        [] => Some((1, [0; N])),
+        [1] => Some((1, [0; N])),
+        [n] => Some((n, strides.map(|s| s[0]))),
+        _ => None,
     }
 }
 
@@ -61,7 +81,7 @@ pub(crate) const GRAIN: usize = 1 << 16;
 pub(crate) const SLOW_GRAIN: usize = 1 << 14;
 
 /// [`walk`], with pieces of large arrays on several threads, unless the first array, which is
-/// written, has the same element in several places.
+/// written, has elements that share memory.
 ///
 /// # Safety
 /// `run` may be called from several threads at once, for different elements.
@@ -76,7 +96,7 @@ pub(crate) unsafe fn walk_par<const N: usize>(
 }
 
 /// [`walk`], splitting large arrays across threads unless any of the first `outs` arrays has
-/// repeated elements.
+/// elements that share memory. Strides count elements.
 ///
 /// # Safety
 /// `run` may be called from several threads at once, for different elements.
@@ -103,15 +123,69 @@ pub(crate) unsafe fn walk_par_grain<const N: usize>(
     grain: usize,
     run: impl Fn([isize; N], usize, [isize; N]),
 ) {
+    let block = |at, len, step, rows, next| each_row(at, len, step, rows, next, &run);
+    // SAFETY: as the caller promises.
+    unsafe { walk_par_dyn(shape, strides, outs, grain, &block) }
+}
+
+/// Calls `run` for `rows` runs that lie `next` apart. Compiled for every loop, so that `run` is
+/// inlined here: the shared walks call a trait object once for a block of rows, not for each.
+#[inline]
+fn each_row<const N: usize>(
+    mut at: [isize; N],
+    len: usize,
+    step: [isize; N],
+    rows: usize,
+    next: [isize; N],
+    mut run: impl FnMut([isize; N], usize, [isize; N]),
+) {
+    for _ in 0..rows {
+        run(at, len, step);
+        for k in 0..N {
+            at[k] += next[k];
+        }
+    }
+}
+
+/// The body of [`walk_par_grain`], compiled once for each `N` rather than for every loop: only
+/// `run`, which does a whole block of rows a call, is worth a copy of its own.
+///
+/// # Safety
+/// As for [`walk_par_grain`].
+unsafe fn walk_par_dyn<const N: usize>(
+    shape: &[usize],
+    strides: [&[isize]; N],
+    outs: usize,
+    grain: usize,
+    run: &dyn Fn([isize; N], usize, [isize; N], usize, [isize; N]),
+) {
+    if let Some((n, step)) = flat(shape, strides) {
+        if n == 0 {
+            return;
+        }
+        if n > 1 && step[..outs].contains(&0) {
+            return run([0; N], n, step, 1, [0; N]);
+        }
+        // SAFETY: as the caller promises.
+        return unsafe {
+            crate::kernels::par::pieces(n, grain, |from, to| {
+                run(step.map(|s| s * from as isize), to - from, step, 1, [0; N])
+            })
+        };
+    }
     let Some(plan) = Plan::new(shape, strides) else {
         return;
     };
     let n = plan.len();
-    if (0..=plan.inner).any(|axis| plan.dims[axis] > 1 && plan.steps[axis][..outs].contains(&0)) {
-        return plan.range(0, n, run);
+    let shared = |k: usize| {
+        let axes = (0..=plan.inner).map(|axis| (plan.dims[axis], plan.steps[axis][k]));
+        !crate::layout::elements_distinct(1, axes)
+    };
+    if (0..outs).any(shared) {
+        return plan.range(0, n, &mut { run });
     }
     // SAFETY: as the caller promises.
-    unsafe { crate::kernels::par::pieces(n, grain, |from, to| plan.range(from, to, &run)) };
+    unsafe { crate::kernels::par::pieces(n, grain, |from, to| plan.range(from, to, &mut { run })) };
 }
 
 /// The axes of a walk, outermost first: in the order that walks memory best, without those of
@@ -161,12 +235,15 @@ impl<const N: usize> Plan<N> {
         self.dims[..=self.inner].iter().product()
     }
 
-    /// Calls `run` for the elements from number `from` to before `to`, in the order of the walk.
-    pub(crate) fn range(
+    /// Calls `run` for the elements from number `from` to before `to`, in the order of the walk:
+    /// with the first run of a block, the length and steps of its runs, their number, and the steps
+    /// from one to the next. `run` is a trait object, so this is not compiled for every loop.
+    #[allow(clippy::type_complexity)]
+    fn range(
         &self,
         from: usize,
         to: usize,
-        mut run: impl FnMut([isize; N], usize, [isize; N]),
+        run: &mut dyn FnMut([isize; N], usize, [isize; N], usize, [isize; N]),
     ) {
         let (dims, steps, inner) = (&self.dims, &self.steps, self.inner);
         let mut index = [0usize; MAX_NDIM];
@@ -182,8 +259,22 @@ impl<const N: usize> Plan<N> {
         let mut left = to - from;
         while left > 0 {
             let len = (dims[inner] - index[inner]).min(left);
-            run(at, len, steps[inner]);
-            left -= len;
+            // Whole rows that follow one another along the axis before go in one call.
+            let (mut rows, mut next) = (1, [0; N]);
+            if inner > 0 && len == dims[inner] {
+                (rows, next) = (
+                    (dims[inner - 1] - index[inner - 1]).min(left / len),
+                    steps[inner - 1],
+                );
+            }
+            run(at, len, steps[inner], rows, next);
+            if rows > 1 {
+                index[inner - 1] += rows - 1;
+                for k in 0..N {
+                    at[k] += next[k] * (rows - 1) as isize;
+                }
+            }
+            left -= len * rows;
             if left == 0 {
                 return;
             }
@@ -247,6 +338,8 @@ pub fn lines<const N: usize>(
 
 /// The vector instructions the loops are compiled for. Every level gives the same results, only
 /// faster: the compiler never fuses `a * b + c` by itself, only `mul_add` does.
+/// x86-64 only: elsewhere the loops are compiled once, for the target.
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Level {
     Generic,
@@ -258,6 +351,7 @@ pub(crate) enum Level {
 
 /// The best level the processor has, or a lower one that `NUMERS_CPU` (`generic`, `avx2`) asks
 /// for, to test the others.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn level() -> Level {
     static LEVEL: std::sync::OnceLock<Level> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
@@ -266,7 +360,6 @@ pub(crate) fn level() -> Level {
             Ok("avx2") => Level::Avx2,
             _ => Level::Avx512,
         };
-        #[cfg(target_arch = "x86_64")]
         {
             use std::arch::is_x86_feature_detected as has;
             let avx2 = has!("avx2") && has!("fma");
@@ -281,12 +374,7 @@ pub(crate) fn level() -> Level {
                 (_, true) => Level::Avx2,
                 _ => Level::Generic,
             };
-            return best.min(cap);
-        }
-        #[allow(unreachable_code)]
-        {
-            let _ = cap;
-            Level::Generic
+            best.min(cap)
         }
     })
 }
@@ -459,11 +547,13 @@ const FP_BLOCK: usize = 256;
 /// # Safety
 /// As for [`unary`].
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn unary_fp<A: Copy, O: Copy>(
     shape: &[usize],
     a: (*const A, &[isize]),
     out: (*mut O, &[isize]),
     f: impl Fn(A) -> O + Sync,
+    block: Option<crate::kernels::avx512::Block<A, O>>,
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, O) -> u8 + Sync,
     grain: usize,
@@ -473,19 +563,68 @@ pub unsafe fn unary_fp<A: Copy, O: Copy>(
     unsafe {
         walk_par_grain(shape, [out.1, a.1], 1, grain, |at, len, step| {
             let (o, a) = (out.0.offset(at[0]), a.0.offset(at[1]));
-            let fl = simd(
-                #[inline(always)]
-                || match step {
-                    [1, 1] => unary_fp_run(o, a, len, 1, 1, &f, &quiet, &fp),
-                    [so, sa] => unary_fp_run(o, a, len, so, sa, &f, &quiet, &fp),
-                },
-            );
+            let fl = match (step, block) {
+                ([1, 1], Some(block)) => simd(
+                    #[inline(always)]
+                    || unary_fp_block_run(o, a, len, block, &quiet, &fp),
+                ),
+                _ => simd(
+                    #[inline(always)]
+                    || match step {
+                        [1, 1] => unary_fp_run(o, a, len, 1, 1, &f, &quiet, &fp),
+                        [so, sa] => unary_fp_run(o, a, len, so, sa, &f, &quiet, &fp),
+                    },
+                ),
+            };
             if fl != 0 {
                 flags.fetch_or(fl, std::sync::atomic::Ordering::Relaxed);
             }
         })
     }
     flags.into_inner()
+}
+
+/// The loop of [`unary_fp`] for contiguous elements with a kernel of whole vectors: the kernel
+/// writes a block of results, which are then checked as in [`unary_fp_run`].
+#[inline(always)]
+unsafe fn unary_fp_block_run<A: Copy, O: Copy>(
+    o: *mut O,
+    a: *const A,
+    len: usize,
+    block: crate::kernels::avx512::Block<A, O>,
+    quiet: &impl Fn(O) -> bool,
+    fp: &impl Fn(A, O) -> u8,
+) -> u8 {
+    let mut flags = 0;
+    let in_place = o.cast_const().cast::<u8>() == a.cast::<u8>();
+    let mut i = 0;
+    while i < len {
+        let n = FP_BLOCK.min(len - i);
+        // SAFETY: the caller's promises: elements `i..i + n` are valid in both. In place, the
+        // inputs are copied first, for the checks.
+        unsafe {
+            let first = *a.add(i);
+            let mut xs = [first; FP_BLOCK];
+            let src = if in_place {
+                std::ptr::copy_nonoverlapping(a.add(i), xs.as_mut_ptr(), n);
+                xs.as_ptr()
+            } else {
+                a.add(i)
+            };
+            block(src, o.add(i), n);
+            let mut ok = true;
+            for k in 0..n {
+                ok &= quiet(*o.add(i + k));
+            }
+            if !ok {
+                for k in 0..n {
+                    flags |= fp(*src.add(k), *o.add(i + k));
+                }
+            }
+        }
+        i += n;
+    }
+    flags
 }
 
 #[inline(always)]
@@ -628,11 +767,12 @@ pub unsafe fn unary_fp_split<A: Copy, O: Copy>(
     needs_full: impl Fn(A) -> bool + Sync,
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, O) -> u8 + Sync,
+    grain: usize,
 ) -> u8 {
     let flags = std::sync::atomic::AtomicU8::new(0);
     // SAFETY: the caller's promises; the closures are `Sync`.
     unsafe {
-        walk_par(shape, [out.1, a.1], |at, len, step| {
+        walk_par_grain(shape, [out.1, a.1], 1, grain, |at, len, step| {
             let (o, a) = (out.0.offset(at[0]), a.0.offset(at[1]));
             let fl = simd(
                 #[inline(always)]
@@ -675,6 +815,7 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
     b: (*const B, &[isize]),
     out: (*mut O, &[isize]),
     f: impl Fn(A, B) -> O + Sync,
+    block: Option<crate::kernels::avx512::Pair<A, B, O>>,
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, B, O) -> u8 + Sync,
     grain: usize,
@@ -684,21 +825,81 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
     unsafe {
         walk_par_grain(shape, [out.1, a.1, b.1], 1, grain, |at, len, step| {
             let (o, a, b) = (out.0.offset(at[0]), a.0.offset(at[1]), b.0.offset(at[2]));
-            let fl = simd(
-                #[inline(always)]
-                || match step {
-                    [1, 1, 1] => binary_fp_run(o, a, b, len, [1, 1, 1], &f, &quiet, &fp),
-                    [1, 1, 0] => binary_fp_run(o, a, b, len, [1, 1, 0], &f, &quiet, &fp),
-                    [1, 0, 1] => binary_fp_run(o, a, b, len, [1, 0, 1], &f, &quiet, &fp),
-                    s => binary_fp_run(o, a, b, len, s, &f, &quiet, &fp),
-                },
-            );
+            let fl = match (step, block) {
+                ([1, sa @ (0 | 1), sb @ (0 | 1)], Some(block)) if sa + sb > 0 => simd(
+                    #[inline(always)]
+                    || binary_fp_block_run(o, a, b, len, [sa, sb], block, &quiet, &fp),
+                ),
+                _ => simd(
+                    #[inline(always)]
+                    || match step {
+                        [1, 1, 1] => binary_fp_run(o, a, b, len, [1, 1, 1], &f, &quiet, &fp),
+                        [1, 1, 0] => binary_fp_run(o, a, b, len, [1, 1, 0], &f, &quiet, &fp),
+                        [1, 0, 1] => binary_fp_run(o, a, b, len, [1, 0, 1], &f, &quiet, &fp),
+                        s => binary_fp_run(o, a, b, len, s, &f, &quiet, &fp),
+                    },
+                ),
+            };
             if fl != 0 {
                 flags.fetch_or(fl, std::sync::atomic::Ordering::Relaxed);
             }
         })
     }
     flags.into_inner()
+}
+
+/// The loop of [`binary_fp`] for contiguous elements (an input may be one element, step 0) with
+/// a kernel of whole vectors: the kernel writes a block of results, which are then checked as in
+/// [`binary_fp_run`].
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn binary_fp_block_run<A: Copy, B: Copy, O: Copy>(
+    o: *mut O,
+    a: *const A,
+    b: *const B,
+    len: usize,
+    [sa, sb]: [isize; 2],
+    block: crate::kernels::avx512::Pair<A, B, O>,
+    quiet: &impl Fn(O) -> bool,
+    fp: &impl Fn(A, B, O) -> u8,
+) -> u8 {
+    let mut flags = 0;
+    let out = o.cast_const().cast::<u8>();
+    let in_place = out == a.cast::<u8>() || out == b.cast::<u8>();
+    let mut i = 0;
+    while i < len {
+        let n = FP_BLOCK.min(len - i);
+        // SAFETY: the caller's promises: elements `i..i + n` are valid in all three. In place,
+        // the inputs are copied first, for the checks.
+        unsafe {
+            let (pa, pb) = (a.offset(i as isize * sa), b.offset(i as isize * sb));
+            let (mut xs, mut zs) = ([*pa; FP_BLOCK], [*pb; FP_BLOCK]);
+            let (src_a, src_b) = if in_place {
+                if sa == 1 {
+                    std::ptr::copy_nonoverlapping(pa, xs.as_mut_ptr(), n);
+                }
+                if sb == 1 {
+                    std::ptr::copy_nonoverlapping(pb, zs.as_mut_ptr(), n);
+                }
+                (xs.as_ptr(), zs.as_ptr())
+            } else {
+                (pa, pb)
+            };
+            block(src_a, sa as usize, src_b, sb as usize, o.add(i), n);
+            let mut ok = true;
+            for k in 0..n {
+                ok &= quiet(*o.add(i + k));
+            }
+            if !ok {
+                for k in 0..n {
+                    let (x, z) = (*src_a.add(k * sa as usize), *src_b.add(k * sb as usize));
+                    flags |= fp(x, z, *o.add(i + k));
+                }
+            }
+        }
+        i += n;
+    }
+    flags
 }
 
 #[inline(always)]
@@ -937,5 +1138,31 @@ unsafe fn binary2_run<A: Copy, B: Copy, O1, O2>(
         [1, 1, 1, 0] => run!(1, 1, 1, 0),
         [1, 1, 0, 1] => run!(1, 1, 0, 1),
         [so1, so2, sa, sb] => run!(so1, so2, sa, sb),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Plan, each_row};
+
+    #[test]
+    fn every_piece_of_a_walk_visits_its_elements_in_order() {
+        // Axes that do not merge, so that the walk has blocks of rows.
+        let (shape, strides) = ([3, 4, 2], [20, 3, 1]);
+        let all: Vec<isize> = (0..3)
+            .flat_map(|i| (0..4).flat_map(move |j| (0..2).map(move |k| 20 * i + 3 * j + k)))
+            .collect();
+        let plan = Plan::new(&shape, [&strides[..]]).unwrap();
+        for from in 0..=all.len() {
+            for to in from..=all.len() {
+                let mut seen = Vec::new();
+                plan.range(from, to, &mut |at, len, step, rows, next| {
+                    each_row(at, len, step, rows, next, |at, len, step| {
+                        seen.extend((0..len as isize).map(|i| at[0] + i * step[0]));
+                    });
+                });
+                assert_eq!(seen, all[from..to], "{from}..{to}");
+            }
+        }
     }
 }

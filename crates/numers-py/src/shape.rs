@@ -2,7 +2,9 @@
 //! converts its arguments and calls one core function.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyIndexError, PyOverflowError, PyRecursionError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyTuple};
 
@@ -10,8 +12,12 @@ use numers::shape::{Block, JoinMode};
 use numers::{Array, Casting, Error};
 
 use crate::array::{PyArray, axes_of, result};
-use crate::convert::to_array;
-use crate::error::{broadcast_error, cast_error, guard, guard_sized, run};
+use crate::convert::{check_len, sized, to_array, to_array_kept};
+use crate::dtype::shaped_dtype;
+use crate::error::{
+    broadcast_error, cast_error, check_imaginary, deprecated, guard, guard_view, run,
+};
+use crate::ffi::shared_mut;
 use crate::methods::dtype_opt;
 use crate::scalar::Operand;
 
@@ -20,16 +26,22 @@ type Obj<'py> = Bound<'py, PyAny>;
 /// `obj` as a `numers.Array` object (itself if it is one), so views can keep it as `base`.
 pub fn arr<'py>(obj: &Obj<'py>) -> PyResult<Bound<'py, PyArray>> {
     Ok(
-        crate::convert::_asarray(obj, None, None, None, 0, numers::MAX_NDIM as isize)?
+        crate::convert::_asarray(obj, None, None, None, 0, numers::MAX_NDIM as isize, true)?
             .cast_into()?,
     )
 }
 
 fn view(parent: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
+    Ok(PyArray::wrap_view(parent, a)?.into_any())
+}
+
+/// A view that drops the subclass of `parent`, as NumPy's broadcasting functions do.
+fn plain_view(parent: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
     Ok(Py::new(parent.py(), PyArray::derived(parent, a))?.into_any())
 }
 
 fn arrays(seq: &Obj<'_>) -> PyResult<Vec<Array>> {
+    check_len(seq)?;
     seq.try_iter()?
         .map(|x| to_array(&x?, None).map(|a| a.0))
         .collect()
@@ -42,7 +54,7 @@ fn ints(obj: &Obj<'_>) -> PyResult<Vec<isize>> {
     }
     obj.extract::<isize>()
         .map(|i| vec![i])
-        .or_else(|_| obj.extract())
+        .or_else(|_| sized(obj))
 }
 
 fn sizes(obj: &Obj<'_>) -> PyResult<Vec<usize>> {
@@ -110,6 +122,14 @@ pub fn _join(
     }
     let all = arrays(seq)?;
     let refs: Vec<&Array> = all.iter().collect();
+    if let Some(d) = dtype.filter(|d| !d.is_none())
+        && !shaped_dtype(d, false)?.1.is_empty()
+    {
+        return Err(PyTypeError::new_err(format!(
+            "The dtype `{}` is not a valid dtype for concatenation since it is a subarray dtype.",
+            d.repr()?
+        )));
+    }
     let dtype = dtype_opt(dtype)?;
     let out = out
         .filter(|o| !o.is_none())
@@ -150,8 +170,17 @@ pub fn _join(
     {
         return Err(cast_error(a.dtype(), to, casting));
     }
+    if let Some(to) = dtype.or(o.as_ref().map(Array::dtype))
+        && let Some(a) = all
+            .iter()
+            .find(|a| numers::discards_imaginary(a.dtype(), to))
+    {
+        check_imaginary(py, a.dtype(), to)?;
+    }
     let joined = run(py, "concatenate", || {
-        numers::shape::join_with(&refs, mode, dtype, o.as_ref(), rule)
+        numers::reporting_casts("cast", || {
+            numers::shape::join_with(&refs, mode, dtype, o.as_ref().map(shared_mut), rule)
+        })
     })?;
     let r = joined.map_err(|e| {
         let shapes = |least: usize| -> Vec<Vec<usize>> {
@@ -296,15 +325,54 @@ pub fn rollaxis(a: &Obj<'_>, axis: isize, start: isize) -> PyResult<Py<PyAny>> {
 pub fn flip(m: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
     let p = arr(m)?;
     let (x, axes) = (p.borrow().inner.clone(), axes_of(axis)?);
-    view(&p, guard(m.py(), "flip", || x.flip(axes.as_deref()))?)
+    // A view: no work to time or errors to look for.
+    view(&p, guard_view(m.py(), "flip", || x.flip(axes.as_deref()))?)
+}
+
+/// The `k` of `rot90`: NumPy still takes a float, with a warning.
+pub struct Turns(isize);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Turns {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let py = obj.py();
+        let index = py.import("operator")?.call_method1("index", (&*obj,));
+        let k = match index {
+            Ok(k) => k,
+            Err(_) => {
+                deprecated(
+                    py,
+                    &format!(
+                        "Passing a value for k ({}) that is not an integer type has been \
+                         deprecated in NumPy 2.5. The value will be cast to an integer.  In the \
+                         future this will be an error.",
+                        crate::error::repr(&obj)
+                    ),
+                )?;
+                // Python's `int` refuses NaN and infinity.
+                py.import("builtins")?.getattr("int")?.call1((&*obj,))?
+            }
+        };
+        // `k` may be any size: only what is left of whole turns matters.
+        Ok(Turns(k.call_method1("__mod__", (4,))?.extract()?))
+    }
 }
 
 /// The array rotated by 90 degrees in a plane.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.rot90.html
 #[pyfunction]
-#[pyo3(signature = (m, k=1, axes=vec![0, 1]))]
-pub fn rot90(m: &Obj<'_>, k: isize, axes: Vec<isize>) -> PyResult<Py<PyAny>> {
+#[pyo3(
+    signature = (m, k=Turns(1), axes=vec![0, 1]),
+    text_signature = "(m, k=1, axes=(0, 1))"
+)]
+pub fn rot90(
+    m: &Obj<'_>,
+    k: Turns,
+    #[pyo3(from_py_with = sized)] axes: Vec<isize>,
+) -> PyResult<Py<PyAny>> {
+    let k = k.0;
     let p = arr(m)?;
     let x = p.borrow().inner.clone();
     let [a0, a1] = axes[..] else {
@@ -327,7 +395,7 @@ pub fn broadcast_to(array: &Obj<'_>, shape: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let (x, shape) = (p.borrow().inner.clone(), sizes(shape)?);
     let mut r = guard(array.py(), "broadcast_to", || x.broadcast_to(&shape))?;
     r.set_read_only();
-    view(&p, r)
+    plain_view(&p, r)
 }
 
 /// The shape that `shapes` (ints or sequences of ints) broadcast to.
@@ -342,7 +410,7 @@ pub fn broadcast_shapes<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, 
     if let Some(e) = broadcast_error(&refs) {
         return Err(e);
     }
-    let out = guard_sized(args.py(), "broadcast_shapes", 0, || {
+    let out = guard_view(args.py(), "broadcast_shapes", || {
         numers::broadcast_many(&refs)
     })?;
     PyTuple::new(args.py(), out.as_slice())
@@ -366,6 +434,11 @@ fn block_leaves(
         leaves.push(to_array(obj, None)?.0);
         return Ok(at.clone());
     };
+    if at.len() >= numers::MAX_NDIM {
+        return Err(PyRecursionError::new_err(
+            "maximum recursion depth exceeded in np.block: a list may hold itself",
+        ));
+    }
     let mut first: Option<Vec<Option<usize>>> = None;
     for (i, item) in list.iter().enumerate() {
         at.push(Some(i));
@@ -436,7 +509,7 @@ pub fn broadcast_arrays<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, 
     let items = parents
         .iter()
         .zip(out)
-        .map(|(p, a)| view(p, a))
+        .map(|(p, a)| plain_view(p, a))
         .collect::<PyResult<Vec<_>>>()?;
     PyTuple::new(py, items)
 }
@@ -447,7 +520,7 @@ pub fn broadcast_arrays<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, 
 #[pyfunction]
 #[pyo3(signature = (a, shift, axis=None))]
 pub fn roll(a: &Obj<'_>, shift: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
-    let (x, axes) = (to_array(a, None)?.0, axes_of(axis)?);
+    let (x, axes) = (to_array_kept(a, None)?.0, axes_of(axis)?);
     let shift = match ints(shift) {
         Ok(s) => s,
         // An integer past `isize` shifts by its remainder; any length divides that of the array.
@@ -470,7 +543,7 @@ pub fn roll(a: &Obj<'_>, shift: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py
 #[pyfunction]
 #[pyo3(name = "tile")]
 pub fn tile(a: &Obj<'_>, reps: &Obj<'_>) -> PyResult<Py<PyAny>> {
-    let (x, reps) = (to_array(a, None)?.0, sizes(reps)?);
+    let (x, reps) = (to_array_kept(a, None)?.0, sizes(reps)?);
     let r = guard(a.py(), "tile", || x.tile(&reps))?;
     result(a.py(), r, None)
 }
@@ -530,7 +603,7 @@ fn axis_len(py: Python<'_>, a: &Array, axis: Option<isize>) -> PyResult<(isize, 
 #[pyfunction]
 #[pyo3(signature = (arr, obj, axis=None))]
 pub fn delete(arr: &Obj<'_>, obj: &Obj<'_>, axis: Option<isize>) -> PyResult<Py<PyAny>> {
-    let a = to_array(arr, None)?.0;
+    let a = to_array_kept(arr, None)?.0;
     let len = axis_len(arr.py(), &a, axis)?;
     let drop = index_list(obj, len, "delete")?.0;
     let r = guard(arr.py(), "delete", || {
@@ -588,7 +661,9 @@ fn index_list(
             })?;
             raw
         } else {
-            let at = guard(py, what, || at.astype(numers::DType::I64))?.copy(numers::Order::C);
+            let at = guard(py, what, || {
+                at.astype(numers::DType::I64)?.try_copy(numers::Order::C)
+            })?;
             let ints = at.as_slice::<i64>().unwrap_or(&[]);
             ints.iter().map(|&v| v as isize).collect()
         }
@@ -619,7 +694,7 @@ pub fn insert(
     values: &Obj<'_>,
     axis: Option<isize>,
 ) -> PyResult<Py<PyAny>> {
-    let a = to_array(arr, None)?.0;
+    let a = to_array_kept(arr, None)?.0;
     let v = to_array(values, Some(a.dtype()))?.0;
     let len = axis_len(arr.py(), &a, axis)?;
     let (at, one) = index_list(obj, len, "insert")?;

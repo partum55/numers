@@ -25,6 +25,14 @@ cargo run -p numers --example arrays
 
 The API reference with every function is on [docs.rs](https://docs.rs/numers).
 
+Three cargo features, all on by default, can be turned off for a smaller and faster build:
+`io` (`.npy` and `.npz` files and memory maps; text and raw binary files stay), `ma` (masked
+arrays) and `random`. To keep only one of them:
+
+```bash
+cargo add numers --no-default-features --features random
+```
+
 ## The core model
 
 ### One array type
@@ -54,7 +62,7 @@ not the array's dtype.
 `DType` is NumPy's dtype: `Bool`, `I8` to `I64`, `U8` to `U64`, `F16`, `F32`, `F64`, `C64` and
 `C128` (complex of two `f32` or two `f64`). The Rust element types are `bool` stored as
 `RawBool`, the integer types, `numers::f16`, `f32`, `f64` and `numers::Complex<f32>` or
-`Complex<f64>`. Their trait is `Item`, which maps each type to its dtype.
+`Complex<f64>`. Their trait is `Item`, which maps each type to its dtype; it is sealed.
 
 Mixing dtypes follows NumPy 2:
 
@@ -89,9 +97,35 @@ Most shape operations change only the window, so they are views and copy nothing
 `a.shares_storage(&b)` tells you whether two arrays use the same memory. Cloning an `Array` is
 cheap: it is another view of the same storage. For an independent copy, use `a.copy(Order::C)`.
 
-Views can be written through, as in NumPy: `set_scalar`, `Array::set`, `out=` arguments and
-in-place functions write into the shared storage, and every view of it sees the change. A
-read-only array (`set_read_only`) refuses writes with `Error::ReadOnly`.
+### Writing
+
+A write needs the memory to itself, so that a slice taken with `as_slice` cannot change under its
+reader. `set_scalar`, `Array::set` and the other writing methods take `&mut self`, and functions
+that write into an array of yours (`out=` arguments, `copyto`, `put`, `Ufunc::at`, ...) take an
+`ArrayMut`, which `a.writer()` gives. Both fail with `Error::Shared` while a view, a clone or an
+export uses the memory:
+
+```rust
+use numers::{Array, Error, Scalar, manip};
+
+let mut a = Array::from_vec(vec![1.0_f64, 2.0, 3.0], &[3])?;
+a.set_scalar(&[0], Scalar::F64(9.0))?;
+let view = a.slice(0, 1, 1, 2)?;
+assert_eq!(a.set_scalar(&[0], Scalar::F64(0.0)), Err(Error::Shared));
+
+// SAFETY: nothing borrows elements of this memory, and no other thread uses it.
+let through_the_view = unsafe { view.writer_shared() };
+manip::copyto_scalar(through_the_view, Scalar::F64(7.0), numers::Casting::SameKind, None)?;
+assert_eq!(a.to_vec::<f64>(), Some(vec![9.0, 7.0, 7.0]));
+# Ok::<(), numers::Error>(())
+```
+
+`writer_shared` is NumPy's behaviour: the write reaches every view. It is `unsafe` because you
+promise what `writer` checks: while you write, no reference into this memory is alive and no other
+thread reads or writes the elements written. A memory-mapped file that is opened twice gives two
+arrays that share bytes without knowing it; keep slices of one away from writes to the other.
+
+A read-only array (`set_read_only`) refuses writes with `Error::ReadOnly`.
 
 Indexing follows NumPy's rules. `Array::get` takes a list of `IndexItem`s (`Int`, `Slice`,
 `NewAxis`, `Ellipsis`, `BoolMask`, `IntArray`) and returns an `IndexOutput`: an array, or a
@@ -139,7 +173,40 @@ assert_eq!(b.to_vec::<i8>(), Some(vec![2, 3, 4]));
 
 The third argument is `out=`. `ufunc::call_with` adds `where=` and `casting=`.
 
-There are no operator overloads (`&a + &b`) yet: every operation is a call.
+`+`, `-`, `*`, `/` and unary `-` work on `&Array`, with broadcasting and promotion as above. An
+operator cannot return a `Result`: as in `ndarray`, it panics on shapes that cannot be broadcast,
+and on every other error of the ufunc. Use `call` to get the error.
+
+```rust
+use numers::Array;
+
+let a = Array::from_vec(vec![1.0_f64, 2.0], &[2])?;
+assert_eq!((-&(&a + &a)).to_vec::<f64>(), Some(vec![-2.0, -4.0]));
+# Ok::<(), numers::Error>(())
+```
+
+## faer matrices
+
+With the `faer` feature, a 2-d array of `f32`, `f64`, `Complex<f32>` or `Complex<f64>` is a matrix
+of [faer](https://docs.rs/faer) 0.24 without a copy, whatever its strides: `a.as_faer::<T>()` gives
+a `MatRef`, and `a.writer()?.into_faer_mut::<T>()` a `MatMut`, which refuses elements that share
+memory. A faer result goes into an array through the latter:
+
+```bash
+cargo add numers --features faer
+cargo add faer@0.24
+```
+
+```rust
+use numers::{Array, DType, Order};
+
+let a = Array::from_vec(vec![1.0_f64, 2.0, 3.0, 4.0], &[2, 2])?;
+let product = a.as_faer::<f64>()? * a.t().as_faer::<f64>()?;
+let mut out = Array::zeros(DType::F64, &[2, 2], Order::C)?;
+out.writer()?.into_faer_mut::<f64>()?.copy_from(&product);
+assert_eq!(out.to_vec::<f64>(), Some(vec![5.0, 11.0, 11.0, 25.0]));
+# Ok::<(), numers::Error>(())
+```
 
 ## Errors
 
@@ -216,9 +283,12 @@ Integer division by zero and integer overflow in ufuncs give NumPy's results and
   pool has one thread per logical processor; set `NUMERS_NUM_THREADS` to change that, or to `1`
   to turn it off. The variable is read once, at the first parallel call.
 - **Your threads.** `Array` is `Send + Sync`, so you can send arrays to other threads and read
-  them from several threads at once. As in NumPy, writing the same elements from two threads at
-  the same time is a data race that numers does not stop: give each thread its own array, or its
-  own part through views that do not overlap (`may_overlap` checks).
+  them from several threads at once. Safe writes need an array that no one else holds (see
+  [Writing](#writing)). To write parts of one array from several threads, make views that do not
+  overlap (`may_overlap` checks) and write them with the `unsafe` `writer_shared`.
+- **One pool for your library.** `numers::threads::install(|| ...)` runs a closure on numers'
+  pool, so rayon work inside it starts no second pool; without a pool it runs on your thread.
+  Thread-local state is then the pool thread's, and `linalg` takes one thread per call inside it.
 - **Thread-local state.** The floating-point `ErrState` and the print options are per thread,
   as in NumPy. A new thread starts with the defaults.
 - **Random numbers.** A `Generator` is not shared. Give each thread its own with
@@ -239,6 +309,23 @@ assert_eq!(array_str(&a, &get_printoptions()), "[1.  2.5 3. ]");
 assert_eq!(array_repr(&a, &get_printoptions()), "array([1. , 2.5, 3. ])");
 # Ok::<(), numers::Error>(())
 ```
+
+## In a Python extension module
+
+The `numers-pyo3` crate passes the arrays of the Python package numers to a [PyO3](https://pyo3.rs) module of your
+own and back, without copying. `Arg` takes anything that `numers.asarray` takes, as a read-only `Array`; `guard` runs a
+computation under `numers.errstate` and raises its errors as numers does; `to_python` gives the result to Python.
+
+```rust,ignore
+#[pyfunction]
+fn solve<'py>(py: Python<'py>, a: Arg, b: Arg) -> PyResult<Bound<'py, PyAny>> {
+    let x = guard(py, "solve", || linalg::solve(&a.0, &b.0))?;
+    to_python(py, x)
+}
+```
+
+An `Arg` is on Python's memory, as any buffer is: Python code must not write the object while a slice of it is
+borrowed. Keep the GIL, and call no Python, while you hold one.
 
 ## From NumPy to numers
 
@@ -288,9 +375,9 @@ under `numers::`.
 
 | NumPy | numers |
 | --- | --- |
-| `a + b`, `np.add(a, b)` | `ufunc::call(Ufunc::Add, &[Arg::Array(&a), Arg::Array(&b)], None)` |
+| `a + b`, `np.add(a, b)` | `&a + &b`, or `ufunc::call(Ufunc::Add, &[Arg::Array(&a), Arg::Array(&b)], None)` |
 | `np.sqrt`, `exp`, `log`, `sin`, ... | `Ufunc::Sqrt`, `Exp`, `Log`, `Sin`, ... (all in `Ufunc::ALL`) |
-| `np.add(a, b, out=o, where=m)` | `ufunc::call_with(Ufunc::Add, &args, Some(&o), Some(&m), Casting::SameKind)` |
+| `np.add(a, b, out=o, where=m)` | `ufunc::call_with(Ufunc::Add, &args, Some(o.writer()?), Some(&m), Casting::SameKind)` |
 | `np.where(c, x, y)` | `c.where_select(&x, &y)` |
 | `np.clip` | `a.clip(Some(low), Some(high), None)` |
 | `np.sum`, `prod`, `mean`, `std`, `var`, `min`, `max` | `reduce::reduce(&a, Reduction::Sum, axes, keepdims, ddof)` |

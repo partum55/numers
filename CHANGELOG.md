@@ -6,6 +6,207 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-24
+
+numers 2.0.0 closes a soundness hole in the Rust library, which changes how Rust code writes into arrays; the
+Python package keeps its API. It adds `numers-pyo3` for extension modules of your own, `float128`, `memmap`,
+`nditer`, `matrix` and much of what was left of NumPy's API, and fixes many differences from NumPy.
+On the README's benchmark, numers runs at 1.14x NumPy's speed on average (geometric mean of 3,389 timings, commit
+`addc96e`), and 1.1.0 at 1.10x on the same machine; the
+[README](https://github.com/partum55/numers/blob/main/README.md#benchmarks) has the details.
+
+### Breaking (Rust library)
+
+- Safe code could change the elements behind a `&[T]` it held, through another handle of the same array. Every write
+  now needs the memory to itself:
+  - `set_scalar`, `set_element`, `set`, `sort_in_place`, `partition_in_place`, `for_each_strided_mut` and
+    `for_each_row_mut` take `&mut self`;
+  - functions that write into an array of yours take an `ArrayMut` instead of `&Array`: `out=` arguments (also in
+    `ReduceOptions` and `GufuncOptions`), `copyto`, `put`, `place`, `putmask`, `fill_diagonal`, `Ufunc::at`, `assign`,
+    `shuffle`, the `*_into` methods and the others;
+  - `Array::writer()` gives one, or `Error::Shared` while a view, a clone or an export uses the memory;
+    `unsafe { a.writer_shared() }` writes through views as NumPy does;
+  - the writes of `MaskedArray` refuse shared data too, and have `unsafe` `*_shared` forms;
+  - `NdIter::new` and `nditer::nested` are `unsafe`.
+- `dtype::Item` is sealed: an implementation outside the crate could make safe code read out of bounds.
+
+  The Python package behaves as before.
+
+### Added
+
+- The `numers-pyo3` crate, for extension modules of your own: `numers.Array` arguments and results without copying,
+  `numers.errstate` around a computation, and `numers::Error` as the exceptions that numers raises.
+- For Rust libraries on numers: `numers::threads::install` runs a closure on numers' thread pool; the `faer` feature
+  views a 2-d array as a faer matrix with no copy (`Array::as_faer`, `ArrayMut::into_faer_mut`); `+`, `-`, `*`, `/`
+  and unary `-` work on `&Array`, and panic on mismatched shapes as `ndarray` does.
+- Cargo features `io` (`.npy`, `.npz`, memory maps), `ma` and `random`, all on by default: turning them off makes a
+  smaller and faster build.
+- `numers.typing` (`NDArray`, `ArrayLike`, `DTypeLike`, `NBitBase`); `ndarray`, `dtype` and the number classes take
+  parameters in annotations, and the stubs say so to type checkers.
+- `numers.random`: the bit generators `PCG64DXSM`, `Philox` and `SFC64`, bit for bit NumPy's, and the modules
+  `random.bit_generator` and `random.mtrand`.
+- `numers.emath`, which gives complex results outside the real domain (`numers::scimath` in Rust).
+- `longdouble` as a name of `float64`, `clongdouble` and `complex256` as names of `complex128`, also as dtype strings
+  (`'g'`, `'G'`).
+- `float128`: IEEE 754 binary128, about 34 digits, the same on every machine, in software and in Rust
+  (`numers::f128`, `DType::F128`). Arrays and scalars take arithmetic, comparisons, `sqrt` and rounding, reductions,
+  sorting, `unique` and casts; other functions raise `NotImplementedError`. NumPy has no such type, so `.npy`, the
+  buffer protocol and `__array_interface__` refuse it.
+- `numers.lib`: `stride_tricks` (`as_strided`, `sliding_window_view`; `numers::stride_tricks` in Rust), `mixins`,
+  `format`, `array_utils`, `introspect`, `npyio`, `scimath`, `NumpyVersion`, `Arrayterator`.
+- `numers.dtypes`, `numers.ctypeslib`, `flatiter`, `info`, the rest of `numers.testing` and `numers.exceptions`.
+- `getfield`, `setfield`, `dump` and `dumps` on arrays and scalars.
+- The `like=` argument of the array creation functions (`__array_function__`, NEP 35).
+- `numers.register_as_ndarray()`, off by default: `isinstance(a, numpy.ndarray)` is true for numers arrays.
+- `dump` and `dumps` of arrays take `protocol`.
+- `a.view(numpy.matrix)` and other NumPy array classes give NumPy's view of the same memory, so that NumPy code
+  works on registered arrays.
+- The other byte order (`dtype(">f8")`, `newbyteorder`, `DType::Swapped` in Rust): buffers, `.npy` files and memory
+  maps keep it, `astype` converts both ways, rearrangements keep it too, and computations give native results.
+- Subarray dtypes on their own (`dtype(('i4', (2, 3)))`, `dtype * n`), taken by `zeros`, `ones`, `empty` and `full`;
+  `dtype()` of `bytes` and of `ctypes` types; `var(mean=)` and `std(mean=)` (`numers::reduce::moment_about`);
+  `conjugate(out)`, `astype(subok=)`, `shares_memory(max_work=None)`.
+- `numers.dtypes.StringDType` (`dtype('T')`), strings of any length, with `na_object=` and `coerce=`: casts,
+  comparisons, `+`, `*`, sorting, `numers.strings`, pickling (`numers::VString` in Rust). `.npy`, structured fields
+  and `savetxt`, `eye`, `pad`, `genfromtxt` do not take it.
+- `numers.memmap`, arrays on memory-mapped files (modes `r`, `r+`, `w+` and `c`), `numers.load(..., mmap_mode=)` and
+  `numers.lib._format_impl.open_memmap`. Slices and views stay memory-mapped.
+- `numers.nditer` and `numers.nested_iters`, with buffering, external loops, reductions and allocated operands.
+- `numers.matrix`, `numers.asmatrix`, `numers.bmat`, `numers.matlib` and `r_['r', ...]`, `r_['c', ...]` and matrix
+  strings in `r_` and `c_`, deprecated as in NumPy (`PendingDeprecationWarning`). Operators, methods, indexing,
+  ufuncs and the functions for which NumPy does (`concatenate`, `dot`, `linalg.inv`, `median`, ...) keep a matrix a
+  matrix.
+
+### Changed
+
+- Optimized builds have less code to compile: the loop and row drivers are no longer copied for every
+  element type and closure they run.
+- The `AttributeError` for `object_`, `f2py`, `core`, `get_include` and `test` says why numers leaves them out.
+- Arrays pickle in native byte order, as NumPy's do.
+- `numers.ma.MaskedArray` is a subclass of `numers.Array` (as in NumPy), and `ma.masked_array` is the class itself.
+  `numers.sum(a)`, `sort`, `zeros_like`, `flip`, `tile` and the like keep or use the mask of `a`.
+- `a[0, ...]` is an array without axes that shares memory with `a`, where it was a scalar.
+- `numers.asarray` of an array subclass (`matrix`, `recarray`) returns a plain `Array` on the same memory, as
+  NumPy does; `numers.asanyarray` keeps the subclass. `array`, `copy`, `ascontiguousarray`, `require` with `'E'`,
+  `asarray_chkfinite`, `ravel`, `diagonal`, `trace` and `apply_over_axes` give plain results for a matrix.
+
+### Fixed
+
+- Large matrix products and decompositions called from the tasks of a program's own rayon pool could deadlock.
+- Linear algebra no longer sets faer's parallelism, one setting of the whole process: a Rust program that uses faer
+  too keeps its own.
+- `linalg.solve`, `inv` and `matrix_power` refused badly scaled matrices, such as `diag(1, 1e-17)`, as singular,
+  and `cholesky` refused them as not positive definite. Both now fail as LAPACK does: on a pivot of exactly 0, or
+  one that is not positive.
+- Threads no longer write an output whose elements share memory (`as_strided(writeable=True)`): it is written in
+  order, as NumPy writes it.
+- Unaligned foreign memory (a field of a packed NumPy record) is imported as a read-only copy, so a write raises
+  instead of being lost.
+- `__array_interface__` with `data` as a buffer (`bytes`, as Pillow's images give it) or `None`, with `offset`.
+- Linear algebra on several Python threads at once no longer starts rayon's global pool beside numers' own, and keeps
+  its floating point warnings.
+- Running out of memory in a copy between overlapping arrays is a `MemoryError`, not a panic.
+- Subarray dtypes in `array`, `asarray`, `astype`, `promote_types`, `frombuffer`, `fromfile`, `fromiter` and
+  `zeros_like` and its kin; `numers::structured::parse_subarray` and `into_subarray` in Rust.
+- `array(dtype="c")` splits text into characters, `array(x, "M8[s]")` takes a numers float or bool scalar,
+  `dtype("int0")` says the alias was removed, assignment to `S0`/`U0` fields, `putmask` of raw bytes into bools,
+  `can_cast` of a record of one subarray of records.
+- Strings, raw bytes and records: `dtype=str` in `concatenate`; casts and assignment to `V`; `ones`, `eye`, `nonzero`,
+  `count_nonzero`, logical ufuncs and reductions; `tofile` as text; `bytes_` of a `str`; comparison of a number array
+  with records raises.
+- Times: `gradient`, `clip`, descending `argsort`, assignment of a time to a number, generic `dtype=` of ufuncs.
+- `dtype()` of mapping proxies, `(void, fields)`, byte-swapped and instance `ctypes` types and `__numpy_dtype__`;
+  field lists take names, not titles; `result_type` does not depend on the order of its arguments.
+- `np.rec` arrays iterate as records, `fromrecords` takes nested lists, a record's `flags` are those of its view.
+- `a['x'] = value` drops leading axes of length 1 of `value`, and builds nothing as large as `a` for a value that
+  is broadcast.
+- `numers.testing.assert_array_equal` takes NaT as equal to NaT, `shuffle` works on strings and records, `byteswap`
+  on records, and `a.flags` compare by value.
+- As in NumPy: `shuffle` of arrays of any dtype; `dtype=`/`signature=` also cast Python floats; `real` and `conj` of
+  an array that is not complex give the array itself; `promote_types` returns an argument that already is the result;
+  `flags` compare; `assert_array_equal` passes NaT against NaT and works in `float16`; `fromstring` takes `bytes` and
+  `tofile(sep=)` writes text files; `matrix_power` takes any exponent; `float16` ufuncs broadcast into `out`;
+  `ufunc.types` lists the `long long` loops; scalars are never equal to text, defer to `__array_ufunc__ = None`, can
+  be subclassed, make an array of a sequence, and only take the type arguments NumPy's take; `ddof=` with
+  `correction=` is an error.
+- `var(mean=)` and `std(mean=)` write `out=`, keep the input precision for Python scalar means, divide by the count of
+  the input, square integers as NumPy does and refuse `timedelta64`; `conj(out)` broadcasts and refuses unsafe casts;
+  `astype(subok=False)` gives an `Array`; huge Python ints compare exactly and overflow as in NumPy; errors from
+  `__array__` reach the caller; `__len__`/`__getitem__` objects are sequences; subarray shapes may be lists; `bool`,
+  `bytes_` and `void` make arrays of sequences; operators defer to a higher `__array_priority__`; `str_` has a signature.
+- `save` writes field names that are not ASCII as NumPy does: Latin-1 in `.npy` format 1.0, else format 3.0.
+- `numers.ma` works with records: masks with a `bool` for every field, `mvoid`, `make_mask_descr`, `recordmask`,
+  `toflex`/`fromflex`, `flatten_structured_array`, fill values and comparisons field by field, and
+  `numers.ma.mrecords`. Reductions, `cumsum`, `round` and `clip` of masked arrays take `out=`, `ma.average` and
+  `ma.median` several axes, and `ma.mr_` string directives.
+- `array(subok=True)`; `asanyarray` keeps masked and record arrays, and `asarray` makes plain arrays of them;
+  `Array.view(cls)` calls `__array_finalize__`; `Array.choose` takes the choices one by one; `Array.flags` has `fnc`,
+  `forc`, `behaved`, `carray` and `farray`.
+- `loadtxt`, `genfromtxt` and `savetxt` work with strings and times, read `.gz`, `.bz2` and `.xz` files and other
+  encodings, and raise NumPy's errors for bad control characters, row widths and arguments; `loadtxt` converters may
+  give text and work with structured dtypes. `genfromtxt` takes `unpack` and `encoding="bytes"`.
+- Times: `full` turns NaN into NaT; `median`, `percentile`, the `nan*` functions and `diff` work with them.
+- The `nan*` functions warn about slices of NaN alone in NumPy's words.
+- `histogram` keeps the dtype of its weights; `histogramdd` reads a list as coordinates and checks `bins`.
+- `random`: bounds past 64 bits, `shuffle` of strings, `__getstate__` of the bit generators, `out=` that is not
+  contiguous raises, and a Python `int` or `bool` from `integers` only for those two as `dtype`.
+- A ufunc whose `where` mask or input holds the memory of `out` by way of an exchange protocol copies it first.
+- `accumulate` and `reduceat` take `axis=None` for one axis; `may_share_memory` takes `max_work=None`.
+- Smaller ones: `ediff1d` messages and casts, `interp` of nothing, `diff(n=0)`, `ones` of `V0`, `unpackbits` with too negative a `count`, `view` of an empty
+  array, `astype(subok=)`, `__array_wrap__`, `match` on arrays, `NpzFile.f`, `np.float32(array)`, unbroadcast
+  results of `broadcast_arrays` stay writeable.
+- `var`, `std`, `nanvar` and `nanstd` take `mean=`; `np.float64(a)`, `np.bool_(a)` and `np.complex128(a)` of an array are
+  arrays; `permuted` takes strings, times and records; `nancumsum` and `diff(prepend=, append=)` work with times;
+  `iscomplexobj` reads the `dtype` of an object that has one.
+- Percentiles, medians and `nanargmin`/`nanargmax` of times are exact and round as NumPy's; `random` raises
+  `OverflowError` for a count past `int64`; `histogram(density=True)` with complex weights divides by their complex sum;
+  `loadtxt` reads lines of bytes in any `encoding` and refuses a delimiter of more than one character.
+- Nothing a caller passes kills Python: sizes past memory raise `MemoryError` or `ValueError` instead of aborting;
+  dtype specs, nested lists and `.npy` headers that nest too deep or hold themselves raise instead of overflowing
+  the stack; wide float formats raise NumPy's `RuntimeError` instead of panicking; iterating an array reads one item
+  at a time, so a view of any size can be iterated. In Rust, `Error::Memory`,
+  `Error::Recursion`, `numers::memory` and the `try_` forms of `Array::copy`, `flatten` and `element_bytes`.
+- A read-only masked array can no longer be written to; `clip` of a 0-d masked array works and keeps the dtype of the
+  data; `@=` works; `numers.copy` returns a plain array unless `subok`; `byteswap` keeps the mask; `asanyarray` checks
+  `device`; `ma.apply_along_axis` and `ma.apply_over_axes` raise `AxisError` for an axis that is not there.
+- `split`, `diff`, `unique`, `average`, `fix`, `kron`, `gradient`, `diag`, `argwhere`, `ufunc.outer` and the `nan*`
+  reductions, given a masked array, use its mask as NumPy does.
+- Many differences of `numers.ma` from NumPy that NumPy's own tests found: how masked arrays print, what becomes of the
+  fill value, masks shared with the source, `argsort`, `median` with NaN, `allclose` with infinities, the masks of set
+  operations, assigning `ma.masked` to a plain array, pickling and copying, and the warnings NumPy gives.
+- `numers.save` of a masked array raises instead of dropping the mask. A ufunc called with an object that has its own
+  `__array_ufunc__` leaves the call to it.
+- `a.dtype` is one object for each dtype, so `a.dtype is b.dtype` holds as in NumPy.
+- `numers.asanyarray` keeps a `memmap`; `asarray`, `array`, `ascontiguousarray`, `broadcast_to` and the like give a
+  plain `Array` of it, and `resize` refuses it, as NumPy does.
+- Warnings and the floating-point error state follow NumPy: `errstate`, `seterr` and `seterrcall` (also `log`, and
+  one state per thread or asyncio task), `RuntimeWarning` from casts, matrix products, integer scalar overflow and
+  timedelta division, `ComplexWarning` where an imaginary part is dropped, the warnings of the NaN reductions and of
+  empty input to `loadtxt` and `genfromtxt`, and NumPy's `DeprecationWarning`s for the names numers has.
+- `astype(casting='same_value')` raises for a value that would change.
+- `dtype` reads `'3S'` as `S3` in a field list, and `linalg.qr` takes the deprecated modes `'full'` and `'economic'`.
+- The same warnings come from casts made through `dtype=`, `out=` and `full`, from accumulations, variances, norms,
+  the NaN reductions, rounding and the other matrix products; `einsum` and `vdot` report none, as in NumPy. Casts find
+  what they lose in their own pass.
+- `tri`, `tril`, `triu` and the triangle indices count a float size or diagonal as NumPy does, and `rot90` takes a
+  `k` of any size. A datetime parsing error shows at most 100 characters of the text.
+- `linspace` into `float16` no longer rounds its values down to whole numbers.
+- `numers.testing` failure messages list where the mismatches are and name `inf` mismatches, as NumPy 2.5 does;
+  masked elements are skipped, and `assert_almost_equal` checks the real and imaginary parts apart.
+- NEP 13 overrides: the arguments are asked in NumPy's order, `__array_ufunc__ = None` refuses ufuncs, and the
+  functions of `numers.strings` can be overridden.
+- As in NumPy: `real`/`imag` of any dtype and of big-endian complex arrays, keeping subclasses; `cholesky` gives a
+  real diagonal; `fromfile` of a file object reads from its position; `tofile(format=)` must be ASCII; `loadtxt`
+  parses `nan(...)`; `arange` takes 0-d arrays and refuses months with days; long datetime years parse;
+  `subtract.reduce` of datetimes is a `TypeError`; `count_nonzero(axis=)` of strings; an empty `take` from an empty
+  axis; too many index dimensions raise `IndexError`; `argmax`/`argmin` with `keepdims=True` and `out=` over the
+  flattened array.
+
+### Licenses
+
+- The notices of the code that numers takes from NumPy, fdlibm and musl, and the licenses of the Rust libraries in
+  the wheels, ship with the wheels and the crate. Both declare `MIT AND BSD-3-Clause`.
+
 ## [1.1.0] - 2026-12-21
 
 numers 1.1.0 computes with the dtypes that 1.0.0 could only store (strings, dates and times, structured arrays),
@@ -419,7 +620,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/partum55/numers/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/partum55/numers/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/partum55/numers/compare/v1.0.0-rc.4...v1.0.0
 [1.0.0-rc.4]: https://github.com/partum55/numers/compare/v1.0.0-rc.3...v1.0.0-rc.4

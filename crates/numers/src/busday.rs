@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::Array;
+use crate::array::ArrayMut;
 use crate::datetime::{NAT, TimeUnit};
 use crate::dtype::{Casting, DType};
 use crate::error::{Error, Result};
@@ -345,7 +346,7 @@ fn out_shape(
 fn stored(r: Array, out: Option<&Array>) -> Result<Array> {
     match out {
         Some(o) => {
-            crate::manip::copyto(o, &r, Casting::Safe, None)?;
+            crate::manip::copyto(ArrayMut::alias(o), &r, Casting::Safe, None)?;
             Ok(o.clone())
         }
         None => Ok(r),
@@ -359,8 +360,9 @@ pub fn busday_offset(
     offsets: &Array,
     roll: Roll,
     cal: &BusdayCalendar,
-    out: Option<&Array>,
+    out: Option<ArrayMut<'_>>,
 ) -> Result<Array> {
+    let out = out.map(ArrayMut::get);
     if !crate::can_cast(offsets.dtype(), DType::I64, Casting::Safe) {
         return Err(Error::Type(format!(
             "Cannot cast array data from dtype({}) to dtype('int64') according to the rule \
@@ -389,8 +391,9 @@ pub fn busday_count(
     begin: &Array,
     end: &Array,
     cal: &BusdayCalendar,
-    out: Option<&Array>,
+    out: Option<ArrayMut<'_>>,
 ) -> Result<Array> {
+    let out = out.map(ArrayMut::get);
     let shape = out_shape(&[begin.shape(), end.shape()], out, 2, DType::I64)?;
     let (b, e) = (day_values(begin, 0, &shape)?, day_values(end, 1, &shape)?);
     let v = b
@@ -402,7 +405,8 @@ pub fn busday_count(
 }
 
 /// `numpy.is_busday`: whether each of `dates` is a business day, into `out` if given.
-pub fn is_busday(dates: &Array, cal: &BusdayCalendar, out: Option<&Array>) -> Result<Array> {
+pub fn is_busday(dates: &Array, cal: &BusdayCalendar, out: Option<ArrayMut<'_>>) -> Result<Array> {
+    let out = out.map(ArrayMut::get);
     let shape = out_shape(&[dates.shape()], out, 1, DType::Bool)?;
     let d = day_values(dates, 0, &shape)?;
     let v: Vec<RawBool> = d
@@ -450,10 +454,10 @@ mod tests {
             .view_as(DType::parse("M8[h]").unwrap())
             .unwrap();
         assert!(BusdayCalendar::from_args(None, Some(&hours)).is_err());
-        let small = Array::zeros(DType::I32, &[], crate::Order::C).unwrap();
+        let mut small = Array::zeros(DType::I32, &[], crate::Order::C).unwrap();
         let day = Array::from_vec(vec![JAN1], &[]).unwrap();
         let day = day.view_as(DType::parse("M8[D]").unwrap()).unwrap();
-        assert!(busday_count(&day, &day, &cal, Some(&small)).is_err());
+        assert!(busday_count(&day, &day, &cal, Some(small.writer().unwrap())).is_err());
         assert_eq!(
             BusdayCalendar::parse_weekmask("MonTue Wed").unwrap(),
             [true, true, true, false, false, false, false]

@@ -4,15 +4,16 @@
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyFloat, PyInt, PyString, PyTuple};
 
 use numers::manip::PadOptions;
 use numers::sort::UniqueOptions;
-use numers::{Array, BitOrder, Casting, IndexMode, PadMode, manip, math_fn};
+use numers::{Array, BitOrder, Casting, DType, IndexMode, PadMode, manip, math_fn};
 
 use crate::array::{PyArray, result};
-use crate::convert::to_array;
-use crate::error::{cast_error, guard};
+use crate::convert::{check_len, sized, to_array, to_array_kept};
+use crate::error::{cast_error, check_imaginary, guard, guard_casts};
+use crate::ffi::shared_mut;
 use crate::methods::{common_arrays, index_mode};
 use crate::scalar::{coerce, is_number};
 
@@ -22,7 +23,13 @@ fn arr(o: &Obj<'_>) -> PyResult<Array> {
     Ok(to_array(o, None)?.0)
 }
 
+/// `o` as an array in the byte order it has, for what keeps it.
+fn kept(o: &Obj<'_>) -> PyResult<Array> {
+    Ok(to_array_kept(o, None)?.0)
+}
+
 fn arrays(seq: &Obj<'_>) -> PyResult<Vec<Array>> {
+    check_len(seq)?;
     seq.try_iter()?.map(|x| arr(&x?)).collect()
 }
 
@@ -156,7 +163,8 @@ pub fn _setop(
     ar2: &Obj<'_>,
     assume_unique: bool,
 ) -> PyResult<Py<PyAny>> {
-    let (a, b) = (arr(ar1)?, arr(ar2)?);
+    let first = if kind == "setdiff1d" { kept } else { arr };
+    let (a, b) = (first(ar1)?, arr(ar2)?);
     let r = guard(py, kind, || match kind {
         "union1d" => math_fn::union1d(&a, &b),
         "setdiff1d" => math_fn::setdiff1d(&a, &b, assume_unique),
@@ -237,7 +245,7 @@ pub fn _bincount(
 
 #[pyfunction]
 pub fn extract(py: Python<'_>, condition: &Obj<'_>, arr_: &Obj<'_>) -> PyResult<Py<PyAny>> {
-    let (c, a) = (arr(condition)?, arr(arr_)?);
+    let (c, a) = (arr(condition)?, kept(arr_)?);
     new(py, guard(py, "extract", || manip::extract(&c, &a))?)
 }
 
@@ -250,7 +258,7 @@ pub fn place(
 ) -> PyResult<()> {
     let a = target(arr_);
     let (m, v) = (arr(mask)?, to_array(vals, Some(a.dtype()))?.0);
-    guard(py, "place", || manip::place(&a, &m, &v))
+    guard(py, "place", || manip::place(shared_mut(&a), &m, &v))
 }
 
 #[pyfunction]
@@ -268,7 +276,14 @@ pub fn putmask(
         )));
     }
     let (m, v) = (arr(mask)?, to_array(values, Some(x.dtype()))?.0);
-    guard(py, "putmask", || manip::putmask(&x, &m, &v))
+    // Raw bytes read as truth values, but NumPy takes no mask of them.
+    if m.dtype().kind_char() == 'V' {
+        return Err(PyTypeError::new_err(format!(
+            "Cannot cast array data from dtype({}) to dtype('bool') according to the rule 'safe'",
+            m.dtype().repr_text()
+        )));
+    }
+    guard(py, "putmask", || manip::putmask(shared_mut(&x), &m, &v))
 }
 
 /// Elements chosen from a list of arrays by a list of conditions.
@@ -284,6 +299,7 @@ pub fn select(
 ) -> PyResult<Py<PyAny>> {
     let c = arrays(condlist)?;
     // The default takes part in the common dtype like one more choice.
+    check_len(choicelist)?;
     let mut ch: Vec<Obj<'_>> = choicelist.try_iter()?.collect::<PyResult<_>>()?;
     ch.push(match default {
         Some(d) => d.clone(),
@@ -302,7 +318,7 @@ pub fn take_along_axis(
     indices: &Obj<'_>,
     axis: Option<isize>,
 ) -> PyResult<Py<PyAny>> {
-    let (a, i) = (arr(arr_)?, arr(indices)?);
+    let (a, i) = (kept(arr_)?, arr(indices)?);
     new(
         py,
         guard(py, "take_along_axis", || {
@@ -329,11 +345,11 @@ pub fn put_along_axis(
         }
         return guard(py, "put_along_axis", || {
             let v = v.broadcast_to(i.shape())?;
-            manip::put(&a, &i, &v, IndexMode::Raise)
+            manip::put(shared_mut(&a), &i, &v, IndexMode::Raise)
         });
     };
     guard(py, "put_along_axis", || {
-        manip::put_along_axis(&a, &i, &v, axis)
+        manip::put_along_axis(shared_mut(&a), &i, &v, axis)
     })
 }
 
@@ -357,10 +373,11 @@ fn coordinates(o: &Obj<'_>) -> PyResult<Array> {
 pub fn ravel_multi_index(
     py: Python<'_>,
     multi_index: &Obj<'_>,
-    dims: Vec<usize>,
+    #[pyo3(from_py_with = sized)] dims: Vec<usize>,
     mode: Option<&Obj<'_>>,
     order: &str,
 ) -> PyResult<Py<PyAny>> {
+    check_len(multi_index)?;
     let parts = multi_index.try_iter()?;
     let m = parts
         .map(|x| coordinates(&x?))
@@ -369,7 +386,7 @@ pub fn ravel_multi_index(
         None => vec![IndexMode::Raise],
         Some(m) if m.is_instance_of::<PyString>() => vec![index_mode(&m.extract::<String>()?)?],
         Some(all) => {
-            let names: Vec<String> = all.extract()?;
+            let names: Vec<String> = sized(all)?;
             names
                 .iter()
                 .map(|m| index_mode(m))
@@ -397,7 +414,7 @@ pub fn unravel_index(
     let dims: Vec<usize> = shape
         .extract::<usize>()
         .map(|n| vec![n])
-        .or_else(|_| shape.extract())?;
+        .or_else(|_| sized(shape))?;
     let parts = guard(py, "unravel_index", || {
         manip::unravel_index(&i, &dims, order == "F")
     })?;
@@ -415,7 +432,7 @@ pub fn unravel_index(
 #[pyo3(name = "ix_", signature = (*args))]
 pub fn ix(py: Python<'_>, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
     let index = |x: Obj<'_>| {
-        let a = arr(&x)?;
+        let a = kept(&x)?;
         match a.is_empty() && !x.is_instance_of::<PyArray>() {
             true => guard(py, "ix_", || a.astype(numers::INTP)), // `[]` is no float array here
             false => Ok(a),
@@ -440,11 +457,13 @@ pub fn fill_diagonal(
     if x.dtype().is_numeric() && is_number(val)? {
         let s = coerce(val, x.dtype())?;
         return guard(py, "fill_diagonal", || {
-            manip::fill_diagonal_scalar(&x, s, wrap)
+            manip::fill_diagonal_scalar(shared_mut(&x), s, wrap)
         });
     }
     let v = to_array(val, Some(x.dtype()))?.0;
-    guard(py, "fill_diagonal", || manip::fill_diagonal(&x, &v, wrap))
+    guard(py, "fill_diagonal", || {
+        manip::fill_diagonal(shared_mut(&x), &v, wrap)
+    })
 }
 
 /// Copies values from one array into another, with broadcasting.
@@ -461,16 +480,29 @@ pub fn copyto(
 ) -> PyResult<()> {
     let d = target(dst);
     let rule = Casting::parse(casting).map_err(|_| {
-        PyValueError::new_err(
-            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', or 'unsafe'",
-        )
+        PyValueError::new_err(format!(
+            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', 'unsafe' (got '{casting}')"
+        ))
     })?;
     let w = match r#where.filter(|w| !w.is_none()) {
         Some(w) => Some(to_array(w, Some(numers::DType::Bool))?.0),
         None => None,
     };
-    let s = arr(src)?;
-    guard(py, "copyto", || manip::copyto(&d, &s, rule, w.as_ref()))
+    // A Python number takes the dtype it is copied to, as in a ufunc.
+    let weak = src.is_exact_instance_of::<PyFloat>() || src.is_exact_instance_of::<PyInt>();
+    let s = match d.dtype() {
+        DType::F16 | DType::F32 | DType::C64 if weak => {
+            let v = crate::scalar::coerce(src, d.dtype())?;
+            guard(py, "copyto", || numers::Array::from_scalar(v))?
+        }
+        _ => arr(src)?,
+    };
+    if numers::can_cast(s.dtype(), d.dtype(), rule) {
+        check_imaginary(py, s.dtype(), d.dtype())?;
+    }
+    guard_casts(py, "copyto", d.len(), || {
+        manip::copyto(shared_mut(&d), &s, rule, w.as_ref())
+    })
 }
 
 fn bit_order(o: &str) -> PyResult<BitOrder> {
@@ -524,13 +556,13 @@ pub fn unpackbits(
 pub fn _pad(
     py: Python<'_>,
     array: &Obj<'_>,
-    pad_width: Vec<(usize, usize)>,
+    #[pyo3(from_py_with = sized)] pad_width: Vec<(usize, usize)>,
     mode: &str,
     values: Option<&Obj<'_>>,
     stat_length: Option<Vec<(Option<usize>, Option<usize>)>>,
     odd: bool,
 ) -> PyResult<Py<PyAny>> {
-    let a = arr(array)?;
+    let a = kept(array)?;
     let mode = match mode {
         "constant" => PadMode::Constant,
         "edge" => PadMode::Edge,

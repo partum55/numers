@@ -82,8 +82,8 @@ np.random.default_rng(42).normal(size=3)
 - For dates and times: `diff`, `clip`, `histogram`, `median`, `percentile` and the `nan*` functions, and time zones
   in date strings.
 - Structured masked arrays, and `numpy.char.split`, `rsplit` and `splitlines`, which need object arrays.
-- `memmap` and `load(mmap_mode=...)`, `nditer` and `longdouble`.
-- The object dtype, `StringDType` and non-native byte order are not planned.
+- `longdouble` is `float64`.
+- The object dtype is not planned.
 
 The full list is in [COMPATIBILITY.md](https://github.com/partum55/numers/blob/main/COMPATIBILITY.md#not-yet-implemented).
 
@@ -136,7 +136,7 @@ not by the result.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-dark.svg">
-  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-light.svg" alt="Speedup of numers over NumPy for 22 common operations on 1,000,000 float64 elements and 1000 by 1000 matrices: from 7 times faster for sin to 0.27 times for a matrix product; 15 faster, 7 slower">
+  <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-ops-light.svg" alt="Speedup of numers over NumPy for 22 common operations on 1,000,000 float64 elements and 1000 by 1000 matrices: from 6 times faster for a[a > 0.5] to 0.39 times for a matrix product; 16 faster, 6 slower">
 </picture>
 
 <picture>
@@ -144,35 +144,40 @@ not by the result.
   <img src="https://raw.githubusercontent.com/partum55/numers/main/docs/assets/bench-sizes-light.svg" alt="Speedup of numers over NumPy from 100 to 10 million elements for a + b, sum, sort and exp">
 </picture>
 
-Measured on 1.1.0 (commit `5a74cbd`, the library code of `main` at `99d0507`), built with plain
-`maturin develop --release`, against NumPy 2.5.5 with its OpenBLAS. The machine is a cloud virtual machine, not a quiet
-desktop: 4 logical cores of an Intel Xeon at 2.1 GHz with AVX-512, 16 GiB RAM, Ubuntu 24.04, Python 3.13. The benchmark
-covers every public function, method, operator and ufunc that numers shares with NumPy, and the most used functions of
-`numpy.strings`, dates and times and `numpy.ma` (583 cases, 3,389 timings from 100 to 10 million elements). Three full
-runs gave geometric-mean speedups of 1.079, 1.080 and 1.082; the median run is kept.
+Measured on commit `addc96e`, the code of 2.0.0 except for later changes to how the loop and sort drivers are compiled,
+built with plain `maturin develop --release`, against NumPy 2.5.5 with its OpenBLAS. The machine is a cloud virtual
+machine, not a quiet desktop: 4 logical cores of an Intel Xeon at 2.8 GHz with AVX-512, 16 GiB RAM, Ubuntu 24.04,
+Python 3.13. The benchmark covers the functions, methods, operators and ufuncs that numers 1.1.0 shares with NumPy, and
+the most used functions of `numpy.strings`, dates and times and `numpy.ma` (583 cases, 3,389 timings from 100 to 10
+million elements); what 2.0.0 adds, such as `matrix`, `memmap`, `nditer` and `float128`, is not timed yet. Three full
+runs gave geometric-mean speedups of 1.157, 1.128 and 1.143; the median run is kept.
 
-numers is faster on 1,572 of the 3,389 timings. By size, the geometric mean is 1.14x at 100 elements, 0.96x at
-10,000, 1.22x at 1,000,000 and 1.24x at 10 million. On the 3,261 timings that 1.0.0 also had, it is 1.10x, up from
-0.94x in 1.0.0. Masked arrays run at 1.45x of `numpy.ma` on average. Where numers is slower:
+numers is faster on 1,675 of the 3,389 timings. By size, the geometric mean is 1.15x at 100 elements, 0.99x at
+10,000, 1.28x at 1,000,000 and 1.49x at 10 million. One run of 1.1.0 on the same machine gave 1.10x (the 1.08x
+published for 1.1.0 came from another processor). Ufuncs gained the most, from 1.00x to 1.28x: at 100,000 elements
+`power` went from 0.16x to 1.93x, `arccosh` from 0.20x to 1.66x and `arctan2` from 0.30x to 2.06x. Masked arrays run at
+1.34x of `numpy.ma` on average, down from 1.45x. Where numers is slower:
 
 - **Small and medium arrays:** from about 1,000 to 100,000 elements many functions run at 0.4x to 0.9x, because the
   fixed cost of a call from Python is higher than NumPy's and most functions start threads only at 128K elements.
-- **Transcendental functions below 1M elements:** `exp`, `log`, `tan`, `cbrt` and `arctanh` run at 0.3x to 0.55x,
-  `sinh` at 0.25x, `cosh` and `power` at 0.13x to 0.2x, where NumPy uses vectorized math libraries. From 1M elements
-  most are 1.3x to 2x faster; `cosh` and `power` stay at 0.75x to 0.95x.
-- **Float sorting below 1M elements:** `sort` and `unique` of floats run at 0.2x to 0.5x from 1,000 to 100,000
-  elements; NumPy sorts with AVX-512 kernels. `argsort` from 1M elements is 2x to 3x faster and integer `unique`
-  2.5x to 5.5x.
-- **Matrices and BLAS:** `a @ b`, `solve`, `inv` and `svd` of 1000 by 1000 matrices run at 0.27x to 0.53x (faer
-  against OpenBLAS), and `matvec` of a 1000 by 1000 matrix at 0.12x; 1-D `dot`, `vecdot` and `norm` from 100,000
-  elements at 0.13x to 0.45x.
-- **Dates and times:** arithmetic and comparisons of `datetime64` run at 0.12x to 0.45x, `datetime_as_string` at
-  0.35x and `busday_offset` at 0.5x to 0.7x; sorting dates from 10,000 elements is 3x to 4.7x faster.
-- **Strings:** `+` of `str_` arrays runs at 0.3x, `strings.startswith` and `strings.strip` at 0.3x to 0.45x; sorting
-  and comparing are now about as fast as NumPy or faster, `unique` 2x to 4x faster and `strings.upper` 2x.
-- **Others:** `argpartition` (0.3x to 0.6x from 10,000 elements), `add.at` (0.6x to 0.8x), `cumsum` at 10 million
-  elements (0.28x), `column_stack`, `dstack` and `c_` (0.2x to 0.45x), and `broadcast(...).shape` (0.29x).
-- **`empty`:** numers zeroes new memory on purpose, so `empty` of 100,000 to 1,000,000 elements is 0.01x to 0.03x.
+- **Slower than 1.1.0:** `copy` of 100 to 1,000 elements (0.5x, was 1x) and `flip` (0.55x, was 0.87x). `moveaxis`
+  went from 3.2x to 1.8x and `rot90` from 6.9x to 3.7x, still faster than NumPy.
+- **Transcendental functions at 10,000 elements:** `tan` runs at 0.37x, `arcsin`, `arccosh` and `power` at 0.55x to
+  0.7x, `sinh`, `cosh`, `tanh`, `cbrt` and `arctanh` at 0.8x to 0.9x; `exp` and `log` are on par. From 1M elements all
+  but `tan` are 1.5x to 3x faster.
+- **Float sorting below 1M elements:** `sort` and `unique` of floats run at 0.2x to 0.6x at 1,000 and 10,000
+  elements; NumPy sorts with AVX-512 kernels. `argsort` from 1M elements is 2x to 2.8x faster and integer `unique`
+  2.8x to 4.6x.
+- **Matrices and BLAS:** `a @ b`, `eigh`, `inv` and `solve` of 1000 by 1000 matrices run at 0.39x to 0.48x, `det` at
+  0.2x to 0.4x (faer against OpenBLAS); 1-D `dot` and `vecdot` run at 0.4x at 10 million elements.
+- **Dates and times:** arithmetic and comparisons of `datetime64` run at 0.2x to 0.5x, `datetime_as_string` at 0.3x
+  to 0.45x and `busday_offset` at 0.5x to 0.7x; sorting dates from 10,000 elements is 2x to 3x faster.
+- **Strings:** `+` of `str_` arrays and `strings.startswith` run at 0.2x to 0.4x, `strings.strip` at 0.35x; `unique`
+  is 1.4x to 2.5x faster and `strings.upper` 2x.
+- **Others:** `argpartition` (0.5x from 10,000 elements), `add.at` (0.4x to 0.7x), `cumsum` from 1M elements (0.4x to
+  0.45x), `column_stack`, `dstack` and `c_` (0.2x to 0.45x at 1,000 to 100,000 elements), and `broadcast(...).shape`
+  (0.39x).
+- **`empty`:** numers zeroes new memory on purpose, so `empty` of 100,000 to 1,000,000 elements is 0.01x to 0.04x.
 
 Three results differ from NumPy and are not timed: `frompyfunc` (numers has no object dtype), `lstsq` (its rank is
 int64, NumPy's int32) and the legacy `multivariate_normal` (another SVD sign). Every timing is in
@@ -181,8 +186,8 @@ int64, NumPy's int32) and the legacy `multivariate_normal` (another SVD sign). E
 
 ## Roadmap
 
-- **Data types:** the rest of dates and times (`diff`, `median`, `percentile`, time zones), structured masked
-  arrays, `memmap`.
+- **Data types:** the rest of dates and times (`diff`, `median`, `percentile`, time zones), masked results
+  of `numers.lib.recfunctions`.
 - **Speed:** short arrays, float sorts, date and time arithmetic, transcendental functions below 1M elements, matrix
   products and decompositions.
 
@@ -198,4 +203,5 @@ and follows the behaviour of [NumPy](https://numpy.org).
 
 ## License
 
-[MIT](https://github.com/partum55/numers/blob/main/LICENSE)
+[MIT](https://github.com/partum55/numers/blob/main/LICENSE). Parts follow NumPy and other libraries, whose notices are in
+[THIRD_PARTY.md](https://github.com/partum55/numers/blob/main/THIRD_PARTY.md).

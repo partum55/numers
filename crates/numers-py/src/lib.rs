@@ -8,6 +8,7 @@ mod create;
 mod datetime;
 mod dtype;
 mod error;
+mod extras;
 #[allow(unsafe_code)]
 mod ffi;
 mod fft;
@@ -17,8 +18,10 @@ mod io;
 mod linalg;
 mod ma;
 mod math;
+mod memmap;
 mod methods;
 mod misc;
+mod nditer;
 mod options;
 mod poly;
 mod random;
@@ -28,6 +31,7 @@ mod shape;
 mod stats;
 mod strings;
 mod ufunc;
+mod vstring;
 
 use pyo3::prelude::*;
 
@@ -48,6 +52,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(array::_divmod, m)?)?;
     m.add_function(wrap_pyfunction!(convert::_asarray, m)?)?;
     m.add_function(wrap_pyfunction!(convert::_frombytes, m)?)?;
+    m.add_function(wrap_pyfunction!(vstring::_string_dtype, m)?)?;
     m.add_function(wrap_pyfunction!(convert::zeros, m)?)?;
     m.add_function(wrap_pyfunction!(convert::ones, m)?)?;
     m.add_function(wrap_pyfunction!(convert::empty, m)?)?;
@@ -62,6 +67,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ufunc::PyUfunc>()?;
     m.add_function(wrap_pyfunction!(ufunc::_ufuncs, m)?)?;
     m.add_function(wrap_pyfunction!(options::_geterr, m)?)?;
+    m.add_function(wrap_pyfunction!(error::_complex_warning, m)?)?;
     m.add_function(wrap_pyfunction!(options::_seterr, m)?)?;
     m.add_function(wrap_pyfunction!(options::_get_printoptions, m)?)?;
     m.add_function(wrap_pyfunction!(options::_set_printoptions, m)?)?;
@@ -105,6 +111,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(create::_window, m)?)?;
     m.add_function(wrap_pyfunction!(stats::_nan, m)?)?;
     m.add_function(wrap_pyfunction!(stats::_nanarg, m)?)?;
+    m.add_function(wrap_pyfunction!(stats::_var_about, m)?)?;
     m.add_function(wrap_pyfunction!(stats::_nancum, m)?)?;
     m.add_function(wrap_pyfunction!(stats::_cumulative, m)?)?;
     m.add_function(wrap_pyfunction!(stats::_median, m)?)?;
@@ -130,6 +137,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(math::histogram, m)?)?;
     m.add_function(wrap_pyfunction!(math::histogram_bin_edges, m)?)?;
     m.add_function(wrap_pyfunction!(math::_histogramdd, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_loadtxt_counts, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::_unique, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::lexsort, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::isin, m)?)?;
@@ -153,6 +161,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(indexing::unpackbits, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::_pad, m)?)?;
     m.add_function(wrap_pyfunction!(misc::_assert, m)?)?;
+    m.add_function(wrap_pyfunction!(misc::_same_locations, m)?)?;
     m.add_function(wrap_pyfunction!(misc::base_repr, m)?)?;
     m.add_function(wrap_pyfunction!(misc::binary_repr, m)?)?;
     m.add_function(wrap_pyfunction!(misc::format_float_positional, m)?)?;
@@ -228,5 +237,11 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(datetime::busday_count, m)?)?;
     m.add_function(wrap_pyfunction!(datetime::is_busday, m)?)?;
     ma::register(m)?;
+    extras::register(m)?;
+    m.add_class::<memmap::Memmap>()?;
+    m.add_function(wrap_pyfunction!(memmap::_open_memmap, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_file_kind, m)?)?;
+    m.add_class::<nditer::PyNdIter>()?;
+    m.add_function(wrap_pyfunction!(nditer::nested_iters, m)?)?;
     Ok(())
 }

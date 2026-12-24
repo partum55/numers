@@ -10,8 +10,8 @@ use numers::misc::{self, FloatPos, FloatSci, Kind, Trim};
 use numers::{Array, Casting, DType, testing};
 
 use crate::array::PyArray;
-use crate::convert::to_array;
-use crate::dtype::{PyDType, to_dtype};
+use crate::convert::{sized, to_array, to_array_kept};
+use crate::dtype::{PyDType, shaped_dtype, to_dtype};
 use crate::error::guard;
 use crate::scalar::{infer, to_py};
 
@@ -19,6 +19,11 @@ type Obj<'py> = Bound<'py, PyAny>;
 
 fn arr(o: &Obj<'_>) -> PyResult<Array> {
     Ok(to_array(o, None)?.0)
+}
+
+/// `o` as an array, in the byte order it has.
+fn kept(o: &Obj<'_>) -> PyResult<Array> {
+    Ok(to_array_kept(o, None)?.0)
 }
 
 /// Runs a `numpy.testing` assertion; NumPy's message if it fails, `None` if it holds.
@@ -39,12 +44,19 @@ pub fn _assert(
     let r = if kind == "approx_equal" {
         testing::assert_approx_equal(actual.extract()?, desired.extract()?, decimal)
     } else {
-        let (x, y) = (arr(actual)?, arr(desired)?);
+        // The comparisons take the arrays as they are: a strict one checks the byte order.
+        let read = if matches!(kind, "nulp" | "max_ulp") {
+            arr
+        } else {
+            kept
+        };
+        let (x, y) = (read(actual)?, read(desired)?);
         match kind {
             "array_equal" => testing::assert_array_equal(&x, &y, strict),
             "allclose" => testing::assert_allclose(&x, &y, rtol, atol, equal_nan, strict),
             "almost_equal" => testing::assert_almost_equal(&x, &y, decimal),
             "array_less" => testing::assert_array_less(&x, &y, strict),
+            "nulp" => testing::assert_array_almost_equal_nulp(&x, &y, rtol),
             _ => {
                 let d = dtype.filter(|d| !d.is_none()).map(to_dtype).transpose()?;
                 testing::assert_array_max_ulp(&x, &y, rtol, d)
@@ -54,14 +66,38 @@ pub fn _assert(
     Ok(r.err().map(|e| e.to_string()))
 }
 
+/// The places of `assert_array_compare` that pass any comparison (matching NaNs and infinities), or
+/// the text of why the operands fail before it.
+#[pyfunction]
+pub fn _same_locations(
+    x: &Obj<'_>,
+    y: &Obj<'_>,
+    equal_nan: bool,
+    equal_inf: bool,
+    strict: bool,
+) -> PyResult<Py<PyAny>> {
+    let py = x.py();
+    let (a, b) = (kept(x)?, kept(y)?);
+    Ok(
+        match testing::same_locations(&a, &b, equal_nan, equal_inf, strict) {
+            Ok(places) => Py::new(py, PyArray::new(places))?.into_any(),
+            Err(why) => why.to_string().into_pyobject(py)?.into_any().unbind(),
+        },
+    )
+}
+
 /// The text of a number in the given base.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.base_repr.html
 #[pyfunction]
 #[pyo3(signature = (number, base=2, padding=0))]
-pub fn base_repr(number: i64, base: u32, padding: usize) -> PyResult<String> {
-    misc::base_repr(number, base, padding)
-        .map_err(|_| PyValueError::new_err("Bases greater than 36 not handled in base_repr."))
+pub fn base_repr(py: Python<'_>, number: i64, base: u32, padding: usize) -> PyResult<String> {
+    misc::base_repr(number, base, padding).map_err(|e| match e {
+        numers::Error::InvalidValue => {
+            PyValueError::new_err("Bases greater than 36 not handled in base_repr.")
+        }
+        e => crate::error::to_py(py, e, "base_repr"),
+    })
 }
 
 /// The binary text of an integer, in two's complement with a width.
@@ -69,9 +105,11 @@ pub fn base_repr(number: i64, base: u32, padding: usize) -> PyResult<String> {
 /// See https://numpy.org/doc/stable/reference/generated/numpy.binary_repr.html
 #[pyfunction]
 #[pyo3(signature = (num, width=None))]
-pub fn binary_repr(num: i64, width: Option<usize>) -> PyResult<String> {
-    misc::binary_repr(num, width)
-        .map_err(|_| PyValueError::new_err("Insufficient bit width provided"))
+pub fn binary_repr(py: Python<'_>, num: i64, width: Option<usize>) -> PyResult<String> {
+    misc::binary_repr(num, width).map_err(|e| match e {
+        numers::Error::InvalidValue => PyValueError::new_err("Insufficient bit width provided"),
+        e => crate::error::to_py(py, e, "binary_repr"),
+    })
 }
 
 fn trim(t: &str) -> PyResult<Trim> {
@@ -176,7 +214,10 @@ fn dtype_arg(o: &Obj<'_>) -> PyResult<DType> {
 
 /// `isdtype(dtype, kinds)` / `issubdtype`, kinds named as NumPy's (`'integral'`, ...) or dtypes.
 #[pyfunction]
-pub fn _isdtype(dtype: &Obj<'_>, kinds: Vec<Bound<'_, PyAny>>) -> PyResult<bool> {
+pub fn _isdtype(
+    dtype: &Obj<'_>,
+    #[pyo3(from_py_with = sized)] kinds: Vec<Bound<'_, PyAny>>,
+) -> PyResult<bool> {
     let d = dtype_arg(dtype)?;
     let mut ks = Vec::with_capacity(kinds.len());
     for k in &kinds {
@@ -200,11 +241,41 @@ pub fn promote_types<'py>(type1: &Obj<'py>, type2: &Obj<'py>) -> PyResult<Bound<
     if type1.is(type2)
         && let Ok(d) = type1.cast::<PyDType>()
     {
-        return Ok(d.clone());
+        if d.get().0.is_native() {
+            return Ok(d.clone());
+        }
+        // NumPy keeps the metadata of byte-swapped strings only.
+        if d.get().0.kind_char() == 'U' {
+            return Bound::new(type1.py(), d.get().native());
+        }
     }
-    let (a, b) = (to_dtype(type1)?, to_dtype(type2)?);
+    let ((a, shape), (b, other)) = (shaped_dtype(type1, false)?, shaped_dtype(type2, false)?);
     let out = numers::promote_types(a, b)
         .map_err(|e| crate::error::to_py(type1.py(), e, "promote_types"))?;
+    // Two subarray dtypes of one shape promote their bases.
+    if shape != other {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "invalid type promotion between subarray dtypes of different shapes",
+        ));
+    }
+    if !shape.is_empty() {
+        return Bound::new(type1.py(), PyDType::shaped(out, shape));
+    }
+    // NumPy returns an argument that already is the result, in native byte order; only flexible
+    // dtypes keep metadata.
+    for t in [type1, type2] {
+        if let Ok(d) = t.cast::<PyDType>() {
+            if d.get().is_promotion(out) {
+                return Ok(d.clone());
+            }
+            if out.is_text() && !d.get().0.is_native() {
+                let native = d.get().native();
+                if native.is_promotion(out) {
+                    return Bound::new(type1.py(), native);
+                }
+            }
+        }
+    }
     Bound::new(type1.py(), PyDType::from(out))
 }
 
@@ -222,7 +293,7 @@ pub fn min_scalar_type(a: &Obj<'_>) -> PyResult<PyDType> {
 }
 
 #[pyfunction]
-pub fn _common_type(dtypes: Vec<Obj<'_>>) -> PyResult<PyDType> {
+pub fn _common_type(#[pyo3(from_py_with = sized)] dtypes: Vec<Obj<'_>>) -> PyResult<PyDType> {
     let dtypes = dtypes.iter().map(to_dtype).collect::<PyResult<Vec<_>>>()?;
     let d = numers::common_type(&dtypes)
         .map_err(|_| PyTypeError::new_err("can't get common type for non-numeric array"))?;
@@ -231,21 +302,23 @@ pub fn _common_type(dtypes: Vec<Obj<'_>>) -> PyResult<PyDType> {
 
 /// Whether two arrays have an element in common.
 #[pyfunction]
-#[pyo3(signature = (a, b, /, max_work=-1))]
-pub fn shares_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: isize) -> PyResult<bool> {
-    let (x, y) = (to_array(a, None)?.0, to_array(b, None)?.0);
+#[pyo3(signature = (a, b, /, max_work=Some(-1)))]
+pub fn shares_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: Option<isize>) -> PyResult<bool> {
+    let (x, y) = (to_array_kept(a, None)?.0, to_array_kept(b, None)?.0);
     let _ = max_work; // the exact answer never takes long enough to give up
     Ok(a.py().detach(|| x.shares_memory(&y)))
 }
 
 /// Whether two arrays might have an element in common: whether the memory they span overlaps.
 #[pyfunction]
-#[pyo3(signature = (a, b, /, max_work=0))]
-pub fn may_share_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: isize) -> PyResult<bool> {
-    if max_work != 0 {
+#[pyo3(signature = (a, b, /, max_work=None))]
+pub fn may_share_memory(a: &Obj<'_>, b: &Obj<'_>, max_work: Option<isize>) -> PyResult<bool> {
+    if max_work.is_some_and(|w| w != 0) {
         return shares_memory(a, b, max_work);
     }
-    Ok(to_array(a, None)?.0.may_share_memory(&to_array(b, None)?.0))
+    Ok(to_array_kept(a, None)?
+        .0
+        .may_share_memory(&to_array_kept(b, None)?.0))
 }
 
 /// An array on the memory of any object with `__dlpack__`.
@@ -342,10 +415,15 @@ pub fn can_cast(from_: &Obj<'_>, to: &Obj<'_>, casting: &str) -> PyResult<bool> 
             "can_cast() does not support Python ints, floats, and complex because the result used to depend on the value.",
         ));
     }
+    if from_.is_none() || to.is_none() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "did not understand one of the types; 'None' not accepted",
+        ));
+    }
     let rule = Casting::parse(casting).map_err(|_| {
-        PyValueError::new_err(
-            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', or 'unsafe'",
-        )
+        PyValueError::new_err(format!(
+            "casting must be one of 'no', 'equiv', 'safe', 'same_kind', 'unsafe' (got '{casting}')"
+        ))
     })?;
     Ok(numers::can_cast(dtype_arg(from_)?, to_dtype(to)?, rule))
 }
@@ -385,6 +463,8 @@ pub fn result_type<'py>(py: Python<'py>, args: Vec<Obj<'py>>) -> PyResult<Bound<
     use numers::dtype::Operand;
     if let [only] = &args[..]
         && let Ok(d) = only.cast::<PyDType>()
+        && d.get().0.is_native()
+        && d.get().0.fields().is_none()
     {
         return Ok(d.clone());
     }
@@ -394,6 +474,19 @@ pub fn result_type<'py>(py: Python<'py>, args: Vec<Obj<'py>>) -> PyResult<Bound<
             Some(w) => w,
             None => Operand::Array(dtype_arg(a)?),
         });
+    }
+    // Next to anything but a time, a Python int counts for its kind only (NEP 50): its value
+    // is not looked at.
+    if ops.len() > 1
+        && !ops
+            .iter()
+            .any(|o| matches!(o, Operand::Array(d) if d.is_time()))
+    {
+        for o in &mut ops {
+            if matches!(o, Operand::Int(_)) {
+                *o = Operand::Int(0);
+            }
+        }
     }
     let out =
         numers::dtype::result_type(&ops).map_err(|e| crate::error::to_py(py, e, "result_type"))?;

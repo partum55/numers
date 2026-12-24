@@ -4,14 +4,15 @@
 
 use pyo3::exceptions::{PyRuntimeError, PyRuntimeWarning, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 use numers::math_fn::{self, Bins, ConvolveMode, Spacing};
 use numers::{Array, DType};
 
 use crate::array::{PyArray, result};
-use crate::convert::to_array;
-use crate::error::guard;
+use crate::convert::{sized, to_array, to_array_kept};
+use crate::error::{capture, deprecated, guard, signal};
+use crate::ffi::shared_mut;
 use crate::methods::{dtype_opt, write_out};
 use crate::scalar::infer;
 
@@ -19,6 +20,11 @@ type Obj<'py> = Bound<'py, PyAny>;
 
 fn arr(o: &Obj<'_>) -> PyResult<Array> {
     Ok(to_array(o, None)?.0)
+}
+
+/// `o` as an array in the byte order it has, for what keeps it.
+fn kept(o: &Obj<'_>) -> PyResult<Array> {
+    Ok(to_array_kept(o, None)?.0)
 }
 
 fn opt(o: Option<&Obj<'_>>) -> PyResult<Option<Array>> {
@@ -33,9 +39,10 @@ fn floats(o: &Obj<'_>) -> PyResult<Vec<f64>> {
         false => numers::Casting::Unsafe,
     };
     let f = guard(o.py(), "astype", || {
-        numers::manip::astype_with(&a, DType::F64, numers::CopyOrder::C, casting, true)
+        numers::manip::astype_with(&a, DType::F64, numers::CopyOrder::C, casting, true)?
+            .try_copy(numers::Order::C)
     })?;
-    Ok(f.copy(numers::Order::C).to_vec::<f64>().unwrap_or_default())
+    Ok(f.to_vec::<f64>().unwrap_or_default())
 }
 
 fn tuple(py: Python<'_>, parts: Vec<Py<PyAny>>) -> PyResult<Py<PyAny>> {
@@ -138,6 +145,13 @@ pub fn _unary(
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
     let a = arr(x)?;
+    if kind == "fix" {
+        deprecated(
+            py,
+            "numpy.fix is deprecated. Use numpy.trunc instead, which is faster and follows the \
+             Array API standard.",
+        )?;
+    }
     let r = guard(py, kind, || match kind {
         "isposinf" => math_fn::isposinf(&a),
         "isneginf" => math_fn::isneginf(&a),
@@ -156,12 +170,24 @@ pub fn _unary(
     new(py, r)
 }
 
+/// Whether the `dtype.type` of `x` is complex, as NumPy reads an object that has a dtype of its own;
+/// else whether the array made of `x` is.
+fn complex_obj(x: &Obj<'_>) -> PyResult<bool> {
+    if !x.is_instance_of::<PyArray>()
+        && let Ok(scalar) = x.getattr("dtype").and_then(|d| d.getattr("type"))
+    {
+        let complex = x.py().import("numers")?.getattr("complexfloating")?;
+        return scalar.cast::<PyType>()?.is_subclass(&complex);
+    }
+    Ok(numers::complex::iscomplexobj(&arr(x)?))
+}
+
 /// Whether the input has a complex dtype.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.iscomplexobj.html
 #[pyfunction]
 pub fn iscomplexobj(x: &Obj<'_>) -> PyResult<bool> {
-    Ok(numers::complex::iscomplexobj(&arr(x)?))
+    complex_obj(x)
 }
 
 /// Whether the input does not have a complex dtype.
@@ -169,7 +195,7 @@ pub fn iscomplexobj(x: &Obj<'_>) -> PyResult<bool> {
 /// See https://numpy.org/doc/stable/reference/generated/numpy.isrealobj.html
 #[pyfunction]
 pub fn isrealobj(x: &Obj<'_>) -> PyResult<bool> {
-    Ok(numers::complex::isrealobj(&arr(x)?))
+    Ok(!complex_obj(x)?)
 }
 
 /// The real part if all imaginary parts are close to zero, else the input.
@@ -178,7 +204,7 @@ pub fn isrealobj(x: &Obj<'_>) -> PyResult<bool> {
 #[pyfunction]
 #[pyo3(signature = (a, tol=100.0))]
 pub fn real_if_close(py: Python<'_>, a: &Obj<'_>, tol: f64) -> PyResult<Py<PyAny>> {
-    let x = arr(a)?;
+    let x = kept(a)?;
     let r = guard(py, "real_if_close", || math_or_self(&x, tol))?;
     new(py, r)
 }
@@ -200,10 +226,10 @@ pub fn nan_to_num(
     posinf: Option<f64>,
     neginf: Option<f64>,
 ) -> PyResult<Py<PyAny>> {
-    let a = arr(x)?;
+    let a = kept(x)?;
     if !copy {
         guard(py, "nan_to_num", || {
-            math_fn::nan_to_num_in_place(&a, nan, posinf, neginf)
+            math_fn::nan_to_num_in_place(shared_mut(&a), nan, posinf, neginf)
         })?;
         return Ok(x.clone().unbind());
     }
@@ -257,6 +283,9 @@ pub fn diff(
     prepend: Option<&Obj<'_>>,
     append: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    if n == 0 {
+        return Ok(a.clone().unbind()); // NumPy gives the argument itself back
+    }
     let n = usize::try_from(n)
         .map_err(|_| PyValueError::new_err(format!("order must be non-negative but got {n}")))?;
     let (x, pre, app) = (arr(a)?, opt(prepend)?, opt(append)?);
@@ -288,19 +317,12 @@ pub fn ediff1d(
     )
 }
 
-/// The gradient of an n-D array, by central differences.
-///
-/// See https://numpy.org/doc/stable/reference/generated/numpy.gradient.html
-#[pyfunction]
-#[pyo3(signature = (f, *varargs, axis=None, edge_order=1))]
-pub fn gradient(
-    py: Python<'_>,
-    f: &Obj<'_>,
+/// The axes and the spacing along each of them of a call of `gradient`.
+pub(crate) fn gradient_args(
+    a: &Array,
     varargs: &Bound<'_, PyTuple>,
     axis: Option<&Obj<'_>>,
-    edge_order: usize,
-) -> PyResult<Py<PyAny>> {
-    let a = arr(f)?;
+) -> PyResult<(Vec<isize>, Vec<Spacing>)> {
     let axes: Vec<isize> = match crate::array::axes_of(axis)? {
         Some(v) => v,
         None => (0..a.ndim() as isize).collect(),
@@ -326,6 +348,23 @@ pub fn gradient(
     if spacing.is_empty() {
         spacing = vec![Spacing::Uniform(1.0); axes.len()];
     }
+    Ok((axes, spacing))
+}
+
+/// The gradient of an n-D array, by central differences.
+///
+/// See https://numpy.org/doc/stable/reference/generated/numpy.gradient.html
+#[pyfunction]
+#[pyo3(signature = (f, *varargs, axis=None, edge_order=1))]
+pub fn gradient(
+    py: Python<'_>,
+    f: &Obj<'_>,
+    varargs: &Bound<'_, PyTuple>,
+    axis: Option<&Obj<'_>>,
+    edge_order: usize,
+) -> PyResult<Py<PyAny>> {
+    let a = kept(f)?;
+    let (axes, spacing) = gradient_args(&a, varargs, axis)?;
     let parts = guard(py, "gradient", || {
         math_fn::gradient(&a, &spacing, &axes, edge_order)
     })?;
@@ -354,13 +393,11 @@ pub fn trapezoid(
     let (ya, xa) = (arr(y)?, opt(x)?);
     new(
         py,
-        guard(py, "trapezoid", || {
-            math_fn::trapezoid(&ya, xa.as_ref(), dx, axis)
-        })?,
+        guard(py, "add", || math_fn::trapezoid(&ya, xa.as_ref(), dx, axis))?,
     )
 }
 
-fn conv_mode(m: &Obj<'_>) -> PyResult<ConvolveMode> {
+pub(crate) fn conv_mode(m: &Obj<'_>) -> PyResult<ConvolveMode> {
     if let Ok(i) = m.extract::<i64>() {
         return match i {
             0 => Ok(ConvolveMode::Valid),
@@ -472,16 +509,16 @@ pub fn interp(
 
 /// Runs `f`, with NumPy's warning if there were no degrees of freedom to divide by.
 fn covariance(py: Python<'_>, f: impl FnOnce() -> numers::Result<Array> + Send) -> PyResult<Array> {
-    let (r, events) = py.detach(|| numers::capture_events(f));
-    let category = py.get_type::<PyRuntimeWarning>();
-    let flags = events.iter().map(|e| e.flags);
-    if flags.clone().any(|f| f.contains(numers::FpFlags::DIVIDE)) {
-        for msg in [
-            c"Degrees of freedom <= 0 for slice",
-            c"divide by zero encountered in divide",
-        ] {
-            PyErr::warn(py, &category, msg, 1)?;
-        }
+    let (r, events) = capture(py, usize::MAX, f);
+    if events
+        .iter()
+        .any(|e| e.flags.contains(numers::FpFlags::DIVIDE))
+    {
+        let msg = c"Degrees of freedom <= 0 for slice";
+        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), msg, 1)?;
+    }
+    if r.is_ok() {
+        signal(py, "divide", events)?;
     }
     r.map_err(|e| crate::error::to_py(py, e, "divide"))
 }
@@ -635,15 +672,34 @@ fn bins_of<'a>(b: &Obj<'_>, edges: &'a mut Option<Array>) -> PyResult<Bins<'a>> 
     Ok(Bins::Array(edges.as_ref().expect("just set")))
 }
 
+fn estimator_takes_no_weights(bins: Option<&Obj<'_>>, weights: Option<&Obj<'_>>) -> PyResult<()> {
+    if weights.is_some_and(|w| !w.is_none()) && bins.is_some_and(|b| b.is_instance_of::<PyString>())
+    {
+        return Err(PyTypeError::new_err(
+            "Automated estimation of the number of bins is not supported for weighted data",
+        ));
+    }
+    Ok(())
+}
+
 fn range_of(r: Option<&Obj<'_>>) -> PyResult<Option<(f64, f64)>> {
     let Some(r) = r.filter(|r| !r.is_none()) else {
         return Ok(None);
     };
-    let ends: Vec<f64> = r.extract()?;
+    let ends: Vec<f64> = sized(r)?;
     match ends[..] {
         [lo, hi] => Ok(Some((lo, hi))),
         _ => Err(PyValueError::new_err("range must have two elements")),
     }
+}
+
+/// The warning for booleans, which the core bins as `uint8`.
+fn bool_input(py: Python<'_>, a: Array) -> PyResult<Array> {
+    if a.dtype() == numers::DType::Bool {
+        let msg = c"Converting input from bool to <class 'numpy.uint8'> for compatibility.";
+        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), msg, 1)?;
+    }
+    Ok(a)
 }
 
 /// The histogram of some data.
@@ -659,7 +715,8 @@ pub fn histogram(
     density: Option<bool>,
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let x = arr(a)?;
+    estimator_takes_no_weights(bins, weights)?;
+    let x = bool_input(py, arr(a)?)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {
         Some(b) => bins_of(b, &mut held)?,
@@ -685,12 +742,8 @@ pub fn histogram_bin_edges(
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     // Weights do not move the edges; only the estimators cannot take them.
-    if weights.is_some() && bins.is_some_and(|b| b.is_instance_of::<PyString>()) {
-        return Err(PyTypeError::new_err(
-            "Automated estimation of the number of bins is not supported for weighted data",
-        ));
-    }
-    let x = arr(a)?;
+    estimator_takes_no_weights(bins, weights)?;
+    let x = bool_input(py, arr(a)?)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {
         Some(b) => bins_of(b, &mut held)?,
@@ -705,18 +758,44 @@ pub fn histogram_bin_edges(
     )
 }
 
-/// `histogramdd(sample, bins)` with `sample` a sequence of D 1-d arrays (`histogram2d` in Python).
+/// `histogramdd(sample, bins)`, and `histogram2d` in Python.
 #[pyfunction]
-#[pyo3(signature = (samples, bins, range=None, density=false, weights=None))]
+#[pyo3(signature = (sample, bins, range=None, density=false, weights=None))]
 pub fn _histogramdd(
     py: Python<'_>,
-    samples: Vec<Bound<'_, PyAny>>,
-    bins: Vec<Bound<'_, PyAny>>,
-    range: Option<Vec<Option<Bound<'_, PyAny>>>>,
+    sample: &Obj<'_>,
+    bins: &Obj<'_>,
+    #[pyo3(from_py_with = sized)] range: Option<Vec<Option<Bound<'_, PyAny>>>>,
     density: bool,
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let xs = samples.iter().map(arr).collect::<PyResult<Vec<_>>>()?;
+    let table = sample.hasattr("shape")? && sample.getattr("shape")?.len()? == 2;
+    let x = arr(sample)?;
+    let xs = guard(py, "histogramdd", || {
+        math_fn::histogramdd_coordinates(&x, table)
+    })?;
+    // One number of bins or estimator is for every coordinate.
+    let bins: Vec<Bound<'_, PyAny>> =
+        match bins.is_instance_of::<PyString>() || !bins.hasattr("__len__")? {
+            true => vec![bins.clone(); xs.len()],
+            false => bins.try_iter()?.collect::<PyResult<_>>()?,
+        };
+    let counts = bins
+        .iter()
+        .map(|b| {
+            if b.is_instance_of::<PyString>() {
+                return Ok(None);
+            }
+            let b = arr(b)?;
+            Ok(match b.ndim() {
+                0 => b.get_scalar(&[]).ok().and_then(|s| s.to_f64()),
+                _ => None,
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    guard(py, "histogramdd", || {
+        math_fn::check_histogramdd_bins(xs.len(), &counts)
+    })?;
     // `None` for one axis: the range of its samples.
     let range = match range {
         None => None,

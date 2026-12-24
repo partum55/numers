@@ -6,19 +6,24 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pyo3::exceptions::{
-    PyAttributeError, PyNotImplementedError, PyRuntimeWarning, PyTypeError, PyUserWarning,
-    PyValueError,
+    PyAttributeError, PyNotImplementedError, PyOverflowError, PyRuntimeWarning, PyTypeError,
+    PyUserWarning, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyFloat, PyString, PyTuple, PyType};
 
-use numers::random::{BitGenerator, IntParam, LAM_MAX, Mt19937, MvNormMethod, Param, RandomState};
+use numers::ArrayMut;
+use numers::random::{
+    BitGenerator, IntParam, LAM_MAX, Mt19937, MvNormMethod, Param, Pcg64Dxsm, Philox, RandomState,
+    Sfc64,
+};
 use numers::{Array, DType, Generator, Pcg64, SeedSequence};
 
 use crate::array::{PyArray, result};
-use crate::convert::{shape_of, to_array};
+use crate::convert::{check_len, shape_of, to_array, to_array_kept};
 use crate::dtype::to_dtype;
 use crate::error::{guard, repr, to_py};
+use crate::ffi::shared_mut;
 use crate::scalar::builtin;
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -28,6 +33,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBitGenerator>()?;
     m.add_class::<PyPcg64>()?;
     m.add_class::<PyMt19937>()?;
+    m.add_class::<PyPcg64Dxsm>()?;
+    m.add_class::<PyPhilox>()?;
+    m.add_class::<PySfc64>()?;
     m.add_class::<PyGenerator>()?;
     m.add_class::<crate::random_legacy::PyRandomState>()
 }
@@ -55,8 +63,16 @@ fn words(obj: &Obj<'_>) -> PyResult<Vec<u32>> {
             .collect());
     }
     let mut out = Vec::new();
+    check_len(obj)?;
     for item in obj.try_iter().map_err(|_| not_int(obj))? {
-        out.extend(words(&item?)?);
+        let item = item?;
+        let nested = !item.is_instance_of::<PyString>() && item.hasattr("__len__")?;
+        if nested && item.call_method0("__index__").is_err() {
+            return Err(PyTypeError::new_err(
+                "SeedSequence does not accept nested sequences.",
+            ));
+        }
+        out.extend(words(&item)?);
     }
     Ok(out)
 }
@@ -98,6 +114,9 @@ impl PySeedSequence {
             .transpose()?
             .unwrap_or_default();
         let given = entropy.as_ref().map(words).transpose()?;
+        guard(py, "SeedSequence", || {
+            numers::memory::fits::<u32>(pool_size)
+        })?;
         let mut inner = SeedSequence::from_words(given, key, pool_size);
         inner.n_children_spawned = n_children_spawned;
         let entropy = match entropy {
@@ -160,6 +179,9 @@ impl PySeedSequence {
         n_words: usize,
         dtype: Option<&Obj<'_>>,
     ) -> PyResult<PyArray> {
+        guard(py, "generate_state", || {
+            numers::memory::fits::<u64>(n_words)
+        })?;
         let s = &self.inner;
         let a = match dtype.map(to_dtype).transpose()?.unwrap_or(DType::U32) {
             DType::U32 => guard(py, "generate_state", || {
@@ -173,14 +195,18 @@ impl PySeedSequence {
         Ok(PyArray::new(a))
     }
 
-    fn spawn(&mut self, py: Python<'_>, n_children: usize) -> Vec<PySeedSequence> {
-        let kids = self.inner.spawn(n_children);
-        kids.into_iter()
+    fn spawn(&mut self, py: Python<'_>, n_children: isize) -> PyResult<Vec<PySeedSequence>> {
+        let n = usize::try_from(n_children)
+            .map_err(|_| PyValueError::new_err("n_children must be non-negative"))?;
+        guard(py, "spawn", || numers::memory::fits::<[u64; 32]>(n))?;
+        let kids = self.inner.spawn(n);
+        Ok(kids
+            .into_iter()
             .map(|inner| PySeedSequence {
                 inner,
                 entropy: self.entropy.clone_ref(py),
             })
-            .collect()
+            .collect())
     }
 
     fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Bound<'py, PyAny>, (Py<PyAny>,))> {
@@ -276,6 +302,18 @@ impl PyBitGenerator {
     }
 }
 
+/// `jumped`, as NumPy: a fresh, unseeded bit generator given the jumped state.
+fn jump<'py, T: pyo3::PyClass<BaseType = PyBitGenerator>>(
+    slf: &Bound<'py, T>,
+    f: impl FnOnce(BitGenerator) -> PyResult<BitGenerator>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = slf.py();
+    let rng = f(slf.as_super().get().rng(py))?;
+    let next = slf.as_any().get_type().call0()?;
+    next.cast::<PyBitGenerator>()?.get().set_rng(py, rng);
+    Ok(next)
+}
+
 /// The state `numpy.random.seed(seed)` gives: an int, an array of ints, or `None` for the OS.
 fn legacy_mt19937(py: Python<'_>, seed: Option<&Obj<'_>>) -> PyResult<Mt19937> {
     let Some(seed) = seed else {
@@ -302,6 +340,9 @@ pub fn rng_name(rng: &BitGenerator) -> &'static str {
     match rng {
         BitGenerator::Pcg64(_) => "PCG64",
         BitGenerator::Mt19937(_) => "MT19937",
+        BitGenerator::Pcg64Dxsm(_) => "PCG64DXSM",
+        BitGenerator::Philox(_) => "Philox",
+        BitGenerator::Sfc64(_) => "SFC64",
     }
 }
 
@@ -310,12 +351,35 @@ pub fn state_dict<'py>(py: Python<'py>, rng: &BitGenerator) -> PyResult<Bound<'p
     let (d, inner) = (PyDict::new(py), PyDict::new(py));
     d.set_item("bit_generator", rng_name(rng))?;
     d.set_item("state", &inner)?;
+    let words = |v: &[u64]| {
+        let a = guard(py, "state", || Array::from_vec(v.to_vec(), &[v.len()]))?;
+        Py::new(py, PyArray::new(a))
+    };
+    let half = |has: bool, value: u32| {
+        d.set_item("has_uint32", i32::from(has))?;
+        d.set_item("uinteger", value)
+    };
     match rng {
         BitGenerator::Pcg64(r) => {
             inner.set_item("state", r.state)?;
             inner.set_item("inc", r.inc)?;
-            d.set_item("has_uint32", i32::from(r.has_uint32))?;
-            d.set_item("uinteger", r.uinteger)?;
+            half(r.has_uint32, r.uinteger)?;
+        }
+        BitGenerator::Pcg64Dxsm(r) => {
+            inner.set_item("state", r.state)?;
+            inner.set_item("inc", r.inc)?;
+            half(r.has_uint32, r.uinteger)?;
+        }
+        BitGenerator::Sfc64(r) => {
+            inner.set_item("state", words(&r.state)?)?;
+            half(r.has_uint32, r.uinteger)?;
+        }
+        BitGenerator::Philox(r) => {
+            inner.set_item("counter", words(&r.counter)?)?;
+            inner.set_item("key", words(&r.key)?)?;
+            d.set_item("buffer", words(&r.buffer)?)?;
+            d.set_item("buffer_pos", r.buffer_pos)?;
+            half(r.has_uint32, r.uinteger)?;
         }
         BitGenerator::Mt19937(r) => {
             let (key, pos) = r.state();
@@ -340,12 +404,35 @@ pub fn restore(rng: &mut BitGenerator, value: &Obj<'_>) -> PyResult<()> {
         )));
     }
     let st = value.get_item("state")?;
+    let half = || -> PyResult<(bool, u32)> {
+        let has = value.get_item("has_uint32")?.extract::<i64>()? != 0;
+        Ok((has, value.get_item("uinteger")?.extract()?))
+    };
     match rng {
         BitGenerator::Pcg64(r) => {
             r.state = st.get_item("state")?.extract()?;
             r.inc = st.get_item("inc")?.extract()?;
-            r.has_uint32 = value.get_item("has_uint32")?.extract::<i64>()? != 0;
-            r.uinteger = value.get_item("uinteger")?.extract()?;
+            (r.has_uint32, r.uinteger) = half()?;
+        }
+        BitGenerator::Pcg64Dxsm(r) => {
+            r.state = st.get_item("state")?.extract()?;
+            r.inc = st.get_item("inc")?.extract()?;
+            (r.has_uint32, r.uinteger) = half()?;
+        }
+        BitGenerator::Sfc64(r) => {
+            r.state = state_words(&st.get_item("state")?)?;
+            (r.has_uint32, r.uinteger) = half()?;
+        }
+        BitGenerator::Philox(r) => {
+            r.counter = state_words(&st.get_item("counter")?)?;
+            r.key = state_words(&st.get_item("key")?)?;
+            r.buffer = state_words(&value.get_item("buffer")?)?;
+            let pos: i64 = value.get_item("buffer_pos")?.extract()?;
+            r.buffer_pos = usize::try_from(pos)
+                .ok()
+                .filter(|p| (1..=4).contains(p))
+                .ok_or_else(|| PyValueError::new_err("buffer_pos must be between 1 and 4"))?;
+            (r.has_uint32, r.uinteger) = half()?;
         }
         BitGenerator::Mt19937(r) => {
             let (key, pos) = (arr(&st.get_item("key")?)?, st.get_item("pos")?);
@@ -357,6 +444,18 @@ pub fn restore(rng: &mut BitGenerator, value: &Obj<'_>) -> PyResult<()> {
         }
     }
     Ok(())
+}
+
+fn u64s(a: &Array) -> numers::Result<Vec<u64>> {
+    Ok(a.astype(DType::U64)?.to_vec().expect("uint64"))
+}
+
+/// `N` words of the state of a bit generator.
+fn state_words<const N: usize>(v: &Obj<'_>) -> PyResult<[u64; N]> {
+    let a = arr(v)?;
+    guard(v.py(), "state", || u64s(&a))?
+        .try_into()
+        .map_err(|_| PyValueError::new_err(format!("state must have {N} elements")))
 }
 
 /// A Python int modulo 2**128, as NumPy's `advance` takes it.
@@ -382,6 +481,13 @@ impl PyBitGenerator {
         lock(&self.seed_seq).as_ref().map(|s| s.clone_ref(py))
     }
 
+    fn __getstate__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyDict>, Option<Py<PySeedSequence>>)> {
+        Ok((self.state(py)?, self.seed_seq(py)))
+    }
+
     #[getter]
     fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         state_dict(py, &self.rng(py))
@@ -396,25 +502,6 @@ impl PyBitGenerator {
         }
         self.set_rng(value.py(), rng);
         Ok(())
-    }
-
-    #[pyo3(signature = (jumps=None))]
-    fn jumped<'py>(
-        slf: &Bound<'py, Self>,
-        jumps: Option<&Obj<'py>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
-        let rng = match slf.get().rng(py) {
-            BitGenerator::Pcg64(r) => r.jumped(jumps.map_or(Ok(1), wrap128)?).into(),
-            BitGenerator::Mt19937(r) => {
-                let n: i64 = jumps.map_or(Ok(1), |j| j.extract())?;
-                r.jumped(usize::try_from(n).unwrap_or(0)).into()
-            }
-        };
-        // As NumPy: a fresh, unseeded bit generator given the jumped state.
-        let next = slf.get_type().call0()?;
-        next.cast::<Self>()?.get().set_rng(py, rng);
-        Ok(next)
     }
 
     #[pyo3(signature = (size=None, output=true))]
@@ -434,12 +521,12 @@ impl PyBitGenerator {
         sample(py, a, sz.is_none())
     }
 
-    fn spawn<'py>(slf: &Bound<'py, Self>, n_children: usize) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    fn spawn<'py>(slf: &Bound<'py, Self>, n_children: isize) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let py = slf.py();
         let seq = slf.get().seed_seq(py).ok_or_else(|| {
             PyTypeError::new_err("The underlying SeedSequence does not implement spawning.")
         })?;
-        let kids = seq.bind(py).borrow_mut().spawn(py, n_children);
+        let kids = seq.bind(py).borrow_mut().spawn(py, n_children)?;
         kids.into_iter()
             .map(|s| slf.get_type().call1((s,)))
             .collect()
@@ -498,6 +585,18 @@ impl PyPcg64 {
         });
         Ok(slf)
     }
+
+    /// A copy of the bit generator whose state is `jumps` jumps ahead.
+    #[pyo3(signature = (jumps=None))]
+    fn jumped<'py>(
+        slf: &Bound<'py, Self>,
+        jumps: Option<&Obj<'py>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        jump(slf, |rng| match rng {
+            BitGenerator::Pcg64(r) => Ok(r.jumped(jumps.map_or(Ok(1), wrap128)?).into()),
+            other => Ok(other),
+        })
+    }
 }
 
 /// `numpy.random.MT19937`.
@@ -515,6 +614,161 @@ impl PyMt19937 {
 
     fn _legacy_seeding(slf: &Bound<'_, Self>, seed: Option<&Obj<'_>>) -> PyResult<()> {
         slf.as_super().get().legacy_seed(slf.py(), seed)
+    }
+
+    /// A copy of the bit generator whose state is `jumps` jumps ahead.
+    #[pyo3(signature = (jumps=None))]
+    fn jumped<'py>(
+        slf: &Bound<'py, Self>,
+        jumps: Option<&Obj<'py>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        jump(slf, |rng| match rng {
+            BitGenerator::Mt19937(r) => {
+                let n: i64 = jumps.map_or(Ok(1), |j| j.extract())?;
+                Ok(r.jumped(usize::try_from(n).unwrap_or(0)).into())
+            }
+            other => Ok(other),
+        })
+    }
+}
+
+/// `numpy.random.PCG64DXSM`.
+#[pyclass(name = "PCG64DXSM", module = "numers.random", extends = PyBitGenerator, subclass, frozen)]
+pub struct PyPcg64Dxsm;
+
+#[pymethods]
+impl PyPcg64Dxsm {
+    #[new]
+    #[pyo3(signature = (seed=None))]
+    fn new(py: Python<'_>, seed: Option<Obj<'_>>) -> PyResult<PyClassInitializer<Self>> {
+        let base = PyBitGenerator::from_seed(py, seed, Pcg64Dxsm::from_seed_sequence)?;
+        Ok(PyClassInitializer::from(base).add_subclass(PyPcg64Dxsm))
+    }
+
+    /// Steps `delta` draws ahead.
+    fn advance<'py>(slf: Bound<'py, Self>, delta: &Obj<'_>) -> PyResult<Bound<'py, Self>> {
+        let d = wrap128(delta)?;
+        slf.as_super().get().with(slf.py(), |s| {
+            if let BitGenerator::Pcg64Dxsm(r) = &mut s.generator.rng {
+                r.advance(d);
+            }
+        });
+        Ok(slf)
+    }
+
+    /// A copy of the bit generator whose state is `jumps` jumps ahead.
+    #[pyo3(signature = (jumps=None))]
+    fn jumped<'py>(
+        slf: &Bound<'py, Self>,
+        jumps: Option<&Obj<'py>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        jump(slf, |rng| match rng {
+            BitGenerator::Pcg64Dxsm(r) => Ok(r.jumped(jumps.map_or(Ok(1), wrap128)?).into()),
+            other => Ok(other),
+        })
+    }
+}
+
+/// `numpy.random.SFC64`.
+#[pyclass(name = "SFC64", module = "numers.random", extends = PyBitGenerator, subclass, frozen)]
+pub struct PySfc64;
+
+#[pymethods]
+impl PySfc64 {
+    #[new]
+    #[pyo3(signature = (seed=None))]
+    fn new(py: Python<'_>, seed: Option<Obj<'_>>) -> PyResult<PyClassInitializer<Self>> {
+        let base = PyBitGenerator::from_seed(py, seed, Sfc64::from_seed_sequence)?;
+        Ok(PyClassInitializer::from(base).add_subclass(PySfc64))
+    }
+}
+
+/// `numpy.random.Philox`.
+#[pyclass(name = "Philox", module = "numers.random", extends = PyBitGenerator, subclass, frozen)]
+pub struct PyPhilox;
+
+/// `N` words, the least significant first, of an int that fits them or of an array of `N` ints.
+fn int_or_words<const N: usize>(name: &str, v: &Obj<'_>) -> PyResult<[u64; N]> {
+    let py = v.py();
+    if let Ok(n) = v.call_method0("__index__") {
+        let bytes = n.call_method1("to_bytes", (8 * N, "little"));
+        let bytes: Vec<u8> = bytes
+            .map_err(|_| {
+                PyValueError::new_err(format!(
+                    "{name} must be positive and less than 2**{}.",
+                    64 * N
+                ))
+            })?
+            .extract()?;
+        let mut out = [0; N];
+        for (w, b) in out.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *w = u64::from_le_bytes(*b);
+        }
+        return Ok(out);
+    }
+    let a = arr(v)?;
+    if a.shape() != [N] {
+        return Err(PyValueError::new_err(format!(
+            "{name} must have {N} elements when using array form"
+        )));
+    }
+    guard(py, name, || u64s(&a)).map(|v| v.try_into().expect("N elements"))
+}
+
+#[pymethods]
+impl PyPhilox {
+    #[new]
+    #[pyo3(signature = (seed=None, counter=None, key=None))]
+    fn new(
+        py: Python<'_>,
+        seed: Option<Obj<'_>>,
+        counter: Option<&Obj<'_>>,
+        key: Option<&Obj<'_>>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        if seed.is_some() && key.is_some() {
+            return Err(PyValueError::new_err("seed and key cannot be both used"));
+        }
+        let counter = counter.map_or(Ok([0; 4]), |c| int_or_words("counter", c))?;
+        let key = key.map(|k| int_or_words("key", k)).transpose()?;
+        let base = PyBitGenerator::from_seed(py, seed, |seq| match key {
+            Some(key) => Philox::new(counter, key),
+            None => {
+                let mut rng = Philox::from_seed_sequence(seq);
+                rng.counter = counter;
+                rng
+            }
+        })?;
+        if key.is_some() {
+            *lock(&base.seed_seq) = None;
+        }
+        Ok(PyClassInitializer::from(base).add_subclass(PyPhilox))
+    }
+
+    /// Adds `delta` to the 256-bit counter.
+    fn advance<'py>(slf: Bound<'py, Self>, delta: &Obj<'_>) -> PyResult<Bound<'py, Self>> {
+        let below = slf.py().eval(c"(1 << 256) - 1", None, None)?;
+        let d = delta
+            .call_method0("__index__")?
+            .call_method1("__and__", (below,))?;
+        let d = int_or_words("delta", &d)?;
+        slf.as_super().get().with(slf.py(), |s| {
+            if let BitGenerator::Philox(r) = &mut s.generator.rng {
+                r.advance(d);
+            }
+        });
+        Ok(slf)
+    }
+
+    /// A copy of the bit generator whose state is `jumps` jumps ahead.
+    #[pyo3(signature = (jumps=None))]
+    fn jumped<'py>(
+        slf: &Bound<'py, Self>,
+        jumps: Option<&Obj<'py>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        jump(slf, |rng| match rng {
+            BitGenerator::Philox(r) => Ok(r.jumped(jumps.map_or(Ok(1), wrap128)?).into()),
+            other => Ok(other),
+        })
     }
 }
 
@@ -589,7 +843,11 @@ fn fp(o: &Obj<'_>) -> PyResult<F> {
     {
         return Ok(F::S(v));
     }
-    Ok(F::A(to_array(o, None)?.0))
+    match to_array(o, None) {
+        // A list with `2**64` in it is one of floats here.
+        Err(e) if e.is_instance_of::<PyOverflowError>(o.py()) => Ok(F::A(floats(o)?)),
+        a => Ok(F::A(a?.0)),
+    }
 }
 
 /// `fp` of an optional argument, `default` when it is missing.
@@ -601,6 +859,8 @@ fn fpd(o: Option<&Obj<'_>>, default: f64) -> PyResult<F> {
 pub enum I {
     S(i128),
     A(Array),
+    /// A sequence with numbers that no integer dtype holds.
+    Wide(Vec<i128>, [usize; 1]),
 }
 
 impl<'py> FromPyObject<'_, 'py> for I {
@@ -616,6 +876,7 @@ impl I {
         match self {
             I::S(v) => IntParam::Wide(*v),
             I::A(a) => IntParam::Array(a),
+            I::Wide(v, shape) => IntParam::WideArray(v, shape),
         }
     }
 }
@@ -641,7 +902,16 @@ fn ints(o: &Obj<'_>, truncate: bool) -> PyResult<I> {
     {
         return Ok(I::S(v));
     }
-    let a = to_array(o, None)?.0;
+    let a = match to_array(o, None) {
+        Ok(a) => a.0,
+        // `-2**63 - 1` or `2**64` in a list is out of bounds or an open end, not a bad array.
+        Err(e) if e.is_instance_of::<PyOverflowError>(o.py()) => {
+            let v: Vec<i128> = o.extract().map_err(|_| e)?;
+            let shape = [v.len()];
+            return Ok(I::Wide(v, shape));
+        }
+        Err(e) => return Err(e),
+    };
     Ok(I::A(if truncate && a.dtype().kind_char() == 'f' {
         guard(o.py(), "astype", || a.astype(DType::I64))?
     } else {
@@ -659,6 +929,29 @@ pub fn int_like(o: &Obj<'_>) -> Option<i64> {
 
 pub fn arr(o: &Obj<'_>) -> PyResult<Array> {
     Ok(to_array(o, None)?.0)
+}
+
+/// `p` of `choice`, cast to `float64` as NumPy casts it. `float16` and `float32` keep their dtype,
+/// which sets how close to 1 the sum has to be.
+pub fn weights(p: &Obj<'_>) -> PyResult<Array> {
+    match arr(p) {
+        Ok(a) if matches!(a.dtype(), DType::F16 | DType::F32) => Ok(a),
+        _ => floats(p),
+    }
+}
+
+/// `o` as `float64`. What no dtype holds (`None`, `Fraction`, `2**64`) is read number by number, as
+/// NumPy casts objects: `None` is NaN.
+fn floats(o: &Obj<'_>) -> PyResult<Array> {
+    match to_array(o, Some(DType::F64)) {
+        Ok(a) => Ok(a.0),
+        Err(e) => {
+            let each: Vec<Option<f64>> = o.extract().map_err(|_| e)?;
+            let values: Vec<f64> = each.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+            let shape = [values.len()];
+            guard(o.py(), "asarray", || Array::from_vec(values, &shape))
+        }
+    }
 }
 
 /// Shuffles the items of a mutable sequence with the permutation of `0..n` that `perm` draws:
@@ -689,7 +982,7 @@ pub fn shuffle_items(x: &Obj<'_>, perm: impl FnOnce(usize) -> PyResult<Array>) -
 /// The array that `x` is or shares memory with, for shuffling in place.
 pub fn in_place(x: &Obj<'_>) -> PyResult<Option<Array>> {
     if x.is_instance_of::<PyArray>() || x.hasattr("__array_interface__")? {
-        return arr(x).map(Some);
+        return Ok(Some(to_array_kept(x, None)?.0));
     }
     Ok(None)
 }
@@ -697,9 +990,19 @@ pub fn in_place(x: &Obj<'_>) -> PyResult<Option<Array>> {
 /// The array of an `out=` argument, checked against `size=` and `dtype=`.
 fn out_array(o: &Bound<'_, PyArray>, size: Option<&Obj<'_>>, dt: DType) -> PyResult<Array> {
     let a = o.borrow().inner.clone();
+    if !(a.is_c_contiguous() || a.is_f_contiguous()) {
+        return Err(PyValueError::new_err(
+            "Supplied output array is not contiguous, writable or aligned.",
+        ));
+    }
     if shape(size)?.is_some_and(|s| s != a.shape()) {
         return Err(PyValueError::new_err(
             "size must match out.shape when used together",
+        ));
+    }
+    if !a.dtype().is_native() {
+        return Err(PyValueError::new_err(
+            "Supplied output array must be contiguous, writable, aligned, and in machine byte-order.",
         ));
     }
     if a.dtype() != dt {
@@ -753,12 +1056,12 @@ impl PyGenerator {
         dtype: Option<&Obj<'_>>,
         out: Option<Bound<'_, PyArray>>,
         new: fn(&mut Generator, &[usize], DType) -> numers::Result<Array>,
-        into: fn(&mut Generator, &Array) -> numers::Result<()>,
+        into: fn(&mut Generator, ArrayMut<'_>) -> numers::Result<()>,
     ) -> PyResult<Py<PyAny>> {
         let dt = dtype.map(to_dtype).transpose()?.unwrap_or(DType::F64);
         if let Some(o) = out {
             let a = out_array(&o, size, dt)?;
-            self.run(py, op, |g| into(g, &a))?;
+            self.run(py, op, |g| into(g, shared_mut(&a)))?;
             return Ok(o.into_any().unbind());
         }
         self.draw(py, op, size, move |g, s| new(g, s.unwrap_or(&[]), dt))
@@ -796,14 +1099,17 @@ impl PyGenerator {
         ))
     }
 
-    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> (Bound<'py, PyType>, (Py<PyBitGenerator>,)) {
-        (slf.get_type(), (slf.get().bit_generator(slf.py()),))
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> (Bound<'py, PyType>, (Py<PyBitGenerator>,), Option<()>) {
+        // NumPy's third part, the state, which lives in the bit generator.
+        (slf.get_type(), (slf.get().bit_generator(slf.py()),), None)
     }
 
     /// New independent generators.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.spawn.html
-    fn spawn<'py>(slf: &Bound<'py, Self>, n_children: usize) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    fn spawn<'py>(slf: &Bound<'py, Self>, n_children: isize) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let bg = slf.get().bit_generator.bind(slf.py());
         PyBitGenerator::spawn(bg, n_children)?
             .into_iter()
@@ -894,7 +1200,11 @@ impl PyGenerator {
         let a = self.run(py, "integers", |g| {
             g.integers(lo.p(), hi.as_ref().map(I::p), sz.as_deref(), dt, endpoint)
         })?;
-        match sz.is_none() && a.ndim() == 0 && dt != DType::Bool {
+        // A Python number for `dtype=int` and `bool`, a numers scalar for the others.
+        let builtin = dtype.is_some_and(|d| {
+            d.is(py.get_type::<pyo3::types::PyInt>()) || d.is(py.get_type::<pyo3::types::PyBool>())
+        });
+        match sz.is_none() && a.ndim() == 0 && !builtin {
             true => result(py, a, None),
             false => sample(py, a, sz.is_none()),
         }
@@ -904,7 +1214,10 @@ impl PyGenerator {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.random.Generator.bytes.html
     fn bytes<'py>(&self, py: Python<'py>, length: usize) -> PyResult<Bound<'py, PyBytes>> {
-        let b = self.run(py, "bytes", |g| Ok(g.bytes(length)))?;
+        let b = self.run(py, "bytes", |g| {
+            numers::memory::fits::<u8>(length)?;
+            Ok(g.bytes(length))
+        })?;
         Ok(PyBytes::new(py, &b))
     }
 
@@ -923,10 +1236,7 @@ impl PyGenerator {
         axis: isize,
         shuffle: bool,
     ) -> PyResult<Py<PyAny>> {
-        let p = p
-            .map(|p| to_array(p, Some(DType::F64)))
-            .transpose()?
-            .map(|t| t.0);
+        let p = p.map(weights).transpose()?;
         let sz = shape(size)?;
         let s = sz.clone().unwrap_or_default();
         if let Some(n) = int_like(a) {
@@ -938,7 +1248,7 @@ impl PyGenerator {
             })?;
             return sample(py, r, sz.is_none());
         }
-        let a = arr(a)?;
+        let a = to_array_kept(a, None)?.0;
         let r = self.run(py, "choice", |g| {
             g.choice(&a, &s, replace, p.as_ref(), axis, shuffle)
         })?;
@@ -960,7 +1270,7 @@ impl PyGenerator {
                 self.run(py, "permutation", |g| g.permutation_range(n))?
             }
             None => {
-                let a = arr(x)?;
+                let a = to_array_kept(x, None)?.0;
                 self.run(py, "permutation", |g| g.permutation(&a, axis))?
             }
         };
@@ -971,7 +1281,7 @@ impl PyGenerator {
     #[pyo3(signature = (x, axis=0))]
     fn shuffle(&self, py: Python<'_>, x: &Obj<'_>, axis: isize) -> PyResult<()> {
         if let Some(a) = in_place(x)? {
-            return self.run(py, "shuffle", |g| g.shuffle(&a, axis));
+            return self.run(py, "shuffle", |g| g.shuffle(shared_mut(&a), axis));
         }
         if axis != 0 {
             return Err(PyNotImplementedError::new_err(
@@ -992,9 +1302,11 @@ impl PyGenerator {
         axis: Option<isize>,
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
-        let a = arr(x)?;
+        let a = to_array_kept(x, None)?.0;
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
-        let r = self.run(py, "permuted", |g| g.permuted(&a, axis, o.as_ref()))?;
+        let r = self.run(py, "permuted", |g| {
+            g.permuted(&a, axis, o.as_ref().map(shared_mut))
+        })?;
         result(py, r, out)
     }
 
@@ -1016,7 +1328,9 @@ impl PyGenerator {
         let dt = dtype.map(to_dtype).transpose()?.unwrap_or(DType::F64);
         if let Some(o) = out {
             let a = out_array(&o, size, dt)?;
-            self.run(py, "standard_gamma", |g| g.standard_gamma_into(k.p(), &a))?;
+            self.run(py, "standard_gamma", |g| {
+                g.standard_gamma_into(k.p(), shared_mut(&a))
+            })?;
             return Ok(o.into_any().unbind());
         }
         self.draw(py, "standard_gamma", size, move |g, s| match dt {
@@ -1555,7 +1869,15 @@ impl PyGenerator {
                 ));
             }
         };
-        let c = arr(colors)?;
+        let mut c = arr(colors)?;
+        if c.ndim() != 1 || !(c.is_empty() || c.dtype().is_integer()) {
+            return Err(PyValueError::new_err(
+                "colors must be a one-dimensional sequence of nonnegative integers",
+            ));
+        }
+        if c.is_empty() {
+            c = guard(py, "multivariate_hypergeometric", || c.astype(DType::I64))?;
+        }
         self.draw(py, "multivariate_hypergeometric", size, move |g, s| {
             draw(g, &c, nsample, s)
         })

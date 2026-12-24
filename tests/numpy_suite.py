@@ -5,6 +5,8 @@ with NumPy and fail with numers count. Failures listed in numpy_suite_known.txt 
 
     python tests/numpy_suite.py [--json FILE] [module ...]      e.g. test_umath test_numeric
 
+Without modules, all of NumPy's but those in SKIPPED. NUMERS_SUITE_JOBS sets the pytest workers (8).
+
 Needs pytest, pytest-xdist, pytest-timeout and hypothesis next to numpy.
 """
 
@@ -20,10 +22,36 @@ import xml.etree.ElementTree as ET
 
 import numpy
 
-MODULES = ["test_numeric", "test_umath", "test_ufunc", "test_multiarray", "test_indexing", "test_shape_base",
-           "test_function_base", "test_einsum", "test_nep50_promotions", "test_item_selection", "test_errstate",
-           "test_array_coercion", "test_half", "test_scalarmath", "test_linalg", "test_twodim_base", "test_index_tricks",
-           "test_random", "test_generator_mt19937", "test_pocketfft"]
+# Every test module of NumPy runs, except these: they test what numers does not have or NumPy's own
+# insides. A key is a folder of NumPy or "folder/module".
+SKIPPED = {
+    "f2py": "f2py wraps Fortran code for NumPy",
+    "_pyinstaller": "NumPy's packaging",
+    "_core/test_cpu_dispatcher": "NumPy's C dispatch by CPU features",
+    "_core/test_cpu_features": "NumPy's C dispatch by CPU features",
+    "_core/test_simd": "NumPy's C SIMD layer",
+    "_core/test_simd_module": "NumPy's C SIMD layer",
+    "_core/test_cython": "NumPy's C API",
+    "_core/test_limited_api": "NumPy's C API",
+    "_core/test_mem_policy": "NumPy's C allocator hooks",
+    "_core/test_hashtable": "a private C helper",
+    "_core/test_conversion_utils": "private C helpers",
+    "_core/test_argparse": "a private C helper",
+    "_core/test_arraymethod": "a private C helper",
+    "_core/test_custom_dtypes": "NumPy's C API for new dtypes",
+    "_core/test_extint128": "a private C helper",
+    "_core/test_stringdtype": "not all of it passes yet (run it by name): object arrays, NumPy's allocators",
+    "tests/test_public_api": "walks NumPy's own package",
+    "tests/test_configtool": "NumPy's packaging",
+    "tests/test_numpy_config": "NumPy's packaging",
+    "tests/test_numpy_version": "NumPy's packaging",
+    "tests/test_scripts": "NumPy's packaging",
+    "tests/test_lazyloading": "how NumPy imports itself",
+    "tests/test_reloading": "how NumPy imports itself",
+    "tests/test_warnings": "reads NumPy's source files",
+    "typing/test_isfile": "NumPy's own type stubs",
+    "typing/test_typing": "NumPy's own type stubs",
+}
 
 # The copied tests import this instead of numpy (it is also loaded as a pytest plugin). Every public name
 # comes from numers. A name numers lacks is borrowed from numpy while pytest collects (parametrize lists and
@@ -42,9 +70,77 @@ _collecting = True
 _lenient = os.environ.get("NUMERS_SHIM_LENIENT") == "1"
 
 
+# Data a test module holds that is numpy's scalar types, scalars, dtypes and ufuncs (from a private
+# import like numpy._core's `sctypes`, or a lenient collection) becomes numers': `type(x) is np.bool`
+# must not compare numpy with numers. Parametrize values, module globals and class attributes change
+# together, so that one still finds the other. Ids are already made, so they stay NumPy's.
+# NumPy's private `obj2sctype`, which tests import to turn typecodes into scalar types: numers' types.
+def _obj2sctype(rep):
+    return _ported(numpy._core.numerictypes.obj2sctype(rep))
+
+
+def _ported(value):
+    if value is numpy._core.numerictypes.obj2sctype:
+        return _obj2sctype
+    elif isinstance(value, type):
+        if issubclass(value, numpy.generic) and value.__module__ == "numpy":
+            return getattr(numers, value.__name__, value)
+    elif isinstance(value, numpy.ufunc):
+        return getattr(numers, value.__name__, value)
+    elif isinstance(value, numpy.dtype):
+        if value.isnative and value.fields is None and value.kind in "?biufcSUmM" and value.char not in "gG":
+            return numers.dtype(value.str)
+    elif isinstance(value, numpy.generic) and value.dtype.kind in "?biufc" and value.dtype.char not in "gG":
+        return getattr(numers, value.dtype.name)(value.item())
+    elif isinstance(value, (numpy.datetime64, numpy.timedelta64)):
+        unit, n = numpy.datetime_data(value.dtype)
+        if unit != "generic":
+            return getattr(numers, type(value).__name__)(int(value.astype("i8")), f"{n}{unit}")
+    elif type(value) in (list, tuple):
+        ported = [_ported(v) for v in value]
+        if any(a is not b for a, b in zip(ported, value)):
+            return type(value)(ported)
+    elif type(value).__name__ == "__array_namespace_info__":
+        return numers.__array_namespace_info__()
+    elif type(value) is dict:
+        ported = [(_ported(k), _ported(v)) for k, v in value.items()]
+        if any(a is not c or b is not d for (a, b), (c, d) in zip(ported, value.items())):
+            return dict(ported)
+    return value
+
+
+def _port_names(owner):
+    for name, value in list(vars(owner).items()):
+        if not name.startswith("__"):
+            ported = _ported(value)
+            if ported is not value:
+                setattr(owner, name, ported)
+
+
+def pytest_collection_modifyitems(items):
+    owners = {}
+    for item in items:
+        for owner in (getattr(item, "module", None), getattr(item, "cls", None)):
+            if owner is not None:
+                owners[owner] = None
+        params = getattr(getattr(item, "callspec", None), "params", {})
+        for name, value in params.items():
+            params[name] = _ported(value)
+    for owner in owners:
+        _port_names(owner)
+
+
 def pytest_collection_finish(session):
     global _collecting
     _collecting = False
+
+
+# NumPy's private helper makes the arrays a test computes into: they must be the library under test's.
+_utils = importlib.import_module("numpy.testing._private.utils")
+_utils._gen_alignment_data = numpy.testing._gen_alignment_data = types.FunctionType(
+    _utils._gen_alignment_data.__code__,
+    {**vars(_utils), "empty": numers.empty, "arange": numers.arange},
+    "_gen_alignment_data", _utils._gen_alignment_data.__defaults__)
 
 
 class _Missing(type):
@@ -57,7 +153,7 @@ def _lookup(real, path, fallback=None, lenient=False):
     def __getattr__(name):
         if lenient and _collecting and _lenient and not name.startswith("pytest"):
             return getattr(numpy, name)
-        if name.startswith(("__", "pytest")):
+        if name.startswith(("__", "pytest")) and name != "__all__":
             raise AttributeError(name)
         for module in (real, fallback):
             if module is not None and hasattr(module, name):
@@ -111,15 +207,19 @@ sys.meta_path.insert(0, _Finder())
 
 def swap(text):
     text = re.sub(r"^(\s*)import numpy as np\s*$", r"\1import _numers_shim as np", text, flags=re.MULTILINE)
+    text = re.sub(r"^(\s*)import numpy\.ma as ma\s*$", r"\1import _numers_shim.ma as ma", text, flags=re.MULTILINE)
+    text = re.sub(r"^(\s*)import numpy((?:\.(?!_)\w+)+) as ", r"\1import _numers_shim\2 as ", text, flags=re.MULTILINE)
+    text = text.replace("from numpy._core.records import", "from _numers_shim.rec import")
     text = re.sub(r"^(\s*)from numpy import", r"\1from _numers_shim.top import", text, flags=re.MULTILINE)
     return re.sub(r"^(\s*)from numpy((?:\.(?!_)\w+)+) import", r"\1from _numers_shim\2 import", text, flags=re.MULTILINE)
 
 
 def run(root, path, plugin, lenient=False):
     report = root / f"{path.stem}-{path.parent.parent.name}.xml"
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")]),
+    # A fixed hash seed: NumPy parametrizes some tests from a set, so ids would name other cases each run.
+    env = dict(os.environ, PYTHONHASHSEED="0", PYTHONPATH=os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")]),
                NUMERS_SHIM_LOG=str(root / "borrowed.txt"), NUMERS_SHIM_LENIENT=str(int(lenient)))
-    done = subprocess.run([sys.executable, "-m", "pytest", *plugin, "-q", "-n", "8", "--timeout=60", "--tb=native", "--continue-on-collection-errors",
+    done = subprocess.run([sys.executable, "-m", "pytest", *plugin, "-q", "-n", os.environ.get("NUMERS_SUITE_JOBS", "8"), "--timeout=60", "--tb=native", "--continue-on-collection-errors",
                            "-p", "no:cacheprovider", "-p", "no:randomly", f"--junitxml={report}", "-o", "junit_family=xunit1",
                            str(path)], check=False, cwd=root, capture_output=True, text=True, env=env)
     if not report.exists():
@@ -133,18 +233,22 @@ def run(root, path, plugin, lenient=False):
     return results
 
 
+def skipped(path):
+    return path.parts[0] in SKIPPED or f"{path.parts[0]}/{path.stem}" in SKIPPED
+
+
 def main():
     args = sys.argv[1:]
     dump = args.pop(args.index("--json") + 1) if "--json" in args else None
     args = [a for a in args if a != "--json"]
-    wanted = args or MODULES
     source = pathlib.Path(numpy.__file__).parent
     table, details = [], {}
     with tempfile.TemporaryDirectory() as tmp:
         roots = {name: pathlib.Path(tmp, name) for name in ("numpy", "numers")}
         (roots["numers"]).mkdir()
         (roots["numers"] / "_numers_shim.py").write_text(SHIM)
-        files = sorted(f for f in source.rglob("tests/test_*.py") if f.stem in wanted and "matrixlib" not in f.parts)
+        files = sorted(f for f in source.rglob("tests/test_*.py")
+                       if (f.stem in args if args else not skipped(f.relative_to(source))))
         for f in files:
             outcome = {}
             for name, root in roots.items():
@@ -153,7 +257,15 @@ def main():
                     shutil.copytree(f.parent, target / "tests")
                 path = target / "tests" / f.name
                 if name == "numers":
-                    path.write_text(swap(f.read_text()))
+                    text = swap(f.read_text())
+                    # Tests that another test module lends (matrixlib takes linalg's) run on numers too.
+                    for package, module in re.findall(r"from _numers_shim\.(\w+)\.tests\.(test_\w+) import", text):
+                        lender = source / package / "tests"
+                        copy = root / "suite" / package / "tests"
+                        if not copy.exists():
+                            shutil.copytree(lender, copy)
+                        (copy / f"{module}.py").write_text(swap((lender / f"{module}.py").read_text()))
+                    path.write_text(re.sub(r"from _numers_shim(\.\w+\.tests\.test_\w+ import)", r"from suite\1", text))
                 outcome[name] = run(root, path, ["-p", "_numers_shim"] if name == "numers" else [])
             base, ours = outcome["numpy"], outcome["numers"]
             lenient = any(v.startswith("collection failure") for v in ours.values())

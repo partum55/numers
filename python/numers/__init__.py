@@ -42,11 +42,16 @@ from ._io import (frombuffer, fromfile, fromregex, fromstring, genfromtxt, load,
 from ._numers import (Array, __version__, arange, dtype, empty, from_dlpack, full, may_share_memory, min_scalar_type,
                       ones, shares_memory, ufunc, zeros)
 from ._scalars import (bool, bytes_, character, complex64, complex128, complexfloating, datetime64, flexible, float16,
-                       float32, float64, floating, generic, inexact, int8, int16, int32, int64, integer, number,
+                       float32, float64, float128, floating, generic, inexact, int8, int16, int32, int64, integer, number,
                        signedinteger, str_, timedelta64, uint8, uint16, uint32, uint64, unsignedinteger, void)
 from ._datetime import (busday_count, busday_offset, busdaycalendar, datetime_as_string, datetime_data, is_busday,
                         isnat)
+from ._info import info
+from ._interop import register_as_ndarray
+from ._numers import flatiter
+from ._numers import memmap, nditer, nested_iters
 from . import lib, rec
+from . import ctypeslib, dtypes, emath, typing
 from .rec import recarray, record
 
 ndarray = Array
@@ -61,6 +66,9 @@ intp, uintp = int64, uint64
 int_, uint = intp, uintp
 half, single, double = float16, float32, float64
 csingle, cdouble = complex64, complex128
+# numers has no extended precision: its long doubles are doubles. `float128` is binary128.
+longdouble = float64
+clongdouble = complex256 = complex128
 
 globals().update(_numers._ufuncs())
 abs, conj, bitwise_not, mod = absolute, conjugate, invert, remainder
@@ -68,6 +76,8 @@ acos, acosh, asin, asinh, atan, atanh, atan2, pow = arccos, arccosh, arcsin, arc
 bitwise_invert, bitwise_left_shift, bitwise_right_shift = invert, left_shift, right_shift
 true_divide = divide
 _errcall = None
+# NumPy's marker for an argument that was not given.
+_NoValue = type("_NoValueType", (), {"__repr__": lambda self: "<no value>"})()
 
 newaxis = None
 little_endian = _sys.byteorder == "little"
@@ -78,38 +88,78 @@ e = _math.e
 euler_gamma = 0.5772156649015329
 
 
-def asarray(a, dtype=None, order=None, *, device=None, copy=None):
-    """``a`` as an array: ``a`` itself if it is one already, no copy of buffer-protocol data."""
+def asarray(a, dtype=None, order=None, *, device=None, copy=None, like=None):
+    """``a`` as an array: ``a`` itself if it is a plain one already, no copy of buffer-protocol data."""
+    if like is not None:
+        kwargs = {"dtype": dtype, "order": order, "device": device, "copy": copy}
+        return _interop._like(asarray, like, (a,), kwargs)
     if device is not None:
         _check_device(device)
-    return _numers._asarray(a, dtype, copy, order)
+    return _numers._asarray(a, dtype, copy, order, subok=False)
 
 
-asanyarray = asarray
+def asanyarray(a, dtype=None, order=None, *, device=None, copy=None, like=None):
+    """``a`` as an array: like ``asarray``, but a masked array, a record array or a memmap stays one.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.asanyarray.html"""
+    if like is not None:
+        kwargs = {"dtype": dtype, "order": order, "device": device, "copy": copy}
+        return _interop._like(asanyarray, like, (a,), kwargs)
+    if device is not None:
+        _check_device(device)
+    if dtype is None and order is None and not copy and isinstance(a, Array):
+        return a
+    if type(a) is Array:
+        return asarray(a, dtype, order, copy=copy)
+    return array(a, dtype, copy=copy, order=order, subok=True)
 
 
-def array(object, dtype=None, *, copy=True, order="K", ndmin=0, ndmax=64):
-    """A new array of ``object`` (a copy, unless ``copy`` is ``None`` or ``False``).
+def array(object, dtype=None, *, copy=True, order="K", subok=False, ndmin=0, ndmax=64, like=None):
+    """A new array of ``object`` (a copy, unless ``copy`` is ``None`` or ``False``). With ``subok`` a masked
+    array or a record array stays one.
 
     Nested lists deeper than ``ndmax`` raise ``ValueError``."""
+    if like is not None:
+        kwargs = {"dtype": dtype, "copy": copy, "order": order, "subok": subok, "ndmin": ndmin, "ndmax": ndmax}
+        return _interop._like(array, like, (object,), kwargs)
+    if subok and type(object) is not Array and isinstance(object, Array):
+        return _subclass(object, dtype, copy, order, ndmin, ndmax)
     return _numers._asarray(object, dtype, copy, order, ndmin, ndmax)
 
 
-def ascontiguousarray(a, dtype=None):
+def _subclass(a, dtype, copy, order, ndmin, ndmax):
+    """``array`` for an array of a Python subclass, which it stays."""
+    data = _numers._asarray(a, dtype, copy, order, ndmin, ndmax)
+    if data.dtype == a.dtype and data.shape == a.shape and data.strides == a.strides and shares_memory(data, a):
+        return a
+    through = getattr(type(a), "_numers_array", None)
+    return data.view(type(a)) if through is None else through(a, data)
+
+
+def ascontiguousarray(a, dtype=None, *, like=None):
     """``a`` as a C-contiguous array of at least one dimension."""
-    out = _numers._asarray(a, dtype, None, "C")
+    if like is not None:
+        return _interop._like(ascontiguousarray, like, (a,), {"dtype": dtype})
+    out = _numers._asarray(a, dtype, None, "C", subok=False)
     return out.reshape(1) if out.ndim == 0 else out
 
 
 def _reconstruct(shape, typestr, data):
     """Unpickles an ``Array``."""
+    if isinstance(data, list):  # variable-width strings, whose bytes mean nothing apart
+        return array(data, dtype=typestr).reshape(shape)
     return _numers._frombytes(data, typestr, shape)
 
 
 def __getattr__(name):
+    if name == "matlib":  # loaded on first use: importing it warns
+        from importlib import import_module
+        return import_module(".matlib", __name__)
     raise _missing.missing(__name__, name)
 
 
 from . import char, ma, strings
+from .matrixlib import asmatrix, bmat, matrix
 
 _docs.fill(globals())
+matrixlib._keep_matrices(globals())

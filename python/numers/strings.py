@@ -1,9 +1,11 @@
 """``numpy.strings`` on the Rust core: Python's ``str`` and ``bytes`` methods on ``str_`` and
 ``bytes_`` arrays, element by element."""
 
+import functools as _functools
 import sys as _sys
 
 from . import _numers as _n
+from ._interop import _overridable
 
 _ufuncs = _n._ufuncs()
 add = _ufuncs["add"]
@@ -224,6 +226,27 @@ def decode(a, encoding=None, errors=None):
 def mod(a, values):
     """Each string as a ``%`` format of the matching value of ``values``."""
     return _n._strings("mod", a, values)
+
+
+def _with_mask(f):
+    """``f`` of the elements of ``a``, with its mask if it is a masked array."""
+    @_functools.wraps(f)
+    def g(a, *args, **kwargs):
+        wrap = None if type(a) is _n.Array else getattr(a, "_numers_wrap", None)
+        r = f(a, *args, **kwargs)
+        return wrap(r) if wrap is not None and isinstance(r, _n.Array) else r
+    return g
+
+
+# As in NumPy, these give plain arrays.
+_UNMASKED = {"upper", "lower", "swapcase", "capitalize", "title", "translate", "encode", "decode", "mod"}
+# NumPy's functions, which hand a call to ``__array_function__``; the others are ufuncs there.
+_FUNCTIONS = _UNMASKED | {"center", "expandtabs", "ljust", "multiply", "partition", "replace", "rjust",
+                          "rpartition", "slice", "zfill"}
+for _name, _f in list(globals().items()):
+    if not _name.startswith("_") and not isinstance(_f, type(add)):
+        _f = _f if _name in _UNMASKED else _with_mask(_f)
+        globals()[_name] = _overridable(_f, "__array_function__" if _name in _FUNCTIONS else "__array_ufunc__")
 
 
 def __getattr__(name):

@@ -33,9 +33,13 @@ out = sys.stdout
 
 def name(d):
     """`d` as the Rust tests write it: its name if it is a plain number, else its `str()`."""
-    if d.name in TYPES:
-        return d.name if d.isnative else "error"
-    if d.kind in "OT" or not d.isnative or d.subdtype or d.hasobject or d.char in "gG":
+    if d.name in TYPES and d.isnative:
+        return d.name
+    if d.char in "gG":
+        # numers has no extended precision
+        d = np.dtype("f8" if d.char == "g" else "c16").newbyteorder("=" if d.isnative else "S")
+        return d.name if d.isnative else d.str
+    if d.kind in "OT" or d.subdtype or d.hasobject:
         return "error"
     return d.str if d.names is None else str(d)
 
@@ -71,6 +75,11 @@ for s in sorted(spellings):
     except (TypeError, ValueError, SyntaxError, DeprecationWarning):
         ours = "error"
     body = s.lstrip("<>=|")
+    if body == "c32":
+        ours = "error"  # sizes say what the bytes of data are, which are not those of two doubles
+    elif body == "f16" or s == "float128":
+        # numers' float128 is IEEE binary128, where NumPy's is the long double of the machine.
+        ours = ">f16" if s.startswith(">") else "float128"
     row("parse", s, ours, "clong" if body in C_LONG else "")
 
 # promote_types

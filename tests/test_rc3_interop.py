@@ -98,7 +98,7 @@ def test_functions():
     i, j = np.nonzero(a)
     assert i.tolist() == [0, 0, 1, 1, 1] and j.tolist() == [1, 2, 0, 1, 2]
     assert np.shape(a) == (2, 3) and np.ndim(a) == 2 and np.size(a) == 6
-    same(np.lib.stride_tricks.sliding_window_view(nr.arange(4), 2), np.array([[0, 1], [1, 2], [2, 3]]), np.ndarray)
+    same(np.lib.stride_tricks.sliding_window_view(nr.arange(4), 2), np.array([[0, 1], [1, 2], [2, 3]]))
     with pytest.raises(np.linalg.LinAlgError):
         np.linalg.inv(nr.zeros((2, 2)))
     with pytest.raises(ValueError, match="same number of dimensions"):

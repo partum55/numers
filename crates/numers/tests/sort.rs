@@ -288,7 +288,9 @@ fn descending_keeps_ties_and_nans_in_order() {
     let i = argsort_descending(&c, None, SortKind::Stable).unwrap();
     assert_eq!(v::<i64>(&i), [4, 1, 0, 3, 2, 5]);
     let m = i64s(&[1, 5, 3, 2, 4, 6], &[2, 3]);
-    sort_descending_in_place(&m.t(), -1, SortKind::Heapsort).unwrap();
+    let t = m.t();
+    // SAFETY: a single thread, and no element is borrowed during the write.
+    sort_descending_in_place(unsafe { t.writer_shared() }, -1, SortKind::Heapsort).unwrap();
     assert_eq!(v::<i64>(&m), [2, 5, 6, 1, 4, 3]);
 }
 

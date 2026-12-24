@@ -1,5 +1,5 @@
 //! `numers.random.RandomState`, the legacy API, on [`numers::random::RandomState`]. The functions of
-//! the module (`seed`, `rand`, ...) are the methods of one instance, made in `numers/random.py`.
+//! the module (`seed`, `rand`, ...) are the methods of one instance, made in `numers/random/__init__.py`.
 #![forbid(unsafe_code)]
 
 use std::mem::swap;
@@ -13,10 +13,12 @@ use numers::random::{BitGenerator, LAM_MAX, RandomState};
 use numers::{Array, DType};
 
 use crate::array::{PyArray, result};
+use crate::convert::to_array_kept;
 use crate::dtype::to_dtype;
+use crate::ffi::shared_mut;
 use crate::random::{
     F, I, PyBitGenerator, PyMt19937, Size, arr, bit_generator_of, bound, in_place, int_like,
-    legacy_state, lock, restore, rng_name, sample, shuffle_items, state_dict,
+    legacy_state, lock, restore, rng_name, sample, shuffle_items, state_dict, weights,
 };
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -275,7 +277,10 @@ impl PyRandomState {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.bytes.html
     fn bytes<'py>(&self, py: Python<'py>, length: usize) -> PyResult<Bound<'py, PyBytes>> {
-        let b = self.run(py, "bytes", |r| Ok(r.bytes(length)))?;
+        let b = self.run(py, "bytes", |r| {
+            numers::memory::fits::<u8>(length)?;
+            Ok(r.bytes(length))
+        })?;
         Ok(PyBytes::new(py, &b))
     }
 
@@ -291,7 +296,7 @@ impl PyRandomState {
         replace: bool,
         p: Option<&Obj<'_>>,
     ) -> Draw {
-        let p = p.map(arr).transpose()?;
+        let p = p.map(weights).transpose()?;
         let (one, shape) = (size.is_none(), size.map(|s| s.0).unwrap_or_default());
         if let Some(n) = int_like(a) {
             let r = self.run(py, "choice", |r| {
@@ -299,7 +304,7 @@ impl PyRandomState {
             })?;
             return sample(py, r, one);
         }
-        let a = arr(a)?;
+        let a = to_array_kept(a, None)?.0;
         let r = self.run(py, "choice", |r| r.choice(&a, &shape, replace, p.as_ref()))?;
         if one {
             return result(py, r, None);
@@ -312,7 +317,7 @@ impl PyRandomState {
     /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.shuffle.html
     fn shuffle(&self, py: Python<'_>, x: &Obj<'_>) -> PyResult<()> {
         if let Some(a) = in_place(x)? {
-            return self.run(py, "shuffle", |r| r.shuffle(&a));
+            return self.run(py, "shuffle", |r| r.shuffle(shared_mut(&a)));
         }
         shuffle_items(x, |n| self.run(py, "shuffle", |r| r.permutation_range(n)))
     }
@@ -327,7 +332,7 @@ impl PyRandomState {
                 self.run(py, "permutation", |r| r.permutation_range(n))?
             }
             None => {
-                let a = arr(x)?;
+                let a = to_array_kept(x, None)?.0;
                 self.run(py, "permutation", |r| r.permutation(&a))?
             }
         };
@@ -347,6 +352,10 @@ impl PyRandomState {
     ) -> Draw {
         let n: i64 = py.get_type::<PyInt>().call1((n,))?.extract()?;
         let p = arr(pvals)?;
+        if p.ndim() == 0 {
+            // `RandomState` says so with another error than `Generator`.
+            return Err(PyTypeError::new_err("pvals must be a 1-d sequence"));
+        }
         self.draw(py, "multinomial", size, |r, s| r.multinomial(n, &p, s))
     }
 

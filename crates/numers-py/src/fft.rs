@@ -8,7 +8,8 @@ use numers::Array;
 use numers::fft::{self, Norm};
 
 use crate::array::{PyArray, axes_of, result};
-use crate::convert::to_array;
+use crate::convert::{sized, to_array};
+use crate::error::deprecated;
 use crate::error::guard;
 use crate::methods::write_out;
 
@@ -79,6 +80,30 @@ pub fn _fft1(
     finish(py, r, out, kind)
 }
 
+/// `s` of a transform over several axes, with NumPy's warnings for what it takes by default.
+fn lengths(py: Python<'_>, s: Vec<Option<i64>>, axes: Option<&Obj<'_>>) -> PyResult<Vec<i64>> {
+    if axes.is_none_or(|a| a.is_none()) {
+        deprecated(
+            py,
+            "`axes` should not be `None` if `s` is not `None` (Deprecated in NumPy 2.0). In a \
+             future version of NumPy, this will raise an error and `s[i]` will correspond to the \
+             size along the transformed axis specified by `axes[i]`. To retain current behaviour, \
+             pass a sequence [0, ..., k-1] to `axes` for an array of dimension k.",
+        )?;
+    }
+    if s.contains(&None) {
+        deprecated(
+            py,
+            "Passing an array containing `None` values to `s` is deprecated in NumPy 2.0 and will \
+             raise an error in a future version of NumPy. To use the default behaviour of the \
+             corresponding 1-D transform, pass the value matching the default for its `n` \
+             parameter. To use the default behaviour for every axis, the `s` argument can be \
+             omitted.",
+        )?;
+    }
+    Ok(s.into_iter().map(|n| n.unwrap_or(-1)).collect())
+}
+
 /// The n-d transforms: `fft2`, `fftn` and their inverse and real forms.
 #[pyfunction]
 #[pyo3(signature = (kind, a, s=None, axes=None, norm=None, out=None))]
@@ -86,11 +111,12 @@ pub fn _fftn(
     py: Python<'_>,
     kind: &str,
     a: &Obj<'_>,
-    s: Option<Vec<i64>>,
+    #[pyo3(from_py_with = sized)] s: Option<Vec<Option<i64>>>,
     axes: Option<&Obj<'_>>,
     norm: Option<&str>,
     out: Option<Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
+    let s = s.map(|s| lengths(py, s, axes)).transpose()?;
     let out = crate::ufunc::out_of(out)?;
     let x = to_array(a, None)?.0;
     let (axes, norm) = (axes_of(axes)?, norm_of(norm)?);

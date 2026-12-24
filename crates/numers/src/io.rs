@@ -70,6 +70,12 @@ impl From<io::Error> for NpyError {
 /// Whether [`write_npy`] can write elements of `dtype`: an error for records with overlapping
 /// fields, which NumPy pickles.
 pub fn check_npy(dtype: DType) -> crate::Result<()> {
+    if dtype.is_vstring() {
+        // NumPy pickles them, as it does objects.
+        return Err(crate::Error::value(
+            "Object arrays cannot be saved when allow_pickle=False",
+        ));
+    }
     match descr(dtype) {
         Some(_) => Ok(()),
         None => Err(crate::Error::NotYet {
@@ -79,68 +85,149 @@ pub fn check_npy(dtype: DType) -> crate::Result<()> {
     }
 }
 
-/// Writes `a` as `numpy.save` does, byte for byte: format 1.0, in native byte order. A C- or
+/// What a file holds, as `numpy.load` tells by its first bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Npy,
+    /// A zip archive of `.npy` files.
+    Npz,
+    /// For NumPy, a pickle.
+    Other,
+}
+
+/// The kind of the file that starts with `start`; 6 bytes are enough.
+///
+/// ```
+/// use numers::io::{FileKind, file_kind};
+///
+/// assert_eq!(file_kind(b"PK\x03\x04"), FileKind::Npz);
+/// ```
+pub fn file_kind(start: &[u8]) -> FileKind {
+    if start.starts_with(MAGIC) {
+        FileKind::Npy
+    } else if start.starts_with(b"PK\x03\x04") || start.starts_with(b"PK\x05\x06") {
+        FileKind::Npz
+    } else {
+        FileKind::Other
+    }
+}
+
+/// The start of a `.npy` file, up to the data, for elements of `dtype` in Fortran order or not. With
+/// `version` in that version of the format, else in the oldest that can hold it.
+///
+/// ```
+/// use numers::DType;
+/// use numers::io::{npy_header, parse_npy_header};
+///
+/// let h = npy_header(DType::F64, false, &[2, 3], None)?;
+/// assert_eq!((h.len(), &h[..8]), (128, &b"\x93NUMPY\x01\x00"[..]));
+/// let read = parse_npy_header(std::str::from_utf8(&h[10..]).unwrap()).unwrap();
+/// assert_eq!((read.dtype, read.fortran, read.shape), (DType::F64, false, vec![2, 3]));
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn npy_header(
+    dtype: DType,
+    fortran: bool,
+    shape: &[usize],
+    version: Option<(u8, u8)>,
+) -> io::Result<Vec<u8>> {
+    header(
+        &descr(dtype).ok_or_else(overlapping)?,
+        fortran,
+        shape,
+        version,
+    )
+}
+
+fn no_memory(e: crate::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, e.to_string())
+}
+
+fn overlapping() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "numers cannot write records with overlapping fields to .npy files",
+    )
+}
+
+fn header(
+    descr: &str,
+    fortran: bool,
+    shape: &[usize],
+    version: Option<(u8, u8)>,
+) -> io::Result<Vec<u8>> {
+    let dims = crate::structured::tuple_text(shape);
+    let fortran_word = if fortran { "True" } else { "False" };
+    let mut text =
+        format!("{{'descr': {descr}, 'fortran_order': {fortran_word}, 'shape': {dims}, }}");
+    if let Some(&grow) = if fortran { shape.last() } else { shape.first() } {
+        let digits = grow.to_string().len();
+        text.extend(std::iter::repeat_n(
+            ' ',
+            GROWTH_AXIS_MAX_DIGITS.saturating_sub(digits),
+        ));
+    }
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
+    // Formats 1.0 and 2.0 are Latin-1, 3.0 is UTF-8.
+    let latin1: Option<Vec<u8>> = text.chars().map(|c| u8::try_from(c).ok()).collect();
+    let wrap = |version: (u8, u8)| -> io::Result<Vec<u8>> {
+        let body = match (&latin1, version) {
+            (_, (3, 0)) => text.as_bytes(),
+            (Some(b), _) => b,
+            (None, _) => return Err(bad("header needs format version 3.0".into())),
+        };
+        // Format 1.0 has a 2-byte header length, the others a 4-byte one.
+        let len_bytes = if version == (1, 0) { 2 } else { 4 };
+        let hlen = body.len() + 1;
+        let pad = ARRAY_ALIGN - (MAGIC.len() + 2 + len_bytes + hlen) % ARRAY_ALIGN;
+        let mut out = MAGIC.to_vec();
+        out.extend([version.0, version.1]);
+        let too_big = || {
+            bad(format!(
+                "Header length {hlen} too big for version={version:?}"
+            ))
+        };
+        let total = u32::try_from(hlen + pad).map_err(|_| too_big())?;
+        if len_bytes == 2 {
+            out.extend(u16::try_from(total).map_err(|_| too_big())?.to_le_bytes());
+        } else {
+            out.extend(total.to_le_bytes());
+        }
+        out.extend(body);
+        out.extend(std::iter::repeat_n(b' ', pad));
+        out.push(b'\n');
+        Ok(out)
+    };
+    match version {
+        Some(v @ ((1..=3), 0)) => wrap(v),
+        Some(v) => Err(bad(format!(
+            "we only support format version (1,0), (2,0), and (3,0), not {v:?}"
+        ))),
+        None if latin1.is_none() => wrap((3, 0)),
+        None => wrap((1, 0)).or_else(|_| wrap((2, 0))),
+    }
+}
+
+/// Writes `a` as `numpy.save` does, byte for byte: format 1.0 if it can hold the header, in the byte order of its dtype. A C- or
 /// F-contiguous array is written as it lies; any other is copied to C order first.
 pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
-    let descr = descr(a.dtype()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "numers cannot write records with overlapping fields to .npy files",
-        )
-    })?;
+    if a.dtype().holds_float128() {
+        let refused = crate::Error::NotImplemented(FLOAT128_NPY);
+        return Err(io::Error::new(io::ErrorKind::Unsupported, refused));
+    }
+    check_npy(a.dtype()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let descr = descr(a.dtype()).ok_or_else(overlapping)?;
     // Test C first: 0-d, 1-d and empty arrays are both, and NumPy writes them as C.
     let fortran = !a.is_c_contiguous() && a.is_f_contiguous();
     let copy;
     let data = if a.is_c_contiguous() || fortran {
         a
     } else {
-        copy = a.copy(Order::C);
+        copy = a.try_copy(Order::C).map_err(no_memory)?;
         &copy
     };
 
-    let shape = a.shape();
-    let dims = match shape {
-        [] => "()".to_string(),
-        [n] => format!("({n},)"),
-        _ => format!(
-            "({})",
-            shape
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    };
-    let fortran_word = if fortran { "True" } else { "False" };
-    let mut header =
-        format!("{{'descr': {descr}, 'fortran_order': {fortran_word}, 'shape': {dims}, }}");
-    if let Some(&grow) = if fortran { shape.last() } else { shape.first() } {
-        let digits = grow.to_string().len();
-        header.extend(std::iter::repeat_n(
-            ' ',
-            GROWTH_AXIS_MAX_DIGITS.saturating_sub(digits),
-        ));
-    }
-
-    // Format 1.0 has a 2-byte header length, 2.0 a 4-byte one.
-    let hlen = header.len() + 1;
-    let pad = |len_bytes: usize| ARRAY_ALIGN - (MAGIC.len() + 2 + len_bytes + hlen) % ARRAY_ALIGN;
-    let mut out = MAGIC.to_vec();
-    let padlen = if let Ok(total) = u16::try_from(hlen + pad(2)) {
-        out.extend([1, 0]);
-        out.extend(total.to_le_bytes());
-        pad(2)
-    } else {
-        let total = u32::try_from(hlen + pad(4))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "header too long"))?;
-        out.extend([2, 0]);
-        out.extend(total.to_le_bytes());
-        pad(4)
-    };
-    out.extend(header.bytes());
-    out.extend(std::iter::repeat_n(b' ', padlen));
-    out.push(b'\n');
-    w.write_all(&out)?;
+    w.write_all(&header(&descr, fortran, a.shape(), None)?)?;
 
     let nbytes = data.len() * data.dtype().size();
     if nbytes > 0 {
@@ -151,9 +238,8 @@ pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads a `.npy` file of format 1.0, 2.0 or 3.0. Big-endian data is swapped to native order;
-/// a Fortran-ordered file gives an F-ordered array. Reads exactly the file's bytes, no further.
-pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
+/// Reads a `.npy` file up to the elements.
+pub(crate) fn read_header(r: &mut impl Read) -> Result<NpyHeader, NpyError> {
     let mut magic = [0; 8];
     r.read_exact(&mut magic)?;
     if &magic[..6] != MAGIC {
@@ -177,13 +263,23 @@ pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
     if header.len() as u64 != hlen {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
     }
-    let header =
-        std::str::from_utf8(&header).map_err(|_| NpyError::BadHeader("not UTF-8".into()))?;
-    let Header {
-        dtype: (dtype, swap),
+    // Older numers wrote UTF-8 in every version.
+    let header = match String::from_utf8(header) {
+        Ok(h) => h,
+        Err(e) if magic[6] < 3 => e.as_bytes().iter().map(|&b| char::from(b)).collect(),
+        Err(_) => return Err(NpyError::BadHeader("not UTF-8".into())),
+    };
+    parse_npy_header(&header)
+}
+
+/// Reads a `.npy` file of format 1.0, 2.0 or 3.0. The elements keep their byte order, in the
+/// dtype; a Fortran-ordered file gives an F-ordered array. Reads exactly the file's bytes, no further.
+pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
+    let NpyHeader {
+        dtype,
         fortran,
         shape,
-    } = parse_header(header)?;
+    } = read_header(r)?;
 
     if shape.len() > MAX_NDIM {
         return Err(NpyError::Array(crate::Error::TooManyDims(shape.len())));
@@ -206,16 +302,6 @@ pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
         r.read_exact(&mut bytes[done..])?;
         done += n;
     }
-    if !swap.is_empty() && size > 0 {
-        // SAFETY: as above, `nbytes` initialized bytes.
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), nbytes) };
-        for element in bytes.chunks_exact_mut(size) {
-            for &(at, unit) in &swap {
-                element[at..at + unit].reverse();
-            }
-        }
-    }
     let order = if fortran { Order::F } else { Order::C };
     let strides = contiguous_strides(&shape, size, order).map_err(NpyError::Array)?;
     Array::new(
@@ -228,6 +314,10 @@ pub fn read_npy(r: &mut impl Read) -> Result<Array, NpyError> {
     )
     .map_err(NpyError::Array)
 }
+
+/// NumPy writes its 80-bit `longdouble` as `<f16`, which is not binary128: a file either way
+/// would be read as other numbers.
+const FLOAT128_NPY: &str = "float128 in .npy files";
 
 /// NumPy's `dtype.descr` as a Python literal: `'<f8'`, or a list of fields and padding for
 /// records, `[('x', '<i4'), ('', '|V4'), ('y', '<f8', (2,))]`. `None` for records with
@@ -257,8 +347,7 @@ fn descr(dtype: DType) -> Option<String> {
 }
 
 /// The fields of a `descr` list, the `[` already read; fields named `''` of raw bytes are padding.
-/// Adds to `swap` the bytes of each record that are in the other byte order, as in [`Swaps`].
-fn parse_fields(p: &mut Parser<'_>, swap: &mut Swaps) -> Option<DType> {
+fn parse_fields(p: &mut Parser<'_>, depth: u8) -> Option<DType> {
     let (mut fields, mut at) = (Vec::new(), 0usize);
     while !p.eat(b']') {
         p.expect(b'(')?;
@@ -272,24 +361,17 @@ fn parse_fields(p: &mut Parser<'_>, swap: &mut Swaps) -> Option<DType> {
             (None, p.string()?.to_string())
         };
         p.expect(b',')?;
-        let mut inner = Vec::new();
-        let dtype = if p.eat(b'[') {
-            parse_fields(p, &mut inner)?
-        } else {
-            let (d, s) = parse_descr(p.string()?)?;
-            inner = s;
-            d
-        };
-        let shape = if p.eat(b',') && p.peek() == Some(b'(') {
+        let (dtype, part) = parse_field_descr(p, depth)?;
+        let mut shape = if p.eat(b',') && p.peek() == Some(b'(') {
             p.tuple_any()?
         } else {
             Vec::new()
         };
-        let count: usize = shape.iter().product();
-        for k in 0..if inner.is_empty() { 0 } else { count } {
-            let base = at + k * dtype.size();
-            swap.extend(inner.iter().map(|&(o, u)| (base + o, u)));
-        }
+        shape.extend(part);
+        // A record has at most `i32::MAX` bytes, as NumPy's.
+        crate::layout::checked_count(&shape)?
+            .checked_mul(dtype.size())
+            .filter(|&bytes| i32::try_from(bytes).is_ok())?;
         p.expect(b')')?;
         let f = crate::structured::Field {
             name,
@@ -313,60 +395,61 @@ fn parse_fields(p: &mut Parser<'_>, swap: &mut Swaps) -> Option<DType> {
     crate::structured::StructLayout::placed(fields, Some(at), false).ok()
 }
 
-/// The bytes of an element to reverse to make it native, as (offset, length) pairs: none for an
-/// element in native order.
-type Swaps = Vec<(usize, usize)>;
+/// The descr of a field: a dtype, or `(dtype, shape)` for several elements of it.
+fn parse_field_descr(p: &mut Parser<'_>, depth: u8) -> Option<(DType, Vec<usize>)> {
+    let depth = depth
+        .checked_add(1)
+        .filter(|&d| d <= crate::structured::MAX_DTYPE_DEPTH)?;
+    if p.eat(b'[') {
+        return parse_fields(p, depth).map(|d| (d, Vec::new()));
+    }
+    if p.eat(b'(') {
+        let (dtype, inner) = parse_field_descr(p, depth)?;
+        p.expect(b',')?;
+        let mut shape = p.tuple_any()?;
+        shape.extend(inner);
+        p.expect(b')')?;
+        return Some((dtype, shape));
+    }
+    let dtype = DType::parse(p.string()?).ok()?;
+    // As in a plain dtype: a 16-byte float is the writer's `longdouble`.
+    (dtype.native() != DType::F128).then_some((dtype, Vec::new()))
+}
 
-/// The dtype of a descr string, and which of its bytes need swapping to native order.
-fn parse_descr(descr: &str) -> Option<(DType, Swaps)> {
-    let (order, code) = descr.split_at_checked(1)?;
-    let dtype = match code {
-        "b1" => DType::Bool,
-        "i1" => DType::I8,
-        "u1" => DType::U8,
-        "i2" => DType::I16,
-        "u2" => DType::U16,
-        "i4" => DType::I32,
-        "u4" => DType::U32,
-        "i8" => DType::I64,
-        "u8" => DType::U64,
-        "f2" => DType::F16,
-        "f4" => DType::F32,
-        "f8" => DType::F64,
-        "c8" => DType::C64,
-        "c16" => DType::C128,
-        // Strings, raw bytes and times, in native order only.
-        _ => return DType::parse(descr).ok().map(|d| (d, Vec::new())),
-    };
-    let foreign = if cfg!(target_endian = "little") {
-        ">"
-    } else {
-        "<"
-    };
-    let size = dtype.size();
-    match order {
-        "|" | "=" => Some((dtype, Vec::new())),
-        "<" | ">" if order == foreign && size > 1 => Some((
-            dtype,
-            // Complex numbers swap each part, not the pair.
-            match dtype {
-                DType::C64 | DType::C128 => vec![(0, size / 2), (size / 2, size / 2)],
-                _ => vec![(0, size)],
-            },
-        )),
-        "<" | ">" => Some((dtype, Vec::new())),
-        _ => None,
+/// What the header of a `.npy` file says of the array.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpyHeader {
+    pub dtype: DType,
+    pub fortran: bool,
+    pub shape: Vec<usize>,
+}
+
+impl NpyHeader {
+    /// Whether the data is in the byte order of this machine.
+    pub fn is_native(&self) -> bool {
+        self.dtype.is_native()
     }
 }
 
-struct Header {
-    dtype: (DType, Swaps),
-    fortran: bool,
-    shape: Vec<usize>,
+/// The dtype of a `descr`, the Python literal that describes the elements in a header: `'<f8'` or a
+/// list of fields, those named `''` of raw bytes being padding. `None` if it is none.
+///
+/// ```
+/// use numers::{DType, io::parse_npy_descr};
+/// let d = parse_npy_descr("[('a', '|i1'), ('', '|V3'), ('b', '<i4')]").unwrap();
+/// assert_eq!((d.size(), d.fields().unwrap().fields().len()), (8, 2));
+/// assert_eq!(parse_npy_descr("'<f8'"), Some(DType::F64));
+/// assert_eq!(parse_npy_descr("[('x', ('<f8', (5,)), (2,))]").unwrap().size(), 80);
+/// ```
+pub fn parse_npy_descr(text: &str) -> Option<DType> {
+    let mut p = Parser(text.as_bytes());
+    let dtype = p.descr().ok()?;
+    (p.peek().is_none() && !dtype.holds_float128()).then_some(dtype)
 }
 
-/// The three entries of the header dict. Only the literals NumPy writes are understood.
-fn parse_header(text: &str) -> Result<Header, NpyError> {
+/// Reads the dict of a `.npy` header, the text after its length. Only the literals NumPy writes are
+/// understood.
+pub fn parse_npy_header(text: &str) -> Result<NpyHeader, NpyError> {
     let bad = || NpyError::BadHeader(text.trim_end().to_string());
     let mut p = Parser(text.as_bytes());
     let (mut descr, mut fortran, mut shape) = (None, None, None);
@@ -376,17 +459,7 @@ fn parse_header(text: &str) -> Result<Header, NpyError> {
         p.expect(b':').ok_or_else(bad)?;
         let seen = match key {
             "descr" => {
-                let d = if p.eat(b'[') {
-                    let mut swap = Vec::new();
-                    let d = parse_fields(&mut p, &mut swap);
-                    (
-                        d.ok_or_else(|| NpyError::UnsupportedDtype("this list of fields".into()))?,
-                        swap,
-                    )
-                } else {
-                    let s = p.string().ok_or_else(bad)?;
-                    parse_descr(s).ok_or_else(|| NpyError::UnsupportedDtype(s.into()))?
-                };
+                let d = p.descr()?;
                 descr.replace(d).is_some()
             }
             "fortran_order" => fortran.replace(p.boolean().ok_or_else(bad)?).is_some(),
@@ -401,7 +474,10 @@ fn parse_header(text: &str) -> Result<Header, NpyError> {
         return Err(bad());
     }
     match (descr, fortran, shape) {
-        (Some(dtype), Some(fortran), Some(shape)) => Ok(Header {
+        (Some(dtype), ..) if dtype.holds_float128() => {
+            Err(NpyError::Array(crate::Error::NotImplemented(FLOAT128_NPY)))
+        }
+        (Some(dtype), Some(fortran), Some(shape)) => Ok(NpyHeader {
             dtype,
             fortran,
             shape,
@@ -422,6 +498,24 @@ impl<'a> Parser<'a> {
             .unwrap_or(self.0.len());
         self.0 = &self.0[start..];
         self.0.first().copied()
+    }
+
+    /// `'<f8'` or a list of fields.
+    fn descr(&mut self) -> Result<DType, NpyError> {
+        if self.eat(b'[') {
+            return parse_fields(self, 0)
+                .ok_or_else(|| NpyError::UnsupportedDtype("this list of fields".into()));
+        }
+        let s = self
+            .string()
+            .ok_or_else(|| NpyError::BadHeader("no dtype".into()))?;
+        match DType::parse(s) {
+            // A 16-byte float in a .npy file is its writer's `longdouble`: 80-bit extended on
+            // x86, not the binary128 of `float128`.
+            Ok(d) if d.native() == DType::F128 => Err(NpyError::UnsupportedDtype(s.into())),
+            Ok(d) => Ok(d),
+            Err(_) => Err(NpyError::UnsupportedDtype(s.into())),
+        }
     }
 
     fn eat(&mut self, b: u8) -> bool {

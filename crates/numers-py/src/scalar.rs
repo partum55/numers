@@ -13,7 +13,7 @@ use numers::datetime::NAT;
 use numers::{Array, Complex, DType, Element, Error, Scalar, TimeBase, TimeUnit};
 
 use crate::array::PyArray;
-use crate::convert::{to_array, write_value};
+use crate::convert::{native, to_array, write_value};
 use crate::dtype::PyDType;
 
 /// `numers.generic` and the concrete scalar types by dtype name, given by `_scalars.py`.
@@ -35,6 +35,9 @@ fn scalars(py: Python<'_>) -> PyResult<&(Py<PyType>, Py<PyDict>)> {
 
 /// The numers scalar type of `dtype` (`numers.float64`).
 pub fn class_of(py: Python<'_>, dtype: DType) -> PyResult<Bound<'_, PyAny>> {
+    if dtype.is_vstring() {
+        return Ok(py.get_type::<PyString>().into_any());
+    }
     scalars(py)?
         .1
         .bind(py)
@@ -221,6 +224,13 @@ pub fn element_to_py(
     a: Array,
     parent: Option<&Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
+    if a.dtype().is_vstring() {
+        // NumPy gives a `str`, or the `na_object`.
+        let e = a
+            .element(&[])
+            .map_err(|e| crate::error::to_py(py, e, "item"))?;
+        return Ok(element_builtin(py, e)?.unbind());
+    }
     let class = class_of(py, a.dtype())?;
     let e = match a.dtype() {
         DType::Struct(_) | DType::Opaque { .. } => {
@@ -230,6 +240,13 @@ pub fn element_to_py(
             };
             return Ok(class.call_method1("_of", (held,))?.unbind());
         }
+        // A scalar of its own, as NumPy's numbers: not a view.
+        DType::F128 => {
+            let held = a
+                .try_copy(numers::Order::C)
+                .map_err(|e| crate::error::to_py(py, e, "item"))?;
+            return Ok(class.call_method1("_of", (PyArray::new(held),))?.unbind());
+        }
         _ => a
             .element(&[])
             .map_err(|e| crate::error::to_py(py, e, "item"))?,
@@ -238,7 +255,8 @@ pub fn element_to_py(
         Element::Scalar(s) => to_py(py, s),
         Element::Str(s) => Ok(class.call1((s,))?.unbind()),
         Element::Bytes(b) => Ok(class.call1((PyBytes::new(py, &b),))?.unbind()),
-        Element::Record(_) => Err(crate::error::unsupported("record")),
+        Element::Record(_) | Element::Float128(_) => Err(crate::error::unsupported("record")),
+        e @ Element::Missing(_) => Ok(element_builtin(py, e)?.unbind()),
     }
 }
 
@@ -246,8 +264,18 @@ pub fn element_to_py(
 pub fn element_builtin(py: Python<'_>, e: Element) -> PyResult<Bound<'_, PyAny>> {
     Ok(match e {
         Element::Scalar(s) => builtin(py, s)?,
+        Element::Missing(spec) => match spec.na {
+            Some(na) => crate::vstring::object(py, na).into_bound(py),
+            None => PyString::new(py, "").into_any(),
+        },
         Element::Str(s) => PyString::new(py, &s).into_any(),
         Element::Bytes(b) => PyBytes::new(py, &b).into_any(),
+        // No Python number holds it: `item()` gives the scalar, as NumPy's long double does.
+        Element::Float128(x) => {
+            let held = numers::Array::from_vec(vec![x], &[])
+                .map_err(|e| crate::error::to_py(py, e, "item"))?;
+            class_of(py, DType::F128)?.call_method1("_of", (PyArray::new(held),))?
+        }
         Element::Record(r) if r.dtype().fields().is_none() => {
             PyBytes::new(py, &r.element_bytes().concat()).into_any()
         }
@@ -286,9 +314,26 @@ fn scalar_of(obj: &Bound<'_, PyAny>) -> PyResult<Option<Scalar>> {
     })
 }
 
+/// The 0-d array of a float128 scalar.
+fn float128_array(obj: &Bound<'_, PyAny>) -> PyResult<Option<numers::Array>> {
+    if !is_scalar(obj)? || obj.getattr("dtype")?.cast_into::<PyDType>()?.get().0 != DType::F128 {
+        return Ok(None);
+    }
+    let a = obj.getattr("_a")?.cast_into::<PyArray>()?;
+    let a = a.borrow().inner.clone();
+    Ok(Some(a))
+}
+
 /// The value of a Python or numers scalar of any dtype: a number, `str`, `bytes`, a numers record.
 /// `None` for anything else, sequences and foreign arrays included.
 pub fn element_of(obj: &Bound<'_, PyAny>) -> PyResult<Option<Element>> {
+    // Before `infer`: a float128 is no `Scalar`.
+    if let Some(a) = float128_array(obj)? {
+        let value = a.element(&[]);
+        return value
+            .map(Some)
+            .map_err(|e| crate::error::to_py(obj.py(), e, "array"));
+    }
     if let Some(s) = infer(obj)? {
         return Ok(Some(Element::Scalar(s)));
     }
@@ -374,6 +419,14 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
         };
         return Err(crate::error::to_py(obj.py(), e, "setitem"));
     }
+    // Cast from the array: an integer keeps every digit.
+    if let Some(a) = float128_array(obj)? {
+        let value = a.astype(dtype).and_then(|a| a.element(&[]));
+        return match value.map_err(|e| crate::error::to_py(obj.py(), e, "setitem"))? {
+            Element::Scalar(s) => Ok(s),
+            _ => unreachable!("a numeric dtype gives a Scalar"),
+        };
+    }
     let s = if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() && !is_scalar(obj)?
     {
         if !dtype.is_integer() && obj.extract::<i64>().is_err() {
@@ -381,6 +434,7 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
                 return Ok(Scalar::Bool(true));
             }
             let v = Scalar::F64(obj.extract()?);
+            crate::error::check_scalar_cast(obj.py(), v, dtype, true)?;
             return v
                 .cast_unsafe(dtype)
                 .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"));
@@ -395,14 +449,14 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
         s
     } else if let Some(s) = infer(obj)? {
         s
-    } else if let Ok(text) = obj.cast::<PyString>() {
+    } else if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
         let kind = match dtype.kind_char() {
             'b' => "bool",
             'i' | 'u' => "int",
             'c' => "complex",
             _ => "float",
         };
-        let parsed = obj.py().import("builtins")?.getattr(kind)?.call1((text,))?;
+        let parsed = obj.py().import("builtins")?.getattr(kind)?.call1((obj,))?;
         return coerce(&parsed, dtype);
     } else {
         let a = to_array(obj, None)?.0;
@@ -414,9 +468,27 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
         a.item_flat(0)
             .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"))?
     };
+    // A time goes into a number as its count, and into an integer only where NumPy's `int()`
+    // reads it.
+    if let Scalar::Datetime(count, _) | Scalar::Timedelta(count, _) = s
+        && dtype.is_numeric()
+    {
+        if dtype.is_integer() && s.time_count().is_none() {
+            return Err(PyTypeError::new_err(
+                "int() argument must be a string, a bytes-like object or a real number, not a \
+                 datetime object",
+            ));
+        }
+        return Scalar::I64(count)
+            .cast_unsafe(dtype)
+            .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"));
+    }
     match s {
         Scalar::F16(_) | Scalar::F32(_) | Scalar::F64(_)
-            if dtype.is_integer() && !s.is_finite() =>
+            if dtype.is_integer()
+                && !s.is_finite()
+                // NumPy casts its own float scalars into unsigned integers, with a warning.
+                && !(dtype.kind_char() == 'u' && is_scalar(obj)?) =>
         {
             Err(if s.is_nan() {
                 PyValueError::new_err("cannot convert float NaN to integer")
@@ -424,13 +496,37 @@ pub fn coerce(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
                 PyOverflowError::new_err("cannot convert float infinity to integer")
             })
         }
-        Scalar::C64(_) | Scalar::C128(_) if !dtype.is_complex() => Err(PyTypeError::new_err(
-            format!("cannot convert complex to {}", dtype.name()),
-        )),
-        _ => s
-            .cast_unsafe(dtype)
-            .map_err(|e| crate::error::to_py(obj.py(), e, "setitem")),
+        // A numers complex scalar loses its imaginary part with a warning, as NumPy's do.
+        Scalar::C64(_) | Scalar::C128(_) if !dtype.is_complex() && !is_scalar(obj)? => Err(
+            PyTypeError::new_err(format!("cannot convert complex to {}", dtype.name())),
+        ),
+        _ => {
+            if numers::discards_imaginary(s.dtype(), dtype) {
+                crate::error::complex_warning(obj.py())?;
+            }
+            let python = obj.is_instance_of::<PyFloat>() || obj.is_instance_of::<PyComplex>();
+            crate::error::check_scalar_cast(obj.py(), s, dtype, python && !is_scalar(obj)?)?;
+            s.cast_unsafe(dtype)
+                .map_err(|e| crate::error::to_py(obj.py(), e, "setitem"))
+        }
     }
+}
+
+/// [`coerce`] for `a[i] = obj`: a numers scalar goes into a signed integer only if it fits,
+/// while into an unsigned one it wraps, as NumPy's scalars do.
+pub fn assigned_scalar(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Scalar> {
+    if dtype.kind_char() == 'i'
+        && is_scalar(obj)?
+        && let Some(s) = infer(obj)?
+        && (s.dtype().is_integer() || s.dtype().is_float() && s.is_finite())
+        && s.cast_checked(dtype).is_err()
+    {
+        return Err(PyOverflowError::new_err(format!(
+            "Python integer too large for {}",
+            dtype.name()
+        )));
+    }
+    coerce(obj, dtype)
 }
 
 /// An operand of a ufunc, as NEP 50 sees it.
@@ -451,7 +547,12 @@ impl Operand {
     /// `NotImplemented`). Only exact Python numbers are weak: `numpy.float64` keeps its dtype.
     pub fn of(obj: &Bound<'_, PyAny>) -> PyResult<Option<Operand>> {
         if let Ok(a) = obj.cast::<crate::array::PyArray>() {
-            return Ok(Some(Operand::Array(a.borrow().inner.clone())));
+            // A subclass that takes ufunc calls itself (a masked array) handles the operator.
+            if crate::ufunc::hook(obj).is_some() {
+                return Ok(None);
+            }
+            let a = native(obj.py(), a.borrow().inner.clone())?;
+            return Ok(Some(Operand::Array(a)));
         }
         if is_scalar(obj)? || obj.is_instance_of::<PyBool>() {
             if let Some(s) = infer(obj)? {
@@ -475,11 +576,12 @@ impl Operand {
         if let Ok(c) = obj.cast_exact::<PyComplex>() {
             return Ok(Some(Operand::Complex(Complex::new(c.real(), c.imag()))));
         }
-        // NEP 13: an object with `__array_ufunc__ = None` (a masked array) handles the operator.
+        // NEP 13: an object with `__array_ufunc__ = None`, or with one of its own (written in
+        // Python, unlike that of NumPy's arrays), handles the operator.
         if obj
             .get_type()
             .getattr("__array_ufunc__")
-            .is_ok_and(|u| u.is_none())
+            .is_ok_and(|u| u.is_none() || u.is_instance_of::<pyo3::types::PyFunction>())
         {
             return Ok(None);
         }
@@ -581,6 +683,11 @@ pub fn _time_scalar(
         DType::parse(&code).map_err(core)?,
         std::slice::from_ref(value),
     )?;
+    // `None` alone says "no time" for a timedelta, but NumPy warns for a datetime without one.
+    let generic = matches!(dtype, DType::Datetime(u) | DType::Timedelta(u) if u.is_generic());
+    if generic && (kind == "M" || !value.is_none()) {
+        crate::error::deprecated(value.py(), numers::GENERIC_TIMEDELTA)?;
+    }
     match coerce(value, dtype)? {
         Scalar::Datetime(v, _) | Scalar::Timedelta(v, _) => Ok((v, dtype.into())),
         _ => Err(PyTypeError::new_err("not a time")),
@@ -603,5 +710,15 @@ pub fn _same_element(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Opt
 /// A hash that equal times share.
 #[pyfunction]
 pub fn _time_hash(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
-    Ok(infer(obj)?.map_or(0, Scalar::hash_bits))
+    let value = infer(obj)?;
+    match value {
+        // Each NaT hashes as itself, as NumPy's do.
+        Some(Scalar::Datetime(i64::MIN, _) | Scalar::Timedelta(i64::MIN, _)) => {
+            Ok(obj.as_ptr() as u64)
+        }
+        Some(Scalar::Timedelta(_, unit)) if unit.is_generic() => {
+            Err(PyValueError::new_err("Can't hash generic timedelta64"))
+        }
+        _ => Ok(value.map_or(0, Scalar::hash_bits)),
+    }
 }

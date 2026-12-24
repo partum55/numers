@@ -161,10 +161,18 @@ fn check_elementwise(case: &Case) {
         };
         (m.view(&base), Some(m))
     };
+    // SAFETY: nothing borrows the elements while `out`, a view, is written.
     match &arrays[..] {
-        [a] => a.map_unary_into(&out, |x: f64| eval(&[x])),
-        [a, b] => a.map_binary_into(b, &out, |x: f64, y: f64| eval(&[x, y])),
-        [a, b, c] => a.map_ternary_into(b, c, &out, |x: f64, y: f64, z: f64| eval(&[x, y, z])),
+        [a] => a.map_unary_into(unsafe { out.writer_shared() }, |x: f64| eval(&[x])),
+        [a, b] => a.map_binary_into(b, unsafe { out.writer_shared() }, |x: f64, y: f64| {
+            eval(&[x, y])
+        }),
+        [a, b, c] => a.map_ternary_into(
+            b,
+            c,
+            unsafe { out.writer_shared() },
+            |x: f64, y: f64, z: f64| eval(&[x, y, z]),
+        ),
         _ => unreachable!(),
     }
     .unwrap();
@@ -303,7 +311,7 @@ fn check_ufunc(op: Ufunc, dts: [DType; 2], seed: u64, case: &Case) {
         let table: Vec<Scalar> = (0..len)
             .map(|i| value(dt, seed.wrapping_add(k as u64), i))
             .collect();
-        let base = Array::zeros(dt, &[len], Order::C).unwrap();
+        let mut base = Array::zeros(dt, &[len], Order::C).unwrap();
         for (i, &v) in table.iter().enumerate() {
             base.set_scalar(&[i], v).unwrap();
         }

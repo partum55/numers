@@ -6,8 +6,12 @@ Python's ``float`` and ``complex``, as in NumPy.
 """
 
 import builtins as _b
+import decimal as _decimal
+import inspect as _inspect
 import numbers as _numbers
 import operator as _operator
+import os as _os
+import pickle as _pickle
 import types as _types
 
 from . import _numers as _n
@@ -24,6 +28,7 @@ __all__ = [
     "float16",
     "float32",
     "float64",
+    "float128",
     "floating",
     "generic",
     "inexact",
@@ -45,14 +50,48 @@ __all__ = [
 ]
 
 
+def _defers(b):
+    """Whether ``b`` has a say in the result, so that its own operator runs: ``__array_ufunc__ = None``,
+    an array subclass of higher priority (``matrix``), or another object with an ``__array_priority__``
+    above a scalar's and no ``__array_ufunc__``."""
+    ufunc = getattr(type(b), "__array_ufunc__", False)
+    if ufunc is None:
+        return True
+    if isinstance(b, _n.Array):
+        return type(b) is not _n.Array and b.__array_priority__ > _n.Array.__array_priority__
+    return ufunc is False and getattr(b, "__array_priority__", generic.__array_priority__) > generic.__array_priority__
+
+
 def _binary(name):
+    def repeats(a, b):
+        # An integer times text repeats the text, as in NumPy.
+        return name == "multiply" and isinstance(b, (str, _b.bytes)) and isinstance(a, integer)
+
     def op(a, b):
-        return _n._ufunc(name, a, b)
+        if repeats(a, b):
+            return b * a.__index__()
+        return NotImplemented if _defers(b) else _n._ufunc(name, a, b)
 
     def rop(a, b):
-        return _n._ufunc(name, b, a)
+        return b * a.__index__() if repeats(a, b) else _n._ufunc(name, b, a)
 
     return op, rop
+
+
+def _equality(name):
+    ufunc = _binary(name)[0]
+
+    def op(a, b):
+        if b is None or isinstance(b, (str, _b.bytes)) and not isinstance(a, (str, _b.bytes)):
+            return bool(name == "not_equal")  # text and None never equal a number, as in NumPy
+        return ufunc(a, b)
+
+    return op
+
+
+def _is_sequence(value):
+    """Whether a scalar type called with ``value`` makes an array, as NumPy's do."""
+    return isinstance(value, (list, _b.tuple, _b.range)) or isinstance(value, _n.Array) and value.ndim > 0
 
 
 def _scalar(r):
@@ -77,6 +116,7 @@ def _delegate(name):
         return _scalar(getattr(_n._asarray(self), name)(*args, **kwargs))
 
     method.__name__, method.__qualname__, method.__doc__ = name, f"generic.{name}", of_array.__doc__
+    method.__wrapped__ = of_array  # `inspect.signature` gives the array method's, as in NumPy
     return method
 
 
@@ -84,7 +124,20 @@ class _NumpyDType:
     """Lets NumPy take a scalar type or a scalar as a dtype: ``numpy.zeros(3, dtype=numers.float32)``."""
 
     def __get__(self, obj, cls):
-        return cls.dtype.__numpy_dtype__
+        # Classes of flexible length and of times have `dtype` per instance, and `_dtype` for the class.
+        dtype = obj.dtype if obj is not None else getattr(cls, "_dtype", getattr(cls, "dtype", None))
+        if not isinstance(dtype, _n.dtype):
+            raise AttributeError("__numpy_dtype__")  # noqa: TRY004  (an abstract class has no dtype)
+        return dtype.__numpy_dtype__
+
+    def __set__(self, obj, value):
+        # A data descriptor, so that `pydoc` does not take it for a method of the abstract classes.
+        raise AttributeError("__numpy_dtype__ is read-only")
+
+
+def _array_of(value, dtype):
+    """The array of a sequence or an array: an array is cast, the numbers of a sequence have to fit (``np.int8([300])``)."""
+    return value.astype(dtype) if isinstance(value, _n.Array) else _n._asarray(value, dtype)
 
 
 class generic:
@@ -97,8 +150,10 @@ class generic:
     size = 1
 
     def __new__(cls, value=0):
-        if "dtype" not in cls.__dict__:
+        if not isinstance(getattr(cls, "dtype", None), _n.dtype):  # an abstract class
             raise TypeError(f"cannot create 'numers.{cls.__name__}' instances")
+        if _is_sequence(value):
+            return _array_of(value, cls.dtype)
         self = object.__new__(cls)
         self._v = _n._scalar_value(cls.dtype, value)
         return self
@@ -123,7 +178,23 @@ class generic:
         except (IndexError, TypeError):
             raise IndexError("invalid index to scalar variable.") from None
 
+    def to_device(self, device, /, *, stream=None):
+        """The scalar itself: ``'cpu'`` is the only device (array API).
+
+        See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.to_device.html
+        """
+        _n._asarray(self).to_device(device, stream=stream)
+        return self
+
+    def __copy__(self, /):
+        return self  # scalars do not change
+
+    def __deepcopy__(self, memo, /):
+        return self
+
     def __buffer__(self, flags):
+        if flags & 1:  # PyBUF_WRITABLE
+            raise BufferError("scalar buffer is readonly")
         return memoryview(_frozen(self))
 
     @property
@@ -180,15 +251,15 @@ class generic:
     __and__, __rand__ = _binary("bitwise_and")
     __or__, __ror__ = _binary("bitwise_or")
     __xor__, __rxor__ = _binary("bitwise_xor")
-    __eq__ = _binary("equal")[0]
-    __ne__ = _binary("not_equal")[0]
+    __eq__ = _equality("equal")
+    __ne__ = _equality("not_equal")
     __lt__ = _binary("less")[0]
     __le__ = _binary("less_equal")[0]
     __gt__ = _binary("greater")[0]
     __ge__ = _binary("greater_equal")[0]
 
     def __divmod__(self, other):
-        return _n._divmod(self, other)
+        return NotImplemented if _defers(other) else _n._divmod(self, other)
 
     def __rdivmod__(self, other):
         return _n._divmod(other, self)
@@ -206,20 +277,89 @@ class generic:
         return _n._ufunc("invert", self)
 
 
+def dump(self, /, file, protocol=2):
+    """Pickles to ``file``, a path or a binary file object.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dump.html"""
+    if hasattr(file, "write"):
+        _pickle.dump(self, file, protocol=protocol)
+    else:  # ``fspath``: ``open`` takes a number for a file descriptor
+        with open(_os.fspath(file), "wb") as f:
+            _pickle.dump(self, f, protocol=protocol)
+
+
+def dumps(self, /, protocol=2):
+    """The pickle of the array, as bytes.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dumps.html"""
+    return _pickle.dumps(self, protocol=protocol)
+
+
+def _scalar_dump(self, /, file):
+    """Pickles to ``file``, a path or a binary file object.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.dump.html"""
+    dump(self, file)
+
+
+def _scalar_dumps(self, /):
+    """The pickle of the scalar, as bytes.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.dumps.html"""
+    return dumps(self)
+
+
+_scalar_dump.__name__, _scalar_dumps.__name__ = "dump", "dumps"
+# NumPy's signatures name no ``protocol``, though its arrays (not its scalars) take one.
+dump.__signature__, dumps.__signature__ = _inspect.signature(_scalar_dump), _inspect.signature(_scalar_dumps)
+_n.Array.dump, generic.dump = dump, _scalar_dump
+_n.Array.dumps, generic.dumps = dumps, _scalar_dumps
+
+
+def getfield(self, /, dtype, offset=0):
+    """The value of ``dtype`` at byte ``offset``.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.getfield.html"""
+    return _scalar(_frozen(self).getfield(dtype, offset))
+
+
+def setfield(self, val, /, dtype, offset=0):
+    """Writes a field of a ``void`` scalar; the other scalars cannot change.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.generic.setfield.html"""
+    if not isinstance(self, void):
+        raise TypeError("Can't set fields in a non-void array scalar.")
+    self._a.setfield(val, dtype, offset)
+
+
+generic.getfield, generic.setfield = getfield, setfield
+
+
 # What NumPy's scalars do not have stays with arrays.
 _ARRAY_ONLY = {"argpartition", "dot", "mT", "partition", "to_numpy"}
 for _name in dir(_n.Array):
     if not (_name.startswith("_") or _name in _ARRAY_ONLY or _name in vars(generic)):
         setattr(generic, _name, _delegate(_name))
-for _name in ("__array__", "__array_namespace__", "__copy__", "__deepcopy__"):
+for _name in ("__array__", "__array_namespace__"):
     setattr(generic, _name, _delegate(_name))
+
+
+for _name in ("item", "to_device", "__copy__", "__deepcopy__"):
+    getattr(generic, _name).__wrapped__ = getattr(_n.Array, _name)
 
 
 class number(generic):
     """Base of the numeric scalar types."""
 
     __slots__ = ()
-    __class_getitem__ = classmethod(_types.GenericAlias)
+
+    @classmethod
+    def __class_getitem__(cls, item):
+        if "dtype" in cls.__dict__:  # NumPy's concrete types have no type variables
+            raise TypeError(f"There are no type variables left in numers.{cls.__name__}")
+        if isinstance(item, tuple) and len(item) not in ((1, 2) if cls is complexfloating else (1,)):
+            raise TypeError(f"Too {'many' if item else 'few'} arguments for numers.{cls.__name__}")
+        return _types.GenericAlias(cls, item)
 
 
 def _round(self, ndigits=None):
@@ -238,11 +378,11 @@ class integer(number):
     def __index__(self):
         return self._v
 
-    def bit_count(self):
+    def bit_count(self, /):
         """The number of ones in the binary representation of the absolute value."""
         return self._v.bit_count()
 
-    def is_integer(self):
+    def is_integer(self, /):
         return True
 
 
@@ -270,11 +410,72 @@ class floating(inexact):
     __slots__ = ()
     __round__ = _round
 
-    def is_integer(self):
+    def is_integer(self, /):
         return self._v.is_integer()
 
-    def as_integer_ratio(self):
+    def as_integer_ratio(self, /):
         return self._v.as_integer_ratio()
+
+
+class float128(floating):
+    """IEEE 754 binary128 on every machine: 113 bits of precision, about 34 digits.
+
+    Not NumPy's ``longdouble`` (80 bits on x86), which numers keeps as ``float64``."""
+
+    __slots__ = ("_a",)
+    dtype = _n.dtype("float128")
+
+    def __new__(cls, value=0):
+        if _is_sequence(value):
+            return _array_of(value, cls.dtype)
+        a = _n._asarray(value, cls.dtype)  # text keeps every digit
+        return a.copy() if a.ndim else cls._of(a.copy())
+
+    @classmethod
+    def _of(cls, array):
+        self = object.__new__(cls)
+        self._a = array
+        return self
+
+    def item(self, *args):
+        return self._a.item(*args) if args else self
+
+    def __float__(self):
+        return float(self._a.astype("float64").item())
+
+    def __int__(self):
+        # ponytail: the shortest digits, which are exact below 10**34 only.
+        return int(_decimal.Decimal(str(self)))
+
+    __trunc__ = __int__
+
+    def __round__(self, ndigits=None):
+        if ndigits is not None:
+            raise NotImplementedError("numers does not support round for dtype float128 yet")
+        return round(_decimal.Decimal(str(self)))  # half to even, as float does
+
+    @property
+    def imag(self):
+        return float128()
+
+    def __complex__(self):
+        return complex(float(self))
+
+    def __bool__(self):
+        return _b.bool(self._a.astype("?").item())
+
+    def __hash__(self):
+        x = float(self)
+        return hash(x) if x == self else hash(str(self))
+
+    def __repr__(self):
+        return f"numers.float128('{self}')"
+
+    def __format__(self, spec):
+        return format(_decimal.Decimal(str(self)), spec) if spec else str(self)
+
+    def __reduce__(self):
+        return type(self), (str(self),)
 
 
 class complexfloating(inexact):
@@ -282,12 +483,21 @@ class complexfloating(inexact):
 
     __slots__ = ()
 
+    def __float__(self):
+        _n._complex_warning()
+        return float(self._v.real)
+
+    def __int__(self):
+        _n._complex_warning()
+        return int(self._v.real)
+
 
 def _concrete(name, base, builtin=None):
     ns = {"__slots__": () if builtin else ("_v",), "dtype": _n.dtype(name), "__module__": "numers",
           "__doc__": f"The scalar type of dtype ``{name}``.\n\nSee https://numpy.org/doc/stable/reference/arrays.scalars.html"}
     if builtin is not None:
-        ns["__new__"] = lambda cls, value=0: builtin.__new__(cls, _n._scalar_value(cls.dtype, value))
+        ns["__new__"] = lambda cls, value=0: (_array_of(value, cls.dtype) if _is_sequence(value)
+                                              else builtin.__new__(cls, _n._scalar_value(cls.dtype, value)))
         ns["_v"] = property(getattr(builtin, f"__{builtin.__name__}__"))  # the plain float or complex
     return type(name, (base, builtin) if builtin else (base,), ns)
 
@@ -327,6 +537,9 @@ class str_(str, character):
     _v = property(str.__str__)
     dtype = property(lambda self: _n.dtype(f"U{len(self)}"))
 
+    def __new__(cls, *args, **kwargs):  # `str` has no signature for `inspect`; NumPy's `str_` has one
+        return str.__new__(cls, *args, **kwargs)
+
     def __repr__(self):
         return f"numers.str_({str.__repr__(self)})"
 
@@ -338,6 +551,17 @@ class bytes_(bytes, character):
     """A byte string; its dtype is as wide as it is long."""
 
     __slots__ = ()
+
+    def __new__(cls, *args, **kwargs):
+        if len(args) == 1 and isinstance(args[0], str) and not kwargs:
+            args = (args[0].encode("ascii"),)
+        try:
+            return bytes.__new__(cls, *args, **kwargs)
+        except (TypeError, ValueError):  # not what `bytes` takes: an array of a sequence, as in NumPy
+            if len(args) != 1 or not _is_sequence(args[0]):
+                raise
+            return _n._asarray(args[0], cls._dtype, True)
+
     _dtype = _n.dtype("S")
     _v = property(lambda self: bytes(memoryview(self)))
     dtype = property(lambda self: _n.dtype(f"S{len(self)}"))
@@ -352,7 +576,7 @@ class bytes_(bytes, character):
 def _unit(unit):
     """The text between the brackets of ``M8[...]`` for a unit given as ``'s'`` or ``('s', 25)``."""
     if unit is None or isinstance(unit, str):
-        return unit
+        return unit[1:-1] if unit and unit[0] == "[" and unit[-1] == "]" else unit
     name, count = unit[:2]
     return f"{count}{name}"
 
@@ -439,7 +663,8 @@ class void(flexible):
     def __new__(cls, length_or_data, /, dtype=None):
         if dtype is None and isinstance(length_or_data, int):
             return cls._of(_n.zeros((), f"V{int(length_or_data)}"))
-        return cls._of(_n._asarray(length_or_data, "V" if dtype is None else dtype, True))
+        a = _n._asarray(length_or_data, "V" if dtype is None else dtype, True)
+        return a if a.ndim else cls._of(a)  # an array of a sequence, as in NumPy
 
     @classmethod
     def _of(cls, array):
@@ -450,6 +675,8 @@ class void(flexible):
     @property
     def _v(self):
         return self._a.item()
+
+    flags = property(lambda self: self._a.flags)  # a record of an array is a view of it, writeable as it is
 
     def item(self, *args):
         return self._a.item(*args)
@@ -485,6 +712,11 @@ class void(flexible):
             return v[()]
         return v[()] if v.ndim == 0 else v
 
+    def __delitem__(self, key):
+        if self.dtype.names is None:
+            raise IndexError("can't index void scalar without fields")
+        raise ValueError("cannot delete scalar field")
+
     def __setitem__(self, key, value):
         self._a[self._name(key)] = value
 
@@ -512,6 +744,9 @@ class void(flexible):
         return type(self)._of, (self._a,)
 
 
+# The two concrete types NumPy lets take an argument.
+bool.__class_getitem__ = datetime64.__class_getitem__ = classmethod(_types.GenericAlias)
+
 for _cls in (flexible, character, str_, bytes_, void, datetime64, timedelta64):
     _cls.__module__ = "numers"
 
@@ -524,11 +759,12 @@ for _cls in (generic, number, integer, signedinteger, unsignedinteger, inexact, 
     _cls.__module__ = "numers"
 
 _n._register_scalars(generic, {c.__name__: c for c in (bool, int8, int16, int32, int64, uint8, uint16, uint32,
-                                                       uint64, float16, float32, float64, complex64,
+                                                       uint64, float16, float32, float64, float128, complex64,
                                                        complex128)}
                      | {"str": str_, "bytes": bytes_, "void": void, "datetime64": datetime64,
                         "timedelta64": timedelta64})
 
 # One object each, so that ``x is numers.True_`` works, as in NumPy.
 _TRUE, _FALSE = generic.__new__(bool, True), generic.__new__(bool, False)
-bool.__new__ = staticmethod(lambda cls, value=False: _TRUE if _n._scalar_value(cls.dtype, value) else _FALSE)
+bool.__new__ = staticmethod(lambda cls, value=False: _array_of(value, cls.dtype) if _is_sequence(value)
+                            else _TRUE if _n._scalar_value(cls.dtype, value) else _FALSE)

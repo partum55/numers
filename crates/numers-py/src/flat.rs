@@ -12,8 +12,8 @@ use numers::index::{IndexItem, IndexOutput, flat_get, flat_set};
 use numers::{Array, Error, INTP, Order};
 
 use crate::array::PyArray;
-use crate::convert::{index_item, to_array};
-use crate::error::{guard, guard_sized};
+use crate::convert::{index_item, sized, to_array};
+use crate::error::{check_imaginary, guard, guard_casts, guard_sized, guard_view};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -179,7 +179,7 @@ impl FlatIter {
             return Ok(None);
         }
         let at = IndexItem::Int(self.index as isize);
-        let item = guard_sized(py, "flat", 0, || flat_get(&a, &at))?;
+        let item = guard_view(py, "flat", || flat_get(&a, &at))?;
         self.index += 1;
         self.wrap(py, item).map(Some)
     }
@@ -218,7 +218,8 @@ impl FlatIter {
             Err(e) if !one => return Err(e),
             _ => return Err(single()),
         };
-        guard(py, "flat", || flat_set(&a, &key, &v)).map_err(|e| self.bounds(py, e))
+        check_imaginary(py, v.dtype(), a.dtype())?;
+        guard_casts(py, "flat", v.len(), || flat_set(&a, &key, &v)).map_err(|e| self.bounds(py, e))
     }
 
     fn __delitem__(&self, _key: &Obj<'_>) -> PyResult<()> {
@@ -235,8 +236,10 @@ impl FlatIter {
     }
 
     /// The elements as a new 1-d array.
-    fn copy(&self, py: Python<'_>) -> PyArray {
-        PyArray::new(self.inner(py).flatten(Order::C))
+    fn copy(&self, py: Python<'_>) -> PyResult<PyArray> {
+        let inner = self.inner(py);
+        let flat = guard(py, "copy", || inner.try_flatten(Order::C))?;
+        Ok(PyArray::new(flat))
     }
 
     #[pyo3(signature = (dtype=None, /, *, copy=None))]
@@ -288,7 +291,10 @@ impl PyArray {
     fn set_flat(slf: &Bound<'_, Self>, value: &Obj<'_>) -> PyResult<()> {
         let a = slf.borrow().inner.clone();
         let v = to_array(value, Some(a.dtype()))?.0;
-        guard(slf.py(), "flat", || flat_set(&a, &IndexItem::Ellipsis, &v))
+        check_imaginary(slf.py(), v.dtype(), a.dtype())?;
+        guard_casts(slf.py(), "flat", a.len(), || {
+            flat_set(&a, &IndexItem::Ellipsis, &v)
+        })
     }
 
     /// Gives the array another shape in place, dropping elements or adding zeros. Refused while
@@ -308,7 +314,7 @@ impl PyArray {
                 let one = new_shape.get_item(0)?;
                 match one.extract::<isize>() {
                     Ok(n) => vec![n],
-                    Err(_) => one.extract()?,
+                    Err(_) => sized(&one)?,
                 }
             }
             _ => new_shape.extract()?,
@@ -329,7 +335,7 @@ impl PyArray {
             && std::sync::Arc::strong_count(me.inner.storage()) == 1
             && me.inner.storage().exports() == 0;
         let resizes = shape.iter().product::<usize>() != me.inner.len();
-        if resizes && me.base.is_some() && single {
+        if resizes && (me.base.is_some() || me.inner.storage().is_mapped()) && single {
             return Err(PyValueError::new_err(
                 "cannot resize this array: it does not own its data",
             ));

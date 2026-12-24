@@ -11,6 +11,7 @@ use crate::array::{PyArray, result};
 use crate::convert::to_array;
 use crate::dtype::to_dtype;
 use crate::error::guard;
+use crate::ffi::shared_mut;
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -191,7 +192,7 @@ pub fn busday_offset(
     let (d, o) = (arr_in(dates, "M8")?, arr_in(offsets, "i8")?);
     let o_arr = out_array(out.as_ref());
     let r = guard(py, "busday_offset", || {
-        busday::busday_offset(&d, &o, roll, &cal, o_arr.as_ref())
+        busday::busday_offset(&d, &o, roll, &cal, o_arr.as_ref().map(shared_mut))
     })?;
     result(py, r, out)
 }
@@ -214,7 +215,7 @@ pub fn busday_count(
     let (b, e) = (arr_in(begindates, "M8")?, arr_in(enddates, "M8")?);
     let o_arr = out_array(out.as_ref());
     let r = guard(py, "busday_count", || {
-        busday::busday_count(&b, &e, &cal, o_arr.as_ref())
+        busday::busday_count(&b, &e, &cal, o_arr.as_ref().map(shared_mut))
     })?;
     result(py, r, out)
 }
@@ -236,7 +237,7 @@ pub fn is_busday(
     let d = arr_in(dates, "M8")?;
     let o_arr = out_array(out.as_ref());
     let r = guard(py, "is_busday", || {
-        busday::is_busday(&d, &cal, o_arr.as_ref())
+        busday::is_busday(&d, &cal, o_arr.as_ref().map(shared_mut))
     })?;
     result(py, r, out)
 }

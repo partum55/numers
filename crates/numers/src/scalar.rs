@@ -127,6 +127,17 @@ impl Scalar {
                 DType::C128 => Scalar::C128(ptr.cast::<Complex<f64>>().read()),
                 DType::Datetime(unit) => Scalar::Datetime(ptr.cast::<i64>().read(), unit),
                 DType::Timedelta(unit) => Scalar::Timedelta(ptr.cast::<i64>().read(), unit),
+                DType::Swapped(&d) if !d.is_text() => {
+                    // At most a complex128, aligned in `word`.
+                    let mut word = [0u128; 1];
+                    let copy = word.as_mut_ptr().cast::<u8>();
+                    ptr.copy_to_nonoverlapping(copy, d.size());
+                    crate::byteorder::swap_bytes(
+                        dtype,
+                        std::slice::from_raw_parts_mut(copy, d.size()),
+                    );
+                    Scalar::read_from(d, copy)?
+                }
                 d => return Err(no_scalar(d)),
             })
         }
@@ -262,6 +273,21 @@ impl Scalar {
             Scalar::Datetime(..) | Scalar::Timedelta(..) => !self.is_nan(),
             _ => true,
         }
+    }
+
+    /// The integer that NumPy reads from a time assigned to an integer element: the count of a
+    /// timedelta or datetime whose unit is nanoseconds or finer, or generic. `None` for NaT, a
+    /// coarser unit (their values are `datetime` objects) and anything else.
+    pub fn time_count(self) -> Option<i64> {
+        use crate::datetime::{NAT, TimeBase};
+        let (Scalar::Datetime(v, unit) | Scalar::Timedelta(v, unit)) = self else {
+            return None;
+        };
+        let counts = matches!(
+            unit.base(),
+            TimeBase::Nano | TimeBase::Pico | TimeBase::Femto | TimeBase::Atto | TimeBase::Generic
+        );
+        (counts && v != NAT).then_some(v)
     }
 
     /// Casts `self` to `to`, checking float-to-integer NaN/Inf/range and complex-to-real.

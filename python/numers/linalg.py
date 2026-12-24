@@ -1,5 +1,6 @@
 """``numpy.linalg`` on the Rust core."""
 
+import warnings as _warnings
 from collections import namedtuple as _nt
 
 from . import _numers as _n
@@ -47,6 +48,13 @@ def cholesky(a, /, *, upper=False):
 
 def qr(a, mode="reduced"):
     """The QR decomposition; ``mode`` is ``"reduced"``, ``"complete"``, ``"r"`` or ``"raw"``."""
+    if mode in ("f", "full"):
+        _warnings.warn("The 'full' option is deprecated in favor of 'reduced'.\nFor backward compatibility let "
+                       "mode default.", DeprecationWarning, stacklevel=2)
+        mode = "reduced"
+    if mode in ("e", "economic"):
+        _warnings.warn("The 'economic' option is deprecated.", DeprecationWarning, stacklevel=2)
+        return _n._decomp("qr_economic", a)
     if mode == "raw":
         return _n._decomp("qr_raw", a)
     if mode not in ("reduced", "complete", "r"):
@@ -144,12 +152,12 @@ def matrix_transpose(x, /):
 
 def trace(x, /, *, offset=0, dtype=None):
     """The sum along the diagonal of the last two axes."""
-    return _n._asarray(x, None, None, None).trace(offset, -2, -1, dtype)
+    return _n.Array.trace(_n._asarray(x, None, None, None), offset, -2, -1, dtype)
 
 
 def diagonal(x, /, *, offset=0):
     """The diagonal of the last two axes."""
-    return _n._asarray(x, None, None, None).diagonal(offset, -2, -1)
+    return _n.Array.diagonal(_n._asarray(x, None, None, None), offset, -2, -1)
 
 
 def __getattr__(name):

@@ -4,11 +4,11 @@ build-backend = "maturin"
 
 [project]
 name = "numers"
-version = "1.1.0"
+version = "2.0.0"
 description = "NumPy for Python, written in Rust"
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE"]
+license = "MIT AND BSD-3-Clause"
+license-files = ["LICENSE", "THIRD_PARTY.md", "THIRD_PARTY_DEPENDENCIES.md"]
 requires-python = ">=3.12"
 dependencies = []
 classifiers = [
@@ -48,7 +48,8 @@ line-length = 120
 "python/numers/__init__.py" = ["F401", "F811", "F821", "I001"]
 "python/numers/{_create,_indexing,_io,_misc,_numeric,_products,_shape,_stats,linalg,char,_datetime}.py" = ["F401", "I001"]
 "python/numers/polynomial/__init__.py" = ["F821", "PLE0604"]
-"python/numers/random.py" = ["PLE0604"]
+"python/numers/random/__init__.py" = ["PLE0604"]
+"python/numers/matlib.pyi" = ["I001"]  # generated: every name of numers
 # Code under test is called for its errors, compared with itself (NaN) and caught whatever it raises.
 "{tests,bench}/**" = ["B018", "B023", "BLE001", "PLR0124", "S102"]
 "tests/test_rc4_speed.py" = ["F841"] # names for `eval`

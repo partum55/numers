@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::array::Array;
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, Item, can_cast, promote_types};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
@@ -203,7 +204,7 @@ pub fn reshape(a: &Array, shape: &[usize], order: Order, copy: Option<bool>) -> 
             "Unable to avoid creating a copy while reshaping.",
         ));
     }
-    let copied = a.copy(order);
+    let copied = a.try_copy(order)?;
     let strides = contiguous_strides(shape, a.dtype().size(), order)?;
     copied.view(0, shape, &strides)
 }
@@ -227,8 +228,16 @@ impl Array {
     }
 
     /// Flattens `self` to 1-D in `order`, always returning a fresh copy.
+    ///
+    /// # Panics
+    /// If there is no memory for the copy; [`Array::try_flatten`] reports that instead.
     pub fn flatten(&self, order: Order) -> Array {
-        reshape(self, &[self.len()], order, Some(true)).expect("1-D shape fits MAX_NDIM")
+        self.try_flatten(order).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`Array::flatten`], failing if there is no memory for the copy.
+    pub fn try_flatten(&self, order: Order) -> Result<Array> {
+        reshape(self, &[self.len()], order, Some(true))
     }
 
     /// Permutes axes of `self` (reversing them when `axes` is `None`). Always a zero-copy view.
@@ -475,7 +484,9 @@ impl Array {
                 for (i, &raw_ax) in ax_list.iter().enumerate() {
                     let ax = resolve_axis(raw_ax, self.ndim())?;
                     let sh = if shift.len() == 1 { shift[0] } else { shift[i] };
-                    total_shifts[ax] += sh;
+                    // Modulo the length, so that large shifts do not overflow.
+                    let n = self.shape()[ax].max(1) as isize;
+                    total_shifts[ax] = (total_shifts[ax] + sh.rem_euclid(n)) % n;
                 }
                 let out = Array::zeros(self.dtype(), self.shape(), Order::C)?;
                 roll_into(self, &out, &total_shifts[..self.ndim()])?;
@@ -530,7 +541,7 @@ impl Array {
             return Err(Error::TooManyDims(ndim));
         }
         if ndim == 0 {
-            return Ok(self.copy(Order::C));
+            return self.try_copy(Order::C);
         }
         let mut out_shape = vec![1usize; ndim];
         let a_lead = ndim - self.ndim();
@@ -605,7 +616,7 @@ pub fn atleast_nd(a: &Array, target_nd: usize) -> Result<Array> {
     }
 }
 
-/// Broadcasts `arrays` to a common shape as read-only zero-copy views.
+/// Broadcasts `arrays` to a common shape as zero-copy views, read-only unless the shape stays.
 pub fn broadcast_arrays(arrays: &[&Array]) -> Result<Vec<Array>> {
     if arrays.is_empty() {
         return Err(Error::Empty);
@@ -619,7 +630,10 @@ pub fn broadcast_arrays(arrays: &[&Array]) -> Result<Vec<Array>> {
         .iter()
         .map(|a| {
             let mut view = a.broadcast_to(&target)?;
-            view.set_read_only();
+            // One that has the shape already stays writeable, as in NumPy.
+            if *a.shape() != *target {
+                view.set_read_only();
+            }
             Ok(view)
         })
         .collect()
@@ -656,6 +670,10 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
     }
     if !from.is_numeric() || !dtype.is_numeric() {
         return crate::element::cast(a, dtype);
+    }
+    // `astype` has the loops that find what a cast loses.
+    if crate::signals::watched_cast(from, dtype).is_some() {
+        return a.astype(dtype);
     }
     if dtype == DType::Bool {
         return match from {
@@ -757,9 +775,9 @@ pub fn join(arrays: &[&Array], mode: JoinMode) -> Result<Array> {
 ///
 /// let (a, b) = (Array::from_vec(vec![1u64 << 63], &[1])?, Array::from_vec(vec![1i8], &[1])?);
 /// let mode = JoinMode::Concatenate(Some(0));
-/// let out = Array::zeros(DType::U64, &[2], Order::C)?;
-/// join_with(&[&a, &b], mode, None, Some(&out), Casting::SameKind).unwrap_err();
-/// join_with(&[&a, &b], mode, None, Some(&out), Casting::Unsafe)?;
+/// let mut out = Array::zeros(DType::U64, &[2], Order::C)?;
+/// join_with(&[&a, &b], mode, None, Some(out.writer()?), Casting::SameKind).unwrap_err();
+/// join_with(&[&a, &b], mode, None, Some(out.writer()?), Casting::Unsafe)?;
 /// assert_eq!(out.to_vec::<u64>(), Some(vec![1 << 63, 1]));
 /// # Ok::<(), numers::Error>(())
 /// ```
@@ -767,16 +785,30 @@ pub fn join_with(
     arrays: &[&Array],
     mode: JoinMode,
     dtype: Option<DType>,
-    out: Option<&Array>,
+    out: Option<ArrayMut<'_>>,
     casting: Casting,
 ) -> Result<Array> {
+    let out = out.map(ArrayMut::get);
     if arrays.is_empty() {
         return Err(Error::Empty);
     }
     if dtype.is_some() && out.is_some() {
         return Err(Error::InvalidValue);
     }
-    let target = dtype.or(out.map(Array::dtype));
+    let target = match dtype.or(out.map(Array::dtype)) {
+        // `dtype=str` asks for text as wide as the widest of the arrays needs.
+        Some(d @ (DType::Str(0) | DType::Bytes(0))) => {
+            let mut widest = d;
+            for a in arrays {
+                let cast = Array::zeros(a.dtype(), &[0], Order::C)?.astype(d)?.dtype();
+                if cast.size() > widest.size() {
+                    widest = cast;
+                }
+            }
+            Some(widest)
+        }
+        target => target,
+    };
     let common = match target {
         Some(d) => d,
         None => common_join_dtype(arrays)?,
@@ -820,7 +852,7 @@ pub fn join_with(
             cast_array(&a, common)?
         };
         shaped.push(match out {
-            Some(o) if a.may_overlap(o) => a.copy(Order::C),
+            Some(o) if a.may_overlap(o) => a.try_copy(Order::C)?,
             _ => a,
         });
     }
@@ -865,7 +897,9 @@ pub fn join_with(
                     {
                         return Err(Error::ShapeMismatch);
                     }
-                    out_shape[axis] += a.shape()[axis];
+                    out_shape[axis] = out_shape[axis]
+                        .checked_add(a.shape()[axis])
+                        .ok_or_else(crate::memory::too_big)?;
                 }
             }
         }
@@ -882,7 +916,9 @@ pub fn join_with(
                 {
                     return Err(Error::ShapeMismatch);
                 }
-                out_shape[axis] += a.shape()[axis];
+                out_shape[axis] = out_shape[axis]
+                    .checked_add(a.shape()[axis])
+                    .ok_or_else(crate::memory::too_big)?;
             }
         }
         JoinMode::Vstack | JoinMode::Dstack | JoinMode::ColumnStack => {
@@ -899,7 +935,9 @@ pub fn join_with(
                 {
                     return Err(Error::ShapeMismatch);
                 }
-                out_shape[axis] += a.shape()[axis];
+                out_shape[axis] = out_shape[axis]
+                    .checked_add(a.shape()[axis])
+                    .ok_or_else(crate::memory::too_big)?;
             }
         }
     }
@@ -1058,7 +1096,7 @@ pub fn block(blocks: &Block<'_>) -> Result<Array> {
     Ok(if ours && !fortran {
         out
     } else {
-        out.copy(order)
+        out.try_copy(order)?
     })
 }
 
@@ -1087,6 +1125,7 @@ pub fn split_sections(
     }
     let base_sz = len / sections;
     let rem = len % sections;
+    crate::memory::fits::<Array>(sections)?;
     let mut out = Vec::with_capacity(sections);
     let mut prev = 0usize;
     for i in 0..sections {
@@ -1187,7 +1226,7 @@ pub fn unstack(a: &Array, axis: isize) -> Result<Vec<Array>> {
     let st_ax = strides[ax];
     let mut nst = strides.to_vec();
     nst.remove(ax);
-    let mut out = Vec::with_capacity(len);
+    let mut out = crate::memory::room(len)?;
     for i in 0..len {
         let delta = if ns.contains(&0) {
             0

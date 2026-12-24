@@ -1,6 +1,7 @@
 """Small utilities: callables over arrays (``vectorize``, ``apply_along_axis``), dtype queries."""
 
 import builtins as _b
+import numbers as _numbers
 from types import GenericAlias as _GenericAlias
 
 from . import _numers as _n
@@ -18,7 +19,7 @@ def isfortran(a):
 
 
 def isscalar(element):
-    return isinstance(element, (_s.generic, int, float, complex, str, bytes))
+    return isinstance(element, (_s.generic, _numbers.Number, str, bytes, memoryview))
 
 
 def iterable(y):
@@ -56,6 +57,18 @@ def _limits_dtype(x):
     return None, f"dtype({name!r})", kind
 
 
+def _float128_limits():
+    """What ``finfo`` says of float128, whose limits no Python float holds."""
+    q = _s.float128
+    eps, huge = q("1.925929944387235853055977942584927e-34"), q("1.189731495357231765085759326628007e+4932")
+    tiny = q("3.362103143112093506262677817321753e-4932")
+    return {"dtype": _n.dtype("float128"), "_str": "Machine parameters for float128 (IEEE binary128)",
+            "eps": eps, "epsneg": q("9.629649721936179265279889712924637e-35"), "max": huge, "min": -huge,
+            "tiny": tiny, "smallest_normal": tiny, "smallest_subnormal": q("6e-4966"), "resolution": q("1e-33"),
+            "bits": 128, "precision": 33, "nmant": 112, "machep": -112, "negep": -113, "minexp": -16382,
+            "maxexp": 16384, "nexp": 15, "iexp": 15}
+
+
 class finfo:
     """Limits of a float type, or of the parts of a complex one: ``eps``, ``max``, ``tiny``, ..."""
 
@@ -67,6 +80,8 @@ class finfo:
             raise TypeError("dtype must not be None")
         d, name, _ = _limits_dtype(dtype)
         info = None if d is None else _n._finfo(d)
+        if d is not None and d == _n.dtype("float128"):
+            info = _float128_limits()
         if info is None:
             raise ValueError(f"data type {name} not compatible with finfo")
         self = object.__new__(cls)
@@ -77,8 +92,8 @@ class finfo:
         return self._str
 
     def __repr__(self):
-        digits = {16: 5, 32: 7, 64: 16}[self.bits]
-        lo, hi = (format(float(x), f".{digits}e") for x in (self.min, self.max))
+        digits = {16: 5, 32: 7, 64: 16, 128: 33}[self.bits]
+        lo, hi = (format(x, f".{digits}e") for x in (self.min, self.max))
         return f"{type(self).__name__}(resolution={self.resolution!s}, min={lo}, max={hi}, dtype={self.dtype})"
 
 
@@ -137,7 +152,7 @@ def apply_along_axis(func1d, axis, arr, *args, **kwargs):
 
 def apply_over_axes(func, a, axes):
     from . import expand_dims
-    val = _asarray(a)
+    val = _n.Array.view(_asarray(a))  # not a matrix, whose sums stay 2-D
     for axis in [axes] if isinstance(axes, int) else axes:
         axis = axis % val.ndim
         res = _asarray(func(val, axis))

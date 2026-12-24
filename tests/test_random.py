@@ -132,9 +132,6 @@ def test_distributions():
 
 
 def test_bit_generators():
-    for name in ("PCG64DXSM", "Philox", "SFC64"):
-        with pytest.raises(AttributeError):
-            getattr(rnd, name)
     with pytest.raises(NotImplementedError):
         rnd.BitGenerator()
     with pytest.raises(ValueError):

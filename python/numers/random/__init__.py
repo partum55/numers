@@ -1,14 +1,13 @@
 """``numpy.random`` on the core's NumPy-exact streams: the same seed gives the same numbers as NumPy.
 
-- ``default_rng`` and ``Generator``, on ``PCG64`` or ``MT19937``, with ``SeedSequence``.
+- ``default_rng`` and ``Generator``, on ``PCG64``, ``PCG64DXSM``, ``MT19937``, ``Philox`` or ``SFC64``, with
+  ``SeedSequence``.
 - The legacy API: ``RandomState``, and ``seed``, ``rand``, ``randn``, ``randint``, ``normal``, ... as
   functions on one global ``RandomState`` that threads can share.
-
-``PCG64DXSM``, ``Philox`` and ``SFC64`` are not ported: they raise ``AttributeError``.
 """
 
-from ._missing import missing as _missing
-from ._numers import MT19937, PCG64, BitGenerator, Generator, RandomState, SeedSequence
+from .._missing import missing as _missing
+from .._numers import MT19937, PCG64, PCG64DXSM, SFC64, BitGenerator, Generator, Philox, RandomState, SeedSequence
 
 _rand = RandomState()
 
@@ -23,8 +22,9 @@ _METHODS = [
 globals().update({name: getattr(_rand, name) for name in _METHODS})
 ranf = sample = _rand.random_sample
 
-__all__ = ["BitGenerator", "Generator", "MT19937", "PCG64", "RandomState", "SeedSequence", "default_rng",
-           "get_bit_generator", "ranf", "sample", "seed", "set_bit_generator", *_METHODS]
+__all__ = ["BitGenerator", "Generator", "MT19937", "PCG64", "PCG64DXSM", "Philox", "RandomState", "SFC64",
+           "SeedSequence", "bit_generator", "default_rng", "get_bit_generator", "mtrand", "ranf", "sample", "seed",
+           "set_bit_generator", *_METHODS]
 
 
 def default_rng(seed=None):
@@ -56,6 +56,9 @@ def get_bit_generator():
 def set_bit_generator(bitgen):
     """Makes the global ``RandomState`` draw from ``bitgen``."""
     _rand._set_bit_generator(bitgen)
+
+
+from . import bit_generator, mtrand
 
 
 def __getattr__(name):

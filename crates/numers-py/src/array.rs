@@ -14,7 +14,7 @@
 //!        out: Option<Bound<'_, PyArray>>, keepdims: bool) -> PyResult<Py<PyAny>> {
 //!     let (axes, dtype) = (axes_of(axis)?, dtype.map(to_dtype).transpose()?);
 //!     let (a, o) = (slf.borrow().inner.clone(), out.as_ref().map(|o| o.borrow().inner.clone()));
-//!     let opts = ReduceOptions { keepdims, dtype, out: o.as_ref(), ..Default::default() };
+//!     let opts = ReduceOptions { keepdims, dtype, out: o.as_ref().map(shared_mut), ..Default::default() };
 //!     let r = guard(slf.py(), "add", || reduce_with(&a, Reduction::Sum, axes.as_deref(), opts))?;
 //!     result(slf.py(), r, out)
 //! }
@@ -29,24 +29,76 @@ use pyo3::exceptions::{
     PyAttributeError, PyKeyError, PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyMemoryView, PyString, PyTuple};
+use pyo3::types::{
+    PyBytes, PyDict, PyFloat, PyGenericAlias, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+    PyType,
+};
 
 use numers::index::{IndexItem, IndexOutput};
 use numers::reduce::Reduction;
 use numers::ufunc::{Gufunc, Input, Ufunc};
 use numers::{Array, Casting, CopyOrder, DType, Element, Order, Scalar};
 
-use crate::convert::{index_key, parse_order, tolist};
-use crate::dtype::{PyDType, to_dtype};
-use crate::error::{guard, guard_sized};
+use crate::convert::{index_key, parse_order, sized, tolist};
+use crate::dtype::{PyDType, shaped_dtype, to_dtype};
+use crate::error::{
+    check_cast, check_imaginary, check_scalar_cast, complex_warning, deprecated, guard,
+    guard_casts, guard_sized, guard_view,
+};
+use crate::ffi::shared_mut;
+use crate::memmap::Memmap;
 use crate::scalar::{self, Operand};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
+/// Iterates the first axis of an array, one item at a time: a view of huge size has more items
+/// than there is memory for.
+#[pyclass(name = "arrayiterator", module = "numers")]
+pub struct ArrayIter {
+    array: Py<PyArray>,
+    /// The elements of a 1-d array of numbers or times.
+    flat: Option<Array>,
+    at: usize,
+    n: usize,
+}
+
+#[pymethods]
+impl ArrayIter {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// So that `list(a)` of a huge view raises `MemoryError` at once.
+    fn __length_hint__(&self) -> usize {
+        self.n - self.at
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        if self.at == self.n {
+            return Ok(None);
+        }
+        let i = self.at;
+        let item = match &self.flat {
+            Some(a) => {
+                let s = a
+                    .get_scalar(&[i])
+                    .map_err(|e| crate::error::to_py(py, e, "iter"))?;
+                scalar::to_py(py, s)?
+            }
+            None => PyArray::__getitem__(
+                self.array.bind(py),
+                &(i as isize).into_pyobject(py)?.into_any(),
+            )?,
+        };
+        self.at += 1;
+        Ok(Some(item))
+    }
+}
+
 /// An n-dimensional array of elements of one dtype: numers' `numpy.ndarray`, also named `numers.ndarray`.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.html
-#[pyclass(name = "Array", module = "numers", subclass)]
+#[pyclass(weakref, name = "Array", module = "numers", subclass)]
 pub struct PyArray {
     pub inner: Array,
     /// The object whose memory this array uses (`ndarray.base`): the array it is a view of, or
@@ -84,7 +136,7 @@ impl PyArray {
 
     /// Copies a field that `a['x']` copied, or the one this array is a view of, back into its
     /// records.
-    fn write_back(&self, py: Python<'_>) -> PyResult<()> {
+    pub(crate) fn write_back(&self, py: Python<'_>) -> PyResult<()> {
         let base = self
             .base
             .as_ref()
@@ -97,7 +149,7 @@ impl PyArray {
         };
         let records = records.bind(py).borrow().inner.clone();
         guard(py, "setitem", || {
-            numers::structured::set_field(&records, name, field)
+            numers::structured::set_field(shared_mut(&records), name, field)
         })
     }
 
@@ -122,11 +174,53 @@ impl PyArray {
                 return Err(PyValueError::new_err(refused));
             }
         }
-        Self::wrap_view(slf, guard_sized(slf.py(), "view", 0, || a.view_as(to))?)
+        Self::wrap_view(slf, guard_view(slf.py(), "view", || a.view_as(to))?)
     }
 
-    fn wrap_view(slf: &Bound<'_, Self>, inner: Array) -> PyResult<Py<PyArray>> {
-        Py::new(slf.py(), PyArray::derived(slf, inner))
+    /// [`PyArray::derived`] as an object: a `memmap` if `slf` is one and shares its file.
+    pub fn wrap_view(slf: &Bound<'_, Self>, inner: Array) -> PyResult<Py<PyArray>> {
+        let view = PyArray::derived(slf, inner);
+        if view.inner.storage().is_mapped()
+            && let Ok(m) = slf.cast::<Memmap>()
+        {
+            return Memmap::of(m, view);
+        }
+        Py::new(slf.py(), view)
+    }
+
+    /// `view` as an array of the subclass `kind`, which takes over what it needs from `parent`.
+    fn of_kind<'py>(
+        parent: &Bound<'py, Self>,
+        kind: &Bound<'py, PyAny>,
+        view: &Self,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = parent.py();
+        let out = py
+            .get_type::<PyArray>()
+            .call_method1("__new__", (kind, (0,)))?;
+        let mut me = out.cast::<PyArray>()?.borrow_mut();
+        me.inner = view.inner.clone();
+        me.base = view.base.as_ref().map(|b| b.clone_ref(py));
+        drop(me);
+        // A subclass written in Python takes over what it needs from `parent`.
+        let hook = pyo3::intern!(py, "__array_finalize__");
+        if !kind
+            .getattr(hook)?
+            .is(&py.get_type::<PyArray>().getattr(hook)?)
+        {
+            out.call_method1(hook, (parent,))?;
+        }
+        Ok(out)
+    }
+
+    /// `inner`, the real or imaginary part of `slf`, as an array of the class of `slf`.
+    fn part(slf: &Bound<'_, Self>, inner: Array) -> PyResult<Py<PyArray>> {
+        if slf.is_exact_instance_of::<PyArray>() || slf.cast::<Memmap>().is_ok() {
+            return Self::wrap_view(slf, inner);
+        }
+        let view = PyArray::derived(slf, inner);
+        let out = Self::of_kind(slf, slf.get_type().as_any(), &view)?;
+        Ok(out.cast_into::<PyArray>()?.unbind())
     }
 
     pub fn set_writeable(&mut self, py: Python<'_>, on: bool) -> PyResult<()> {
@@ -138,7 +232,7 @@ impl PyArray {
             return Ok(());
         }
         let allowed = match &self.base {
-            None => true,
+            None => !self.inner.storage().is_read_only(),
             Some(b) => match b.bind(py).cast::<PyArray>() {
                 Ok(arr) => arr.borrow().inner.is_writeable(),
                 Err(_) => crate::ffi::buffer_writable(b.bind(py)) || interface_writable(b.bind(py)),
@@ -164,6 +258,9 @@ impl PyArray {
     }
 }
 
+/// NumPy reads `<f16` as its own 80-bit long double, so float128 is not handed to it.
+const NO_NUMPY_FLOAT128: &str = "NumPy has no type for float128: convert with astype('float64')";
+
 fn interface_writable(obj: &Bound<'_, PyAny>) -> bool {
     let readonly = || -> PyResult<bool> {
         obj.getattr("__array_interface__")?
@@ -172,6 +269,38 @@ fn interface_writable(obj: &Bound<'_, PyAny>) -> bool {
             .extract()
     };
     readonly().is_ok_and(|ro| !ro)
+}
+
+/// NumPy, if one of `classes` is a subclass of `numpy.ndarray`; `None` without NumPy loaded, which
+/// numers does not import for this.
+fn numpy_for<'py>(
+    py: Python<'py>,
+    classes: &[&Bound<'py, PyAny>],
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    for class in classes {
+        let Ok(class) = class.cast::<pyo3::types::PyType>() else {
+            continue;
+        };
+        if class.is_subclass_of::<PyArray>()? {
+            continue; // the common `view(numers class)`
+        }
+        // A numers scalar type, which holds its dtype: no NumPy class.
+        let dtype = class.getattr_opt(pyo3::intern!(py, "dtype"))?;
+        if dtype.is_some_and(|d| d.is_instance_of::<crate::dtype::PyDType>()) {
+            continue;
+        }
+        let modules = py.import("sys")?.getattr("modules")?;
+        let numpy = modules.cast_into::<PyDict>()?.get_item("numpy")?;
+        // `None` is how Python marks a module that cannot be imported.
+        let Some(numpy) = numpy.filter(|m| !m.is_none()) else {
+            return Ok(None);
+        };
+        let ndarray = numpy.getattr("ndarray")?;
+        if class.is_subclass(&ndarray)? {
+            return Ok(Some(numpy));
+        }
+    }
+    Ok(None)
 }
 
 /// A new array, as Python sees it: `out` if one was given, a numers scalar if 0-d, else an Array.
@@ -218,7 +347,22 @@ pub fn ufunc_with(
     dtype: Option<DType>,
 ) -> PyResult<Option<Py<PyAny>>> {
     let mut ops = Vec::with_capacity(args.len());
-    for a in args {
+    for (i, a) in args.iter().enumerate() {
+        // `Operand::of` converts to native order, so what forbids that is checked first.
+        if let Ok(x) = a.cast::<PyArray>() {
+            let d = x.borrow().inner.dtype();
+            if !numers::can_cast(d, d.native(), casting) {
+                let which = format!("input {i}");
+                let name = ufunc_name(op);
+                return Err(crate::ufunc::cast_error(
+                    name,
+                    &which,
+                    d,
+                    d.native(),
+                    casting,
+                ));
+            }
+        }
         match Operand::of(a)? {
             Some(o) => ops.push(o),
             None => return Ok(None),
@@ -228,7 +372,32 @@ pub fn ufunc_with(
         .iter()
         .all(|o| !matches!(o, Operand::Array(_) | Operand::Scalar(_)))
     {
-        ops = ops.into_iter().map(Operand::strong).collect();
+        let ints = ops.len() == 2
+            && dtype.is_none()
+            && ops
+                .iter()
+                .all(|o| matches!(o, Operand::Int(_) | Operand::BigInt(_)));
+        let long = ints
+            && ops
+                .iter()
+                .any(|o| !matches!(o, Operand::Int(v) if i64::try_from(*v).is_ok()));
+        if long && op.compares() {
+            // Python ints compare exactly however large: as their order compares with 0.
+            let order = args[0].compare(args[1])? as i64;
+            ops = [order, 0].map(|v| Operand::Scalar(Scalar::I64(v))).into();
+        } else {
+            // NumPy takes the Python ints of a binary ufunc as `int64`, unless its loop is a
+            // float one.
+            let int64 = [Input::Scalar(Scalar::I64(0)); 2];
+            if long
+                && op
+                    .types_inputs(&int64)
+                    .is_some_and(|(run, _)| run.is_integer() || run == DType::Bool)
+            {
+                return Err(crate::scalar::too_big());
+            }
+            ops = ops.into_iter().map(Operand::strong).collect();
+        }
     }
     let name = ufunc_name(op);
     let foreign = {
@@ -236,6 +405,17 @@ pub fn ufunc_with(
         numers::element::is_foreign(&probe, dtype)
     };
     if foreign {
+        let timed = ops.iter().any(|o| match o {
+            Operand::Array(a) => a.dtype().is_time(),
+            Operand::Scalar(s) => s.dtype().is_time(),
+            _ => false,
+        });
+        if timed
+            && numers::takes_integer_as_time(op)
+            && ops.iter().any(|o| matches!(o, Operand::Int(_)))
+        {
+            deprecated(py, numers::GENERIC_TIMEDELTA)?;
+        }
         for o in &ops {
             if let Operand::BigInt(_) = *o {
                 return Err(crate::scalar::too_big());
@@ -251,8 +431,21 @@ pub fn ufunc_with(
         let inputs: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
         let out_arr = out.as_ref().map(|o| o.borrow().inner.clone());
         let done = guard(py, name, || match dtype {
-            Some(d) => numers::ufunc::call_dtype(op, &inputs, d, out_arr.as_ref(), where_, casting),
-            None => numers::ufunc::call_inputs(op, &inputs, out_arr.as_ref(), where_, casting),
+            Some(d) => numers::ufunc::call_dtype(
+                op,
+                &inputs,
+                d,
+                out_arr.as_ref().map(shared_mut),
+                where_,
+                casting,
+            ),
+            None => numers::ufunc::call_inputs(
+                op,
+                &inputs,
+                out_arr.as_ref().map(shared_mut),
+                where_,
+                casting,
+            ),
         })?;
         return result(py, done.array, out).map(Some);
     }
@@ -271,6 +464,11 @@ pub fn ufunc_with(
                 Operand::Scalar(s) => s.dtype(),
                 _ => continue,
             };
+            if let Operand::Array(a) = o
+                && numers::can_cast(from, d, casting)
+            {
+                check_cast(py, a, d)?;
+            }
             if !numers::can_cast(from, d, casting) {
                 let which = match ops.len() {
                     1 => "input".to_string(),
@@ -318,7 +516,25 @@ pub fn ufunc_with(
             )));
         }
     }
+    // A Python number that does not fit the loop's float overflows when it is converted.
+    if matches!(run, DType::F16 | DType::F32 | DType::C64) {
+        for o in &ops {
+            let v = match *o {
+                Operand::Int(v) => Scalar::F64(v as f64),
+                Operand::BigInt(v) | Operand::Float(v) => Scalar::F64(v),
+                Operand::Complex(v) => Scalar::C128(v),
+                _ => continue,
+            };
+            check_scalar_cast(py, v, run, true)?;
+        }
+    }
     let out_arr = out.as_ref().map(|o| o.borrow().inner.clone());
+    if let Some(o) = &out_arr
+        && numers::discards_imaginary(out_dtype(op, dtype, res), o.dtype())
+        && casting == Casting::Unsafe
+    {
+        complex_warning(py)?;
+    }
     if let Some(o) = &out_arr
         && !numers::can_cast(out_dtype(op, dtype, res), o.dtype(), casting)
     {
@@ -342,8 +558,10 @@ pub fn ufunc_with(
     let done = guard_sized(py, &what, work, || {
         let o = out_arr.as_ref();
         let done = match dtype {
-            Some(d) => numers::ufunc::call_dtype(op, &inputs, d, o, where_, casting)?,
-            None => numers::ufunc::call_inputs(op, &inputs, o, where_, casting)?,
+            Some(d) => {
+                numers::ufunc::call_dtype(op, &inputs, d, o.map(shared_mut), where_, casting)?
+            }
+            None => numers::ufunc::call_inputs(op, &inputs, o.map(shared_mut), where_, casting)?,
         };
         negative_power = done.failed && op == Ufunc::Power;
         if negative_power {
@@ -426,7 +644,41 @@ pub fn no_loop(op: Ufunc, ops: &[Operand]) -> PyErr {
 
 fn binary(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
     let py = a.py();
+    if outranks(b, a)? {
+        return Ok(py.NotImplemented());
+    }
+    if let Some(r) = handed_over(py, op, &[a, b])? {
+        return Ok(r);
+    }
     Ok(ufunc(py, op, &[a, b], None)?.unwrap_or_else(|| py.NotImplemented()))
+}
+
+/// NumPy's operators call the ufunc for an operand with an `__array_ufunc__` of its own, which
+/// hands the call to it (NEP 13). `None` if no operand has one.
+fn handed_over(
+    py: Python<'_>,
+    op: Ufunc,
+    args: &[&Bound<'_, PyAny>],
+) -> PyResult<Option<Py<PyAny>>> {
+    let own = |a: &&Bound<'_, PyAny>| crate::ufunc::own_ufunc(a).is_some_and(|f| !f.is_none());
+    if !args.iter().any(own) {
+        return Ok(None);
+    }
+    let ufunc = py.import("numers")?.getattr(ufunc_name(op))?;
+    Ok(Some(ufunc.call1(PyTuple::new(py, args)?)?.unbind()))
+}
+
+/// NumPy's operators leave an object that is no array to its own reflected operator where its
+/// `__array_priority__` is higher than the array's and it has no `__array_ufunc__`.
+fn outranks(b: &Bound<'_, PyAny>, a: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let number = b.is_exact_instance_of::<PyInt>() || b.is_exact_instance_of::<PyFloat>();
+    if number || b.is_instance_of::<PyArray>() || b.get_type().hasattr("__array_ufunc__")? {
+        return Ok(false);
+    }
+    let Some(theirs) = b.getattr_opt("__array_priority__")? else {
+        return Ok(false);
+    };
+    Ok(theirs.extract::<f64>()? > a.getattr("__array_priority__")?.extract::<f64>()?)
 }
 
 /// `a == b` and `a != b`: where the ufunc has no loop for the two (a string and a number, say),
@@ -434,7 +686,12 @@ fn binary(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<
 fn equality(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<Py<PyAny>> {
     let py = a.py();
     let shape = |x| crate::convert::to_array(x, None).map(|(x, _)| x.shape().to_vec());
+    let variable = |x| crate::convert::to_array(x, None).is_ok_and(|(x, _)| x.dtype().is_vstring());
     let e = match binary(a, b, op) {
+        // Two `StringDType`s with different `na_object`s: NumPy raises, not "unequal".
+        Err(e) if e.is_instance_of::<PyTypeError>(py) && variable(a) && variable(b) => {
+            return Err(e);
+        }
         Err(e) if e.is_instance_of::<PyTypeError>(py) => e,
         // An object without its own `==` is an object scalar to NumPy, equal to no element.
         Ok(r) if r.is(py.NotImplemented()) && plain_object(b)? => {
@@ -471,7 +728,11 @@ fn compare_records(
 ) -> PyResult<Option<Py<PyAny>>> {
     let py = slf.py();
     let a = slf.borrow().inner.clone();
-    if a.dtype().kind_char() != 'V' {
+    let void = |d: DType| d.kind_char() == 'V';
+    let other_void = other
+        .cast::<PyArray>()
+        .is_ok_and(|b| void(b.borrow().inner.dtype()));
+    if !void(a.dtype()) && !other_void {
         return Ok(None);
     }
     let b = crate::convert::to_array(other, None).map_err(|_| {
@@ -502,10 +763,23 @@ fn fast_scalar_power(a: &Bound<'_, PyArray>, b: &Bound<'_, PyAny>) -> Option<Ufu
         return None;
     };
     let dtype = a.borrow().inner.dtype();
-    (dtype.is_float() || dtype.is_complex()).then_some(op)
+    // For records it is only the name in NumPy's error.
+    let square = matches!(op, Ufunc::Square) && dtype.fields().is_some();
+    (dtype.is_float() || dtype.is_complex() || square).then_some(op)
 }
 
 fn inplace(slf: &Bound<'_, PyArray>, other: &Bound<'_, PyAny>, op: Ufunc) -> PyResult<()> {
+    // The data of a masked array: the result stays in the memory of `slf`, which has no mask.
+    let plain = match other.cast::<PyArray>() {
+        Ok(a) if !other.is_exact_instance_of::<PyArray>() => {
+            Some(Bound::new(slf.py(), PyArray::new(a.borrow().inner.clone()))?.into_any())
+        }
+        _ => None,
+    };
+    let other = plain.as_ref().unwrap_or(other);
+    if crate::ufunc::overridden_inplace(ufunc_name(op), slf.as_any(), other)? {
+        return Ok(());
+    }
     let done = ufunc(slf.py(), op, &[slf.as_any(), other], Some(slf.clone()))?;
     done.map(drop).ok_or_else(|| {
         PyTypeError::new_err(format!(
@@ -527,7 +801,47 @@ pub fn _ufunc(py: Python<'_>, name: &str, args: &Bound<'_, PyTuple>) -> PyResult
         .ok_or_else(|| PyValueError::new_err(format!("no ufunc {name}")))?;
     let args: Vec<Bound<'_, PyAny>> = args.iter().collect();
     let refs: Vec<&Bound<'_, PyAny>> = args.iter().collect();
-    Ok(ufunc(py, op, &refs, None)?.unwrap_or_else(|| py.NotImplemented()))
+    if let Some(r) = handed_over(py, op, &refs)? {
+        return Ok(r);
+    }
+    let r = ufunc(py, op, &refs, None)?.unwrap_or_else(|| py.NotImplemented());
+    scalar_overflow(py, op, &refs, r.bind(py))?;
+    Ok(r)
+}
+
+/// NumPy's scalar operators warn when integer arithmetic wraps around; its ufuncs do not.
+fn scalar_overflow(
+    py: Python<'_>,
+    op: Ufunc,
+    args: &[&Bound<'_, PyAny>],
+    r: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    use Ufunc::{Absolute, Add, Multiply, Negative, Subtract};
+    if !matches!(op, Add | Subtract | Multiply | Negative | Absolute) {
+        return Ok(());
+    }
+    let Some(dtype) = scalar::infer(r)?.map(Scalar::dtype) else {
+        return Ok(());
+    };
+    if !dtype.is_integer() {
+        return Ok(());
+    }
+    let mut values = [0i128; 2];
+    for (slot, a) in values.iter_mut().zip(args) {
+        *slot = match Operand::of(a)? {
+            Some(Operand::Int(v)) => v,
+            Some(Operand::Scalar(Scalar::U64(v))) => v.into(),
+            Some(Operand::Scalar(s)) => s.to_i64().unwrap_or(0).into(),
+            _ => return Ok(()),
+        };
+    }
+    if numers::scalar_overflows(op, values[0], values[1], dtype) {
+        let what = format!("scalar {}", ufunc_name(op));
+        guard(py, &what, || {
+            numers::report_fp(numers::FpFlags::OVER, "scalar")
+        })?;
+    }
+    Ok(())
 }
 
 /// `a @ b`.
@@ -538,6 +852,13 @@ pub fn _matmul(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>
         return Ok(py.NotImplemented());
     };
     let (x, y) = (x.to_array()?, y.to_array()?);
+    if !(x.dtype().is_numeric() && y.dtype().is_numeric()) {
+        return Err(PyTypeError::new_err(format!(
+            "ufunc 'matmul' did not contain a loop with signature matching types ({}, {}) -> None",
+            x.dtype(),
+            y.dtype()
+        )));
+    }
     for (i, v) in [&x, &y].into_iter().enumerate() {
         if v.ndim() == 0 {
             return Err(PyValueError::new_err(format!(
@@ -596,7 +917,7 @@ pub fn axes_of(axis: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<isize>>> 
         Some(a) if a.is_none() => Ok(None),
         Some(a) => match a.extract::<isize>() {
             Ok(i) => Ok(Some(vec![i])),
-            Err(_) => Ok(Some(a.extract()?)),
+            Err(_) => Ok(Some(sized(a)?)),
         },
     }
 }
@@ -627,7 +948,7 @@ fn dims_of(args: &Bound<'_, PyTuple>) -> PyResult<Vec<i64>> {
             if let Ok(t) = a.cast::<PyTuple>() {
                 return t.iter().map(|n| n.extract()).collect();
             }
-            a.extract::<i64>().map(|n| vec![n]).or_else(|_| a.extract())
+            a.extract::<i64>().map(|n| vec![n]).or_else(|_| sized(&a))
         }
         _ => args.extract(),
     }
@@ -695,7 +1016,9 @@ fn field_names(a: &Array, key: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<String
         return Ok(None);
     }
     let names: Vec<String> = l.extract()?;
-    if let Some(bad) = names.iter().find(|n| layout.field(n).is_none()) {
+    // A list takes names only, no titles, as in NumPy.
+    let known = |n: &String| layout.fields().iter().any(|f| f.name == *n);
+    if let Some(bad) = names.iter().find(|n| !known(n)) {
         return Err(PyKeyError::new_err(bad.clone()));
     }
     Ok(Some((names, false)))
@@ -920,6 +1243,9 @@ impl PyArray {
     }
 
     fn __matmul__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
+        if outranks(other, slf.as_any())? {
+            return Ok(slf.py().NotImplemented());
+        }
         _matmul(slf.as_any(), other)
     }
 
@@ -928,6 +1254,9 @@ impl PyArray {
     }
 
     fn __divmod__(slf: &Bound<'_, Self>, other: &Obj<'_>) -> PyResult<Py<PyAny>> {
+        if outranks(other, slf.as_any())? {
+            return Ok(slf.py().NotImplemented());
+        }
         _divmod(slf.as_any(), other)
     }
 
@@ -948,23 +1277,40 @@ impl PyArray {
         dtype: Option<&Bound<'_, PyAny>>,
         buffer: Option<&Bound<'_, PyAny>>,
         offset: isize,
-        strides: Option<Vec<isize>>,
+        #[pyo3(from_py_with = sized)] strides: Option<Vec<isize>>,
         order: &str,
     ) -> PyResult<Self> {
-        let a = crate::convert::empty(py, shape, dtype, order, None)?;
-        let a = a.borrow(py).inner.clone();
         let Some(buffer) = buffer.filter(|b| !b.is_none()) else {
+            // Unlike `empty`, the constructor keeps strings of no width.
+            if let Some(d) = dtype.and_then(|d| Some(d.cast::<PyDType>().ok()?.get().0))
+                && matches!(d, DType::Str(0) | DType::Bytes(0))
+            {
+                let (shape, _, order) = crate::convert::described(shape, dtype, order)?;
+                let a = guard(py, "ndarray", || Array::zeros(d, &shape, order))?;
+                return Ok(PyArray::new(a));
+            }
+            let a = crate::convert::empty(py, shape, dtype, order, None, None)?;
+            let a = a.bind(py).cast::<PyArray>()?.borrow().inner.clone();
             return Ok(PyArray::new(a));
         };
+        // Not an array of its own first: a view can be far larger than memory.
+        let (shape, dtype, order) = crate::convert::described(shape, dtype, order)?;
+        numers::memory::addressable(&shape, dtype.size())
+            .map_err(|e| crate::error::to_py(py, e, "ndarray"))?;
         let raw = crate::ffi::from_buffer(buffer)?
             .ok_or_else(|| PyTypeError::new_err("buffer must support the buffer protocol"))?;
         if !raw.is_c_contiguous() {
             return Err(PyValueError::new_err("buffer is not contiguous"));
         }
-        let strides = strides.unwrap_or_else(|| a.strides().to_vec());
+        let strides = match strides {
+            Some(s) => s,
+            None => numers::layout::contiguous_strides(&shape, dtype.size(), order)
+                .map_err(|e| crate::error::to_py(py, e, "ndarray"))?
+                .to_vec(),
+        };
         let inner = guard(py, "ndarray", || {
             let bytes = raw.view_with_dtype(DType::U8, 0, &[raw.nbytes()], &[1])?;
-            bytes.view_with_dtype(a.dtype(), offset, a.shape(), &strides)
+            bytes.view_with_dtype(dtype, offset, &shape, &strides)
         })
         .map_err(|_| PyTypeError::new_err("buffer is too small for requested array"))?;
         Ok(PyArray {
@@ -972,6 +1318,15 @@ impl PyArray {
             base: Some(buffer.clone().unbind()),
             writeback: None,
         })
+    }
+
+    /// `ndarray[tuple[int, int], dtype[float64]]` in annotations.
+    #[classmethod]
+    fn __class_getitem__<'py>(
+        cls: &Bound<'py, PyType>,
+        item: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyGenericAlias>> {
+        PyGenericAlias::new(cls.py(), cls.as_any(), item)
     }
 
     /// The tuple of the array's dimensions.
@@ -984,10 +1339,19 @@ impl PyArray {
 
     #[setter(shape)]
     fn set_shape(&mut self, py: Python<'_>, shape: &Bound<'_, PyAny>) -> PyResult<()> {
+        // As NumPy, which warns before it looks at the shape.
+        let msg = c"Setting the shape on a NumPy array has been deprecated in NumPy 2.5.\nAs an \
+            alternative, you can create a new view using np.reshape (with copy=False if needed).";
+        PyErr::warn(
+            py,
+            &py.get_type::<pyo3::exceptions::PyDeprecationWarning>(),
+            msg,
+            1,
+        )?;
         let dims: Vec<i64> = shape
             .extract::<i64>()
             .map(|n| vec![n])
-            .or_else(|_| shape.extract())?;
+            .or_else(|_| sized(shape))?;
         let a = &self.inner;
         let reshaped = numers::shape::resolve_shape(&dims, a.len())
             .and_then(|s| numers::shape::reshape(a, &s, Order::C, Some(false)));
@@ -997,14 +1361,6 @@ impl PyArray {
                  with the desired shape.",
             ));
         };
-        let msg = c"Setting the shape on a NumPy array has been deprecated in NumPy 2.5.\nAs an \
-            alternative, you can create a new view using np.reshape (with copy=False if needed).";
-        PyErr::warn(
-            py,
-            &py.get_type::<pyo3::exceptions::PyDeprecationWarning>(),
-            msg,
-            1,
-        )?;
         self.inner = reshaped;
         Ok(())
     }
@@ -1029,8 +1385,8 @@ impl PyArray {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.dtype.html
     #[getter]
-    fn dtype(&self) -> PyDType {
-        self.inner.dtype().into()
+    fn dtype(&self, py: Python<'_>) -> PyResult<Py<PyDType>> {
+        crate::dtype::shared(py, self.inner.dtype())
     }
 
     /// The length of one element in bytes.
@@ -1077,7 +1433,7 @@ impl PyArray {
                 "matrix transpose with ndim < 2 is undefined",
             ));
         }
-        Self::wrap_view(slf, guard(slf.py(), "mT", || a.m_t())?)
+        Self::wrap_view(slf, guard_view(slf.py(), "mT", || a.m_t())?)
     }
 
     /// The object whose memory this array uses, or None.
@@ -1102,7 +1458,14 @@ impl PyArray {
     #[getter]
     fn real(slf: &Bound<'_, Self>) -> PyResult<Py<PyArray>> {
         let a = slf.borrow().inner.clone();
-        Self::wrap_view(slf, guard(slf.py(), "real", || numers::complex::real(&a))?)
+        // As in NumPy, an array that is not complex is its own real part.
+        if !a.dtype().native().is_complex() {
+            return Ok(slf.clone().unbind());
+        }
+        Self::part(
+            slf,
+            guard_view(slf.py(), "real", || numers::complex::real(&a))?,
+        )
     }
 
     /// The imaginary part of the array.
@@ -1111,7 +1474,10 @@ impl PyArray {
     #[getter]
     fn imag(slf: &Bound<'_, Self>) -> PyResult<Py<PyArray>> {
         let a = slf.borrow().inner.clone();
-        Self::wrap_view(slf, guard(slf.py(), "imag", || numers::complex::imag(&a))?)
+        Self::part(
+            slf,
+            guard_view(slf.py(), "imag", || numers::complex::imag(&a))?,
+        )
     }
 
     /// A memoryview of the array's data.
@@ -1129,31 +1495,20 @@ impl PyArray {
         }
     }
 
-    fn __iter__(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+    fn __iter__(slf: &Bound<'_, Self>) -> PyResult<ArrayIter> {
         let n = slf
             .borrow()
             .__len__()
             .map_err(|_| PyTypeError::new_err("iteration over a 0-d array"))?;
         let a = slf.borrow().inner.clone();
-        let items = if a.ndim() == 1 && (a.dtype().is_numeric() || a.dtype().is_time()) {
-            // The elements themselves, without an index object each.
-            (0..n)
-                .map(|i| {
-                    let s = a
-                        .get_scalar(&[i])
-                        .map_err(|e| crate::error::to_py(slf.py(), e, "iter"))?;
-                    scalar::to_py(slf.py(), s)
-                })
-                .collect::<PyResult<Vec<_>>>()?
-        } else {
-            (0..n as isize)
-                .map(|i| Self::__getitem__(slf, &i.into_pyobject(slf.py())?.into_any()))
-                .collect::<PyResult<Vec<_>>>()?
-        };
-        Ok(PyList::new(slf.py(), items)?
-            .try_iter()?
-            .into_any()
-            .unbind())
+        // The elements themselves, without an index object each.
+        let flat = (a.ndim() == 1 && (a.dtype().is_numeric() || a.dtype().is_time())).then_some(a);
+        Ok(ArrayIter {
+            array: slf.clone().unbind(),
+            flat,
+            at: 0,
+            n,
+        })
     }
 
     fn __getitem__(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -1192,7 +1547,7 @@ impl PyArray {
                 let v = crate::convert::to_array(value, Some(f.dtype))?.0;
                 let a = &self.inner;
                 guard(py, "setitem", || {
-                    numers::structured::set_field(a, &names[0], &v)
+                    numers::structured::set_field(shared_mut(a), &names[0], &v)
                 })?;
             } else {
                 let view = field_view(py, &self.inner, &names, one)?;
@@ -1220,19 +1575,18 @@ impl PyArray {
     }
 
     fn __bool__(&self) -> PyResult<bool> {
+        let dtype = self.inner.dtype().native();
         match self.inner.len() {
-            1 if !self.inner.dtype().is_numeric() && !self.inner.dtype().is_time() => {
-                match self.first()? {
-                    Element::Str(s) => Ok(!s.is_empty()),
-                    Element::Bytes(b) => Ok(!b.is_empty()),
-                    Element::Record(r) if r.dtype().fields().is_none() => {
-                        Ok(r.element_bytes().concat().iter().any(|&b| b != 0))
-                    }
-                    _ => Err(PyNotImplementedError::new_err(
-                        "numers does not support the truth value of records yet",
-                    )),
+            1 if !dtype.is_numeric() && !dtype.is_time() => match self.first()? {
+                Element::Str(s) => Ok(!s.is_empty()),
+                Element::Bytes(b) => Ok(!b.is_empty()),
+                Element::Record(r) if r.dtype().fields().is_none() => {
+                    Ok(r.element_bytes().concat().iter().any(|&b| b != 0))
                 }
-            }
+                _ => Err(PyNotImplementedError::new_err(
+                    "numers does not support the truth value of records yet",
+                )),
+            },
             1 => Ok(self
                 .inner
                 .item_flat(0)
@@ -1262,7 +1616,7 @@ impl PyArray {
     }
 
     fn __index__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        if self.inner.ndim() != 0 || !self.inner.dtype().is_integer() {
+        if self.inner.ndim() != 0 || !self.inner.dtype().native().is_integer() {
             return Err(PyTypeError::new_err(
                 "only integer scalar arrays can be converted to a scalar index",
             ));
@@ -1298,45 +1652,67 @@ impl PyArray {
     /// A copy of the array cast to the given dtype.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.astype.html
-    #[pyo3(signature = (dtype, order="K", casting="unsafe", copy=true))]
+    #[pyo3(signature = (dtype, order="K", casting="unsafe", subok=true, copy=true))]
     fn astype(
         slf: &Bound<'_, Self>,
         dtype: &Bound<'_, PyAny>,
         order: &str,
         casting: &str,
+        subok: bool,
         copy: bool,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        let (to, order) = (to_dtype(dtype)?, parse_order(Some(order))?);
-        let rule = Casting::parse(casting).map_err(|_| {
+        // Without `subok` a subclass (`matrix`, `memmap`) comes back as an `Array`.
+        let keep = subok || slf.is_exact_instance_of::<PyArray>();
+        let ((to, sub), order) = (shaped_dtype(dtype, false)?, parse_order(Some(order))?);
+        let same_value = casting == "same_value";
+        let rule = Casting::parse(if same_value { "unsafe" } else { casting }).map_err(|_| {
             PyValueError::new_err(
                 "casting must be one of 'no', 'equiv', 'safe', 'same_kind', or 'unsafe'",
             )
         })?;
         let a = slf.borrow().inner.clone();
-        if !numers::can_cast(a.dtype(), to, rule) {
+        // Only numbers have values to compare.
+        let numbers = a.dtype().is_numeric() && to.is_numeric();
+        if !numers::can_cast(a.dtype(), to, rule) || same_value && to != a.dtype() && !numbers {
             return Err(crate::error::cast_error(a.dtype(), to, casting));
+        }
+        if !sub.is_empty() {
+            check_imaginary(py, a.dtype(), to)?;
+            let out = guard_casts(py, "astype", a.len(), || {
+                numers::structured::into_subarray(&a, to, &sub)?.try_copy_with(order)
+            })?;
+            return Ok(Py::new(py, PyArray::new(out))?.into_any());
         }
         let fits = match order {
             CopyOrder::C => a.is_c_contiguous(),
             CopyOrder::F => a.is_f_contiguous(),
             _ => true,
         };
-        if !copy && to == a.dtype() && fits {
+        if !copy && keep && to == a.dtype() && fits {
             return Ok(slf.clone().into_any().unbind());
         }
-        let out = guard(py, "astype", || {
+        check_imaginary(py, a.dtype(), to)?;
+        let convert = || {
             let c = if to == a.dtype() {
                 a.clone()
             } else {
                 a.astype(to)?
             };
+            if same_value {
+                numers::check_same_value(&a, &c)?;
+            }
             Ok(if to == a.dtype() || order != CopyOrder::K {
-                c.copy_with(order)
+                c.try_copy_with(order)?
             } else {
                 c
             })
-        })?;
+        };
+        // With `same_value` a value that does not fit is an error; otherwise a warning.
+        let out = match same_value {
+            true => guard(py, "astype", convert)?,
+            false => guard_casts(py, "astype", a.len(), convert)?,
+        };
         Ok(Py::new(py, PyArray::new(out))?.into_any())
     }
 
@@ -1344,18 +1720,23 @@ impl PyArray {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.copy.html
     #[pyo3(signature = (order="C"))]
-    fn copy(&self, order: &str) -> PyResult<PyArray> {
-        Ok(PyArray::new(
-            self.inner.copy_with(parse_order(Some(order))?),
-        ))
+    fn copy(&self, py: Python<'_>, order: &str) -> PyResult<PyArray> {
+        let order = parse_order(Some(order))?;
+        let copy = guard_sized(py, "copy", self.inner.len(), || {
+            self.inner.try_copy_with(order)
+        })?;
+        Ok(PyArray::new(copy))
     }
 
-    fn __copy__(&self) -> PyArray {
-        PyArray::new(self.inner.copy_with(CopyOrder::K))
+    fn __copy__(&self, py: Python<'_>) -> PyResult<PyArray> {
+        let copy = guard_sized(py, "copy", self.inner.len(), || {
+            self.inner.try_copy_with(CopyOrder::K)
+        })?;
+        Ok(PyArray::new(copy))
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyArray {
-        self.__copy__()
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyResult<PyArray> {
+        self.__copy__(_memo.py())
     }
 
     /// The array with a new shape and the same data.
@@ -1398,27 +1779,41 @@ impl PyArray {
             t.cast::<pyo3::types::PyType>()
                 .is_ok_and(|t| t.is_subclass_of::<PyArray>().unwrap_or(false))
         };
+        // A class of NumPy's (NumPy's own code asks for one where it takes `slf` for an `ndarray`,
+        // see `register_as_ndarray`) is NumPy's view of the same memory.
+        let given: Vec<_> = [dtype, r#type].into_iter().flatten().collect();
+        if let Some(numpy) = numpy_for(py, &given)? {
+            let array = numpy.call_method1("asarray", (slf,))?;
+            return Ok(array
+                .call_method1("view", PyTuple::new(py, given)?)?
+                .unbind());
+        }
         let (dtype, kind) = match dtype {
             Some(d) if is_type(d) => (None, Some(d)),
             d => (d, r#type),
         };
         let view = Self::view_dtype(slf, dtype)?;
-        let Some(kind) = kind.filter(|k| !k.is(py.get_type::<PyArray>())) else {
+        let Some(kind) = kind.filter(|k| !k.is(view.bind(py).get_type())) else {
             return Ok(view.into_any());
         };
+        if kind.is(py.get_type::<PyArray>()) {
+            let v = view.borrow(py);
+            let plain = PyArray {
+                base: v.base.as_ref().map(|b| b.clone_ref(py)),
+                ..PyArray::new(v.inner.clone())
+            };
+            return Ok(Py::new(py, plain)?.into_any());
+        }
         if !is_type(kind) {
             return Err(PyTypeError::new_err("Cannot specify output type."));
         }
-        let out = py
-            .get_type::<PyArray>()
-            .call_method1("__new__", (kind, (0,)))?;
-        let view = view.bind(py).borrow();
-        let mut me = out.cast::<PyArray>()?.borrow_mut();
-        me.inner = view.inner.clone();
-        me.base = view.base.as_ref().map(|b| b.clone_ref(py));
-        drop(me);
-        Ok(out.unbind())
+        Ok(Self::of_kind(slf, kind, &view.bind(py).borrow())?.unbind())
     }
+
+    /// Called on a new array of a subclass with the array it was made from; does nothing here.
+    ///
+    /// See https://numpy.org/doc/stable/user/basics.subclassing.html
+    fn __array_finalize__(&self, _obj: Option<&Bound<'_, PyAny>>) {}
 
     /// The single elements of the records as a new last axis, a view; `None` where they cannot
     /// be one.
@@ -1484,13 +1879,13 @@ impl PyArray {
             }
             _ => {
                 let key = match args.len() {
-                    1 => args.get_item(0)?.extract::<Vec<isize>>()?,
+                    1 => sized::<Vec<isize>>(&args.get_item(0)?)?,
                     _ => args.extract::<Vec<isize>>()?,
                 };
                 let key: Vec<IndexItem> = key.into_iter().map(IndexItem::Int).collect();
-                match guard_sized(py, "item", 0, || a.get(&key))? {
+                match guard_view(py, "item", || a.get(&key))? {
                     IndexOutput::Scalar(s) => Element::Scalar(s),
-                    IndexOutput::Element(e) => guard_sized(py, "item", 0, || e.element(&[]))?,
+                    IndexOutput::Element(e) => guard_view(py, "item", || e.element(&[]))?,
                     IndexOutput::Array(_) => {
                         return Err(PyValueError::new_err(
                             "incorrect number of indices for array",
@@ -1507,9 +1902,10 @@ impl PyArray {
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.tobytes.html
     #[pyo3(signature = (order="C"))]
     fn tobytes<'py>(&self, py: Python<'py>, order: &str) -> PyResult<Bound<'py, PyBytes>> {
-        let c = self
-            .inner
-            .copy(memory_order(&self.inner, parse_order(Some(order))?));
+        let order = memory_order(&self.inner, parse_order(Some(order))?);
+        let c = guard_sized(py, "tobytes", self.inner.len(), || {
+            self.inner.try_copy(order)
+        })?;
         let n = c.nbytes();
         let bytes = guard(py, "tobytes", || {
             c.view_with_dtype(DType::U8, 0, &[n], &[1])
@@ -1526,23 +1922,40 @@ impl PyArray {
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
         let rebuild = py.import("numers")?.getattr("_reconstruct")?;
-        let dtype = self.inner.dtype();
+        // As NumPy's, an array comes back in native byte order.
+        let a = crate::convert::native(py, self.inner.clone())?;
+        let dtype = a.dtype();
+        if dtype.is_vstring() {
+            let dtype = Bound::new(py, PyDType::from(dtype))?;
+            let flat = guard(py, "pickle", || a.ravel(Order::C))?;
+            let args = (self.shape(py)?, dtype, tolist(py, &flat)?);
+            return Ok((rebuild, args.into_pyobject(py)?));
+        }
         let dtype = match dtype.fields() {
             None => dtype.typestr().into_pyobject(py)?.into_any(),
             Some(_) => Bound::new(py, PyDType::from(dtype))?.into_any(),
         };
-        let args = (self.shape(py)?, dtype, self.tobytes(py, "C")?);
+        let args = (self.shape(py)?, dtype, PyArray::new(a).tobytes(py, "C")?);
         Ok((rebuild, args.into_pyobject(py)?))
     }
 
     #[getter]
     fn __array_interface__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let a = &self.inner;
+        if a.dtype().is_vstring() {
+            // NumPy asks `__array__`, which copies the strings.
+            return Err(PyAttributeError::new_err(
+                "the array interface cannot describe StringDType",
+            ));
+        }
         // Consumers turn the gaps of a `descr` into fields. Without this they ask `__array__`.
         let exact = a
             .dtype()
             .fields()
             .is_none_or(|l| l.pieces().is_some_and(|p| p.iter().all(Result::is_ok)));
+        if a.dtype().holds_float128() {
+            return Err(PyAttributeError::new_err(NO_NUMPY_FLOAT128));
+        }
         if !exact {
             return Err(PyAttributeError::new_err(
                 "the array interface cannot describe records with gaps",
@@ -1574,7 +1987,23 @@ impl PyArray {
     ) -> PyResult<Bound<'py, PyAny>> {
         let np = slf.py().import("numpy")?;
         let a = slf.borrow().inner.clone();
-        let mut out = if a.dtype().is_numeric() {
+        if a.dtype().holds_float128() {
+            return Err(PyTypeError::new_err(NO_NUMPY_FLOAT128));
+        }
+        let mut out = if a.dtype().is_vstring() {
+            // NumPy has its own strings: a copy, always.
+            if copy == Some(false) {
+                return Err(PyValueError::new_err(
+                    "Unable to avoid copy while creating an array as requested.",
+                ));
+            }
+            let py = slf.py();
+            let flat = guard(py, "__array__", || a.ravel(Order::C))?;
+            let of = PyDict::new(py);
+            of.set_item("dtype", crate::dtype::to_numpy(np.as_any(), a.dtype())?)?;
+            np.call_method("array", (tolist(py, &flat)?,), Some(&of))?
+                .call_method1("reshape", (PyTuple::new(py, a.shape())?,))?
+        } else if a.dtype().is_numeric() {
             np.call_method1("asarray", (PyMemoryView::from(slf.as_any())?,))?
         } else {
             // As raw bytes: buffers have no formats for datetimes and for some records.
@@ -1620,15 +2049,13 @@ impl PyArray {
         let axes: Option<Vec<isize>> = match axes.len() {
             0 => None,
             1 if axes.get_item(0)?.is_none() => None,
-            1 if axes.get_item(0)?.extract::<isize>().is_err() => {
-                Some(axes.get_item(0)?.extract()?)
-            }
+            1 if axes.get_item(0)?.extract::<isize>().is_err() => Some(sized(&axes.get_item(0)?)?),
             _ => Some(axes.extract()?),
         };
         let a = slf.borrow().inner.clone();
         Self::wrap_view(
             slf,
-            guard_sized(slf.py(), "transpose", 0, || a.transpose(axes.as_deref()))?,
+            guard_view(slf.py(), "transpose", || a.transpose(axes.as_deref()))?,
         )
     }
 }
@@ -1645,7 +2072,7 @@ impl PyArray {
     /// The element at a position in C order.
     fn flat_element(&self, py: Python<'_>, at: usize) -> PyResult<Element> {
         let a = &self.inner;
-        guard_sized(py, "item", 0, || {
+        guard_view(py, "item", || {
             let mut index = vec![0; a.ndim()];
             let mut rest = at;
             for (i, &n) in index.iter_mut().zip(a.shape()).rev() {
@@ -1677,6 +2104,13 @@ pub struct Flags(Py<PyArray>);
 
 #[pymethods]
 impl Flags {
+    /// Two sets of flags are equal if every flag is.
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .cast::<Flags>()
+            .is_ok_and(|o| o.borrow().num(py) == self.num(py))
+    }
+
     #[getter]
     fn c_contiguous(&self, py: Python<'_>) -> bool {
         self.0.borrow(py).inner.is_c_contiguous()
@@ -1693,8 +2127,14 @@ impl Flags {
     }
 
     #[setter]
+    /// As in NumPy, the flag is set through `setflags`, which a subclass may override.
     fn set_writeable(&self, py: Python<'_>, on: bool) -> PyResult<()> {
-        self.0.borrow_mut(py).set_writeable(py, on)
+        let a = self.0.bind(py);
+        if a.is_exact_instance_of::<PyArray>() {
+            return a.borrow_mut().set_writeable(py, on);
+        }
+        a.call_method1(pyo3::intern!(py, "setflags"), (on,))?;
+        Ok(())
     }
 
     #[getter]
@@ -1704,12 +2144,62 @@ impl Flags {
 
     #[getter]
     fn owndata(&self, py: Python<'_>) -> bool {
-        self.0.borrow(py).base.is_none()
+        let a = self.0.borrow(py);
+        a.base.is_none() && !a.inner.storage().is_mapped()
     }
 
     #[getter]
     fn writebackifcopy(&self) -> bool {
         false
+    }
+
+    #[getter]
+    fn contiguous(&self, py: Python<'_>) -> bool {
+        self.c_contiguous(py)
+    }
+
+    /// Fortran order and not C order.
+    #[getter]
+    fn fnc(&self, py: Python<'_>) -> bool {
+        self.f_contiguous(py) && !self.c_contiguous(py)
+    }
+
+    #[getter]
+    fn fortran(&self, py: Python<'_>) -> bool {
+        self.f_contiguous(py)
+    }
+
+    /// Fortran order or C order.
+    #[getter]
+    fn forc(&self, py: Python<'_>) -> bool {
+        self.f_contiguous(py) || self.c_contiguous(py)
+    }
+
+    /// Aligned and writeable.
+    #[getter]
+    fn behaved(&self, py: Python<'_>) -> bool {
+        self.aligned(py) && self.writeable(py)
+    }
+
+    #[getter]
+    fn carray(&self, py: Python<'_>) -> bool {
+        self.behaved(py) && self.c_contiguous(py)
+    }
+
+    /// NumPy's test is of any of the three flags, not of all of them.
+    #[getter]
+    fn farray(&self, py: Python<'_>) -> bool {
+        (self.aligned(py) || self.writeable(py) || self.f_contiguous(py)) && !self.c_contiguous(py)
+    }
+
+    /// The flags as the bits of NumPy's C API.
+    #[getter]
+    fn num(&self, py: Python<'_>) -> i32 {
+        i32::from(self.c_contiguous(py))
+            | i32::from(self.f_contiguous(py)) << 1
+            | i32::from(self.owndata(py)) << 2
+            | i32::from(self.aligned(py)) << 8
+            | i32::from(self.writeable(py)) << 10
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<bool> {
@@ -1720,6 +2210,11 @@ impl Flags {
             "ALIGNED" | "A" => self.aligned(py),
             "OWNDATA" | "O" => self.owndata(py),
             "WRITEBACKIFCOPY" | "X" => false,
+            "FNC" => self.fnc(py),
+            "FORC" => self.forc(py),
+            "BEHAVED" | "B" => self.behaved(py),
+            "CARRAY" | "CA" => self.carray(py),
+            "FARRAY" | "FA" => self.farray(py),
             _ => return Err(PyKeyError::new_err(format!("Unknown flag {key}"))),
         })
     }

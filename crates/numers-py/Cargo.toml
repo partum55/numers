@@ -14,5 +14,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 numers = { path = "../numers" }
+# The exceptions and warnings of numers::Error, shared with other extension modules.
+numers-pyo3 = { path = "../numers-pyo3" }
 # multiple-pymethods: the unsafe buffer methods of Array live apart, in ffi.rs.
 pyo3 = { version = "0.30", features = ["abi3-py312", "multiple-pymethods"] }

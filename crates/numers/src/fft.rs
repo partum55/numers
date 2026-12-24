@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::ArrayMut;
 use crate::complex::{Complex, alloc_k_order_like, cast_real_to_float, complex_dtype, real_dtype};
 use crate::kernels::complex::ComplexFloat;
 pub use crate::kernels::fft::Norm;
@@ -135,7 +136,7 @@ where
     let plan = Plan1d::<T>::get(n, inverse);
     let scale = norm.scale::<T>(n, inverse);
     x.zip_lanes_into::<R, Complex<T>, _>(
-        out,
+        ArrayMut::alias(out),
         ax,
         lane_work(n),
         || vec![Complex::<T>::zero(); plan.scratch_len()],
@@ -171,7 +172,7 @@ where
         n
     };
     x.zip_lanes_into::<T, Complex<T>, _>(
-        out,
+        ArrayMut::alias(out),
         ax,
         lane_work(n),
         || {
@@ -208,7 +209,7 @@ where
     let plan = IrfftPlan::<T>::get(n);
     let scale = norm.scale::<T>(n, true);
     x.zip_lanes_into::<R, T, _>(
-        out,
+        ArrayMut::alias(out),
         ax,
         lane_work(n),
         || {
@@ -353,7 +354,7 @@ fn fftn_impl(
     let (s_res, axes_res) = resolve_nd_axes_and_s(a.shape(), s, axes, is_2d, invreal)?;
     let Some((&last_ax, axes_rest)) = axes_res.split_last() else {
         return match kind {
-            FftKind::Fft | FftKind::Ifft => Ok(fft_input(a)?.copy_with(CopyOrder::K)),
+            FftKind::Fft | FftKind::Ifft => Ok(fft_input(a)?.try_copy_with(CopyOrder::K)?),
             FftKind::Rfft | FftKind::Irfft => Err(Error::InvalidValue),
         };
     };
@@ -463,6 +464,7 @@ pub fn irfftn(a: &Array, s: Option<&[usize]>, axes: Option<&[isize]>, norm: Norm
 
 /// `numpy.fft.fftfreq(n, d)`: Discrete Fourier Transform sample frequencies.
 pub fn fftfreq(n: usize, d: f64) -> Result<Array> {
+    crate::memory::fits::<f64>(n)?;
     if n == 0 || !d.is_finite() || d == 0.0 {
         return Err(Error::InvalidValue);
     }
@@ -484,6 +486,7 @@ pub fn rfftfreq(n: usize, d: f64) -> Result<Array> {
     if n == 0 || !d.is_finite() || d == 0.0 {
         return Err(Error::InvalidValue);
     }
+    crate::memory::fits::<f64>(n / 2 + 1)?;
     let val = 1.0 / ((n as f64) * d);
     let len = n / 2 + 1;
     Array::from_vec((0..len).map(|i| (i as f64) * val).collect(), &[len])
@@ -504,7 +507,7 @@ fn shift_impl(a: &Array, axes: Option<&[isize]>, inverse: bool) -> Result<Array>
         return Array::alloc_k_order(a.dtype(), a.shape(), &[a]);
     }
     if ndim == 0 || resolved_axes.is_empty() {
-        return Ok(a.copy_with(CopyOrder::K));
+        return a.try_copy_with(CopyOrder::K);
     }
     let shifts: Vec<isize> = resolved_axes
         .iter()

@@ -8,8 +8,10 @@
 
 use std::fmt;
 
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType};
 use crate::element::Element;
+use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
 use crate::kernels::element::RawBool;
 use crate::print::PrintOptions;
@@ -257,9 +259,11 @@ pub(crate) fn parse_dtype(s: &str) -> Result<Option<DType>> {
         } else {
             return Ok(None);
         };
-    if body.is_some() && s.starts_with(swapped) {
-        return Err(Error::NotImplemented("dtypes in non-native byte order"));
-    }
+    let foreign = body.is_some() && s.starts_with(swapped);
+    let make = |unit| {
+        let d = make(unit);
+        if foreign { d.swapped() } else { d }
+    };
     if unit.is_empty() {
         return Ok(Some(make(TimeUnit::GENERIC)));
     }
@@ -549,14 +553,26 @@ fn unit_safety(from: TimeUnit, to: TimeUnit, timedelta: bool) -> Casting {
             .and_then(|f| f.checked_mul(n))
             .is_some_and(|n| n % m == 0),
     };
-    if divides {
+    // The same length in two decimal units of a second (`[7000ms]` and `[7s]`) casts both ways.
+    let same = from.base > to.base
+        && to.base >= Second
+        && factor(to.base, from.base).and_then(|f| f.checked_mul(m)) == Some(n);
+    if divides || same {
         Casting::Safe
     } else {
         Casting::SameKind
     }
 }
 
+/// `text` as NumPy's messages show it: 100 characters of it at most.
+fn shown(text: &str) -> &str {
+    text.char_indices()
+        .nth(100)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
 fn bad_text(text: &str, at: usize) -> Error {
+    let text = shown(text);
     Error::Value(format!(
         "Error parsing datetime string \"{text}\" at position {at}"
     ))
@@ -609,7 +625,7 @@ pub fn parse_iso(text: &str, unit: Option<TimeUnit>) -> Result<(i64, TimeUnit)> 
     let negative = b[0] == b'-';
     at += usize::from(negative || b[0] == b'+');
     let len = b[at..].iter().take_while(|c| c.is_ascii_digit()).count();
-    if !(4..=18).contains(&len) || (len > 4 && at == 0 && b.len() == len) {
+    if !(4..=19).contains(&len) {
         return Err(bad(at + len.min(4)));
     }
     let year: i128 = s[at..at + len].parse().map_err(|_| bad(at))?;
@@ -625,7 +641,8 @@ pub fn parse_iso(text: &str, unit: Option<TimeUnit>) -> Result<(i64, TimeUnit)> 
         month = number(&mut at, 2)?;
         if !(1..=12).contains(&month) {
             return Err(Error::Value(format!(
-                "Month out of range in datetime string \"{text}\" at position {start}"
+                "Month out of range in datetime string \"{text}\" at position {start}",
+                text = shown(text)
             )));
         }
         base = Month;
@@ -645,7 +662,8 @@ pub fn parse_iso(text: &str, unit: Option<TimeUnit>) -> Result<(i64, TimeUnit)> 
         let days = days_from_civil(next.0, next.1, 1) - days_from_civil(year, month, 1);
         if day == 0 || i128::from(day) > days {
             return Err(Error::Value(format!(
-                "Day out of range in datetime string \"{text}\" at position {start}"
+                "Day out of range in datetime string \"{text}\" at position {start}",
+                text = shown(text)
             )));
         }
         base = Day;
@@ -675,7 +693,8 @@ pub fn parse_iso(text: &str, unit: Option<TimeUnit>) -> Result<(i64, TimeUnit)> 
             let v = number(&mut at, 2)?;
             if v >= limit {
                 return Err(Error::Value(format!(
-                    "{name} out of range in datetime string \"{text}\" at position {start}"
+                    "{name} out of range in datetime string \"{text}\" at position {start}",
+                    text = shown(text)
                 )));
             }
             seconds += i128::from(v) * i128::from(factor(part, Second).expect("small"));
@@ -885,14 +904,17 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         (DType::Datetime(_), DType::Datetime(_)) => convert_datetime,
         // Between datetimes and timedeltas NumPy keeps the counts, whatever the units.
         (_, DType::Datetime(_) | DType::Timedelta(_)) => {
-            return src.view_as(DType::I64)?.copy(crate::Order::C).view_as(to);
+            return src
+                .view_as(DType::I64)?
+                .try_copy(crate::Order::C)?
+                .view_as(to);
         }
         _ => return src.view_as(DType::I64)?.astype(to),
     };
     let (u, v) = (unit_of(from), unit_of(to));
     let ints = src.view_as(DType::I64)?;
     let mut out = Vec::with_capacity(src.len());
-    for x in ints.to_vec::<i64>().ok_or(Error::InvalidValue)? {
+    for x in ints.values::<i64>()? {
         out.push(convert(x, u, v)?);
     }
     Array::from_vec(out, src.shape())?.view_as(to)
@@ -949,10 +971,14 @@ pub(crate) fn cast_text(src: &Array, to: DType) -> Result<Array> {
         return Array::from_bytes(to, src.shape(), &bytes);
     }
     let texts = src
-        .element_bytes()
+        .try_element_bytes()?
         .into_iter()
         .map(|b| match from {
             DType::Str(_) => crate::strings::decode(b),
+            // NumPy parses the bytes: one that is no ASCII is a parsing error where it stands.
+            _ if matches!(to, DType::Datetime(_)) => {
+                Ok(String::from_utf8_lossy(crate::strings::trimmed(b)).into_owned())
+            }
             _ => crate::strings::ascii(crate::strings::trimmed(b)),
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1331,6 +1357,22 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                     let w = both(u, v, true)?;
                     let nat = |p: i64, q: i64| p == NAT || q == NAT;
                     let it = x.iter().zip(&y);
+                    let mut flags = 0u8;
+                    for (&p, &q) in it.clone() {
+                        flags |= match op {
+                            Ufunc::FloorDivide if q == 0 => FpFlags::DIVIDE.bits(),
+                            Ufunc::FloorDivide if nat(p, q) => FpFlags::INVALID.bits(),
+                            Ufunc::Remainder if q == 0 && p != NAT => FpFlags::DIVIDE.bits(),
+                            Ufunc::Divide | Ufunc::TrueDivide if q == 0 && p == 0 => {
+                                FpFlags::INVALID.bits()
+                            }
+                            Ufunc::Divide | Ufunc::TrueDivide if q == 0 && p != NAT => {
+                                FpFlags::DIVIDE.bits()
+                            }
+                            _ => 0,
+                        };
+                    }
+                    report(FpFlags::from_bits(flags), "divide")?;
                     match op {
                         Ufunc::FloorDivide => {
                             let f = |(&p, &q)| {
@@ -1367,6 +1409,9 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                 // NumPy divides timedeltas by integers, not by `bool`.
                 (Delta(u), Int) if op != Ufunc::Remainder && !b.dtype().is_bool() => {
                     let (x, y) = joined(u)?;
+                    if y.contains(&0) {
+                        report(FpFlags::DIVIDE, "divide")?;
+                    }
                     let f = |(&p, &q): (&i64, &i64)| {
                         if p == NAT || q == 0 {
                             NAT
@@ -1379,6 +1424,15 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                 (Delta(u), Float) if op != Ufunc::Remainder => {
                     let x = ints(a, Some(a.dtype()), &shape)?;
                     let y = floats(b, &shape)?;
+                    let mut flags = 0u8;
+                    for (&p, &q) in x.iter().zip(&y) {
+                        flags |= match q == 0.0 {
+                            true if !floor && p == 0 => FpFlags::INVALID.bits(),
+                            true if floor || p != NAT => FpFlags::DIVIDE.bits(),
+                            _ => 0,
+                        };
+                    }
+                    report(FpFlags::from_bits(flags), "divide")?;
                     let f = |(&p, &q): (&i64, &f64)| {
                         let r = p as f64 / q;
                         if p == NAT {
@@ -1463,7 +1517,7 @@ pub(crate) fn reduce(
         dtype: None,
         out: None,
         initial,
-        ..opts
+        ..opts.dup()
     };
     let x = a.view_as(DType::I64)?;
     let run = |x: &Array, what, o| crate::reduce::reduce_with(x, what, axes, o);
@@ -1471,18 +1525,16 @@ pub(crate) fn reduce(
     let nat = || {
         let low = ReduceOptions {
             initial: Some(Scalar::I64(i64::MAX)),
-            ..num
+            ..num.dup()
         };
         run(&x, Min, low)
     };
     let r = match what {
-        Min | Argmin | Any | All => run(&x, what, num)?,
-        Fmax => run(&x, Max, num)?,
-        Max => combined(
-            &run(&x, Max, num)?,
-            &nat()?,
-            |m, n| if n == NAT { NAT } else { m },
-        )?,
+        Min | Argmin | Any | All => run(&x, what, num.dup())?,
+        Fmax => run(&x, Max, num.dup())?,
+        Max => combined(&run(&x, Max, num.dup())?, &nat()?, |m, n| {
+            if n == NAT { NAT } else { m }
+        })?,
         Fmin => {
             let m = run(
                 &mapped(a, |v| if v == NAT { i64::MAX } else { v })?,
@@ -1501,9 +1553,9 @@ pub(crate) fn reduce(
             let zeroed = mapped(a, |v| if v == NAT { 0 } else { v })?;
             let plain = ReduceOptions {
                 initial: None,
-                ..num
+                ..num.dup()
             };
-            let (shape, wide) = wide_sums(&zeroed, |p| run(p, Sum, plain))?;
+            let (shape, wide) = wide_sums(&zeroed, |p| run(p, Sum, plain.dup()))?;
             let first = match num.initial {
                 Some(s) => i128::from(s.to_i64().ok_or(Error::InvalidValue)?),
                 None => 0,
@@ -1522,7 +1574,7 @@ pub(crate) fn reduce(
                     Sum,
                     ReduceOptions {
                         initial: None,
-                        ..num
+                        ..num.dup()
                     },
                 )?;
                 combined(
@@ -1540,9 +1592,9 @@ pub(crate) fn reduce(
         Argmin | Argmax | Any | All => r,
         _ => r.view_as(dtype)?,
     };
-    match opts.out {
+    match opts.out() {
         Some(o) => {
-            crate::manip::copyto(o, &r, Casting::SameKind, None)?;
+            crate::manip::copyto(ArrayMut::alias(o), &r, Casting::SameKind, None)?;
             Ok(o.clone())
         }
         None => Ok(r),
@@ -1571,9 +1623,9 @@ pub(crate) fn cumulate(a: &Array, axis: Option<isize>, opts: ReduceOptions<'_>) 
         .map(|(w, n)| if n > 0 { Ok(NAT) } else { fits(w) })
         .collect::<Result<Vec<i64>>>()?;
     let r = Array::from_vec(s, &shape)?.view_as(dtype)?;
-    match opts.out {
+    match opts.out() {
         Some(o) => {
-            crate::manip::copyto(o, &r, Casting::SameKind, None)?;
+            crate::manip::copyto(ArrayMut::alias(o), &r, Casting::SameKind, None)?;
             Ok(o.clone())
         }
         None => Ok(r),
@@ -1776,6 +1828,7 @@ pub fn datetime_as_string(
         Some(u) => iso_len(u.base),
         None => iso_len(own.base),
     };
+    crate::memory::fits::<String>(a.len())?;
     let mut texts = Vec::with_capacity(a.len());
     let mut done = Ok(());
     a.for_each_scalar(|_, s| {
@@ -1844,6 +1897,18 @@ pub fn arange(
         return bad("cannot mix datetimes and numbers this way");
     }
     let count = |s: Scalar, date: bool| -> Result<i64> {
+        // Months and years have no length in days, so they do not step through dates.
+        let calendar = |u: TimeUnit| matches!(u.base, Year | Month);
+        if let Scalar::Timedelta(_, u) = s
+            && dated
+            && !u.is_generic()
+            && !unit.is_generic()
+            && calendar(u) != calendar(unit)
+        {
+            return Err(Error::Type(format!(
+                "arange: cannot cast a timedelta64 from metadata {u} to {unit}"
+            )));
+        }
         let v = match s {
             Scalar::Datetime(v, u) if date => convert_datetime(v, u, unit)?,
             Scalar::Timedelta(v, u) if !date => convert_timedelta(v, u, unit)?,
@@ -1878,6 +1943,7 @@ pub fn arange(
     let span = i128::from(b) - i128::from(a);
     let n = (span / i128::from(step) + i128::from(span % i128::from(step) != 0)).max(0);
     let n = usize::try_from(n).map_err(|_| Error::Overflow)?;
+    crate::memory::fits::<i64>(n)?;
     let v: Vec<i64> = (0..n as i64).map(|i| a + i * step).collect();
     let to = if dated {
         DType::Datetime(unit)

@@ -403,18 +403,23 @@ pub(crate) fn gather(
     if dst.is_empty() {
         return Ok(());
     }
+    crate::vstring::adopt(dst, src);
     let (ss, ds) = (src.strides(), dst.strides());
     let (outer, inner) = split(tail, &ss[k..], &ds[..insert], &ds[insert + b..], insert);
     let sa = fancy_at(coords, &ss[..k]);
     let da = At::block(block, &ds[insert..insert + b]);
     // SAFETY: the coordinates are below the lengths of their axes and the tile offsets come from
     // the arrays' own strides over their own shapes, so every element is inside its array, whose
-    // layout is valid. The destination is writeable, its elements are distinct and it shares no
-    // memory with the source; different positions `m` write different elements.
+    // layout is valid. The destination is writeable and shares no memory with the source; threads are
+    // used only when its elements are distinct, and different positions `m` write different ones.
     unsafe {
         dispatch(
             count,
-            true,
+            // A view whose elements share memory is written by one thread, in order.
+            crate::layout::elements_distinct(
+                dst.itemsize(),
+                dst.shape().iter().copied().zip(ds.iter().copied()),
+            ),
             src.as_ptr(),
             sa,
             dst.as_ptr(),
@@ -459,6 +464,14 @@ pub(crate) fn scatter(
     if dst.is_empty() || src.is_empty() {
         return Ok(());
     }
+    // `a[index] = b` moves the strings into the table of `a`, as `copy_into` does.
+    let rehomed;
+    let src = if dst.dtype().is_vstring() {
+        rehomed = crate::vstring::rehome(src, dst)?;
+        &rehomed
+    } else {
+        src
+    };
     let (ss, ds) = (src.strides(), dst.strides());
     let outer = Axes::new(&tail[..insert], &ss[..insert], &ds[k..k + insert]);
     let inner = Axes::new(&tail[insert..], &ss[insert + b..], &ds[k + insert..]);

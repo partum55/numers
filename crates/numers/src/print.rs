@@ -1,6 +1,7 @@
 //! NumPy's printing of arrays: `repr`, `str` and `array2string` of an [`Array`].
 //!
-//! A port of `numpy/_core/arrayprint.py` (NumPy 2.x, no legacy modes). Rust's shortest
+//! A port of `numpy/_core/arrayprint.py` (NumPy 2.x, no legacy modes; BSD-3-Clause, see
+//! THIRD_PARTY.md). Rust's shortest
 //! round-trip formatting of `f32` and `f64` stands in for Dragon4's unique digits, and its
 //! exact formatting for Dragon4's rounding to a precision.
 
@@ -12,6 +13,7 @@ use std::sync::Arc;
 
 use crate::array::Array;
 use crate::dtype::{DType, Item};
+use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
 use crate::scalar::Scalar;
@@ -152,6 +154,32 @@ pub fn with_printoptions<R>(options: PrintOptions, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether the text of `a` can be made: NumPy's error for more fixed digits than its float
+/// formatting holds, or for more elements to show than there is memory for.
+pub(crate) fn check_size(a: &Array, o: &PrintOptions) -> Result<()> {
+    let d = a.dtype().native();
+    let float = d.is_float() || d.is_complex();
+    if float && o.floatmode == FloatMode::Fixed && o.precision >= MAX_FLOAT_TEXT {
+        return Err(too_long());
+    }
+    // Records and strings are all made before the summary leaves any out.
+    let shown = if d.is_numeric() && a.len() > o.threshold {
+        a.shape().iter().fold(1usize, |n, &len| {
+            n.saturating_mul(len.min(o.edgeitems.saturating_mul(2)))
+        })
+    } else {
+        a.len()
+    };
+    crate::memory::fits::<[u64; 4]>(shown)
+}
+
+/// The characters of NumPy's buffer for one float, less the sign and the end of the text.
+pub(crate) const MAX_FLOAT_TEXT: usize = 16382;
+
+pub(crate) fn too_long() -> Error {
+    Error::Runtime("Float formatting result too large".into())
+}
+
 /// The elements in brackets, as `numpy.array2string(a, separator=separator, prefix=prefix)`.
 /// `prefix` is not printed; its length indents the lines after the first.
 ///
@@ -176,8 +204,8 @@ pub fn array_repr(a: &Array, o: &PrintOptions) -> String {
     );
     if !implied || a.is_empty() {
         let name = match a.dtype() {
-            d @ DType::Struct(_) => d.to_string(),
-            d if d.is_numeric() => d.name().to_string(),
+            d @ (DType::Struct(_) | DType::VString(_)) => d.to_string(),
+            d if d.is_numeric() || d == DType::F128 => d.name().to_string(),
             d @ (DType::Datetime(u) | DType::Timedelta(u)) if u.is_generic() => d.to_string(),
             d => format!("'{d}'"),
         };
@@ -227,18 +255,78 @@ pub fn array_str(a: &Array, o: &PrintOptions) -> String {
 
 fn format_array(a: &Array, o: &PrintOptions, sep: &str, prefix: &str, width: isize) -> String {
     assert!(!o.legacy, "NumPy's legacy printing modes are not ported");
-    if a.is_empty() {
-        return "[]".into();
+    laid_out(a.shape(), o, sep, prefix, width, |shown| {
+        if a.dtype().is_native() {
+            return Ok(words(a, shown, o));
+        }
+        let small = shown_native(a, shown)?;
+        let all: Vec<Vec<usize>> = small.shape().iter().map(|&n| (0..n).collect()).collect();
+        Ok(words(&small, &all, o))
+    })
+    // Only the copy of the shown elements can fail: print them as the error then.
+    .unwrap_or_else(|e| format!("<{e}>"))
+}
+
+/// The elements of `a` that are shown, in native byte order. Only those are read, so a summary of
+/// a huge array takes no memory the size of it.
+fn shown_native(a: &Array, shown: &[Vec<usize>]) -> Result<Array> {
+    let mut all = vec![Vec::with_capacity(a.ndim())];
+    for list in shown {
+        all = all
+            .iter()
+            .flat_map(|at| list.iter().map(move |&i| [at.as_slice(), &[i]].concat()))
+            .collect();
+    }
+    let mut bytes = Vec::with_capacity(all.len() * a.dtype().size());
+    for at in &all {
+        let one = a.view(a.layout().offset_of(at)?, &[], &[])?;
+        bytes.extend_from_slice(one.element_bytes()[0]);
+    }
+    let shape: Vec<usize> = shown.iter().map(Vec::len).collect();
+    Array::from_bytes(a.dtype(), &shape, &bytes)?.to_native()
+}
+
+/// The words of `word(index)` in brackets, in an array of `shape`, laid out and cut short as
+/// [`array2string`] does.
+#[cfg(feature = "ma")]
+pub(crate) fn layout_words(
+    shape: &[usize],
+    o: &PrintOptions,
+    sep: &str,
+    prefix: &str,
+    word: impl Fn(&[usize]) -> Result<String>,
+) -> Result<String> {
+    laid_out(shape, o, sep, prefix, o.linewidth as isize, |shown| {
+        let mut all = vec![Vec::with_capacity(shape.len())];
+        for list in shown {
+            all = all
+                .iter()
+                .flat_map(|at| list.iter().map(move |&i| [at.as_slice(), &[i]].concat()))
+                .collect();
+        }
+        all.iter().map(|at| word(at)).collect()
+    })
+}
+
+fn laid_out(
+    shape: &[usize],
+    o: &PrintOptions,
+    sep: &str,
+    prefix: &str,
+    width: isize,
+    words: impl FnOnce(&[Vec<usize>]) -> Result<Vec<String>>,
+) -> Result<String> {
+    let len: usize = shape.iter().product();
+    if len == 0 {
+        return Ok("[]".into());
     }
     // ponytail: edgeitems 0 is clamped to 1; NumPy then prints "..." and the last element only.
     let edge = o.edgeitems.max(1);
-    let cut: Vec<bool> = a
-        .shape()
+    let cut: Vec<bool> = shape
         .iter()
-        .map(|&n| a.len() > o.threshold && n > 2 * edge)
+        .map(|&n| len > o.threshold && n > 2 * edge)
         .collect();
-    let shown: Vec<Vec<usize>> = a
-        .shape()
+    let shown: Vec<Vec<usize>> = shape
         .iter()
         .zip(&cut)
         .map(|(&n, &c)| {
@@ -250,14 +338,14 @@ fn format_array(a: &Array, o: &PrintOptions, sep: &str, prefix: &str, width: isi
         })
         .collect();
     let layout = Layout {
-        words: words(a, &shown, o),
+        words: words(&shown)?,
         grid: shown.iter().map(Vec::len).collect(),
         cut,
         edge,
         sep,
     };
     let hanging = " ".repeat(1 + prefix.chars().count());
-    layout.recurse(0, 0, &hanging, width)
+    Ok(layout.recurse(0, 0, &hanging, width))
 }
 
 /// The shown elements, formatted, in row-major order: `shown` lists the indices on each axis.
@@ -317,6 +405,17 @@ fn words(a: &Array, shown: &[Vec<usize>], o: &PrintOptions) -> Vec<String> {
         DType::F64 => float_words(&gather::<f64>(a, shown), o),
         DType::C64 => complex_words(&gather::<Complex<f32>>(a, shown), o),
         DType::C128 => complex_words(&gather::<Complex<f64>>(a, shown), o),
+        // Their elements mean nothing apart from the array, so each is shown as a view of it.
+        crate::dtype::not_numeric!() if a.dtype().is_vstring() => {
+            let n: usize = shown.iter().map(Vec::len).product();
+            let words = offsets(a, shown)
+                .into_iter()
+                .map(|off| {
+                    crate::element::words(&a.view(off, &[], &[])?.ravel(crate::Order::C)?, o)
+                })
+                .collect::<crate::Result<Vec<_>>>();
+            words.map_or_else(|e| vec![format!("<{e}>"); n], |w| w.concat())
+        }
         crate::dtype::not_numeric!() => {
             let picked = offsets(a, shown)
                 .into_iter()
@@ -676,10 +775,11 @@ impl Digits {
         unique: bool,
     ) -> Self {
         let exact = |p: usize| {
+            let p = p.min(MAX_FLOAT_TEXT);
             Digits::parse(&if sci {
-                format!("{x:.p$e}")
+                exact_sci(x, p)
             } else {
-                format!("{x:.p$}")
+                exact_fixed(x, p)
             })
         };
         let mut d = match precision {
@@ -774,6 +874,8 @@ impl Digits {
         } else {
             ""
         };
+        // No wider than NumPy's buffer, which also keeps within what `format!` takes.
+        let (pad_left, pad_right) = (pad_left.min(MAX_FLOAT_TEXT), pad_right.min(MAX_FLOAT_TEXT));
         let int = format!("{sign}{}", self.int);
         let mut out = format!("{int:>pad_left$}");
         if !(trim == Trim::DotZeros && self.frac.is_empty()) {
@@ -782,7 +884,7 @@ impl Digits {
         match self.exp {
             Some(e) => {
                 out += &self.frac;
-                let width = exp_digits.max(2);
+                let width = exp_digits.clamp(2, 5);
                 out += &format!(
                     "e{}{:0width$}",
                     if e < 0 { '-' } else { '+' },
@@ -793,6 +895,26 @@ impl Digits {
         }
         out
     }
+}
+
+/// The digits after the point past which every float has only zeros (an `f64` has 1074 at most).
+const EXACT: usize = 1100;
+
+/// `format!("{v:.p$}")` for any `p`: Rust itself panics past `u16::MAX`.
+pub(crate) fn exact_fixed(v: impl Display, p: usize) -> String {
+    let q = p.min(EXACT);
+    let mut s = format!("{v:.q$}");
+    s.extend(std::iter::repeat_n('0', p - q));
+    s
+}
+
+/// `format!("{v:.p$e}")` for any `p`.
+pub(crate) fn exact_sci(v: impl LowerExp, p: usize) -> String {
+    let q = p.min(EXACT);
+    let mut s = format!("{v:.q$e}");
+    let at = s.find('e').unwrap_or(s.len());
+    s.insert_str(at, &"0".repeat(p - q));
+    s
 }
 
 /// `str` of a float scalar.

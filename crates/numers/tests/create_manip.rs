@@ -261,8 +261,8 @@ fn edit_ops_promote_and_reshape() {
     let tz = trim_zeros(&i64s(&[0, 0, 1, 0, 2, 0, 0], &[7]), &[0], true, true).unwrap();
     assert_eq!(v::<i64>(&tz), vec![1, 0, 2]);
 
-    let f = Array::zeros(DType::I64, &[7, 3], Order::C).unwrap();
-    fill_diagonal_scalar(&f, Scalar::I64(5), true).unwrap();
+    let mut f = Array::zeros(DType::I64, &[7, 3], Order::C).unwrap();
+    fill_diagonal_scalar(f.writer().unwrap(), Scalar::I64(5), true).unwrap();
     let want: Vec<i64> = (0..21).map(|i| if i % 4 == 0 { 5 } else { 0 }).collect();
     assert_eq!(v::<i64>(&f), want);
 }
@@ -297,16 +297,24 @@ fn selection_on_transposed_inputs() {
     .unwrap();
     assert_eq!(v::<i64>(&sel), vec![1, 20, -1]);
 
-    let p = i64s(&[0, 1, 2, 3, 4], &[5]);
+    let mut p = i64s(&[0, 1, 2, 3, 4], &[5]);
     put(
-        &p,
+        p.writer().unwrap(),
         &i64s(&[-1, 7], &[2]),
         &i64s(&[90, 70], &[2]),
         IndexMode::Wrap,
     )
     .unwrap();
     assert_eq!(v::<i64>(&p), vec![0, 1, 70, 3, 90]);
-    assert!(put(&p, &i64s(&[5], &[1]), &i64s(&[1], &[1]), IndexMode::Raise).is_err());
+    assert!(
+        put(
+            p.writer().unwrap(),
+            &i64s(&[5], &[1]),
+            &i64s(&[1], &[1]),
+            IndexMode::Raise
+        )
+        .is_err()
+    );
 
     let q = i64s(&[3, 1, 2, 9, 7, 8], &[2, 3]);
     let order = argsort(&q, Some(1), SortKind::Stable).unwrap();
@@ -361,20 +369,21 @@ fn index_conversion_and_bits() {
 
 #[test]
 fn casting_errors() {
-    let dst = Array::zeros(DType::I32, &[2], Order::C).unwrap();
+    let mut dst = Array::zeros(DType::I32, &[2], Order::C).unwrap();
     let src = Array::from_vec(vec![1.5, 2.5], &[2]).unwrap();
     assert_eq!(
-        copyto(&dst, &src, Casting::SameKind, None).err(),
+        copyto(dst.writer().unwrap(), &src, Casting::SameKind, None).err(),
         Some(Error::CastError {
             from: DType::F64,
             to: DType::I32
         })
     );
-    copyto(&dst, &src, Casting::Unsafe, None).unwrap();
+    copyto(dst.writer().unwrap(), &src, Casting::Unsafe, None).unwrap();
     assert_eq!(v::<i32>(&dst), vec![1, 2]);
     let bad_mask = i64s(&[1, 0], &[2]);
+    let same = dst.copy(Order::C);
     assert!(matches!(
-        copyto(&dst, &dst, Casting::Safe, Some(&bad_mask)),
+        copyto(dst.writer().unwrap(), &same, Casting::Safe, Some(&bad_mask)),
         Err(Error::IncompatibleDType { .. })
     ));
     assert!(astype_with(&src, DType::F32, CopyOrder::K, Casting::Safe, true).is_err());

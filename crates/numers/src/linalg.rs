@@ -8,11 +8,11 @@
 use std::collections::BTreeSet;
 use std::mem::size_of;
 
-use faer::linalg::solvers::{DenseSolveCore, Solve};
-use faer::{Accum, Mat, MatMut, MatRef, Side, c64, get_global_parallelism};
+use faer::{Accum, Mat, MatMut, MatRef, Par, Side, c64};
 
 use crate::complex::Complex;
 use crate::half::{f16, narrow, widen};
+use crate::kernels::decomp::{self, Lu, Qr, Vectors};
 use crate::kernels::element::{Cast, Element, Number, RawBool};
 use crate::kernels::linalg_extra::einsum_path as kernel_einsum_path;
 pub use crate::kernels::linalg_extra::{
@@ -21,7 +21,8 @@ pub use crate::kernels::linalg_extra::{
 use crate::kernels::manip::diagonal_layout;
 use crate::kernels::par;
 use crate::layout::shape_text;
-use crate::ufunc::{Arg, Ufunc, call};
+use crate::signals::{reporting_arithmetic, silently};
+use crate::ufunc::{Arg, Ufunc, call, narrow_report};
 use crate::{
     Array, Casting, CopyOrder, DType, Dims, Error, INTP, Item, MAX_NDIM, Order, Result, Scalar,
     axis_order, broadcast_shapes, can_cast, normalize_axes, promote_types, resolve_axis,
@@ -215,11 +216,11 @@ fn cast_array(a: &Array, target: DType) -> Result<Array> {
     }
 }
 
-fn c_copy_if_needed(a: &Array) -> Array {
+fn c_copy_if_needed(a: &Array) -> Result<Array> {
     if a.is_c_contiguous() {
-        a.clone()
+        Ok(a.clone())
     } else {
-        a.copy(Order::C)
+        a.try_copy(Order::C)
     }
 }
 
@@ -237,7 +238,7 @@ fn pos<T: PartialEq>(labels: &[T], l: &T) -> Result<usize> {
 }
 
 fn reshape_c(a: &Array, shape: &[usize]) -> Result<Array> {
-    let c = c_copy_if_needed(a);
+    let c = c_copy_if_needed(a)?;
     c.reshape(shape).ok_or(Error::ShapeMismatch)
 }
 
@@ -421,7 +422,7 @@ fn matmul_faer<E: faer::traits::ComplexField + Copy + Send + Sync>(
 ) -> Vec<E> {
     let mut out = vec![zero; starts.len() * m * n];
     let threads = m.saturating_mul(k).saturating_mul(n) >= par::GEMM_THREADS;
-    par::faer(threads, || {
+    par::faer(threads, |par| {
         for (o, &(sa, sb)) in out.chunks_exact_mut(m * n).zip(starts) {
             faer::linalg::matmul::matmul(
                 MatMut::from_row_major_slice_mut(o, m, n),
@@ -429,7 +430,7 @@ fn matmul_faer<E: faer::traits::ComplexField + Copy + Send + Sync>(
                 faer_view(&a[sa..sa + m * k], m, k, ta),
                 faer_view(&b[sb..sb + k * n], k, n, tb),
                 one,
-                get_global_parallelism(),
+                par,
             );
         }
     });
@@ -477,7 +478,7 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
     if run == DType::F16 {
         // NumPy's float16 matmul accumulates in float32.
-        return narrow(matmul(&widen(a)?, &widen(b)?)?);
+        return narrow_report(matmul(&widen(a)?, &widen(b)?)?, "matmul");
     }
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
@@ -528,12 +529,22 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
     };
     let (a_t, b_t) = (transposed(&a), transposed(&b));
     let flags = [a_t.is_some(), b_t.is_some()];
-    let a_c = a_t.unwrap_or_else(|| c_copy_if_needed(&a));
-    let b_c = b_t.unwrap_or_else(|| c_copy_if_needed(&b));
+    let a_c = match a_t {
+        Some(t) => t,
+        None => c_copy_if_needed(&a)?,
+    };
+    let b_c = match b_t {
+        Some(t) => t,
+        None => c_copy_if_needed(&b)?,
+    };
     let starts: Vec<(usize, usize)> = batch_starts(&batch, stack_a, am * ak)
         .into_iter()
         .zip(batch_starts(&batch, stack_b, ak * bn))
         .collect();
+    crate::memory::check(
+        starts.len().saturating_mul(am).saturating_mul(bn),
+        run.size(),
+    )?;
     let dims = [am, ak, bn];
 
     macro_rules! exact {
@@ -561,7 +572,7 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
             matmul_complex::<$t>(x, y, &starts, dims, big)
         }};
     }
-    match run {
+    reporting_arithmetic("matmul", || match run {
         DType::Bool => Array::from_vec(exact!(RawBool), &out_shape),
         DType::I8 => Array::from_vec(exact!(i8), &out_shape),
         DType::U8 => Array::from_vec(exact!(u8), &out_shape),
@@ -579,17 +590,13 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
             op: "matmul",
             dtype: d,
         }),
-    }
+    })
 }
 
 fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<Array> {
     if run == DType::F16 {
-        return narrow(flat_dot_sum(
-            &widen(a)?,
-            &widen(b)?,
-            DType::F32,
-            conjugate_a,
-        )?);
+        let wide = flat_dot_sum(&widen(a)?, &widen(b)?, DType::F32, conjugate_a)?;
+        return narrow_report(wide, "dot");
     }
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
@@ -597,50 +604,53 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
     if a.is_empty() {
         return Ok(out);
     }
-    let a_c = c_copy_if_needed(&a);
-    let b_c = c_copy_if_needed(&b);
+    let a_c = c_copy_if_needed(&a)?;
+    let b_c = c_copy_if_needed(&b)?;
     macro_rules! sum_t {
         ($t:ty) => {{
             let sa = c_slice::<$t>(&a_c)?;
             let sb = c_slice::<$t>(&b_c)?;
             let acc = crate::kernels::reduce::dot(sa, sb);
-            out.set_scalar(&[], ScalarItemExt::from_item(acc))?;
+            out.write_scalar(&[], ScalarItemExt::from_item(acc))?;
         }};
     }
-    match run {
-        DType::Bool => sum_t!(RawBool),
-        DType::I8 => sum_t!(i8),
-        DType::U8 => sum_t!(u8),
-        DType::I16 => sum_t!(i16),
-        DType::U16 => sum_t!(u16),
-        DType::I32 => sum_t!(i32),
-        DType::U32 => sum_t!(u32),
-        DType::I64 => sum_t!(i64),
-        DType::U64 => sum_t!(u64),
-        DType::F32 => sum_t!(f32),
-        DType::F64 => sum_t!(f64),
-        DType::C64 => {
-            let sa = c_slice::<Complex<f32>>(&a_c)?;
-            let sb = c_slice::<Complex<f32>>(&b_c)?;
-            let mut acc = Complex::<f32>::zero();
-            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                let lhs = if conjugate_a { x.conj() } else { x };
-                acc += lhs * y;
+    reporting_arithmetic("dot", || {
+        match run {
+            DType::Bool => sum_t!(RawBool),
+            DType::I8 => sum_t!(i8),
+            DType::U8 => sum_t!(u8),
+            DType::I16 => sum_t!(i16),
+            DType::U16 => sum_t!(u16),
+            DType::I32 => sum_t!(i32),
+            DType::U32 => sum_t!(u32),
+            DType::I64 => sum_t!(i64),
+            DType::U64 => sum_t!(u64),
+            DType::F32 => sum_t!(f32),
+            DType::F64 => sum_t!(f64),
+            DType::C64 => {
+                let sa = c_slice::<Complex<f32>>(&a_c)?;
+                let sb = c_slice::<Complex<f32>>(&b_c)?;
+                let mut acc = Complex::<f32>::zero();
+                for (&x, &y) in sa.iter().zip(sb.iter()) {
+                    let lhs = if conjugate_a { x.conj() } else { x };
+                    acc += lhs * y;
+                }
+                out.write_scalar(&[], Scalar::C64(acc))?;
             }
-            out.set_scalar(&[], Scalar::C64(acc))?;
-        }
-        DType::C128 => {
-            let sa = c_slice::<Complex<f64>>(&a_c)?;
-            let sb = c_slice::<Complex<f64>>(&b_c)?;
-            let mut acc = Complex::<f64>::zero();
-            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                let lhs = if conjugate_a { x.conj() } else { x };
-                acc += lhs * y;
+            DType::C128 => {
+                let sa = c_slice::<Complex<f64>>(&a_c)?;
+                let sb = c_slice::<Complex<f64>>(&b_c)?;
+                let mut acc = Complex::<f64>::zero();
+                for (&x, &y) in sa.iter().zip(sb.iter()) {
+                    let lhs = if conjugate_a { x.conj() } else { x };
+                    acc += lhs * y;
+                }
+                out.write_scalar(&[], Scalar::C128(acc))?;
             }
-            out.set_scalar(&[], Scalar::C128(acc))?;
+            DType::F16 | crate::dtype::not_numeric!() => unreachable!(),
         }
-        DType::F16 | crate::dtype::not_numeric!() => unreachable!(),
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -734,7 +744,7 @@ pub fn dot(a: &Array, b: &Array) -> Result<Array> {
         aligned(a, b, b.ndim().saturating_sub(2))?;
     }
     match (a.ndim(), b.ndim()) {
-        (0, _) | (_, 0) => multiply_broadcast(a, b, run),
+        (0, _) | (_, 0) => reporting_arithmetic("dot", || multiply_broadcast(a, b, run)),
         (1, 1) => flat_dot_sum(a, b, run, false),
         (2, 2) => matmul(a, b),
         (na, 1) => tensordot(a, b, &[na - 1], &[0]),
@@ -748,14 +758,15 @@ pub fn vdot(a: &Array, b: &Array) -> Result<Array> {
     if a.len() != b.len() {
         return Err(Error::ShapeMismatch);
     }
-    flat_dot_sum(a, b, run, true)
+    // NumPy's `vdot` never reports floating-point errors.
+    silently(|| flat_dot_sum(a, b, run, true))
 }
 
 /// `numpy.inner`: inner product over the last axes of `a` and `b`.
 pub fn inner(a: &Array, b: &Array) -> Result<Array> {
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
     if a.ndim() == 0 || b.ndim() == 0 {
-        return multiply_broadcast(a, b, run);
+        return reporting_arithmetic("dot", || multiply_broadcast(a, b, run));
     }
     aligned(a, b, b.ndim() - 1)?;
     if a.ndim() == 1 && b.ndim() == 1 {
@@ -767,11 +778,13 @@ pub fn inner(a: &Array, b: &Array) -> Result<Array> {
 /// `numpy.outer`: outer product of two arrays (flattened in C-order if non-1D).
 pub fn outer(a: &Array, b: &Array) -> Result<Array> {
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
+    // Before the operands are cast and flattened, which may copy them.
+    crate::memory::check(a.len().saturating_mul(b.len()), run.size())?;
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
     let a_flat = reshape_c(&a, &[a.len(), 1])?;
     let b_flat = reshape_c(&b, &[1, b.len()])?;
-    multiply_broadcast(&a_flat, &b_flat, run)
+    reporting_arithmetic("multiply", || multiply_broadcast(&a_flat, &b_flat, run))
 }
 
 /// `numpy.cross`: cross product of length-3 vectors along `axis`, broadcasting remaining axes.
@@ -825,7 +838,7 @@ pub fn cross_axes(
         return Array::zeros(run, &final_shape, Order::C);
     }
     // Rows of 3, in the order of `moved_shape`; the vector axis then moves to `out_ax`.
-    let (a_c, b_c) = (a_b.copy(Order::C), b_b.copy(Order::C));
+    let (a_c, b_c) = (a_b.try_copy(Order::C)?, b_b.try_copy(Order::C)?);
     macro_rules! rows {
         ($t:ty, $f:expr) => {{
             let (x, y) = (c_slice::<$t>(&a_c)?, c_slice::<$t>(&b_c)?);
@@ -869,7 +882,7 @@ pub fn cross_axes(
         .chain([ndim - 1])
         .chain(out_ax..ndim - 1)
         .collect();
-    Ok(moved.permute(&perm)?.copy(Order::C))
+    moved.permute(&perm)?.try_copy(Order::C)
 }
 
 /// `numpy.linalg.matvec`: matrix-vector product `(..., m, n) @ (..., n) -> (..., m)`.
@@ -924,7 +937,7 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
     }
     let run = common_product_dtype(&[a.dtype(), b.dtype()])?;
     if run == DType::F16 {
-        return narrow(vecdot(&widen(a)?, &widen(b)?, axis)?);
+        return narrow_report(vecdot(&widen(a)?, &widen(b)?, axis)?, "vecdot");
     }
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
@@ -945,7 +958,7 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
     if batch.contains(&0) || k == 0 {
         return Array::zeros(run, &batch, Order::C);
     }
-    let (a_c, b_c) = (c_copy_if_needed(&a_m), c_copy_if_needed(&b_m));
+    let (a_c, b_c) = (c_copy_if_needed(&a_m)?, c_copy_if_needed(&b_m)?);
     let sa = batch_starts(&batch, &a_m.shape()[..a_m.ndim() - 1], k);
     let sb = batch_starts(&batch, &b_m.shape()[..b_m.ndim() - 1], k);
 
@@ -966,7 +979,7 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
             Array::from_vec(crate::kernels::reduce::dots(x, y, &starts, k), &batch)
         }};
     }
-    match run {
+    reporting_arithmetic("vecdot", || match run {
         DType::Bool => sum_lanes!(RawBool, |acc: RawBool, x: RawBool, y: RawBool| acc
             .add(x.multiply(y))),
         DType::I8 => sum_lanes!(i8, |acc: i8, x: i8, y: i8| acc.add(x.multiply(y))),
@@ -995,7 +1008,7 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
             op: "vecdot",
             dtype: d,
         }),
-    }
+    })
 }
 
 /// `numpy.kron`: Kronecker product of two arrays.
@@ -1005,6 +1018,8 @@ pub fn kron(a: &Array, b: &Array) -> Result<Array> {
     if ndim == 0 {
         return multiply_broadcast(a, b, run);
     }
+    // Before the operands are cast and laid out, which may copy them.
+    crate::memory::check(a.len().saturating_mul(b.len()), run.size())?;
     let a = cast_array(a, run)?;
     let b = cast_array(b, run)?;
 
@@ -1021,8 +1036,8 @@ pub fn kron(a: &Array, b: &Array) -> Result<Array> {
         if out.is_empty() {
             return Ok(out);
         }
-        let ac = c_copy_if_needed(&a);
-        let bc = c_copy_if_needed(&b);
+        let ac = c_copy_if_needed(&a)?;
+        let bc = c_copy_if_needed(&b)?;
         let total = out.len();
         for idx in 0..total {
             let mut rem = idx;
@@ -1057,7 +1072,7 @@ pub fn kron(a: &Array, b: &Array) -> Result<Array> {
                 coord[d] = r2 % out_shape[d];
                 r2 /= out_shape[d];
             }
-            out.set_scalar(&coord, val)?;
+            out.write_scalar(&coord, val)?;
         }
         return Ok(out);
     }
@@ -1073,7 +1088,7 @@ pub fn kron(a: &Array, b: &Array) -> Result<Array> {
     }
     let aa = reshape_c(&a, &inter_a)?;
     let bb = reshape_c(&b, &inter_b)?;
-    let prod = multiply_broadcast(&aa, &bb, run)?;
+    let prod = reporting_arithmetic("multiply", || multiply_broadcast(&aa, &bb, run))?;
     reshape_c(&prod, &out_shape)
 }
 
@@ -1121,6 +1136,14 @@ pub fn tensordot(a: &Array, b: &Array, axes_a: &[usize], axes_b: &[usize]) -> Re
             return Err(Error::value("shape-mismatch for sum"));
         }
     }
+
+    // The result has the free axes of both; check it before they are copied next to each other.
+    let free = |a: &Array, seen: &[bool]| {
+        let kept = a.shape().iter().zip(seen).filter(|(_, s)| !**s);
+        kept.fold(1usize, |n, (&d, _)| n.saturating_mul(d))
+    };
+    let count = free(a, &seen_a).saturating_mul(free(b, &seen_b));
+    crate::memory::check(count, run.size())?;
 
     let free_a: Vec<usize> = (0..a.ndim()).filter(|ax| !seen_a[*ax]).collect();
     let free_b: Vec<usize> = (0..b.ndim()).filter(|ax| !seen_b[*ax]).collect();
@@ -1311,7 +1334,7 @@ fn collapse_single_operand(
     }
     if !has_repeats {
         let arr = if needs_bcast {
-            a.broadcast_to(&bcast_target)?.copy(Order::C)
+            a.broadcast_to(&bcast_target)?.try_copy(Order::C)?
         } else {
             a.clone()
         };
@@ -1335,7 +1358,7 @@ fn collapse_single_operand(
         }
     }
     let view = a.view(0, &out_shape, &diag_strides)?;
-    Ok((view.copy(Order::C), unique_labels))
+    Ok((view.try_copy(Order::C)?, unique_labels))
 }
 
 fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
@@ -1361,7 +1384,7 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
 
     let mut perm = kept;
     perm.extend_from_slice(axes_to_sum);
-    let ordered = c_copy_if_needed(&a.permute(&perm)?);
+    let ordered = c_copy_if_needed(&a.permute(&perm)?)?;
     let out_count = out.len();
 
     macro_rules! sum_t {
@@ -1517,6 +1540,18 @@ pub fn einsum_with_spec(
     dtype_override: Option<DType>,
     casting: Casting,
 ) -> Result<Array> {
+    // NumPy's `einsum` never reports floating-point errors.
+    silently(|| contract(spec, operands, optimize, order, dtype_override, casting))
+}
+
+fn contract(
+    spec: &EinsumSpec,
+    operands: &[&Array],
+    optimize: EinsumOptimize,
+    order: CopyOrder,
+    dtype_override: Option<DType>,
+    casting: Casting,
+) -> Result<Array> {
     if operands.len() != spec.inputs.len() {
         return Err(Error::ShapeMismatch);
     }
@@ -1583,31 +1618,31 @@ pub fn einsum_with_spec(
     let permuted = summed.permute(&perm)?;
 
     let out = match order {
-        CopyOrder::C => permuted.copy(Order::C),
-        CopyOrder::F => permuted.copy(Order::F),
+        CopyOrder::C => permuted.try_copy(Order::C)?,
+        CopyOrder::F => permuted.try_copy(Order::F)?,
         CopyOrder::A => {
             if operands.iter().all(|o| o.is_f_contiguous())
                 && !operands.iter().all(|o| o.is_c_contiguous())
             {
-                permuted.copy(Order::F)
+                permuted.try_copy(Order::F)?
             } else {
-                permuted.copy(Order::C)
+                permuted.try_copy(Order::C)?
             }
         }
         CopyOrder::K => {
             if n_out <= 1 {
-                permuted.copy(Order::C)
+                permuted.try_copy(Order::C)?
             } else {
                 let axes = einsum_keep_order(spec, operands);
                 if axes.len() == n_out && !axes.is_sorted() {
-                    let laid = permuted.permute(&axes)?.copy(Order::C);
+                    let laid = permuted.permute(&axes)?.try_copy(Order::C)?;
                     let mut back = vec![0usize; n_out];
                     for (i, &ax) in axes.iter().enumerate() {
                         back[ax] = i;
                     }
                     laid.permute(&back)?
                 } else {
-                    permuted.copy(Order::C)
+                    permuted.try_copy(Order::C)?
                 }
             }
         }
@@ -1696,7 +1731,7 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
     let mut perm = kept;
     perm.extend_from_slice(&axes_resolved);
     let xc = cast_array(&x.permute(&perm)?, work_dt)?;
-    let xc = c_copy_if_needed(&xc);
+    let xc = c_copy_if_needed(&xc)?;
     let out_count: usize = out_shape.iter().product();
     let mut out_vals = Vec::with_capacity(out_count);
 
@@ -1826,7 +1861,7 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
     if batch.contains(&0) {
         return Array::zeros(real_dt, &out_shape, Order::C);
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     if m == 0 || n == 0 {
         return Array::zeros(real_dt, &out_shape, Order::C);
     }
@@ -1852,7 +1887,7 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
         return real_scalar_to_array(0.0, real_dt, &out_shape, vals);
     }
 
-    let xc = c_copy_if_needed(&cast_array(x, work_dt)?);
+    let xc = c_copy_if_needed(&cast_array(x, work_dt)?)?;
     let mat_len = m * n;
     if ord == MatrixNormOrd::Fro {
         // NumPy: sqrt(add.reduce(x * x)) over both axes, which sums pairwise.
@@ -2061,7 +2096,7 @@ fn real_norm(x: &Array, keepdims: bool, by_dot: bool) -> Result<Option<Array>> {
     } else if by_dot && x.is_f_contiguous() {
         x.transpose(None)?
     } else {
-        x.copy(Order::C)
+        x.try_copy(Order::C)?
     };
     macro_rules! go {
         ($t:ty) => {{
@@ -2074,10 +2109,12 @@ fn real_norm(x: &Array, keepdims: bool, by_dot: bool) -> Result<Option<Array>> {
             Array::from_vec(vec![sq.sqrt()], &shape)?
         }};
     }
-    Ok(Some(match flat.dtype() {
-        DType::F64 => go!(f64),
-        _ => go!(f32),
-    }))
+    reporting_arithmetic("dot", || {
+        Ok(Some(match flat.dtype() {
+            DType::F64 => go!(f64),
+            _ => go!(f32),
+        }))
+    })
 }
 
 /// `numpy.linalg.cond`: condition number of a matrix (or stack of matrices).
@@ -2097,7 +2134,7 @@ pub fn cond(x: &Array, p: Option<MatrixNormOrd>) -> Result<Array> {
     if batch.contains(&0) {
         return Array::zeros(real_dt, batch, Order::C);
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     if !crate::manip::all_finite(x) {
         // NumPy: NaN for a matrix with a NaN, and infinity where the result is NaN otherwise.
         let all = reshape_c(x, &[batch_count, m, n])?;
@@ -2145,7 +2182,7 @@ pub fn cond(x: &Array, p: Option<MatrixNormOrd>) -> Result<Array> {
             let n1 = matrix_norm(x, other, false)?;
             let n1_64 = cast_array(&n1, DType::F64)?;
             let n1_s = c_slice::<f64>(&n1_64)?;
-            let xc = c_copy_if_needed(&cast_array(x, work_dt)?);
+            let xc = c_copy_if_needed(&cast_array(x, work_dt)?)?;
             let mat_len = m * n;
             let mut vals = Vec::with_capacity(batch_count);
             for b in 0..batch_count {
@@ -2186,7 +2223,7 @@ fn identity_stack(dtype: DType, batch: &[usize], m: usize) -> Result<Array> {
     if out.is_empty() {
         return Ok(out);
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let one = Scalar::one(dtype)?;
     let mat_len = m * m;
     let total_elems = batch_count * mat_len;
@@ -2200,7 +2237,7 @@ fn identity_stack(dtype: DType, batch: &[usize], m: usize) -> Result<Array> {
         for i in 0..m {
             coord[batch.len()] = i;
             coord[batch.len() + 1] = i;
-            out.set_scalar(&coord, one)?;
+            out.write_scalar(&coord, one)?;
         }
     }
     let _ = total_elems;
@@ -2208,7 +2245,8 @@ fn identity_stack(dtype: DType, batch: &[usize], m: usize) -> Result<Array> {
 }
 
 /// `numpy.linalg.matrix_power`: raises a square matrix (or stack) to integer power `n`.
-pub fn matrix_power(a: &Array, n: i64) -> Result<Array> {
+pub fn matrix_power(a: &Array, n: impl Into<i128>) -> Result<Array> {
+    let n: i128 = n.into();
     ensure_numeric(a.dtype())?;
     let nd = a.ndim();
     check_square(a)?;
@@ -2218,13 +2256,13 @@ pub fn matrix_power(a: &Array, n: i64) -> Result<Array> {
     let (mut base, mut exp) = if n < 0 {
         (inv(a)?, n.unsigned_abs())
     } else {
-        (a.clone(), n as u64)
+        (a.clone(), n as u128)
     };
     if exp == 0 {
         return identity_stack(base.dtype(), batch, m);
     }
     if exp == 1 {
-        return Ok(c_copy_if_needed(&base));
+        return c_copy_if_needed(&base);
     }
     let mut acc: Option<Array> = None;
     while exp > 0 {
@@ -2298,7 +2336,7 @@ pub fn matrix_rank_with(a: &Array, tol: Option<Tolerance<'_>>, hermitian: bool) 
     if batch.contains(&0) {
         return Array::zeros(INTP, batch, Order::C);
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let k = m.min(n);
     if k == 0 {
         return Array::zeros(INTP, batch, Order::C);
@@ -2381,8 +2419,16 @@ pub fn trace(
     } else {
         DType::I64
     };
-    let casted = diag.astype(acc_dt)?;
+    // No copies where the diagonal is summed in its own type and gives the result's.
+    let casted = if diag.dtype() == acc_dt {
+        diag
+    } else {
+        diag.astype(acc_dt)?
+    };
     let summed = sum_axes(&casted, &[casted.ndim() - 1])?;
+    if summed.dtype() == out_dt {
+        return Ok(summed);
+    }
     cast_array(&summed, out_dt)
 }
 
@@ -2416,10 +2462,9 @@ trait SolverScalar:
     fn conj_val(self) -> Self;
     fn div_real(self, r: f64) -> Self;
     fn unit_phase(self) -> Self;
-    fn eigen_from_mat(m: &Mat<Self>) -> Result<(Vec<c64>, Mat<c64>)>;
-    fn eigenvalues_from_mat(m: &Mat<Self>) -> Result<Vec<c64>>;
-    fn self_adjoint_eigenvalues_lower(m: &Mat<Self>) -> Result<Vec<f64>>;
-    fn singular_values_from_mat(m: &Mat<Self>) -> Result<Vec<f64>>;
+    /// `self + a * b`, fused for reals as BLAS kernels have it.
+    fn add_product(self, a: Self, b: Self) -> Self;
+    fn eigen(m: MatRef<'_, Self>, vectors: bool, par: Par) -> Result<(Vec<c64>, Option<Mat<c64>>)>;
 }
 
 impl SolverScalar for f64 {
@@ -2459,24 +2504,11 @@ impl SolverScalar for f64 {
             0.0
         }
     }
-    fn eigen_from_mat(m: &Mat<Self>) -> Result<(Vec<c64>, Mat<c64>)> {
-        let evd = m.as_ref().eigen().map_err(|_| Error::NoConvergence)?;
-        let vals = evd.S().column_vector().iter().copied().collect();
-        let vecs = evd.U().to_owned();
-        Ok((vals, vecs))
+    fn add_product(self, a: Self, b: Self) -> Self {
+        a.mul_add(b, self)
     }
-    fn eigenvalues_from_mat(m: &Mat<Self>) -> Result<Vec<c64>> {
-        m.as_ref().eigenvalues().map_err(|_| Error::NoConvergence)
-    }
-    fn self_adjoint_eigenvalues_lower(m: &Mat<Self>) -> Result<Vec<f64>> {
-        m.as_ref()
-            .self_adjoint_eigenvalues(Side::Lower)
-            .map_err(|_| Error::NoConvergence)
-    }
-    fn singular_values_from_mat(m: &Mat<Self>) -> Result<Vec<f64>> {
-        m.as_ref()
-            .singular_values()
-            .map_err(|_| Error::NoConvergence)
+    fn eigen(m: MatRef<'_, Self>, vectors: bool, par: Par) -> Result<(Vec<c64>, Option<Mat<c64>>)> {
+        decomp::eigen_real(m, vectors, par)
     }
 }
 
@@ -2516,24 +2548,11 @@ impl SolverScalar for c64 {
             self.div_real(mag)
         }
     }
-    fn eigen_from_mat(m: &Mat<Self>) -> Result<(Vec<c64>, Mat<c64>)> {
-        let evd = m.as_ref().eigen().map_err(|_| Error::NoConvergence)?;
-        let vals = evd.S().column_vector().iter().copied().collect();
-        let vecs = evd.U().to_owned();
-        Ok((vals, vecs))
+    fn add_product(self, a: Self, b: Self) -> Self {
+        self + a * b
     }
-    fn eigenvalues_from_mat(m: &Mat<Self>) -> Result<Vec<c64>> {
-        m.as_ref().eigenvalues().map_err(|_| Error::NoConvergence)
-    }
-    fn self_adjoint_eigenvalues_lower(m: &Mat<Self>) -> Result<Vec<f64>> {
-        m.as_ref()
-            .self_adjoint_eigenvalues(Side::Lower)
-            .map_err(|_| Error::NoConvergence)
-    }
-    fn singular_values_from_mat(m: &Mat<Self>) -> Result<Vec<f64>> {
-        m.as_ref()
-            .singular_values()
-            .map_err(|_| Error::NoConvergence)
+    fn eigen(m: MatRef<'_, Self>, vectors: bool, par: Par) -> Result<(Vec<c64>, Option<Mat<c64>>)> {
+        decomp::eigen_complex(m, vectors, par)
     }
 }
 
@@ -2568,7 +2587,7 @@ fn load_solver_vec<T: SolverScalar>(
 }
 
 fn load_any_vec<T: SolverScalar>(a: &Array, target_work_dt: DType) -> Result<Vec<T>> {
-    let c = c_copy_if_needed(&cast_array(a, target_work_dt)?);
+    let c = c_copy_if_needed(&cast_array(a, target_work_dt)?)?;
     Ok(if target_work_dt == DType::C128 {
         let s = array_to_c_vec::<Complex<f64>>(&c)?;
         s.into_iter().map(|z| T::from_re_im(z.re, z.im)).collect()
@@ -2709,12 +2728,53 @@ fn push_adjoint_row_major<T: SolverScalar>(out: &mut Vec<T>, m: faer::MatRef<'_,
     }
 }
 
-fn near_singular_lu<T: SolverScalar>(lu: &faer::linalg::solvers::PartialPivLu<T>) -> bool {
-    let u = lu.U();
-    let (low, high) = (0..u.nrows())
+/// Whether `a`, with the factors `lu` of it, is singular by LAPACK's test: a pivot of exactly 0.
+/// Bad scaling leaves small pivots, which are not 0. Rounding depends on the order of the sums, so
+/// where faer's smallest pivot is within rounding of 0, LAPACK's order decides.
+fn singular_lu<T: SolverScalar>(a: &[T], u: MatRef<'_, T>) -> bool {
+    let m = u.nrows();
+    let (low, high) = (0..m)
         .map(|i| u[(i, i)].abs_val())
         .fold((f64::INFINITY, 0.0f64), |(l, h), x| (l.min(x), h.max(x)));
-    low <= u.nrows() as f64 * f64::EPSILON * high
+    low == 0.0 || (low <= m as f64 * f64::EPSILON * high && lapack_zero_pivot(a, m))
+}
+
+/// Whether LU with partial pivoting meets a pivot of exactly 0 when each column is computed from
+/// those before it, the order of LAPACK's `getrf` and, on most matrices, the rounding of OpenBLAS.
+/// Which rank-deficient matrices leave an exact 0 depends on the BLAS, NumPy's too. `a` is `m` by `m` in row-major order.
+fn lapack_zero_pivot<T: SolverScalar>(a: &[T], m: usize) -> bool {
+    // LAPACK's `i?amax` compares complex numbers by this, not by their modulus.
+    let size = |x: T| x.real_part().abs() + x.imag_part().abs();
+    let mut lu = a.to_vec();
+    for j in 0..m {
+        for i in 1..m {
+            let mut dot = T::from_real(0.0);
+            for k in 0..i.min(j) {
+                dot = dot.add_product(lu[i * m + k], lu[k * m + j]);
+            }
+            lu[i * m + j] -= dot;
+        }
+        let mut p = j;
+        for i in j + 1..m {
+            if size(lu[i * m + j]) > size(lu[p * m + j]) {
+                p = i;
+            }
+        }
+        if p != j {
+            for k in 0..m {
+                lu.swap(j * m + k, p * m + k);
+            }
+        }
+        let pivot = lu[j * m + j];
+        if pivot.abs_val() == 0.0 {
+            return true;
+        }
+        let inverse = T::from_real(1.0) / pivot;
+        for i in j + 1..m {
+            lu[i * m + j] *= inverse;
+        }
+    }
+    false
 }
 
 fn solver_work_dtype(work_dt: DType) -> DType {
@@ -2778,9 +2838,9 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
 
     let a_b = a.broadcast_to(&a_bshape)?;
     let b_b = b.broadcast_to(&b_bshape)?;
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = batch_count * m * m >= 1 << 20;
+    let big = batch_count * m * m >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn solve_impl<T: SolverScalar>(
@@ -2798,7 +2858,7 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
         let vb = load_any_vec::<T>(b_b, solver_dt)?;
         let a_len = m * m;
         let b_len = m * nrhs;
-        let out = par::faer(big, || -> Result<Vec<T>> {
+        let out = par::faer(big, |par| -> Result<Vec<T>> {
             let mut res = Vec::with_capacity(batch_count * b_len);
             for idx in 0..batch_count {
                 let (ai, bi) = (
@@ -2810,12 +2870,12 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
                     continue;
                 }
                 let am = mat_from_row_major(ai, m, m);
-                let lu = am.as_ref().partial_piv_lu();
-                if near_singular_lu(&lu) {
+                let lu = Lu::new(am.as_ref(), par);
+                if singular_lu(ai, lu.factors.as_ref()) {
                     return Err(Error::Singular);
                 }
-                let bm = mat_from_row_major(bi, m, nrhs);
-                let xm = Solve::solve(&lu, &bm);
+                let mut xm = mat_from_row_major(bi, m, nrhs);
+                lu.solve(xm.as_mut(), par);
                 push_mat_row_major(&mut res, xm.as_ref());
             }
             Ok(res)
@@ -2859,9 +2919,9 @@ pub fn inv(a: &Array) -> Result<Array> {
     if a.is_empty() {
         return Array::zeros(work_dt, a.shape(), Order::C);
     }
-    let batch_count: usize = a.shape()[..nd - 2].iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&a.shape()[..nd - 2])?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     fn inv_impl<T: SolverScalar>(
         a: &Array,
@@ -2873,7 +2933,7 @@ pub fn inv(a: &Array) -> Result<Array> {
     ) -> Result<Array> {
         let va = load_any_vec::<T>(a, solver_dt)?;
         let a_len = m * m;
-        let out = par::faer(big, || -> Result<Vec<T>> {
+        let out = par::faer(big, |par| -> Result<Vec<T>> {
             let mut res = Vec::with_capacity(batch_count * a_len);
             for idx in 0..batch_count {
                 let ai = &va[idx * a_len..(idx + 1) * a_len];
@@ -2884,11 +2944,11 @@ pub fn inv(a: &Array) -> Result<Array> {
                     continue;
                 }
                 let am = mat_from_row_major(ai, m, m);
-                let lu = am.as_ref().partial_piv_lu();
-                if near_singular_lu(&lu) {
+                let lu = Lu::new(am.as_ref(), par);
+                if singular_lu(ai, lu.factors.as_ref()) {
                     return Err(Error::Singular);
                 }
-                let inv_m = lu.inverse();
+                let inv_m = lu.inverse(par);
                 push_mat_row_major(&mut res, inv_m.as_ref());
             }
             Ok(res)
@@ -2918,7 +2978,7 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
             Array::zeros(real_dt, batch, Order::C)?,
         ));
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     if m == 0 {
         let ones = vec![1.0f64; batch_count];
         let zeros = vec![0.0f64; batch_count];
@@ -2933,7 +2993,7 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
     }
 
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn slogdet_impl<T: SolverScalar>(
@@ -2948,14 +3008,14 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
     ) -> Result<(Array, Array)> {
         let va = load_any_vec::<T>(a, solver_dt)?;
         let a_len = m * m;
-        let (signs, logs) = par::faer(big, || -> (Vec<T>, Vec<f64>) {
+        let (signs, logs) = par::faer(big, |par| -> (Vec<T>, Vec<f64>) {
             let mut signs = Vec::with_capacity(batch_count);
             let mut logs = Vec::with_capacity(batch_count);
             for idx in 0..batch_count {
                 let ai = &va[idx * a_len..(idx + 1) * a_len];
                 let (diagonal, p_sign) = if all_finite(ai) {
-                    let lu = mat_from_row_major(ai, m, m).as_ref().partial_piv_lu();
-                    let (forward, _) = lu.P().arrays();
+                    let lu = Lu::new(mat_from_row_major(ai, m, m).as_ref(), par);
+                    let forward = &lu.forward;
                     let mut seen = vec![false; forward.len()];
                     let mut p_sign = 1.0f64;
                     for start in 0..forward.len() {
@@ -2968,7 +3028,10 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
                             }
                         }
                     }
-                    ((0..m).map(|i| lu.U()[(i, i)]).collect::<Vec<T>>(), p_sign)
+                    (
+                        (0..m).map(|i| lu.factors[(i, i)]).collect::<Vec<T>>(),
+                        p_sign,
+                    )
                 } else {
                     let (lu, _, p_sign) = lu_ieee(ai, m);
                     ((0..m).map(|i| lu[i * m + i]).collect(), p_sign)
@@ -3059,9 +3122,9 @@ pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
     if a.is_empty() {
         return Array::zeros(work_dt, a.shape(), Order::C);
     }
-    let batch_count: usize = a.shape()[..nd - 2].iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(&a.shape()[..nd - 2])?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     fn chol_impl<T: SolverScalar>(
         a: &Array,
@@ -3075,27 +3138,21 @@ pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
         let va = load_solver_vec::<T>(a, solver_dt, || Error::NotPositiveDefinite)?;
         let a_len = m * m;
         let side = if upper { Side::Upper } else { Side::Lower };
-        let out = par::faer(big, || -> Result<Vec<T>> {
+        let out = par::faer(big, |par| -> Result<Vec<T>> {
             let mut res = Vec::with_capacity(batch_count * a_len);
             for idx in 0..batch_count {
                 let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
-                let chol = am
-                    .as_ref()
-                    .llt(side)
-                    .map_err(|_| Error::NotPositiveDefinite)?;
-                let l = chol.L();
-                let (low, high) = (0..m)
-                    .map(|i| l[(i, i)].real_part().powi(2))
-                    .fold((f64::INFINITY, 0.0f64), |(lo, hi), x| {
-                        (lo.min(x), hi.max(x))
-                    });
-                if low <= m as f64 * f64::EPSILON * high {
-                    return Err(Error::NotPositiveDefinite);
-                }
+                let chol = decomp::cholesky(am.as_ref(), side, par)?;
+                let l = chol.as_ref();
+                let start = res.len();
                 if upper {
                     push_adjoint_row_major(&mut res, l);
                 } else {
                     push_mat_row_major(&mut res, l);
+                }
+                // The diagonal is real, as LAPACK leaves it.
+                for d in res[start..].iter_mut().step_by(m + 1) {
+                    *d = T::from_real(d.real_part());
                 }
             }
             Ok(res)
@@ -3130,9 +3187,9 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
         };
         return Ok((q, Array::zeros(work_dt, &r_shape, Order::C)?));
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn qr_impl<T: SolverScalar>(
@@ -3142,7 +3199,6 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
         m: usize,
         n: usize,
         k: usize,
-        complete: bool,
         big: bool,
         q_shape: &[usize],
         r_shape: &[usize],
@@ -3150,7 +3206,7 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
     ) -> Result<(Array, Array)> {
         let va = load_solver_vec::<T>(a, solver_dt, not_finite)?;
         let a_len = m * n;
-        let (qs, rs) = par::faer(big, || -> (Vec<T>, Vec<T>) {
+        let (qs, rs) = par::faer(big, |par| -> (Vec<T>, Vec<T>) {
             let mut qs = Vec::with_capacity(batch_count * m * k);
             let mut rs = Vec::with_capacity(batch_count * k * n);
             for idx in 0..batch_count {
@@ -3159,22 +3215,12 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
                     m,
                     n,
                 ));
-                let qr = am.as_ref().qr();
-                let q = if complete {
-                    qr.compute_Q()
-                } else {
-                    qr.compute_thin_Q()
-                };
-                let r_ref = if complete { qr.R() } else { qr.thin_R() };
+                let qr = Qr::new(am.as_ref(), par);
+                let q = qr.q(k, par);
                 push_mat_row_major(&mut qs, q.as_ref());
                 for i in 0..k {
                     for j in 0..n {
-                        let val = if i < r_ref.nrows() {
-                            r_ref[(i, j)].scale_pow2(e)
-                        } else {
-                            T::from_real(0.0)
-                        };
-                        rs.push(val);
+                        rs.push(qr.r(i, j).scale_pow2(e));
                     }
                 }
             }
@@ -3194,7 +3240,6 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
             m,
             n,
             k,
-            complete,
             big,
             &q_shape,
             &r_shape,
@@ -3208,7 +3253,6 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
             m,
             n,
             k,
-            complete,
             big,
             &q_shape,
             &r_shape,
@@ -3238,6 +3282,12 @@ pub fn qr_raw(a: &Array) -> Result<(Array, Array)> {
     } else {
         qr_raw_impl::<f64>(a, work_dt)
     }
+}
+
+/// NumPy's deprecated `qr(a, mode='economic')`: the factored matrix of [`qr_raw`], with `R` in its
+/// upper triangle.
+pub fn qr_economic(a: &Array) -> Result<Array> {
+    qr_raw(a)?.0.swapaxes(-1, -2)
 }
 
 fn qr_raw_impl<T: SolverScalar>(a: &Array, work_dt: DType) -> Result<(Array, Array)> {
@@ -3322,9 +3372,9 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
         return Ok((u, Array::zeros(real_dt, &s_shape, Order::C)?, vh));
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn svd_impl<T: SolverScalar>(
@@ -3346,7 +3396,7 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
     ) -> Result<(Array, Array, Array)> {
         let va = load_solver_vec::<T>(a, solver_dt, no_svd)?;
         let a_len = m * n;
-        let (us, ss, vhs) = par::faer(big, || -> Result<(Vec<T>, Vec<f64>, Vec<T>)> {
+        let (us, ss, vhs) = par::faer(big, |par| -> Result<(Vec<T>, Vec<f64>, Vec<T>)> {
             let mut us = Vec::with_capacity(batch_count * m * u_cols);
             let mut ss = Vec::with_capacity(batch_count * k);
             let mut vhs = Vec::with_capacity(batch_count * vh_rows * n);
@@ -3356,17 +3406,17 @@ pub fn svd(a: &Array, full_matrices: bool) -> Result<(Array, Array, Array)> {
                     m,
                     n,
                 ));
-                let dec = if full_matrices {
-                    am.as_ref().svd()
+                let vectors = if full_matrices {
+                    Vectors::Full
                 } else {
-                    am.as_ref().thin_svd()
-                }
-                .map_err(|_| Error::NoConvergence)?;
-                push_mat_row_major(&mut us, dec.U());
-                for &sv in dec.S().column_vector().iter() {
+                    Vectors::Thin
+                };
+                let dec = decomp::svd(am.as_ref(), vectors, par)?;
+                push_mat_row_major(&mut us, dec.u.as_ref());
+                for &sv in &dec.s {
                     ss.push(times_pow2_f64(sv.real_part(), e));
                 }
-                push_adjoint_row_major(&mut vhs, dec.V());
+                push_adjoint_row_major(&mut vhs, dec.v.as_ref());
             }
             Ok((us, ss, vhs))
         })?;
@@ -3430,9 +3480,9 @@ pub fn svdvals(a: &Array) -> Result<Array> {
         return Array::zeros(real_dt, &s_shape, Order::C);
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn svdvals_impl<T: SolverScalar>(
@@ -3448,7 +3498,7 @@ pub fn svdvals(a: &Array) -> Result<Array> {
     ) -> Result<Array> {
         let va = load_solver_vec::<T>(a, solver_dt, no_svd)?;
         let a_len = m * n;
-        let ss = par::faer(big, || -> Result<Vec<f64>> {
+        let ss = par::faer(big, |par| -> Result<Vec<f64>> {
             let mut ss = Vec::with_capacity(batch_count * k);
             for idx in 0..batch_count {
                 let (am, e) = balanced_mat(mat_from_row_major(
@@ -3456,9 +3506,8 @@ pub fn svdvals(a: &Array) -> Result<Array> {
                     m,
                     n,
                 ));
-                let s = T::singular_values_from_mat(&am)?;
-                for sv in s {
-                    ss.push(times_pow2_f64(sv, e));
+                for sv in decomp::singular_values(am.as_ref(), par)? {
+                    ss.push(times_pow2_f64(sv.real_part(), e));
                 }
             }
             Ok(ss)
@@ -3489,9 +3538,9 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
         ));
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn eigh_impl<T: SolverScalar>(
@@ -3508,7 +3557,7 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
         let va = load_solver_vec::<T>(a, solver_dt, no_eigenvalues)?;
         let a_len = m * m;
         let side = if upper { Side::Upper } else { Side::Lower };
-        let (ws, vs) = par::faer(big, || -> Result<(Vec<f64>, Vec<T>)> {
+        let (ws, vs) = par::faer(big, |par| -> Result<(Vec<f64>, Vec<T>)> {
             let mut ws = Vec::with_capacity(batch_count * m);
             let mut vs = Vec::with_capacity(batch_count * a_len);
             for idx in 0..batch_count {
@@ -3517,14 +3566,17 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
                     m,
                     m,
                 ));
-                let dec = am
-                    .as_ref()
-                    .self_adjoint_eigen(side)
-                    .map_err(|_| Error::NoConvergence)?;
-                for &w in dec.S().column_vector().iter() {
+                // The solver reads the lower triangle, which the adjoint fills from the upper.
+                let am = if side == Side::Upper {
+                    am.adjoint().to_owned()
+                } else {
+                    am
+                };
+                let mut u = Mat::<T>::zeros(m, m);
+                for w in decomp::self_adjoint_eigen(am.as_ref(), Some(u.as_mut()), par)? {
                     ws.push(times_pow2_f64(w.real_part(), e));
                 }
-                push_mat_row_major(&mut vs, dec.U());
+                push_mat_row_major(&mut vs, u.as_ref());
             }
             Ok((ws, vs))
         })?;
@@ -3574,9 +3626,9 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
         return Array::zeros(real_dt, &w_shape, Order::C);
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn eigvalsh_impl<T: SolverScalar>(
@@ -3591,16 +3643,15 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
     ) -> Result<Array> {
         let va = load_solver_vec::<T>(a, solver_dt, no_eigenvalues)?;
         let a_len = m * m;
-        let ws = par::faer(big, || -> Result<Vec<f64>> {
+        let ws = par::faer(big, |par| -> Result<Vec<f64>> {
             let mut ws = Vec::with_capacity(batch_count * m);
             for idx in 0..batch_count {
                 let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
-                // Work around faer 0.24.4 `self_adjoint_eigenvalues(Side::Upper)` using `.transpose()` instead of `.adjoint()`.
+                // The solver reads the lower triangle, which the adjoint fills from the upper.
                 let am = if upper { am.adjoint().to_owned() } else { am };
                 let (am, e) = balanced_mat(am);
-                let w = T::self_adjoint_eigenvalues_lower(&am)?;
-                for wi in w {
-                    ws.push(times_pow2_f64(wi, e));
+                for w in decomp::self_adjoint_eigen(am.as_ref(), None, par)? {
+                    ws.push(times_pow2_f64(w.real_part(), e));
                 }
             }
             Ok(ws)
@@ -3633,9 +3684,9 @@ pub fn eig(a: &Array) -> Result<Eig> {
         });
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn eig_impl<T: SolverScalar>(
@@ -3649,7 +3700,7 @@ pub fn eig(a: &Array) -> Result<Eig> {
     ) -> Result<Eig> {
         let va = load_solver_vec::<T>(a, solver_dt, not_finite)?;
         let a_len = m * m;
-        let (vals, vecs) = par::faer(big, || -> Result<(Vec<c64>, Vec<c64>)> {
+        let (vals, vecs) = par::faer(big, |par| -> Result<(Vec<c64>, Vec<c64>)> {
             let mut vals = Vec::with_capacity(batch_count * m);
             let mut vecs = Vec::with_capacity(batch_count * a_len);
             for idx in 0..batch_count {
@@ -3658,7 +3709,8 @@ pub fn eig(a: &Array) -> Result<Eig> {
                     m,
                     m,
                 ));
-                let (w, u) = T::eigen_from_mat(&am)?;
+                let (w, u) = T::eigen(am.as_ref(), true, par)?;
+                let u = u.ok_or(Error::NoConvergence)?;
                 for wi in w {
                     vals.push(wi.scale_pow2(e));
                 }
@@ -3729,9 +3781,9 @@ pub(crate) fn real_or_complex_eigvals(a: &Array) -> Result<EigVals> {
         return Array::zeros(work_dt, &val_shape, Order::C);
     }
 
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn eigvals_impl<T: SolverScalar>(
@@ -3746,7 +3798,7 @@ pub(crate) fn real_or_complex_eigvals(a: &Array) -> Result<EigVals> {
     ) -> Result<EigVals> {
         let va = load_solver_vec::<T>(a, solver_dt, not_finite)?;
         let a_len = m * m;
-        let (vals, any_complex_eig) = par::faer(big, || -> Result<(Vec<c64>, bool)> {
+        let (vals, any_complex_eig) = par::faer(big, |par| -> Result<(Vec<c64>, bool)> {
             let mut vals = Vec::with_capacity(batch_count * m);
             let mut has_imag = false;
             for idx in 0..batch_count {
@@ -3755,7 +3807,7 @@ pub(crate) fn real_or_complex_eigvals(a: &Array) -> Result<EigVals> {
                     m,
                     m,
                 ));
-                let w = T::eigenvalues_from_mat(&am)?;
+                let (w, _) = T::eigen(am.as_ref(), false, par)?;
                 for wi in w {
                     let scaled = wi.scale_pow2(e);
                     if scaled.im != 0.0 {
@@ -3855,7 +3907,7 @@ pub fn lstsq(a: &Array, b: &Array, rcond: Option<f64>) -> Result<Lstsq> {
     }
 
     let solver_dt = solver_work_dtype(work_dt);
-    let big = m * n >= 1 << 20;
+    let big = m * n >= 1 << 19;
 
     type LstsqRaw<T> = (Vec<T>, Vec<f64>, usize, Vec<f64>);
 
@@ -3879,29 +3931,28 @@ pub fn lstsq(a: &Array, b: &Array, rcond: Option<f64>) -> Result<Lstsq> {
         let vb = load_solver_vec::<T>(b, solver_dt, || {
             Error::linalg("SVD did not converge in Linear Least Squares")
         })?;
-        let (x_vec, res_vec, rank, s_vec) = par::faer(big, || -> Result<LstsqRaw<T>> {
+        let (x_vec, res_vec, rank, s_vec) = par::faer(big, |par| -> Result<LstsqRaw<T>> {
             let am = mat_from_row_major(&va, m, n);
             let bm = mat_from_row_major(&vb, m, nrhs);
             let (bal, e) = balanced_mat(am.clone());
-            let dec = bal.as_ref().thin_svd().map_err(|_| Error::NoConvergence)?;
+            let dec = decomp::svd(bal.as_ref(), Vectors::Thin, par)?;
             let sv: Vec<f64> = dec
-                .S()
-                .column_vector()
+                .s
                 .iter()
                 .map(|s| times_pow2_f64(s.real_part(), e))
                 .collect();
             let cutoff = rcond_val * sv.first().copied().unwrap_or(0.0);
             let rank = sv.iter().filter(|&&s| s > cutoff).count();
-            let mut c = dec.U().adjoint() * &bm;
+            let mut c = decomp::mul(dec.u.as_ref().adjoint(), bm.as_ref(), par);
             for (i, &s) in sv.iter().enumerate() {
                 let scale = if s > cutoff { 1.0 / s } else { 0.0 };
                 for j in 0..nrhs {
                     c[(i, j)] *= T::from_real(scale);
                 }
             }
-            let xm = dec.V() * &c;
+            let xm = decomp::mul(dec.v.as_ref(), c.as_ref(), par);
             let residuals = if rank == n && m > n {
-                let r = &bm - &am * &xm;
+                let r = &bm - decomp::mul(am.as_ref(), xm.as_ref(), par);
                 (0..nrhs)
                     .map(|j| {
                         (0..m)
@@ -3969,13 +4020,13 @@ pub fn pinv_with(a: &Array, rcond: Option<&Array>, hermitian: bool) -> Result<Ar
     if a.is_empty() {
         return Array::zeros(work_dt, &out_shape, Order::C);
     }
-    let batch_count: usize = batch.iter().product();
+    let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let rconds = match rcond {
         None => vec![m.max(n) as f64 * eps; batch_count],
         Some(r) => array_to_c_vec::<f64>(&cast_array(r, DType::F64)?.broadcast_to(batch)?)?,
     };
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 20;
+    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn pinv_impl<T: SolverScalar>(
@@ -3992,7 +4043,7 @@ pub fn pinv_with(a: &Array, rcond: Option<&Array>, hermitian: bool) -> Result<Ar
     ) -> Result<Array> {
         let va = load_solver_vec::<T>(a, solver_dt, no_svd)?;
         let a_len = m * n;
-        let out = par::faer(big, || -> Result<Vec<T>> {
+        let out = par::faer(big, |par| -> Result<Vec<T>> {
             let mut res = Vec::with_capacity(batch_count * n * m);
             for idx in 0..batch_count {
                 let (am, e) = balanced_mat(mat_from_row_major(
@@ -4001,44 +4052,39 @@ pub fn pinv_with(a: &Array, rcond: Option<&Array>, hermitian: bool) -> Result<Ar
                     n,
                 ));
                 if hermitian {
-                    let eig = am
-                        .as_ref()
-                        .self_adjoint_eigen(Side::Lower)
-                        .map_err(|_| Error::NoConvergence)?;
-                    let w: Vec<f64> = eig
-                        .S()
-                        .column_vector()
-                        .iter()
-                        .map(|x| times_pow2_f64(x.real_part(), e))
-                        .collect();
+                    let mut u = Mat::<T>::zeros(m, m);
+                    let w: Vec<f64> =
+                        decomp::self_adjoint_eigen(am.as_ref(), Some(u.as_mut()), par)?
+                            .iter()
+                            .map(|x| times_pow2_f64(x.real_part(), e))
+                            .collect();
                     let max_w = w.iter().map(|x| x.abs()).fold(0.0, f64::max);
                     let cutoff = rconds[idx] * max_w;
-                    let mut v_scaled = eig.U().to_owned();
+                    let mut v_scaled = u.to_owned();
                     for (j, &wj) in w.iter().enumerate() {
                         let scale = if wj.abs() > cutoff { 1.0 / wj } else { 0.0 };
                         for i in 0..m {
                             v_scaled[(i, j)] *= T::from_real(scale);
                         }
                     }
-                    let pm = &v_scaled * eig.U().adjoint();
+                    let pm = decomp::mul(v_scaled.as_ref(), u.as_ref().adjoint(), par);
                     push_mat_row_major(&mut res, pm.as_ref());
                 } else {
-                    let svd = am.as_ref().thin_svd().map_err(|_| Error::NoConvergence)?;
+                    let svd = decomp::svd(am.as_ref(), Vectors::Thin, par)?;
                     let s: Vec<f64> = svd
-                        .S()
-                        .column_vector()
+                        .s
                         .iter()
                         .map(|x| times_pow2_f64(x.real_part(), e))
                         .collect();
                     let cutoff = rconds[idx] * s.iter().copied().fold(0.0, f64::max);
-                    let mut v = svd.V().to_owned();
+                    let mut v = svd.v.to_owned();
                     for (j, &sj) in s.iter().enumerate() {
                         let scale = if sj > cutoff { 1.0 / sj } else { 0.0 };
                         for i in 0..n {
                             v[(i, j)] *= T::from_real(scale);
                         }
                     }
-                    let pm = &v * svd.U().adjoint();
+                    let pm = decomp::mul(v.as_ref(), svd.u.as_ref().adjoint(), par);
                     push_mat_row_major(&mut res, pm.as_ref());
                 }
             }

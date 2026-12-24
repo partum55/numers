@@ -257,8 +257,8 @@ fn permutation_choice_shuffle_match_numpy() {
     assert_eq!(c.shape(), [2, 2]);
     assert_eq!(c.to_vec::<i64>().unwrap(), [1, 2, 5, 6]);
 
-    let a = Array::from_vec((0..6).map(f64::from).collect::<Vec<_>>(), &[6]).unwrap();
-    rng().shuffle(&a, 0).unwrap();
+    let mut a = Array::from_vec((0..6).map(f64::from).collect::<Vec<_>>(), &[6]).unwrap();
+    rng().shuffle(a.writer().unwrap(), 0).unwrap();
     assert_eq!(f64s(&a), [3.0, 2.0, 5.0, 4.0, 1.0, 0.0]);
 
     let m = Array::from_vec((0..6).map(f64::from).collect::<Vec<_>>(), &[2, 3]).unwrap();
@@ -270,7 +270,8 @@ fn permutation_choice_shuffle_match_numpy() {
 fn shuffle_negative_stride_view_writes_through() {
     let base = Array::from_vec((0..6).map(f64::from).collect::<Vec<_>>(), &[6]).unwrap();
     let rev = base.slice(0, 5, -1, 6).unwrap();
-    rng().shuffle(&rev, 0).unwrap();
+    // SAFETY: a single thread, and no element is borrowed during the write.
+    rng().shuffle(unsafe { rev.writer_shared() }, 0).unwrap();
     assert_eq!(f64s(&base), [5.0, 4.0, 1.0, 0.0, 3.0, 2.0]);
 }
 
@@ -313,7 +314,10 @@ fn bad_parameters_are_errors() {
     );
     let mut ro = Array::from_vec(vec![0.0_f64; 3], &[3]).unwrap();
     ro.set_read_only();
-    assert_eq!(rng().shuffle(&ro, 0).unwrap_err(), Error::ReadOnly);
+    assert_eq!(
+        rng().shuffle(ro.writer().unwrap(), 0).unwrap_err(),
+        Error::ReadOnly
+    );
 }
 
 #[test]

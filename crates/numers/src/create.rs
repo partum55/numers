@@ -3,6 +3,8 @@
 //! `eye`/`identity`/`tri`/`tril`/`triu`/`diag`/`diagflat`/`vander`, grids & index builders,
 //! window functions, and NEP 50 scalar helpers.
 
+use crate::array::ArrayMut;
+use crate::dtype::Casting;
 use crate::dtype::{DType, INTP, Operand, promote_types, result_type};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
@@ -14,6 +16,7 @@ use crate::kernels::element::RawBool;
 use crate::kernels::manip::diagonal_layout;
 use crate::kernels::shape::copy_into;
 use crate::layout::{CopyOrder, MAX_NDIM, Order};
+use crate::quad::f128;
 use crate::scalar::Scalar;
 use crate::ufunc::{Arg, Ufunc, call};
 use crate::{Array, Item};
@@ -292,7 +295,9 @@ pub(crate) fn copy_c_contiguous(a: &Array) -> Option<Array> {
     }
     let copy = || -> Result<Array> {
         with_item!(a.dtype(), T => {
-            let data = a.as_slice::<T>().ok_or(Error::InvalidValue)?.to_vec();
+            let data = a.as_slice::<T>().ok_or(Error::InvalidValue)?;
+            crate::memory::fits::<T>(data.len())?;
+            let data = data.to_vec();
             Array::from_vec(data, a.shape())
         })
     };
@@ -334,11 +339,11 @@ pub(crate) fn fill_scalar_in_place(dst: &Array, value: Scalar) -> Result<()> {
         let typed = scalar_to_item::<T>(val)?;
         if dst.is_c_contiguous() {
             let flat = dst.reshape(&[dst.len()]).expect("contiguous");
-            return flat.for_each_row_mut::<T>(0, |_, d| {
+            return flat.update_rows::<T>(0, |_, d| {
                 crate::kernels::par::chunks(d, 1, 1 << 16, true, |_, part| part.fill(typed))
             });
         }
-        dst.for_each_strided_mut::<T>(|slot| *slot = typed)
+        dst.update_each::<T>(|slot| *slot = typed)
     })
 }
 
@@ -353,7 +358,7 @@ pub(crate) fn copy_same_dtype(dst: &Array, src: &Array) -> Result<()> {
     if !dst.dtype().is_numeric() {
         return copy_into(&src.broadcast_to(dst.shape())?, dst);
     }
-    with_item!(dst.dtype(), T => src.map_unary_into::<T, T>(dst, |x| x))
+    with_item!(dst.dtype(), T => src.map_unary_into::<T, T>(ArrayMut::alias(dst), |x| x))
 }
 
 /// Safely casts `src` to `dtype` with checked scalar conversion.
@@ -426,49 +431,56 @@ pub(crate) fn cast_into_array(src: &Array, dst: &Array, unsafe_cast: bool) -> Re
         }
     }
     let b_src = if dst.may_overlap(&b_src) {
-        b_src.copy(Order::C)
+        b_src.try_copy(Order::C)?
     } else {
         b_src
     };
     let from = b_src.dtype();
     let to = dst.dtype();
-    if !from.is_complex() && !to.is_complex() {
-        return crate::ufunc::assign(dst, &b_src);
+    // `assign` has the loops that find what a cast loses.
+    if !from.is_complex() && !to.is_complex() || crate::signals::watched_cast(from, to).is_some() {
+        return crate::ufunc::assign(ArrayMut::alias(dst), &b_src);
     }
     match (from, to) {
-        (DType::C64, DType::C64) => b_src.map_unary_into::<Complex<f32>, Complex<f32>>(dst, |z| z),
-        (DType::C128, DType::C128) => {
-            b_src.map_unary_into::<Complex<f64>, Complex<f64>>(dst, |z| z)
+        (DType::C64, DType::C64) => {
+            b_src.map_unary_into::<Complex<f32>, Complex<f32>>(ArrayMut::alias(dst), |z| z)
         }
-        (DType::C64, DType::C128) => b_src.map_unary_into::<Complex<f32>, Complex<f64>>(dst, |z| {
-            Complex::new(f64::from(z.re), f64::from(z.im))
-        }),
-        (DType::C128, DType::C64) => b_src.map_unary_into::<Complex<f64>, Complex<f32>>(dst, |z| {
-            Complex::new(z.re as f32, z.im as f32)
-        }),
+        (DType::C128, DType::C128) => {
+            b_src.map_unary_into::<Complex<f64>, Complex<f64>>(ArrayMut::alias(dst), |z| z)
+        }
+        (DType::C64, DType::C128) => b_src
+            .map_unary_into::<Complex<f32>, Complex<f64>>(ArrayMut::alias(dst), |z| {
+                Complex::new(f64::from(z.re), f64::from(z.im))
+            }),
+        (DType::C128, DType::C64) => b_src
+            .map_unary_into::<Complex<f64>, Complex<f32>>(ArrayMut::alias(dst), |z| {
+                Complex::new(z.re as f32, z.im as f32)
+            }),
         (_, DType::C64) => {
             let f = Array::alloc_k_order(DType::F32, dst.shape(), &[&b_src, dst])?;
-            crate::ufunc::assign(&f, &b_src)?;
-            f.map_unary_into::<f32, Complex<f32>>(dst, |r| Complex::new(r, 0.0))
+            crate::ufunc::assign(ArrayMut::alias(&f), &b_src)?;
+            f.map_unary_into::<f32, Complex<f32>>(ArrayMut::alias(dst), |r| Complex::new(r, 0.0))
         }
         (_, DType::C128) => {
             let f = Array::alloc_k_order(DType::F64, dst.shape(), &[&b_src, dst])?;
-            crate::ufunc::assign(&f, &b_src)?;
-            f.map_unary_into::<f64, Complex<f64>>(dst, |r| Complex::new(r, 0.0))
+            crate::ufunc::assign(ArrayMut::alias(&f), &b_src)?;
+            f.map_unary_into::<f64, Complex<f64>>(ArrayMut::alias(dst), |r| Complex::new(r, 0.0))
         }
-        (DType::C64, DType::Bool) => b_src.map_unary_into::<Complex<f32>, RawBool>(dst, |z| {
-            RawBool::from(z.re != 0.0 || z.im != 0.0)
-        }),
-        (DType::C128, DType::Bool) => b_src.map_unary_into::<Complex<f64>, RawBool>(dst, |z| {
-            RawBool::from(z.re != 0.0 || z.im != 0.0)
-        }),
+        (DType::C64, DType::Bool) => b_src
+            .map_unary_into::<Complex<f32>, RawBool>(ArrayMut::alias(dst), |z| {
+                RawBool::from(z.re != 0.0 || z.im != 0.0)
+            }),
+        (DType::C128, DType::Bool) => b_src
+            .map_unary_into::<Complex<f64>, RawBool>(ArrayMut::alias(dst), |z| {
+                RawBool::from(z.re != 0.0 || z.im != 0.0)
+            }),
         (DType::C64, _) => {
             let re = b_src.map_unary::<Complex<f32>, f32>(|z| z.re)?;
-            crate::ufunc::assign(dst, &re)
+            crate::ufunc::assign(ArrayMut::alias(dst), &re)
         }
         (DType::C128, _) => {
             let re = b_src.map_unary::<Complex<f64>, f64>(|z| z.re)?;
-            crate::ufunc::assign(dst, &re)
+            crate::ufunc::assign(ArrayMut::alias(dst), &re)
         }
         _ => unreachable!(),
     }
@@ -630,6 +642,11 @@ pub fn full_like(
     shape: Option<&[usize]>,
 ) -> Result<Array> {
     let out = empty_like(a, dtype, order, shape)?;
+    if out.dtype() == DType::F128 {
+        let one = Array::full(DType::F128, &[], fill_value, Order::C)?;
+        crate::manip::copyto(ArrayMut::alias(&out), &one, Casting::Unsafe, None)?;
+        return Ok(out);
+    }
     let val = fill_value.cast_checked(out.dtype())?;
     fill_scalar_in_place(&out, val)?;
     Ok(out)
@@ -651,6 +668,17 @@ const MAX_ARANGE_LEN: usize = 1 << 30;
 /// As in NumPy, the first two elements are `start` and `start + step` cast to the dtype, and the
 /// others continue with their difference: `arange(0, 3, 0.5)` of an integer dtype is all 0.
 pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Array> {
+    if dtype == Some(DType::F128) {
+        // As long doubles in NumPy, the values are computed in the type itself.
+        let n = arange(start, stop, step, Some(DType::F64))?.len();
+        let quad = |s| crate::float128::values(&crate::float128::scalar_array(s)?).map(|v| v[0]);
+        let (first, gap) = (quad(start)?, quad(step)?);
+        let values: Vec<_> = (0..n as u64).map(|i| first + f128::from(i) * gap).collect();
+        return Array::from_vec(values, &[n]);
+    }
+    if let Some(d) = dtype.filter(|d| !d.is_native()) {
+        return arange(start, stop, step, Some(d.native()))?.in_order_of(d);
+    }
     if dtype.is_some_and(DType::is_time) || [start, stop, step].iter().any(|s| s.dtype().is_time())
     {
         return crate::datetime::arange(Some(start), stop, step, dtype);
@@ -659,6 +687,11 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
         Some(dt) => dt,
         None => promote_types(promote_types(start.dtype(), stop.dtype())?, step.dtype())?,
     };
+    if target.is_text() {
+        return Err(Error::dtype(
+            "arange() not supported for inputs with DType <class 'numers.dtype'>",
+        ));
+    }
     target.numeric("arange")?;
     for s in [start, stop, step] {
         s.dtype().numeric("arange")?;
@@ -700,7 +733,8 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
             return Err(Error::value("Maximum allowed size exceeded"));
         }
         if len > MAX_ARANGE_LEN as f64 {
-            return Err(Error::Overflow);
+            let bytes = (len as usize).saturating_mul(target.size());
+            return Err(crate::memory::out_of_memory(bytes));
         }
         let len = len as usize;
         // The first two elements as they are, then `$s + i * $delta`.
@@ -750,10 +784,11 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
     } else {
         s.abs_diff(e).div_ceil(st.unsigned_abs())
     };
-    let len = usize::try_from(len_u128)
-        .ok()
-        .filter(|&n| n <= MAX_ARANGE_LEN)
-        .ok_or(Error::Overflow)?;
+    let len = usize::try_from(len_u128).unwrap_or(usize::MAX);
+    if len > MAX_ARANGE_LEN {
+        let bytes = crate::memory::check(len, target.size())?;
+        return Err(crate::memory::out_of_memory(bytes));
+    }
     // NumPy casts the first two values to the dtype and adds their difference in the dtype from
     // there, so past its range the values wrap around.
     let second = if len > 1 { s + st } else { s };
@@ -801,6 +836,11 @@ pub fn linspace_with(
     endpoint: bool,
     dtype: Option<DType>,
 ) -> Result<(Array, Scalar)> {
+    crate::memory::fits::<f64>(num)?;
+    if let Some(d) = dtype.filter(|d| !d.is_native()) {
+        let (a, step) = linspace_with(start, stop, num, endpoint, Some(d.native()))?;
+        return Ok((a.in_order_of(d)?, step));
+    }
     if !start.is_finite() || !stop.is_finite() {
         return Err(Error::InvalidValue);
     }
@@ -878,6 +918,10 @@ pub fn logspace(
     base: Scalar,
     dtype: Option<DType>,
 ) -> Result<Array> {
+    crate::memory::fits::<f64>(num)?;
+    if let Some(d) = dtype.filter(|d| !d.is_native()) {
+        return logspace(start, stop, num, endpoint, base, Some(d.native()))?.in_order_of(d);
+    }
     if !start.is_finite() || !stop.is_finite() || !base.is_finite() {
         return Err(Error::InvalidValue);
     }
@@ -950,6 +994,10 @@ pub fn geomspace(
     endpoint: bool,
     dtype: Option<DType>,
 ) -> Result<Array> {
+    crate::memory::fits::<f64>(num)?;
+    if let Some(d) = dtype.filter(|d| !d.is_native()) {
+        return geomspace(start, stop, num, endpoint, Some(d.native()))?.in_order_of(d);
+    }
     if !start.is_finite() || !stop.is_finite() {
         return Err(Error::InvalidValue);
     }
@@ -1027,6 +1075,10 @@ fn complex_vec_to_dtype(data: Vec<Complex<f64>>, dtype: DType) -> Result<Array> 
 
 fn f64_vec_to_dtype(values: Vec<f64>, dtype: DType, floor_ints: bool) -> Result<Array> {
     let n = values.len();
+    // Into a narrower float, let `astype` report what does not fit.
+    if crate::signals::watched_cast(DType::F64, dtype).is_some() && !dtype.is_integer() {
+        return Array::from_vec(values, &[n])?.astype(dtype);
+    }
     match dtype {
         DType::F64 => Array::from_vec(values, &[n]),
         DType::F32 => Array::from_vec(values.into_iter().map(|v| v as f32).collect(), &[n]),
@@ -1040,7 +1092,13 @@ fn f64_vec_to_dtype(values: Vec<f64>, dtype: DType, floor_ints: bool) -> Result<
         _ => {
             let scalars: Vec<Scalar> = values
                 .into_iter()
-                .map(|v| Scalar::F64(if floor_ints { v.floor() } else { v }))
+                .map(|v| {
+                    Scalar::F64(if floor_ints && dtype.is_integer() {
+                        v.floor()
+                    } else {
+                        v
+                    })
+                })
                 .collect();
             vec_from_scalars(scalars, dtype, &[n])
         }
@@ -1115,6 +1173,7 @@ pub fn linspace_arrays(
     stop: &Array,
     space: Space,
 ) -> Result<(Array, Option<Array>)> {
+    crate::memory::fits::<f64>(space.num)?;
     let num = space.num;
     let dt = result_type(&[
         Operand::Array(start.dtype()),
@@ -1192,7 +1251,7 @@ pub fn geomspace_arrays(start: &Array, stop: &Array, space: Space) -> Result<Arr
     };
     let ten = Array::from_scalar(Scalar::F64(10.0))?;
     let (log_start, log_stop) = (unary(Ufunc::Log10, &start)?, unary(Ufunc::Log10, &stop)?);
-    let y = logspace_arrays(&log_start, &log_stop, &ten, logs)?.copy(Order::C);
+    let y = logspace_arrays(&log_start, &log_stop, &ten, logs)?.try_copy(Order::C)?;
     if space.num > 0 {
         let first = y.slice(0, 0, 1, 1)?;
         copy_same_dtype(&first, &start.broadcast_to(first.shape())?)?;
@@ -1206,8 +1265,32 @@ pub fn geomspace_arrays(start: &Array, stop: &Array, space: Space) -> Result<Arr
 
 /// 2-D array with ones on the `k`-th diagonal and zeros elsewhere (`numpy.eye`).
 pub fn eye(n: usize, m: Option<usize>, k: isize, dtype: DType, order: Order) -> Result<Array> {
-    dtype.numeric("eye")?;
+    if !dtype.is_native() {
+        return eye(n, m, k, dtype.native(), order)?.in_order_of(dtype);
+    }
     let m = m.unwrap_or(n);
+    // NumPy writes the integer 1 into the diagonal, which raw bytes take no more than records.
+    if matches!(dtype, DType::Opaque { .. } | DType::Struct(_)) {
+        return Err(Error::dtype("a bytes-like object is required, not 'int'"));
+    }
+    // Text and times: zeros, then the element that `ones` makes, along the diagonal.
+    if !dtype.is_numeric() {
+        let dtype = match dtype {
+            DType::Str(0) => DType::Str(1),
+            DType::Bytes(0) => DType::Bytes(1),
+            sized => sized,
+        };
+        let out = Array::zeros(dtype, &[n, m], order)?;
+        let diagonal = eye(n, Some(m), k, DType::Bool, order)?;
+        let one = Array::ones(dtype, &[], Order::C)?;
+        crate::manip::copyto(
+            ArrayMut::alias(&out),
+            &one,
+            crate::dtype::Casting::Unsafe,
+            Some(&diagonal),
+        )?;
+        return Ok(out);
+    }
     let out = Array::zeros(dtype, &[n, m], order)?;
     let one = Scalar::one(dtype)?;
     if out.is_empty() {
@@ -1228,8 +1311,38 @@ pub fn identity(n: usize, dtype: DType) -> Result<Array> {
     eye(n, Some(n), 0, dtype, Order::C)
 }
 
+/// A number of rows or columns given as a float, counted as NumPy's `arange(n)` counts it.
+pub fn float_size(n: f64) -> Result<usize> {
+    if n.is_nan() {
+        return Err(Error::value("arange: cannot compute length"));
+    }
+    if n.abs() >= 9_223_372_036_854_775_808.0 {
+        return Err(Error::value("Maximum allowed size exceeded"));
+    }
+    Ok(n.ceil().max(0.0) as usize)
+}
+
+/// The columns and the diagonal of `tri(_, m, k)` when a float is among the two. NumPy compares
+/// its row numbers with `arange(-k, m - k)` in integers, so a huge `k` leaves no column, and a
+/// `k` between 0 and 1 (both ends of a step cut to 0) leaves every element.
+pub fn float_tri(m: f64, k: f64) -> Result<(usize, isize)> {
+    let columns = float_size((m - k) + k)?;
+    let k = if k > 0.0 && k < 1.0 {
+        columns as isize
+    } else {
+        k as isize
+    };
+    Ok((columns, k))
+}
+
 /// 2-D array with ones at and below the `k`-th diagonal and zeros above (`numpy.tri`).
 pub fn tri(n: usize, m: Option<usize>, k: isize, dtype: DType) -> Result<Array> {
+    if !dtype.is_native() {
+        return tri(n, m, k, dtype.native())?.in_order_of(dtype);
+    }
+    if dtype == DType::F128 {
+        return tri(n, m, k, DType::F64)?.astype(dtype);
+    }
     dtype.numeric("tri")?;
     let m = m.unwrap_or(n);
     let out = Array::zeros(dtype, &[n, m], Order::C)?;
@@ -1239,7 +1352,7 @@ pub fn tri(n: usize, m: Option<usize>, k: isize, dtype: DType) -> Result<Array> 
     }
     with_item!(dtype, T => {
         let one_t = scalar_to_item::<T>(one)?;
-        out.for_each_row_mut::<T>(1, |idx, row| {
+        out.update_rows::<T>(1, |idx, row| {
             let cut = (idx[0] as i128 + k as i128 + 1).clamp(0, m as i128) as usize;
             row[..cut].fill(one_t);
         })?;
@@ -1268,9 +1381,9 @@ fn tri_mask(a: &Array, k: isize, upper: bool) -> Result<Array> {
     }
     let out = if shape.len() == 1 {
         let n = shape[0];
-        a.broadcast_to(&[n, n])?.copy(Order::C)
+        a.broadcast_to(&[n, n])?.try_copy(Order::C)?
     } else {
-        a.copy(Order::C)
+        a.try_copy(Order::C)?
     };
     if out.is_empty() {
         return Ok(out);
@@ -1280,7 +1393,7 @@ fn tri_mask(a: &Array, k: isize, upper: bool) -> Result<Array> {
     let zero = Scalar::zero(out.dtype())?;
     with_item!(out.dtype(), T => {
         let zero_t = scalar_to_item::<T>(zero)?;
-        out.for_each_row_mut::<T>(-1, |idx, row| {
+        out.update_rows::<T>(-1, |idx, row| {
             let r = idx[row_ax] as i128;
             let cut = (r + k as i128 + if upper { 0 } else { 1 }).clamp(0, cols as i128) as usize;
             if upper {
@@ -1370,7 +1483,7 @@ pub fn diagflat(v: &Array, k: isize) -> Result<Array> {
     let flat = if v.is_c_contiguous() {
         v.reshape(&[total]).ok_or(Error::InvalidValue)?
     } else {
-        v.copy(Order::C)
+        v.try_copy(Order::C)?
             .reshape(&[total])
             .ok_or(Error::InvalidValue)?
     };
@@ -1397,6 +1510,7 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
         }
         _ => INTP,
     };
+    crate::memory::check(len, cols.saturating_mul(dtype.size()))?;
     let x_cast = cast_checked_array(x, dtype)?;
     let out = Array::zeros(dtype, &[len, cols], Order::C)?;
     if len == 0 || cols == 0 {
@@ -1405,8 +1519,8 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
 
     macro_rules! fill_vander {
         ($t:ty, $one:expr, $mul:expr) => {{
-            let xs = x_cast.to_vec::<$t>().ok_or(Error::InvalidValue)?;
-            out.for_each_row_mut::<$t>(1, |idx, row| {
+            let xs = x_cast.values::<$t>()?;
+            out.update_rows::<$t>(1, |idx, row| {
                 let xi = xs[idx[0]];
                 let mut acc = $one;
                 if increasing {
@@ -1453,7 +1567,9 @@ pub fn meshgrid(xs: &[&Array], indexing: Indexing, sparse: bool) -> Result<Vec<A
             } else if x.is_c_contiguous() {
                 x.reshape(&[n]).ok_or(Error::InvalidValue)
             } else {
-                x.copy(Order::C).reshape(&[n]).ok_or(Error::InvalidValue)
+                x.try_copy(Order::C)?
+                    .reshape(&[n])
+                    .ok_or(Error::InvalidValue)
             }
         })
         .collect::<Result<_>>()?;
@@ -1476,11 +1592,11 @@ pub fn meshgrid(xs: &[&Array], indexing: Indexing, sparse: bool) -> Result<Vec<A
                 sp_shape[axis] = x.len();
                 let mut sp_strides = vec![0isize; ndim];
                 sp_strides[axis] = x.strides()[0];
-                Ok(x.view(0, &sp_shape, &sp_strides)?.copy(Order::C))
+                Ok(x.view(0, &sp_shape, &sp_strides)?.try_copy(Order::C)?)
             } else {
                 let mut strides = vec![0isize; ndim];
                 strides[axis] = x.strides()[0];
-                Ok(x.view(0, &full_shape, &strides)?.copy(Order::C))
+                Ok(x.view(0, &full_shape, &strides)?.try_copy(Order::C)?)
             }
         })
         .collect()
@@ -1488,6 +1604,9 @@ pub fn meshgrid(xs: &[&Array], indexing: Indexing, sparse: bool) -> Result<Vec<A
 
 /// Dense coordinate grid of shape `[dims.len(), dims...]` (`numpy.indices(..., sparse=False)`).
 pub fn indices(dims: &[usize], dtype: DType) -> Result<Array> {
+    if !dtype.is_native() {
+        return indices(dims, dtype.native())?.in_order_of(dtype);
+    }
     let ndim = dims.len();
     if ndim + 1 > MAX_NDIM {
         return Err(Error::TooManyDims(ndim + 1));
@@ -1519,6 +1638,10 @@ pub fn indices(dims: &[usize], dtype: DType) -> Result<Array> {
 
 /// Sparse coordinate grid (`numpy.indices(..., sparse=True)`), up to `MAX_NDIM = 64`.
 pub fn indices_sparse(dims: &[usize], dtype: DType) -> Result<Vec<Array>> {
+    if !dtype.is_native() {
+        let native = indices_sparse(dims, dtype.native())?;
+        return native.into_iter().map(|a| a.in_order_of(dtype)).collect();
+    }
     let ndim = dims.len();
     if ndim > MAX_NDIM {
         return Err(Error::TooManyDims(ndim));
@@ -1540,7 +1663,12 @@ pub fn indices_sparse(dims: &[usize], dtype: DType) -> Result<Vec<Array>> {
 }
 
 fn tri_indices_impl(n: usize, m: usize, k: isize, upper: bool) -> Result<(Array, Array)> {
+    // NumPy makes an `(n, m)` mask first; its limits also keep `count` from wrapping.
+    crate::memory::elements::<u8>(&[n, m])?;
+    // No rows to count where they are all empty.
+    let n = if m == 0 { 0 } else { n };
     let count = tri_indices_count(n, m, k, upper);
+    crate::memory::fits::<[isize; 2]>(count)?;
     let mut rows = Vec::with_capacity(count);
     let mut cols = Vec::with_capacity(count);
     for r in 0..n {
@@ -1588,11 +1716,14 @@ pub fn triu_indices_from(arr: &Array, k: isize) -> Result<(Array, Array)> {
 
 /// Indices to access the main diagonal of an `n`-sided array of rank `ndim` (`numpy.diag_indices`).
 pub fn diag_indices(n: usize, ndim: usize) -> Result<Vec<Array>> {
+    crate::memory::fits::<isize>(n)?;
     if ndim == 0 {
         return Err(Error::InvalidValue);
     }
     let idx = intp_from_isize((0..n as isize).collect(), &[n])?;
-    Ok(vec![idx; ndim])
+    let mut out = crate::memory::room(ndim)?;
+    out.resize(ndim, idx);
+    Ok(out)
 }
 
 /// Indices to access the main diagonal of an equal-sided array (`ndim >= 2`, `numpy.diag_indices_from`).
@@ -1637,6 +1768,7 @@ pub fn mask_indices(
 
 /// Evaluates a window function of length `m` (`f64` 1-D array).
 pub fn window(w: Window, m: usize) -> Result<Array> {
+    crate::memory::fits::<f64>(m)?;
     let mut out = vec![0.0; m];
     match w {
         Window::Bartlett => window_bartlett(m, &mut out),
@@ -1722,7 +1854,11 @@ mod tests {
         let op_zero = zeros_like(&op, None, CopyOrder::C, Some(&[4])).unwrap();
         assert_eq!(op_zero.dtype(), op_dt);
         assert_eq!(op_zero.shape(), &[4]);
-        assert!(ones_like(&op, None, CopyOrder::C, None).is_err());
+        // Ones of raw bytes are the bytes of the integer one.
+        assert_eq!(
+            ones_like(&op, None, CopyOrder::C, None).unwrap().dtype(),
+            op_dt
+        );
 
         let shape64 = [1usize; MAX_NDIM];
         let a64 = Array::zeros(DType::F32, &shape64, Order::C).unwrap();

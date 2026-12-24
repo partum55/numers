@@ -1,6 +1,7 @@
 //! The Mersenne Twister bit generator of `numpy.random.MT19937` and the legacy `RandomState`.
 //!
-//! Ported from NumPy's `mt19937.c` and `mt19937-jump.c` (MIT), after Matsumoto & Nishimura's
+//! Ported from NumPy's `mt19937.c` and `mt19937-jump.c` (BSD-3-Clause,
+//! see THIRD_PARTY.md), after Matsumoto & Nishimura's
 //! reference implementation; the jump polynomial is NumPy's `mt19937-jump.h`.
 
 #![forbid(unsafe_code)]
@@ -107,7 +108,7 @@ impl Mt19937 {
         if seed.ndim() != 1 {
             return Err(Error::Value("Seed array must be 1-d".into()));
         }
-        let seed = seed.astype(DType::I64)?.to_vec::<i64>().expect("int64");
+        let seed = seed.astype(DType::I64)?.values::<i64>()?;
         let words = seed
             .into_iter()
             .map(u32::try_from)

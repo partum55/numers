@@ -4,6 +4,7 @@
 use std::ffi::c_long;
 use std::mem::size_of;
 
+use numers::structured::parenthesized_count;
 use numers::{
     Casting, DType, Operand, can_cast, common_type, min_scalar_type, promote_types, result_type,
 };
@@ -36,7 +37,7 @@ fn dtype(name: &str) -> DType {
 fn text(d: DType) -> String {
     match d {
         DType::Struct(_) => d.to_string(),
-        d if d.is_numeric() => d.name().into(),
+        d if d.is_numeric() || d == DType::F128 => d.name().into(),
         d => d.typestr(),
     }
 }
@@ -85,9 +86,16 @@ fn matches_numpy() {
                 let mut want = expected(f[2]);
                 // Generated where C's long has 64 bits.
                 if f[3] == "clong" && size_of::<c_long>() == 4 {
-                    want = want.replace("64", "32");
+                    // By name (`int64`), or by size with a byte order (`>i8`).
+                    want = want
+                        .replace("64", "32")
+                        .replace("i8", "i4")
+                        .replace("u8", "u4");
                 }
-                (got(DType::parse(f[1]).ok()), want)
+                // numers-py warns where NumPy deprecates a spelling; the data holds NumPy's answer
+                // with warnings as errors.
+                let parsed = DType::parse(f[1]).ok();
+                (got(parsed.filter(|_| !parenthesized_count(f[1]))), want)
             }
             "promote" => {
                 counts[1] += 1;

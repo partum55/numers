@@ -3,11 +3,18 @@
 use std::sync::Arc;
 
 use crate::dtype::{DType, Item};
+use crate::element::Element;
 use crate::error::{Error, Result};
+use crate::index::{IndexItem, IndexValue};
 use crate::layout::{CopyOrder, Layout, Order, Strides, checked_count, contiguous_strides};
+#[cfg(feature = "ma")]
+use crate::ma::{MaskedArray, Operand};
 use crate::overlap;
 use crate::scalar::Scalar;
+use crate::sort::SortKind;
 use crate::storage::Storage;
+#[cfg(feature = "ma")]
+use crate::ufunc::Ufunc;
 
 /// An n-dimensional strided array of [`DType`] elements on a shared [`Storage`].
 #[derive(Clone, Debug)]
@@ -20,7 +27,164 @@ pub struct Array {
     writeable: bool,
 }
 
+/// Write access to the elements of an [`Array`]. Every function that writes into an array of the
+/// caller takes one: from [`Array::writer`], which checks that nothing else can see the memory, or
+/// from [`Array::writer_shared`], which trusts the caller. It gives no way to read the elements,
+/// and cannot be cloned.
+#[derive(Debug)]
+pub struct ArrayMut<'a>(&'a Array);
+
+impl<'a> ArrayMut<'a> {
+    /// For arrays the library made itself.
+    pub(crate) fn alias(a: &'a Array) -> Self {
+        ArrayMut(a)
+    }
+
+    pub(crate) fn get(self) -> &'a Array {
+        self.0
+    }
+
+    pub(crate) fn peek(&self) -> &'a Array {
+        self.0
+    }
+
+    /// The same access for a shorter time, to pass on and keep this one.
+    pub fn reborrow(&mut self) -> ArrayMut<'_> {
+        ArrayMut(self.0)
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.0.dtype
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        self.0.shape()
+    }
+
+    /// [`Array::set_scalar`].
+    pub fn set_scalar(&mut self, index: &[usize], value: Scalar) -> Result<()> {
+        self.0.write_scalar(index, value)
+    }
+
+    /// [`Array::set_element`].
+    pub fn set_element(&mut self, index: &[usize], value: &Element) -> Result<()> {
+        self.0.write_element(index, value)
+    }
+
+    /// [`Array::set`].
+    pub fn set(&mut self, key: &[IndexItem], value: IndexValue<'_>) -> Result<()> {
+        self.0.assign_key(key, value)
+    }
+
+    /// [`Array::for_each_strided_mut`].
+    pub fn for_each_strided_mut<T: Item>(&mut self, f: impl FnMut(&mut T)) -> Result<()> {
+        self.0.update_each(f)
+    }
+
+    /// [`Array::for_each_row_mut`].
+    pub fn for_each_row_mut<T: Item>(
+        &mut self,
+        axis: isize,
+        f: impl FnMut(&[usize], &mut [T]),
+    ) -> Result<()> {
+        self.0.update_rows(axis, f)
+    }
+
+    /// [`Array::sort_in_place`].
+    pub fn sort_in_place(&mut self, axis: isize, kind: SortKind) -> Result<()> {
+        crate::sort::sort_in_place(self.reborrow(), axis, kind)
+    }
+
+    /// [`Array::partition_in_place`].
+    pub fn partition_in_place(&mut self, kth: &[isize], axis: isize) -> Result<()> {
+        crate::sort::partition_in_place(self.reborrow(), kth, axis)
+    }
+}
+
+#[cfg(feature = "ma")]
+/// The writes of [`MaskedArray`] that views share; here because `ma` has no unsafe code.
+impl MaskedArray {
+    /// [`MaskedArray::set`] on data or a mask that views, clones or exports may use too.
+    ///
+    /// # Safety
+    /// As for [`Array::writer_shared`].
+    pub unsafe fn set_shared(
+        &mut self,
+        key: &[IndexItem],
+        value: Option<&MaskedArray>,
+    ) -> Result<()> {
+        self.set_unchecked(key, value)
+    }
+
+    /// [`MaskedArray::set_by_masked_key`] on data or a mask that views, clones or exports may use too.
+    ///
+    /// # Safety
+    /// As for [`Array::writer_shared`].
+    pub unsafe fn set_by_masked_key_shared(
+        &mut self,
+        key: &[IndexItem],
+        value: &MaskedArray,
+    ) -> Result<()> {
+        self.set_by_masked_key_unchecked(key, value)
+    }
+
+    /// [`MaskedArray::putmask`] on data or a mask that views, clones or exports may use too.
+    ///
+    /// # Safety
+    /// As for [`Array::writer_shared`].
+    pub unsafe fn putmask_shared(
+        &mut self,
+        cond: &MaskedArray,
+        values: &MaskedArray,
+    ) -> Result<()> {
+        self.putmask_unchecked(cond, values)
+    }
+
+    /// [`MaskedArray::apply_inplace`] on data or a mask that views, clones or exports may use too.
+    ///
+    /// # Safety
+    /// As for [`Array::writer_shared`].
+    pub unsafe fn apply_inplace_shared(&mut self, op: Ufunc, b: Operand<'_>) -> Result<()> {
+        self.apply_inplace_unchecked(op, b)
+    }
+}
+
 impl Array {
+    /// Write access to the elements, if this array alone uses its memory.
+    ///
+    /// # Errors
+    /// [`Error::Shared`] if a view, a clone or an export (a Python buffer, a DLPack capsule) uses
+    /// the memory too. [`Array::copy`] the array, or see [`Array::writer_shared`].
+    ///
+    /// ```
+    /// use numers::{Array, Error, Scalar, manip};
+    ///
+    /// let mut a = Array::from_vec(vec![1.0_f64, 2.0], &[2])?;
+    /// manip::copyto_scalar(a.writer()?, Scalar::F64(3.0), numers::Casting::SameKind, None)?;
+    ///
+    /// let view = a.slice(0, 0, 1, 1)?;
+    /// assert_eq!(a.writer().unwrap_err(), Error::Shared);
+    /// # drop(view);
+    /// # Ok::<(), numers::Error>(())
+    /// ```
+    pub fn writer(&mut self) -> Result<ArrayMut<'_>> {
+        if Arc::get_mut(&mut self.storage).is_none_or(|s| s.exports() > 0) {
+            return Err(Error::Shared);
+        }
+        Ok(ArrayMut(self))
+    }
+
+    /// Write access to elements that views, clones or exports may use too, as writing through a
+    /// view does in NumPy.
+    ///
+    /// # Safety
+    /// While the result is used, no reference into this memory may be alive (from
+    /// [`Array::as_slice`], [`Array::element_bytes`] or anything else that borrows elements), and
+    /// no other thread may read or write the elements that are written.
+    pub unsafe fn writer_shared(&self) -> ArrayMut<'_> {
+        ArrayMut(self)
+    }
+
     /// Constructs an array on `storage` after validating rank (`<= MAX_NDIM`), alignment, and that
     /// every reachable element falls within `storage`.
     pub fn new(
@@ -33,6 +197,9 @@ impl Array {
     ) -> Result<Self> {
         let layout = Layout::new(shape, strides)?;
         check_bounds(&storage, offset, dtype, &layout)?;
+        if writeable && storage.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
         Ok(Array {
             storage,
             offset,
@@ -50,17 +217,23 @@ impl Array {
     fn alloc(dtype: DType, shape: &[usize], order: Order, uninit: bool) -> Result<Self> {
         let dtype = dtype.allocated();
         let layout = Layout::contiguous(shape, dtype.size(), order)?;
-        let count = checked_count(shape).ok_or(Error::InvalidValue)?;
-        let bytes = count
-            .checked_mul(dtype.size())
-            .filter(|&b| b <= isize::MAX as usize)
-            .ok_or(Error::InvalidValue)?;
-        let storage = Arc::new(if uninit && dtype.is_numeric() {
+        // As `check_bounds`, which every view of the result goes through.
+        crate::memory::addressable(shape, dtype.size())?;
+        let bytes = layout.len() * dtype.size();
+        let storage = if uninit && dtype.is_numeric() {
             // SAFETY: only for `alloc_k_order_uninit`, whose caller writes every element first.
             unsafe { Storage::uninit(bytes) }
         } else {
-            Storage::zeroed(bytes)
-        });
+            Storage::try_zeroed(bytes)
+        };
+        let storage = Arc::new(storage.map_err(|_| {
+            Error::Memory(format!(
+                "Unable to allocate {} for an array with shape {} and data type {}",
+                crate::memory::size_text(bytes),
+                crate::layout::shape_text(shape),
+                dtype
+            ))
+        })?);
         Ok(Array {
             storage,
             offset: 0,
@@ -77,8 +250,22 @@ impl Array {
 
     /// One-initialized array of `dtype` and `shape` laid out in `order`.
     pub fn ones(dtype: DType, shape: &[usize], order: Order) -> Result<Self> {
-        if matches!(dtype, DType::Opaque { .. }) {
-            return Err(Error::UnsupportedDType { op: "ones", dtype });
+        // There is nothing to set in elements without bytes.
+        if matches!(dtype, DType::Opaque { size: 0, .. }) {
+            return Self::zeros(dtype, shape, order);
+        }
+        if !dtype.is_native() {
+            return Self::ones(dtype.native(), shape, order)?.in_order_of(dtype);
+        }
+        // NumPy makes ones of generic datetimes, though no integer converts to one.
+        if let DType::Datetime(unit) = dtype
+            && unit.is_generic()
+        {
+            return Self::filled(dtype, shape, &Scalar::Datetime(1, unit).into(), order);
+        }
+        // Ones of void are the bytes of an integer one.
+        if let DType::Opaque { .. } = dtype {
+            return Self::filled(DType::I64, shape, &Scalar::I64(1).into(), order)?.astype(dtype);
         }
         if !dtype.is_numeric() {
             return Self::filled(dtype, shape, &Scalar::I64(1).into(), order);
@@ -88,6 +275,12 @@ impl Array {
 
     /// Array of `dtype` and `shape` filled with `value`.
     pub fn full(dtype: DType, shape: &[usize], value: Scalar, order: Order) -> Result<Self> {
+        if !dtype.is_native() {
+            return Self::full(dtype.native(), shape, value, order)?.in_order_of(dtype);
+        }
+        if dtype == DType::F128 {
+            return Self::filled(dtype, shape, &value.into(), order);
+        }
         let val = value.cast_checked(dtype)?;
         // Larger arrays are filled below, on threads. Up to this size the allocator reuses memory,
         // which one thread fills faster than several can touch new pages.
@@ -363,11 +556,16 @@ impl Array {
 
     /// Conservative check for whether writing `self` could affect reads from `other`.
     pub fn may_overlap(&self, other: &Array) -> bool {
-        if !self.shares_storage(other) || self.is_empty() || other.is_empty() {
+        if self.is_empty() || other.is_empty() {
             return false;
         }
-        let (a_low, a_high) = self.byte_bounds();
-        let (b_low, b_high) = other.byte_bounds();
+        // By address: two arrays may hold the same memory by way of an exchange protocol.
+        let span = |a: &Array| {
+            let base = a.storage.as_ptr() as usize;
+            let (low, high) = a.byte_bounds();
+            (base.wrapping_add(low), base.wrapping_add(high))
+        };
+        let ((a_low, a_high), (b_low, b_high)) = (span(self), span(other));
         a_low < b_high && b_low < a_high
     }
 
@@ -481,6 +679,12 @@ impl Array {
         shape: &[usize],
         strides: &[isize],
     ) -> Result<Self> {
+        // Elements that name strings are not bytes to be read as something else, nor the reverse.
+        if self.dtype.is_vstring() != dtype.is_vstring() {
+            return Err(Error::dtype(
+                "Cannot change data-type for array of references.",
+            ));
+        }
         let offset = (self.offset as isize)
             .checked_add(delta)
             .ok_or(Error::InvalidValue)?;
@@ -510,7 +714,9 @@ impl Array {
         let n = self.ndim();
         let last = n.checked_sub(1).ok_or(Error::InvalidValue)?;
         let bytes = self.shape()[last] * old;
-        if (self.shape()[last] > 1 && self.strides()[last] != old as isize) || old == 0 {
+        // The strides of an empty array say nothing about where its elements are.
+        let apart = !self.is_empty() && self.strides()[last] != old as isize;
+        if (self.shape()[last] > 1 && apart) || old == 0 {
             return Err(Error::InvalidValue);
         }
         if new < old && (new == 0 || !old.is_multiple_of(new)) {
@@ -543,14 +749,22 @@ impl Array {
         {
             return Err(Error::NotAPermutation);
         }
-        let shape: Vec<_> = perm.iter().map(|&p| self.shape()[p]).collect();
-        let strides: Vec<_> = perm.iter().map(|&p| self.strides()[p]).collect();
+        let mut shape = crate::layout::Dims::filled(n, 0)?;
+        let mut strides = crate::layout::Strides::filled(n, 0)?;
+        for (i, &p) in perm.iter().enumerate() {
+            shape[i] = self.shape()[p];
+            strides[i] = self.strides()[p];
+        }
         self.view(0, &shape, &strides)
     }
 
     /// Full axis reversal transpose without copying.
     pub fn t(&self) -> Self {
-        let perm: Vec<_> = (0..self.ndim()).rev().collect();
+        let n = self.ndim();
+        let mut perm = crate::layout::Dims::filled(n, 0).expect("an array has few enough axes");
+        for (i, p) in perm.iter_mut().enumerate() {
+            *p = n - 1 - i;
+        }
         self.permute(&perm).expect("a reversal is a permutation")
     }
 
@@ -607,6 +821,11 @@ impl Array {
 
     /// Broadcast view onto `shape` without copying.
     pub fn broadcast_to(&self, shape: &[usize]) -> Result<Self> {
+        if self.ndim() > shape.len() {
+            return Err(Error::value(
+                "input operand has more dimensions than allowed by the axis remapping",
+            ));
+        }
         let strides = crate::layout::broadcast_strides(self.shape(), self.strides(), shape)?;
         self.view(0, shape, &strides)
     }
@@ -619,11 +838,37 @@ impl Array {
     }
 
     /// Writes `value` (checked cast) at `index`.
-    pub fn set_scalar(&self, index: &[usize], value: Scalar) -> Result<()> {
+    ///
+    /// Writing needs the memory to itself, so a slice of it cannot change under its reader:
+    ///
+    /// ```compile_fail,E0502
+    /// use numers::{Array, Scalar};
+    ///
+    /// let mut a = Array::from_vec(vec![1.0_f64, 2.0], &[2])?;
+    /// let first: &f64 = &a.as_slice::<f64>().unwrap()[0];
+    /// a.set_scalar(&[0], Scalar::F64(9.0))?;
+    /// println!("{first}");
+    /// # Ok::<(), numers::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`Error::Shared`] while another array or an export uses the memory; see [`Array::writer`].
+    pub fn set_scalar(&mut self, index: &[usize], value: Scalar) -> Result<()> {
+        self.writer()?.set_scalar(index, value)
+    }
+
+    pub(crate) fn write_scalar(&self, index: &[usize], value: Scalar) -> Result<()> {
         if !self.writeable {
             return Err(Error::ReadOnly);
         }
         let off = self.layout.offset_of(index)?;
+        if !self.dtype.is_native() {
+            let v = Array::from_scalar(value.cast_checked(self.dtype.native())?)?;
+            return crate::kernels::shape::copy_into(
+                &v.in_order_of(self.dtype)?,
+                &self.view(off, &[], &[])?,
+            );
+        }
         let val = value.cast_checked(self.dtype)?;
         // SAFETY: `self.writeable` and `offset_of` bounds validated.
         unsafe { val.write_to(self.as_ptr().offset(off)) };
@@ -665,26 +910,42 @@ impl Array {
 
     /// Copies elements into a row-major `Vec<T>`.
     pub fn to_vec<T: Item>(&self) -> Option<Vec<T>> {
+        self.values().ok()
+    }
+
+    /// [`Array::to_vec`] that says why it failed.
+    pub(crate) fn values<T: Item>(&self) -> Result<Vec<T>> {
         if self.dtype != T::DTYPE {
-            return None;
+            return Err(Error::InvalidValue);
         }
         if let Some(s) = self.as_slice::<T>() {
-            return Some(s.to_vec());
+            crate::memory::fits::<T>(s.len())?;
+            return Ok(s.to_vec());
         }
-        let copy = self.copy(Order::C);
+        let copy = self.try_copy(Order::C)?;
         let n = copy.len();
+        crate::memory::fits::<T>(n)?;
         // SAFETY: `copy` holds `n` contiguous aligned `T` elements.
-        Some(unsafe { std::slice::from_raw_parts(copy.as_ptr().cast::<T>(), n).to_vec() })
+        Ok(unsafe { std::slice::from_raw_parts(copy.as_ptr().cast::<T>(), n).to_vec() })
     }
 
     /// Copies elements into a fresh storage laid out in `order`.
+    ///
+    /// # Panics
+    /// If there is no memory for the copy; [`Array::try_copy`] reports that instead.
     pub fn copy(&self, order: Order) -> Self {
+        self.try_copy(order).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`Array::copy`], or [`Error::Memory`] if there is no memory for it.
+    pub fn try_copy(&self, order: Order) -> Result<Self> {
         if (order == Order::C || self.ndim() <= 1)
             && let Some(out) = crate::create::copy_c_contiguous(self)
         {
-            return out;
+            return Ok(out);
         }
-        let out = Self::zeros(self.dtype, self.shape(), order).expect("same shape as self");
+        let out = Self::zeros(self.dtype, self.shape(), order)?;
+        crate::vstring::adopt(&out, self);
         let copy_fn = match order {
             Order::C => crate::kernels::shape::copy_strided_c,
             Order::F => crate::kernels::shape::copy_strided_f,
@@ -699,44 +960,62 @@ impl Array {
                 self.dtype.size(),
             )
         };
-        out
+        Ok(out)
     }
 
     /// Copies elements according to NumPy's `C`/`F`/`A`/`K` `CopyOrder`.
+    ///
+    /// # Panics
+    /// If there is no memory for the copy; [`Array::try_copy_with`] reports that instead.
     pub fn copy_with(&self, order: CopyOrder) -> Self {
+        self.try_copy_with(order).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`Array::copy_with`], or [`Error::Memory`] if there is no memory for it.
+    pub fn try_copy_with(&self, order: CopyOrder) -> Result<Self> {
         match order {
-            CopyOrder::C => self.copy(Order::C),
-            CopyOrder::F => self.copy(Order::F),
+            CopyOrder::C => self.try_copy(Order::C),
+            CopyOrder::F => self.try_copy(Order::F),
             CopyOrder::A => {
                 if self.is_f_contiguous() && !self.is_c_contiguous() {
-                    self.copy(Order::F)
+                    self.try_copy(Order::F)
                 } else {
-                    self.copy(Order::C)
+                    self.try_copy(Order::C)
                 }
             }
             CopyOrder::K => {
                 let n = self.ndim();
                 if n <= 1 || self.is_c_contiguous() {
-                    return self.copy(Order::C);
+                    return self.try_copy(Order::C);
                 }
                 if self.is_f_contiguous() {
-                    return self.copy(Order::F);
+                    return self.try_copy(Order::F);
                 }
                 let axes = crate::layout::axis_order(n, &[self.strides()]).expect("same ndim");
                 let src = self.permute(&axes).expect("axes is a permutation");
-                let out = src.copy(Order::C);
+                let out = src.try_copy(Order::C)?;
                 let mut back = vec![0; n];
                 for (i, &ax) in axes.iter().enumerate() {
                     back[ax] = i;
                 }
-                out.permute(&back).expect("inverse permutation")
+                Ok(out.permute(&back).expect("inverse permutation"))
             }
         }
+    }
+
+    /// [`Array::element_bytes`], failing if there is no memory for the list: a view can repeat
+    /// few bytes many times.
+    pub fn try_element_bytes(&self) -> Result<Vec<&[u8]>> {
+        crate::memory::fits::<&[u8]>(self.len())?;
+        Ok(self.element_bytes())
     }
 
     /// The bytes of each element in row-major order, whatever the dtype.
     ///
     /// Callers must not change the elements through other views while they hold the slices.
+    ///
+    /// # Panics
+    /// If there is no memory for the list; [`Array::try_element_bytes`] reports that instead.
     pub fn element_bytes(&self) -> Vec<&[u8]> {
         if self.is_empty() {
             return Vec::new();
@@ -767,16 +1046,21 @@ impl Array {
     /// # Ok::<(), numers::Error>(())
     /// ```
     pub fn from_bytes(dtype: DType, shape: &[usize], bytes: &[u8]) -> Result<Self> {
+        if dtype.is_vstring() {
+            return Err(Error::value(
+                "cannot create an OBJECT array from memory buffer",
+            ));
+        }
         let storage = checked_count(shape)
             .and_then(|n| n.checked_mul(dtype.size()))
             .filter(|&n| n == bytes.len())
-            .map(Storage::zeroed)
             .ok_or(Error::LengthMismatch {
                 data: bytes.len(),
                 shape: checked_count(shape)
                     .unwrap_or(usize::MAX)
                     .saturating_mul(dtype.size()),
-            })?;
+            })
+            .and_then(Storage::try_zeroed)?;
         // SAFETY: the storage is new and has exactly `bytes.len()` bytes; any bytes are an element
         // of any dtype (`RawBool` included).
         unsafe {
@@ -866,7 +1150,11 @@ impl Array {
     }
 
     /// Calls `f` sequentially on a mutable copy of each element and writes back the updated value.
-    pub fn for_each_strided_mut<T: Item>(&self, mut f: impl FnMut(&mut T)) -> Result<()> {
+    pub fn for_each_strided_mut<T: Item>(&mut self, f: impl FnMut(&mut T)) -> Result<()> {
+        self.writer()?.for_each_strided_mut(f)
+    }
+
+    pub(crate) fn update_each<T: Item>(&self, mut f: impl FnMut(&mut T)) -> Result<()> {
         if !self.writeable {
             return Err(Error::ReadOnly);
         }
@@ -948,16 +1236,17 @@ impl Array {
     /// Applies `f` elementwise from `self` into `out`, broadcasting and guarding against overlap.
     pub fn map_unary_into<I: Item, O: Item>(
         &self,
-        out: &Array,
+        out: ArrayMut<'_>,
         f: impl Fn(I) -> O + Sync,
     ) -> Result<()> {
+        let out = out.get();
         out.check_write_target(O::DTYPE)?;
         self.check_dtype(I::DTYPE)?;
         let b_src = self.broadcast_to(out.shape())?;
         if out.is_empty() {
             return Ok(());
         }
-        let src = detach_if_overlaps(&b_src, out, true);
+        let src = detach_if_overlaps(&b_src, out, true)?;
         let sa = src.element_strides();
         let so = out.element_strides();
         // SAFETY: `src` is detached if it aliases `out` incompatibly; `out` has no internal overlap.
@@ -970,6 +1259,39 @@ impl Array {
             );
         }
         Ok(())
+    }
+
+    /// [`Array::map_unary_into`] that also gathers, in the same pass, the bits `flags` gives for
+    /// the elements of `self`. It skips blocks in which every result is `quiet`.
+    pub(crate) fn map_unary_into_flagged<I: Item, O: Item>(
+        &self,
+        out: &Array,
+        f: impl Fn(I) -> O + Sync,
+        quiet: impl Fn(O) -> bool + Sync,
+        flags: impl Fn(I) -> u8 + Sync,
+    ) -> Result<u8> {
+        out.check_write_target(O::DTYPE)?;
+        self.check_dtype(I::DTYPE)?;
+        let b_src = self.broadcast_to(out.shape())?;
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let src = detach_if_overlaps(&b_src, out, true)?;
+        let sa = src.element_strides();
+        let so = out.element_strides();
+        // SAFETY: as for `map_unary_into`.
+        Ok(unsafe {
+            crate::kernels::walk::unary_fp(
+                out.shape(),
+                (src.as_ptr().cast::<I>(), &sa),
+                (out.as_ptr().cast::<O>(), &so),
+                f,
+                None,
+                quiet,
+                |x, _| flags(x),
+                crate::kernels::walk::GRAIN,
+            )
+        })
     }
 
     /// Applies binary `f` over broadcasted `self` and `other`, allocating the output in K-order.
@@ -1006,9 +1328,10 @@ impl Array {
     pub fn map_binary_into<A: Item, B: Item, O: Item>(
         &self,
         other: &Array,
-        out: &Array,
+        out: ArrayMut<'_>,
         f: impl Fn(A, B) -> O + Sync,
     ) -> Result<()> {
+        let out = out.get();
         out.check_write_target(O::DTYPE)?;
         self.check_dtype(A::DTYPE)?;
         other.check_dtype(B::DTYPE)?;
@@ -1017,8 +1340,8 @@ impl Array {
         if out.is_empty() {
             return Ok(());
         }
-        let a_src = detach_if_overlaps(&ba, out, true);
-        let b_src = detach_if_overlaps(&bb, out, false);
+        let a_src = detach_if_overlaps(&ba, out, true)?;
+        let b_src = detach_if_overlaps(&bb, out, false)?;
         let sa = a_src.element_strides();
         let sb = b_src.element_strides();
         let so = out.element_strides();
@@ -1075,9 +1398,10 @@ impl Array {
         &self,
         b: &Array,
         c: &Array,
-        out: &Array,
+        out: ArrayMut<'_>,
         f: impl Fn(A, B, C) -> O + Sync,
     ) -> Result<()> {
+        let out = out.get();
         out.check_write_target(O::DTYPE)?;
         self.check_dtype(A::DTYPE)?;
         b.check_dtype(B::DTYPE)?;
@@ -1088,9 +1412,9 @@ impl Array {
         if out.is_empty() {
             return Ok(());
         }
-        let a_src = detach_if_overlaps(&ba, out, false);
-        let b_src = detach_if_overlaps(&bb, out, false);
-        let c_src = detach_if_overlaps(&bc, out, false);
+        let a_src = detach_if_overlaps(&ba, out, false)?;
+        let b_src = detach_if_overlaps(&bb, out, false)?;
+        let c_src = detach_if_overlaps(&bc, out, false)?;
         let sa = a_src.element_strides();
         let sb = b_src.element_strides();
         let sc = c_src.element_strides();
@@ -1126,11 +1450,7 @@ impl Array {
         let row_len = shape[shape.len() - 1];
         let inner_step = es[es.len() - 1];
         let base = view.as_ptr().cast::<T>().cast_const();
-        let mut scratch = if inner_step == 1 {
-            Vec::new()
-        } else {
-            Vec::with_capacity(row_len)
-        };
+        let mut scratch = crate::memory::room(if inner_step == 1 { 0 } else { row_len })?;
         crate::kernels::walk::lines(shape, [&es], |idx, at| {
             // SAFETY: `lines` yields valid lane starts within `view`.
             unsafe {
@@ -1151,6 +1471,14 @@ impl Array {
 
     /// Mutably visits every 1-D lane along `axis` with its outer coordinates, zero-copy when stride-1.
     pub fn for_each_row_mut<T: Item>(
+        &mut self,
+        axis: isize,
+        f: impl FnMut(&[usize], &mut [T]),
+    ) -> Result<()> {
+        self.writer()?.for_each_row_mut(axis, f)
+    }
+
+    pub(crate) fn update_rows<T: Item>(
         &self,
         axis: isize,
         mut f: impl FnMut(&[usize], &mut [T]),
@@ -1166,11 +1494,7 @@ impl Array {
         let row_len = shape[shape.len() - 1];
         let inner_step = es[es.len() - 1];
         let base = view.as_ptr().cast::<T>();
-        let mut scratch = if inner_step == 1 {
-            Vec::new()
-        } else {
-            Vec::with_capacity(row_len)
-        };
+        let mut scratch = crate::memory::room(if inner_step == 1 { 0 } else { row_len })?;
         crate::kernels::walk::lines(shape, [&es], |idx, at| {
             // SAFETY: `writeable`, non-overlapping (`!has_internal_overlap()`), valid bounds.
             unsafe {
@@ -1197,12 +1521,27 @@ impl Array {
     /// `(1 << 15) / lane_work` lanes, each piece with its own state from `init` (scratch space).
     pub fn zip_lanes_into<I: Item, O: Item, S>(
         &self,
-        out: &Array,
+        out: ArrayMut<'_>,
         axis: usize,
         lane_work: usize,
         init: impl Fn() -> S + Sync,
         f: impl Fn(&mut S, &[I], &mut [O]) + Sync,
     ) -> Result<()> {
+        self.zip_lanes_dyn(out, axis, lane_work, &init, &f)
+    }
+
+    /// The body of [`Array::zip_lanes_into`], compiled once for each combination of types: `f` does
+    /// a whole lane a call, so calling it through a pointer costs next to nothing.
+    #[allow(clippy::type_complexity)]
+    fn zip_lanes_dyn<I: Item, O: Item, S>(
+        &self,
+        out: ArrayMut<'_>,
+        axis: usize,
+        lane_work: usize,
+        init: &(dyn Fn() -> S + Sync),
+        f: &(dyn Fn(&mut S, &[I], &mut [O]) + Sync),
+    ) -> Result<()> {
+        let out = out.get();
         out.check_write_target(O::DTYPE)?;
         self.check_dtype(I::DTYPE)?;
         let nd = out.ndim();
@@ -1215,7 +1554,7 @@ impl Array {
         if out.is_empty() {
             return Ok(());
         }
-        let src = detach_if_overlaps(self, out, false);
+        let src = detach_if_overlaps(self, out, false)?;
         let src = src.move_axis_to_back(axis)?;
         let dst = out.move_axis_to_back(axis)?;
         let outer = &dst.shape()[..nd - 1];
@@ -1237,8 +1576,8 @@ impl Array {
                 }
                 // SAFETY: `lane < out.len() / out_len`, so `io`/`oo` and every `i < in_len`/
                 // `i < out_len` step from them address elements of `src`/`dst`, whose dtypes
-                // were checked. `dst` has no internal overlap, so the lanes of different calls
-                // are disjoint; `src` was detached if it could overlap `dst`, so it is only read.
+                // were checked. Calls run on several threads only when the elements of `dst`
+                // are distinct, so their lanes are disjoint; `src` was detached if it could overlap `dst`, so it is only read.
                 unsafe {
                     let input: &[I] = if in_len == 0 {
                         &[]
@@ -1270,7 +1609,18 @@ impl Array {
                 }
             }
         };
-        let grain = ((1usize << 15) / lane_work.max(1)).max(1);
+        // The threads cannot report a failure to make their buffers.
+        crate::memory::fits::<I>(if in_step == 1 { 0 } else { in_len })?;
+        crate::memory::fits::<O>(if out_step == 1 { 0 } else { out_len })?;
+        let apart = crate::layout::elements_distinct(
+            1,
+            dst.shape().iter().copied().zip(so.iter().copied()),
+        );
+        // Lanes that share elements are written one after another, on this thread.
+        let grain = match apart {
+            true => ((1usize << 15) / lane_work.max(1)).max(1),
+            false => out.len() / out_len,
+        };
         // SAFETY: `run` only reads shared data and writes disjoint lanes (see above); `init` and
         // `f` are `Sync`, and `I`/`O` are `Send + Sync`.
         unsafe { crate::kernels::par::pieces(out.len() / out_len, grain, run) };
@@ -1282,13 +1632,13 @@ fn detach_if_overlaps<'a>(
     src: &'a Array,
     out: &Array,
     allow_same_layout: bool,
-) -> std::borrow::Cow<'a, Array> {
+) -> Result<std::borrow::Cow<'a, Array>> {
     let safe_alias = allow_same_layout && src.dtype == out.dtype && out.same_layout(src);
-    if out.may_overlap(src) && !safe_alias {
-        std::borrow::Cow::Owned(src.copy(Order::C))
+    Ok(if out.may_overlap(src) && !safe_alias {
+        std::borrow::Cow::Owned(src.try_copy(Order::C)?)
     } else {
         std::borrow::Cow::Borrowed(src)
-    }
+    })
 }
 
 fn check_bounds(storage: &Storage, offset: usize, dtype: DType, layout: &Layout) -> Result<()> {
@@ -1354,6 +1704,23 @@ mod tests {
         assert!(!col.is_c_contiguous());
         let t = col.t();
         assert_eq!(t.to_vec::<i64>().unwrap(), [1, 5, 9, 3, 7, 11]);
+    }
+
+    #[test]
+    fn safe_writes_need_the_only_owner() {
+        let mut a = arange(3);
+        a.set_scalar(&[0], Scalar::I64(7)).unwrap();
+        let view = a.slice(0, 0, 1, 2).unwrap();
+        assert_eq!(a.writer().unwrap_err(), Error::Shared);
+        let nine = a.set_scalar(&[0], Scalar::I64(9));
+        assert_eq!(nine.unwrap_err(), Error::Shared);
+        // SAFETY: a single thread, and no element is borrowed during the write.
+        unsafe { a.writer_shared() }
+            .set_scalar(&[0], Scalar::I64(9))
+            .unwrap();
+        assert_eq!(view.to_vec::<i64>().unwrap(), [9, 1]);
+        drop(view);
+        a.writer().unwrap();
     }
 
     #[test]
@@ -1499,7 +1866,7 @@ mod tests {
         assert_eq!(seen.len(), 6);
         assert!(a.for_each_strided::<f64>(|_| {}).is_err());
 
-        a.for_each_strided_mut::<i64>(|v| *v *= 2).unwrap();
+        a.update_each::<i64>(|v| *v *= 2).unwrap();
         assert_eq!(a.to_vec::<i64>().unwrap(), [0, 6, 2, 8, 4, 10]);
 
         let mut coords = Vec::new();
@@ -1519,10 +1886,7 @@ mod tests {
 
         let mut ro = a.clone();
         ro.set_read_only();
-        assert_eq!(
-            ro.for_each_strided_mut::<i64>(|_| {}).unwrap_err(),
-            Error::ReadOnly
-        );
+        assert_eq!(ro.update_each::<i64>(|_| {}).unwrap_err(), Error::ReadOnly);
     }
 
     #[test]
@@ -1533,14 +1897,15 @@ mod tests {
 
         let inplace = arange(5);
         inplace
-            .map_unary_into::<i64, i64>(&inplace, |x| x + 1)
+            .map_unary_into::<i64, i64>(ArrayMut::alias(&inplace), |x| x + 1)
             .unwrap();
         assert_eq!(inplace.to_vec::<i64>().unwrap(), [1, 2, 3, 4, 5]);
 
         // Aliased reversed slice into forward array: must preserve original inputs cleanly
         let aliased = arange(5);
         let rev = aliased.slice(0, 4, -1, 5).unwrap();
-        rev.map_unary_into::<i64, i64>(&aliased, |x| x * 2).unwrap();
+        rev.map_unary_into::<i64, i64>(ArrayMut::alias(&aliased), |x| x * 2)
+            .unwrap();
         assert_eq!(aliased.to_vec::<i64>().unwrap(), [8, 6, 4, 2, 0]);
 
         // Broadcast binary + aliased self-add (`x = x + x[::-1]`)
@@ -1552,7 +1917,7 @@ mod tests {
 
         let x = arange(4);
         let x_rev = x.slice(0, 3, -1, 4).unwrap();
-        x.map_binary_into::<i64, i64, i64>(&x_rev, &x, |u, v| u + v)
+        x.map_binary_into::<i64, i64, i64>(&x_rev, ArrayMut::alias(&x), |u, v| u + v)
             .unwrap();
         assert_eq!(x.to_vec::<i64>().unwrap(), [3, 3, 3, 3]);
 
@@ -1579,7 +1944,7 @@ mod tests {
         cond.map_ternary_into::<i64, i64, i64, i64>(
             &t1_rev,
             &t2,
-            &t1,
+            ArrayMut::alias(&t1),
             |c, x, y| {
                 if c != 0 { x } else { y }
             },
@@ -1612,8 +1977,7 @@ mod tests {
         );
 
         // Mutate non-contiguous first axis & reversed slice
-        a.for_each_row_mut::<i64>(0, |_idx, row| row.reverse())
-            .unwrap();
+        a.update_rows::<i64>(0, |_idx, row| row.reverse()).unwrap();
         assert_eq!(
             a.to_vec::<i64>().unwrap(),
             [6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5]
@@ -1622,7 +1986,7 @@ mod tests {
         let rev = arange(5);
         let rev_view = rev.slice(0, 4, -1, 5).unwrap();
         rev_view
-            .for_each_row_mut::<i64>(0, |idx, row| {
+            .update_rows::<i64>(0, |idx, row| {
                 assert!(idx.is_empty());
                 for (i, v) in row.iter_mut().enumerate() {
                     *v += i as i64;
@@ -1634,7 +1998,7 @@ mod tests {
         let mut ro = arange(4);
         ro.set_read_only();
         assert_eq!(
-            ro.for_each_row_mut::<i64>(0, |_, _| {}).unwrap_err(),
+            ro.update_rows::<i64>(0, |_, _| {}).unwrap_err(),
             Error::ReadOnly
         );
 
@@ -1643,16 +2007,12 @@ mod tests {
             .broadcast_to(&[2, 3])
             .unwrap();
         assert_eq!(
-            bcast_inner
-                .for_each_row_mut::<i64>(1, |_, _| {})
-                .unwrap_err(),
+            bcast_inner.update_rows::<i64>(1, |_, _| {}).unwrap_err(),
             Error::InvalidValue
         );
         let bcast_outer = arange(3).broadcast_to(&[2, 3]).unwrap();
         assert_eq!(
-            bcast_outer
-                .for_each_row_mut::<i64>(1, |_, _| {})
-                .unwrap_err(),
+            bcast_outer.update_rows::<i64>(1, |_, _| {}).unwrap_err(),
             Error::InvalidValue
         );
     }
@@ -1662,7 +2022,7 @@ mod tests {
         let a = arange(6).reshape(&[2, 3]).unwrap().t();
         let out = Array::zeros(DType::I64, &[2, 2], Order::C).unwrap();
         a.zip_lanes_into::<i64, i64, _>(
-            &out,
+            ArrayMut::alias(&out),
             0,
             1,
             || (),
@@ -1681,12 +2041,18 @@ mod tests {
         let wide = Array::zeros(DType::I64, &[1, 6], Order::F).unwrap();
         let wide_t = wide.t();
         rev_t
-            .zip_lanes_into::<i64, i64, _>(&wide_t, 0, 1, Vec::new, |seen, src, dst| {
-                seen.push(src.len());
-                dst[..4].copy_from_slice(src);
-                dst[4] = 7;
-                dst[5] = seen.len() as i64;
-            })
+            .zip_lanes_into::<i64, i64, _>(
+                ArrayMut::alias(&wide_t),
+                0,
+                1,
+                Vec::new,
+                |seen, src, dst| {
+                    seen.push(src.len());
+                    dst[..4].copy_from_slice(src);
+                    dst[4] = 7;
+                    dst[5] = seen.len() as i64;
+                },
+            )
             .unwrap();
         assert_eq!(wide.to_vec::<i64>().unwrap(), [3, 2, 1, 0, 7, 1]);
 
@@ -1695,7 +2061,7 @@ mod tests {
         let x_rev = x.slice(1, 3, -1, 4).unwrap();
         x_rev
             .zip_lanes_into::<i64, i64, _>(
-                &x,
+                ArrayMut::alias(&x),
                 1,
                 1,
                 || (),
@@ -1713,7 +2079,8 @@ mod tests {
         ro.set_read_only();
         let noop = |_: &mut (), _: &[i64], _: &mut [i64]| {};
         assert_eq!(
-            x.zip_lanes_into(&ro, 1, 1, || (), noop).unwrap_err(),
+            x.zip_lanes_into(ArrayMut::alias(&ro), 1, 1, || (), noop)
+                .unwrap_err(),
             Error::ReadOnly
         );
         let bcast = Array::zeros(DType::I64, &[4], Order::C)
@@ -1722,16 +2089,18 @@ mod tests {
             .unwrap();
         let two = arange(8).reshape(&[2, 4]).unwrap();
         assert_eq!(
-            two.zip_lanes_into(&bcast, 1, 1, || (), noop).unwrap_err(),
+            two.zip_lanes_into(ArrayMut::alias(&bcast), 1, 1, || (), noop)
+                .unwrap_err(),
             Error::InvalidValue
         );
         let wrong = Array::zeros(DType::I64, &[3, 4], Order::C).unwrap();
         assert_eq!(
-            two.zip_lanes_into(&wrong, 1, 1, || (), noop).unwrap_err(),
+            two.zip_lanes_into(ArrayMut::alias(&wrong), 1, 1, || (), noop)
+                .unwrap_err(),
             Error::ShapeMismatch
         );
         assert!(
-            two.zip_lanes_into::<f64, i64, _>(&wrong, 1, 1, || (), |_, _, _| {})
+            two.zip_lanes_into::<f64, i64, _>(ArrayMut::alias(&wrong), 1, 1, || (), |_, _, _| {})
                 .is_err()
         );
     }

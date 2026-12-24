@@ -5,6 +5,8 @@
 use std::cmp::Ordering;
 
 use crate::array::Array;
+use crate::array::ArrayMut;
+use crate::datetime::NAT;
 use crate::dtype::{DType, INTP, Item, promote_types};
 use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
@@ -14,6 +16,7 @@ use crate::kernels::radix;
 use crate::layout::{CopyOrder, Order, normalize_axes, resolve_axis};
 use crate::scalar::Scalar;
 use crate::shape::cast_array;
+use crate::ufunc::through_native;
 
 /// Sorting algorithm selection, matching NumPy's `kind=`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,23 +537,32 @@ fn select_all<K: Ord>(v: &mut [K], positions: &[usize]) {
 /// Sorts `a` along `axis` (or flattened when `None`), returning a new array.
 pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
     let (src, ax) = match axis {
-        None => (a.flatten(Order::C), 0usize),
+        None => (a.try_flatten(Order::C)?, 0usize),
         Some(ax) => {
             let resolved = resolve_axis(ax, a.ndim())?;
-            (a.copy_with(CopyOrder::K), resolved)
+            (a.try_copy_with(CopyOrder::K)?, resolved)
         }
     };
-    sort_in_place(&src, ax as isize, kind)?;
+    sort_in_place(ArrayMut::alias(&src), ax as isize, kind)?;
     Ok(src)
 }
 
+/// `sort` on a native copy of `a`, written back to `a` in its byte order.
+fn sorted_native(a: &Array, sort: impl FnOnce(&Array) -> Result<()>) -> Result<()> {
+    through_native(a, |native| sort(native).map(|()| native.clone())).map(drop)
+}
+
 /// Sorts `a` in place along `axis`.
-pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
+pub fn sort_in_place(a: ArrayMut<'_>, axis: isize, kind: SortKind) -> Result<()> {
+    let a = a.get();
+    if !a.dtype().is_native() {
+        return sorted_native(a, |a| sort_in_place(ArrayMut::alias(a), axis, kind));
+    }
     if !a.dtype().is_numeric() {
         return crate::element::sort_in_place(a, axis, kind, false);
     }
     with_numeric!(a.dtype(), T => {
-        a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, false))
+        a.update_rows::<T>(axis, |_, row| sort_slice(row, kind, false))
     })
 }
 
@@ -560,18 +572,24 @@ pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
 /// use numers::Array;
 /// use numers::sort::{SortKind, sort_descending_in_place};
 ///
-/// let a = Array::from_vec(vec![1.0, f64::NAN, 3.0], &[3])?;
-/// sort_descending_in_place(&a, -1, SortKind::Quicksort)?;
+/// let mut a = Array::from_vec(vec![1.0, f64::NAN, 3.0], &[3])?;
+/// sort_descending_in_place(a.writer()?, -1, SortKind::Quicksort)?;
 /// let v = a.to_vec::<f64>().unwrap();
 /// assert!(v[..2] == [3.0, 1.0] && v[2].is_nan());
 /// # Ok::<(), numers::Error>(())
 /// ```
-pub fn sort_descending_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
+pub fn sort_descending_in_place(a: ArrayMut<'_>, axis: isize, kind: SortKind) -> Result<()> {
+    let a = a.get();
+    if !a.dtype().is_native() {
+        return sorted_native(a, |a| {
+            sort_descending_in_place(ArrayMut::alias(a), axis, kind)
+        });
+    }
     if !a.dtype().is_numeric() {
         return crate::element::sort_in_place(a, axis, kind, true);
     }
     with_numeric!(a.dtype(), T => {
-        a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, true))
+        a.update_rows::<T>(axis, |_, row| sort_slice(row, kind, true))
     })
 }
 
@@ -605,6 +623,26 @@ fn argsort_impl(a: &Array, axis: Option<isize>, kind: SortKind, descending: bool
     Ok(out)
 }
 
+/// Fills `pairs` with the positions and elements of `row` in sorted order, by comparison. It does
+/// not depend on the type of the indices, so it is compiled once for each element type.
+fn sort_indexed<T: Sortable>(row: &[T], pairs: &mut Vec<(usize, T)>, kind: SortKind, desc: bool) {
+    let cmp = if desc {
+        T::numpy_cmp_desc
+    } else {
+        T::numpy_cmp
+    };
+    pairs.clear();
+    pairs.extend(row.iter().copied().enumerate());
+    match kind {
+        SortKind::Quicksort | SortKind::Heapsort => {
+            pairs.sort_unstable_by(|&(ia, va), &(ib, vb)| cmp(va, vb).then_with(|| ia.cmp(&ib)));
+        }
+        SortKind::Mergesort | SortKind::Stable => {
+            pairs.sort_by(|&(_, va), &(_, vb)| cmp(va, vb));
+        }
+    }
+}
+
 /// The argsort of each row of `src` along `ax` into the C-contiguous `out` of its shape.
 fn argsort_rows<T: Sortable, O: radix::Index + Item>(
     src: &Array,
@@ -634,23 +672,7 @@ fn argsort_rows<T: Sortable, O: radix::Index + Item>(
             &mut strided[..]
         };
         if !T::radix_argsort(row, descending, dst) {
-            let cmp = if descending {
-                T::numpy_cmp_desc
-            } else {
-                T::numpy_cmp
-            };
-            pairs.clear();
-            pairs.extend(row.iter().copied().enumerate());
-            match kind {
-                SortKind::Quicksort | SortKind::Heapsort => {
-                    pairs.sort_unstable_by(|&(ia, va), &(ib, vb)| {
-                        cmp(va, vb).then_with(|| ia.cmp(&ib))
-                    });
-                }
-                SortKind::Mergesort | SortKind::Stable => {
-                    pairs.sort_by(|&(_, va), &(_, vb)| cmp(va, vb));
-                }
-            }
+            sort_indexed(row, &mut pairs, kind, descending);
             for (o, &(i, _)) in dst.iter_mut().zip(&pairs) {
                 *o = O::at(i);
             }
@@ -666,18 +688,22 @@ fn argsort_rows<T: Sortable, O: radix::Index + Item>(
 /// Partitions `a` at `kth` along `axis`, returning a new array.
 pub fn partition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array> {
     let (src, ax) = match axis {
-        None => (a.flatten(Order::C), 0usize),
+        None => (a.try_flatten(Order::C)?, 0usize),
         Some(ax) => {
             let resolved = resolve_axis(ax, a.ndim())?;
-            (a.copy_with(CopyOrder::K), resolved)
+            (a.try_copy_with(CopyOrder::K)?, resolved)
         }
     };
-    partition_in_place(&src, kth, ax as isize)?;
+    partition_in_place(ArrayMut::alias(&src), kth, ax as isize)?;
     Ok(src)
 }
 
 /// Partitions `a` in place at `kth` along `axis`.
-pub fn partition_in_place(a: &Array, kth: &[isize], axis: isize) -> Result<()> {
+pub fn partition_in_place(a: ArrayMut<'_>, kth: &[isize], axis: isize) -> Result<()> {
+    let a = a.get();
+    if !a.dtype().is_native() {
+        return sorted_native(a, |a| partition_in_place(ArrayMut::alias(a), kth, axis));
+    }
     let ax = resolve_axis(axis, a.ndim())?;
     let positions = resolve_kth(kth, a.shape()[ax], a.is_empty())?;
     // Other dtypes (records, strings) are sorted whole, which partitions them too.
@@ -685,7 +711,7 @@ pub fn partition_in_place(a: &Array, kth: &[isize], axis: isize) -> Result<()> {
         return crate::element::sort_in_place(a, axis, SortKind::Stable, false);
     }
     with_numeric!(a.dtype(), T => {
-        a.for_each_row_mut::<T>(axis, |_, row| partition_slice(row, &positions))
+        a.update_rows::<T>(axis, |_, row| partition_slice(row, &positions))
     })
 }
 
@@ -816,10 +842,10 @@ pub fn searchsorted_with_sorter(
     let common = promote_types(ordered_a.dtype(), v.dtype())?;
     let a_c = cast_array(&ordered_a, common)?;
     let v_c = cast_array(v, common)?;
-    let mut positions = Vec::with_capacity(v_c.len());
+    let mut positions = crate::memory::room(v_c.len())?;
 
     with_numeric!(common, T => {
-        let a_vec = a_c.to_vec::<T>().expect("casted to T");
+        let a_vec = a_c.values::<T>()?;
         v_c.for_each_strided::<T>(|x| {
             let pos = match side {
                 SearchSide::Left => a_vec.partition_point(|&y| T::numpy_cmp(y, x) == Ordering::Less),
@@ -896,6 +922,10 @@ pub fn median_with(
     ignore_nan: bool,
 ) -> Result<Array> {
     let dtype = a.dtype();
+    // NumPy takes the mean of the middle elements, which datetimes do not have.
+    if matches!(dtype, DType::Timedelta(_)) {
+        return median_times(a, axes, keepdims, ignore_nan);
+    }
     let reduced = reduced_axes(axes, a.ndim())?;
     let out_shape = reduced_shape(a, &reduced, keepdims);
     let out_dtype = if dtype.is_float() || dtype.is_complex() {
@@ -903,6 +933,8 @@ pub fn median_with(
     } else {
         DType::F64
     };
+    // The values are sorted in a copy of them.
+    crate::memory::fits::<f64>(a.len())?;
     let count: usize = out_shape.iter().product();
     let n: usize = reduced.iter().map(|&ax| a.shape()[ax]).product();
     if count == 0 {
@@ -924,7 +956,7 @@ pub fn median_with(
             let nan = Complex::new(f64::NAN, f64::NAN);
             let mut vals = Vec::with_capacity(count);
             src.astype(DType::C128)?
-                .for_each_row_mut::<Complex<f64>>(ax, |_, row| {
+                .update_rows::<Complex<f64>>(ax, |_, row| {
                     let mut work: Vec<_> = row.iter().copied().filter(|z| !z.is_nan()).collect();
                     all_nan |= work.is_empty();
                     vals.push(
@@ -961,6 +993,101 @@ pub fn median_with(
         report(FpFlags::INVALID, "nanmedian")?;
     }
     out.astype(out_dtype)
+}
+
+/// [`median_with`] of timedeltas, on their `int64` counts: the sum of the two middle ones is checked
+/// and halved toward zero, as NumPy adds and divides timedeltas.
+fn median_times(
+    a: &Array,
+    axes: Option<&[isize]>,
+    keepdims: bool,
+    ignore_nan: bool,
+) -> Result<Array> {
+    let reduced = reduced_axes(axes, a.ndim())?;
+    let out_shape = reduced_shape(a, &reduced, keepdims);
+    let count: usize = out_shape.iter().product();
+    let src = lanes_last(&a.view_as(DType::I64)?, &reduced)?;
+    let mut vals = Vec::with_capacity(count);
+    let mut all_nat = false;
+    let mut overflow = false;
+    if src.shape()[src.ndim() - 1] == 0 {
+        if count > 0 {
+            report(FpFlags::INVALID, "divide")?;
+        }
+        vals.resize(count, NAT);
+    } else if count > 0 {
+        let mut work = Vec::new();
+        src.for_each_row::<i64>(-1, |_, row| {
+            work.clear();
+            work.extend(row.iter().copied().filter(|&v| v != NAT));
+            all_nat |= work.is_empty();
+            if work.is_empty() || !ignore_nan && work.len() < row.len() {
+                return vals.push(NAT);
+            }
+            let (x, y) = middle(&mut work, |x, y| x.cmp(&y));
+            if work.len() % 2 == 1 {
+                return vals.push(x);
+            }
+            let sum = x.checked_add(y);
+            overflow |= sum.is_none();
+            vals.push(sum.map_or(NAT, |s| s / 2));
+        })?;
+    }
+    if overflow {
+        return Err(Error::Overflow);
+    }
+    if all_nat && ignore_nan {
+        report(FpFlags::INVALID, "nanmedian")?;
+    }
+    Array::from_vec(vals, &out_shape)?.view_as(a.dtype())
+}
+
+/// NumPy's `lerp` of two times: `diff * t` is cut toward zero, and from the nearer end.
+fn interpolate_times(a: i64, b: i64, part: f64, precision: DType) -> i64 {
+    let diff = b.wrapping_sub(a) as f64;
+    if part >= 0.5 {
+        b.wrapping_sub((diff * round_to(precision, 1.0 - part)) as i64)
+    } else {
+        a.wrapping_add((diff * part) as i64)
+    }
+}
+
+/// [`quantile_with`] of the lanes of times, as `int64` counts: a time that lies on an element is
+/// that element, and NaT is the NaN.
+fn quantile_times(
+    src: &Array,
+    qs: &[f64],
+    out_shape: &[usize],
+    precision: DType,
+    opts: QuantileOptions<'_>,
+) -> Result<Array> {
+    let count: usize = out_shape.iter().product();
+    let outer = count / qs.len();
+    let mut picked = Vec::with_capacity(count);
+    let mut all_nat = false;
+    let mut work = Vec::new();
+    src.for_each_row::<i64>(-1, |_, row| {
+        work.clear();
+        work.extend(row.iter().copied().filter(|&v| v != NAT));
+        all_nat |= work.is_empty();
+        if work.is_empty() || !opts.ignore_nan && work.len() < row.len() {
+            picked.extend(qs.iter().map(|_| NAT));
+            return;
+        }
+        work.sort_unstable();
+        picked.extend(qs.iter().map(|&q| {
+            match quantile_at(work.len(), q, opts.method, precision) {
+                At::Element(i) => work[i],
+                At::Between(i, j, part) => interpolate_times(work[i], work[j], part, precision),
+            }
+        }));
+    })?;
+    if all_nat && opts.ignore_nan {
+        report(FpFlags::INVALID, "nanquantile")?;
+    }
+    // Rows of quantiles to quantiles of rows.
+    let source = |k: usize| (k % outer) * qs.len() + k / outer;
+    Array::from_vec((0..count).map(|k| picked[source(k)]).collect(), out_shape)
 }
 
 /// Where a quantile lies in a sorted row.
@@ -1072,12 +1199,15 @@ pub fn quantile_with(
     axes: Option<&[isize]>,
     opts: QuantileOptions<'_>,
 ) -> Result<Array> {
+    // The values are sorted in a copy of them.
+    crate::memory::fits::<f64>(a.len())?;
     let dtype = a.dtype();
+    let time = dtype.is_time() && opts.weights.is_none();
     // Whole quantiles (the minimum and the maximum) need no interpolation either.
     let whole = (q.dtype().is_integer() || q.dtype().is_bool()) && !opts.percent;
     let discrete = opts.method.is_discrete() || (opts.method == QuantileMethod::Linear && whole);
     if dtype.is_complex()
-        || !dtype.is_numeric()
+        || !(dtype.is_numeric() || time)
         || q.dtype().is_complex()
         || !q.dtype().is_numeric()
         || q.ndim() > 2
@@ -1115,7 +1245,7 @@ pub fn quantile_with(
     let rest = reduced_shape(a, &reduced, opts.keepdims);
     let out_shape: Vec<usize> = q.shape().iter().copied().chain(rest).collect();
     let out_dtype = match dtype {
-        _ if discrete => dtype,
+        _ if discrete || time => dtype,
         d if !opts.weak_q => promote_types(d, precision)?,
         d if d.is_float() => d,
         _ => DType::F64,
@@ -1127,6 +1257,9 @@ pub fn quantile_with(
         return Array::zeros(out_dtype, &out_shape, Order::C);
     }
     if n == 0 {
+        if opts.ignore_nan && time {
+            return Array::from_vec(vec![NAT; count], &out_shape)?.view_as(dtype);
+        }
         if !opts.ignore_nan || !out_dtype.is_float() {
             return Err(Error::Empty);
         }
@@ -1138,6 +1271,11 @@ pub fn quantile_with(
         None => None,
         Some(w) => Some(lane_weights(w, a, axes.map(|_| &reduced[..]))?),
     };
+
+    if time {
+        let lanes = src.view_as(DType::I64)?;
+        return quantile_times(&lanes, &qs, &out_shape, precision, opts)?.view_as(dtype);
+    }
 
     let outer = count / qs.len();
     let mut all_nan = false;
@@ -1412,7 +1550,7 @@ pub fn unique_with(a: &Array, opts: UniqueOptions) -> Result<UniqueResult> {
     let values: Array;
 
     with_numeric!(flat.dtype(), T => {
-        let mut data = flat.to_vec::<T>().expect("ravel matches dtype");
+        let mut data = flat.values::<T>()?;
         // The stable order: the first of equal elements is the first in `a`.
         let mut order: Vec<usize> = Vec::new();
         if return_index || return_inverse {
@@ -1483,13 +1621,13 @@ fn unique_slices(a: &Array, axis: usize, opts: UniqueOptions) -> Result<UniqueRe
     let n = a.shape()[axis];
     let rest = a.shape().iter().enumerate().filter(|&(i, _)| i != axis);
     let width: usize = rest.map(|(_, &d)| d).product();
-    let rows = a.moveaxis(&[axis as isize], &[0])?.copy(Order::C);
+    let rows = a.moveaxis(&[axis as isize], &[0])?.try_copy(Order::C)?;
     let mut order: Vec<usize> = (0..n).collect();
     let mut first = Vec::new();
     let mut counts = Vec::new();
     let mut inverse = vec![0usize; n];
     with_numeric!(a.dtype(), T => {
-        let data = rows.to_vec::<T>().expect("the dtype of `a`");
+        let data = rows.values::<T>()?;
         let row = |i: usize| &data[i * width..(i + 1) * width];
         let cmp = |i: usize, j: usize| {
             let mut pairs = row(i).iter().zip(row(j)).map(|(&x, &y)| T::numpy_cmp(x, y));
@@ -1529,8 +1667,8 @@ impl Array {
     }
 
     /// Sorts `self` in place along `axis`.
-    pub fn sort_in_place(&self, axis: isize, kind: SortKind) -> Result<()> {
-        sort_in_place(self, axis, kind)
+    pub fn sort_in_place(&mut self, axis: isize, kind: SortKind) -> Result<()> {
+        self.writer()?.sort_in_place(axis, kind)
     }
 
     /// Returns indices that sort `self` along `axis`.
@@ -1544,8 +1682,8 @@ impl Array {
     }
 
     /// Partitions `self` in place at `kth` along `axis`.
-    pub fn partition_in_place(&self, kth: &[isize], axis: isize) -> Result<()> {
-        partition_in_place(self, kth, axis)
+    pub fn partition_in_place(&mut self, kth: &[isize], axis: isize) -> Result<()> {
+        self.writer()?.partition_in_place(kth, axis)
     }
 
     /// Returns indices that partition `self` at `kth` along `axis`.
@@ -1761,7 +1899,7 @@ mod tests {
         let mut ro = arr(vec![3i32, 1, 2], &[3]);
         ro.set_read_only();
         assert_eq!(
-            sort_in_place(&ro, 0, SortKind::Quicksort).unwrap_err(),
+            sort_in_place(ro.writer().unwrap(), 0, SortKind::Quicksort).unwrap_err(),
             Error::ReadOnly
         );
 
@@ -1781,8 +1919,8 @@ mod tests {
         assert!(pv[..2].iter().all(|&x| x <= 3));
         assert!(pv[3..].iter().all(|&x| x >= 3));
 
-        let ip = arr(vec![5i32, 1, 4, 2, 3], &[5]);
-        partition_in_place(&ip, &[1, 3], 0).unwrap();
+        let mut ip = arr(vec![5i32, 1, 4, 2, 3], &[5]);
+        partition_in_place(ip.writer().unwrap(), &[1, 3], 0).unwrap();
         let ipv = ip.to_vec::<i32>().unwrap();
         assert_eq!(ipv[1], 2);
         assert_eq!(ipv[3], 4);

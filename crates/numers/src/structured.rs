@@ -20,12 +20,15 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{LazyLock, RwLock};
 
+use crate::array::ArrayMut;
 use crate::datetime::NAT;
 use crate::dtype::{Casting, DType, promote_types};
 use crate::element::{self, Element};
 use crate::error::{Error, Result};
+use crate::index::broadcast_value;
+use crate::kernels::element::RawBool;
 use crate::kernels::shape::copy_into;
-use crate::layout::{Order, broadcast_many, checked_count, contiguous_strides};
+use crate::layout::{CopyOrder, Order, broadcast_many, checked_count, contiguous_strides};
 use crate::math_fn::RankKey;
 use crate::print::PrintOptions;
 use crate::reduce::{ReduceOptions, Reduction};
@@ -109,6 +112,8 @@ pub struct StructLayout {
 #[derive(Clone, Copy, Debug)]
 pub struct StructId {
     id: u32,
+    /// Records within records, this one included.
+    depth: u8,
     /// The first layout that is equal to this one.
     same: u32,
     size: u32,
@@ -160,6 +165,18 @@ impl StructId {
     }
 }
 
+/// How deeply records may lie within records, and specs of dtypes within one another. Printing,
+/// casting and the like walk them by recursion, which would run out of stack far past this.
+pub const MAX_DTYPE_DEPTH: u8 = 200;
+
+fn deepest(fields: &[Field]) -> u8 {
+    let depth = |f: &Field| match f.dtype {
+        DType::Struct(s) => s.depth,
+        _ => 0,
+    };
+    fields.iter().map(depth).max().unwrap_or(0)
+}
+
 fn align_up(n: usize, to: usize) -> usize {
     n.next_multiple_of(to.max(1))
 }
@@ -183,6 +200,12 @@ impl StructLayout {
     /// A dtype with `fields` at their offsets, which may leave gaps or overlap, in records of
     /// `size` bytes (by default, up to the end of the last field).
     pub fn placed(mut fields: Vec<Field>, size: Option<usize>, aligned: bool) -> Result<DType> {
+        // A record is moved and read as bytes, apart from the table its strings are in.
+        if fields.iter().any(|f| f.dtype.is_vstring()) {
+            return Err(Error::dtype(
+                "StringDType is not currently supported for structured dtype fields.",
+            ));
+        }
         let (mut end, mut align) = (0usize, 1usize);
         for (i, f) in fields.iter_mut().enumerate() {
             if f.name.is_empty() {
@@ -229,6 +252,11 @@ impl StructLayout {
             }
             Some(n) => n,
         };
+        if deepest(&fields) >= MAX_DTYPE_DEPTH {
+            return Err(Error::Recursion(
+                "maximum recursion depth exceeded in a structured dtype".into(),
+            ));
+        }
         if size > i32::MAX as usize {
             return Err(Error::value(
                 "the records of a structured dtype are too large",
@@ -240,6 +268,10 @@ impl StructLayout {
             align,
             aligned,
         })))
+    }
+
+    fn depth(&self) -> u8 {
+        deepest(&self.fields) + 1
     }
 
     /// What equality looks at, as text: nested dtypes by the number of the first equal one.
@@ -268,6 +300,7 @@ impl StructLayout {
         let same = *table.equal.entry(layout.equal_key()).or_insert(id);
         let made = StructId {
             id,
+            depth: layout.depth(),
             same,
             size: layout.size as u32,
             align: layout.align as u8,
@@ -411,7 +444,7 @@ impl StructLayout {
     }
 }
 
-/// The dtype of PEP-3118 buffer items with fields, strings or raw bytes: `5w`, `5s`, `5x`,
+/// The dtype of PEP-3118 buffer items with fields, strings or raw bytes: `5w`, `5s`, `c`, `5x`,
 /// `T{i:a:=d:b:}`. `None` for other formats (plain numbers too) and for other sizes than `size`.
 pub fn from_pep3118(format: &str, size: usize) -> Option<DType> {
     let native = if cfg!(target_endian = "little") {
@@ -420,12 +453,34 @@ pub fn from_pep3118(format: &str, size: usize) -> Option<DType> {
         '>'
     };
     let format = format.strip_prefix(['@', '=', native]).unwrap_or(format);
+    // Strings in the other byte order: `>3w`.
+    if let Some(n) = format.strip_prefix(if native == '<' { '>' } else { '<' })
+        && let Some(n) = n.strip_suffix('w')
+        && n.bytes().all(|b| b.is_ascii_digit())
+    {
+        let d = DType::Str(u32::try_from(size / 4).ok()?);
+        return (d.size() == size).then(|| d.swapped());
+    }
     let digits = format.bytes().take_while(u8::is_ascii_digit).count();
     let d = match &format[digits..] {
         "w" => DType::Str(u32::try_from(size / 4).ok()?),
         "s" => DType::Bytes(u32::try_from(size).ok()?),
+        // One `char`, as `ctypes.c_char` exports it.
+        "c" => DType::Bytes(1),
         "x" => DType::opaque(size, 1).ok()?,
         _ => {
+            let mut open = 0usize;
+            let too_deep = format.bytes().any(|b| {
+                match b {
+                    b'{' => open += 1,
+                    b'}' => open = open.saturating_sub(1),
+                    _ => {}
+                }
+                open > usize::from(MAX_DTYPE_DEPTH)
+            });
+            if too_deep {
+                return None;
+            }
             let body = format.strip_prefix("T{")?;
             let (fields, _, rest) = pep3118_fields(body, &mut '@')?;
             if !rest.is_empty() {
@@ -513,9 +568,12 @@ fn pep3118_fields<'a>(mut s: &'a str, order: &mut char) -> Option<(Vec<Field>, u
         } else {
             ['<', '<']
         };
-        if swapped.contains(order) && dtype.align() > 1 {
-            return None;
-        }
+        // The fields of a nested record are read, each in its own order, already.
+        let dtype = if code != 'T' && swapped.contains(order) {
+            dtype.swapped()
+        } else {
+            dtype
+        };
         if !matches!(code, 's' | 'w' | 'x')
             && let Some(n) = count
         {
@@ -557,14 +615,18 @@ pub(crate) fn is_field_list(s: &str) -> bool {
         })
 }
 
-/// `i4, (2,3)f8, 3U5`: fields `f0`, `f1`, ...
-pub(crate) fn parse_fields(s: &str) -> Result<DType> {
-    let bad = |at: usize| {
-        Error::Value(format!(
-            "format number {} of \"{s}\" is not recognized",
-            at + 1
-        ))
-    };
+/// Whether the field list `s` has a repeat count in parentheses without a comma, as `(2)i4,`,
+/// which NumPy still reads as a count but deprecates.
+pub fn parenthesized_count(s: &str) -> bool {
+    is_field_list(s)
+        && s.split('(').skip(1).any(|part| {
+            part.split_once(')')
+                .is_some_and(|(dims, _)| dims.trim().parse::<usize>().is_ok())
+        })
+}
+
+/// The comma-separated parts of a list of fields; commas in a shape or a unit stay.
+fn parts_of(s: &str) -> Vec<String> {
     let mut parts: Vec<String> = vec![String::new()];
     let (mut round, mut square) = (0i32, false);
     for c in s.trim_end().chars() {
@@ -581,6 +643,117 @@ pub(crate) fn parse_fields(s: &str) -> Result<DType> {
         }
         parts.last_mut().expect("never empty").push(c);
     }
+    parts
+}
+
+fn unrecognized(s: &str, at: usize) -> Error {
+    Error::Value(format!(
+        "format number {} of \"{s}\" is not recognized",
+        at + 1
+    ))
+}
+
+/// The dtype and shape of `part`, the `i`th part of `s`: `(2,3)f8`, `3U5`, `>i4`.
+fn parse_part(s: &str, i: usize, part: &str) -> Result<(DType, Vec<usize>)> {
+    let bad = || unrecognized(s, i);
+    let order = |c: char| matches!(c, '<' | '>' | '=' | '|');
+    let part = part.trim();
+    let (before, rest) = match part.strip_prefix(order) {
+        Some(rest) => (&part[..1], rest.trim_start()),
+        None => ("", part),
+    };
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    // A bare string code takes the number before it as its size: `3S` is `S3`.
+    let sized = |s: &str| matches!(&s[digits(s)..], "S" | "U" | "V" | "a");
+    let (shape, rest) = if let Some(inner) = rest.strip_prefix('(') {
+        let (dims, rest) = inner.split_once(')').ok_or_else(bad)?;
+        let dims = dims.trim();
+        let dims = dims.strip_suffix(',').unwrap_or(dims);
+        let shape: std::result::Result<Vec<usize>, _> = match dims {
+            "" => Ok(Vec::new()),
+            _ => dims.split(',').map(|d| d.trim().parse()).collect(),
+        };
+        (shape.map_err(|_| bad())?, rest)
+    } else {
+        let n = digits(rest);
+        match n {
+            n if n == 0 || sized(rest) => (Vec::new(), rest),
+            _ => (vec![rest[..n].parse().map_err(|_| bad())?], &rest[n..]),
+        }
+    };
+    let rest = rest.trim_start();
+    let swapped;
+    let rest = match sized(rest) {
+        true => {
+            let (n, code) = rest.split_at(digits(rest));
+            swapped = format!("{code}{n}");
+            &swapped
+        }
+        false => rest,
+    };
+    let two = !before.is_empty() && rest.starts_with(order);
+    if rest.is_empty() || two && !rest.starts_with(before) || is_field_list(rest) {
+        return Err(bad());
+    }
+    let code = if rest.starts_with(order) {
+        rest.to_string()
+    } else {
+        format!("{before}{rest}")
+    };
+    Ok((DType::parse(&code)?, shape))
+}
+
+/// The dtype and shape of a subarray dtype written as text (`3i4`, `(2,3)f8`), which [`DType`]
+/// alone cannot hold. `None` for any other text.
+///
+/// ```
+/// use numers::{DType, structured::parse_subarray};
+///
+/// assert_eq!(parse_subarray("(2,3)f8").unwrap()?, (DType::F64, vec![2, 3]));
+/// assert!(parse_subarray("i4,f8").is_none());
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn parse_subarray(s: &str) -> Option<Result<(DType, Vec<usize>)>> {
+    if !is_field_list(s) || s.starts_with(' ') {
+        return None;
+    }
+    let parts = parts_of(s);
+    if parts.len() != 1 {
+        return None;
+    }
+    // `(2)f4` is not one dtype: only `(2,)f4` is.
+    let one_number = s
+        .strip_prefix('(')
+        .and_then(|r| r.split_once(')'))
+        .is_some_and(|(dims, _)| !dims.trim().is_empty() && !dims.contains(','));
+    if one_number {
+        return Some(Err(Error::dtype(format!("data type '{s}' not understood"))));
+    }
+    Some(parse_part(s, 0, &parts[0]))
+}
+
+/// `a` as an array of the subarray dtype `(base, shape)`: each element, cast to `base`, fills a
+/// whole subarray, whose axes come after the array's own.
+///
+/// ```
+/// use numers::{Array, DType, Scalar, structured::into_subarray};
+///
+/// let a = Array::from_vec(vec![1i64, 2], &[2])?;
+/// let b = into_subarray(&a, DType::I32, &[2])?;
+/// assert_eq!(b.shape(), [2, 2]);
+/// assert_eq!(b.get_scalar(&[1, 0])?, Scalar::I32(2));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn into_subarray(a: &Array, base: DType, shape: &[usize]) -> Result<Array> {
+    let full = [a.shape(), shape].concat();
+    trailing_ones(&a.astype(base)?, shape.len())?
+        .broadcast_to(&full)?
+        .try_copy_with(CopyOrder::C)
+}
+
+/// `i4, (2,3)f8, 3U5`: fields `f0`, `f1`, ...
+pub(crate) fn parse_fields(s: &str) -> Result<DType> {
+    let mut parts = parts_of(s);
     if parts.len() == 1 {
         return Err(Error::NotImplemented(
             "subarray dtypes outside structured dtypes",
@@ -590,48 +763,14 @@ pub(crate) fn parse_fields(s: &str) -> Result<DType> {
         parts.pop();
     }
     if s.starts_with(' ') {
-        return Err(bad(0));
+        return Err(unrecognized(s, 0));
     }
-    let order = |c: char| matches!(c, '<' | '>' | '=' | '|');
     let mut fields = Vec::with_capacity(parts.len());
     for (i, part) in parts.iter().enumerate() {
-        let part = part.trim();
-        let (before, rest) = match part.strip_prefix(order) {
-            Some(rest) => (&part[..1], rest.trim_start()),
-            None => ("", part),
-        };
-        let (shape, rest) = if let Some(inner) = rest.strip_prefix('(') {
-            let (dims, rest) = inner.split_once(')').ok_or_else(|| bad(i))?;
-            let dims = dims.trim();
-            if !dims.is_empty() && !dims.contains(',') {
-                return Err(bad(i));
-            }
-            let dims = dims.strip_suffix(',').unwrap_or(dims);
-            let shape: std::result::Result<Vec<usize>, _> = match dims {
-                "" => Ok(Vec::new()),
-                _ => dims.split(',').map(|d| d.trim().parse()).collect(),
-            };
-            (shape.map_err(|_| bad(i))?, rest)
-        } else {
-            let n = rest.bytes().take_while(u8::is_ascii_digit).count();
-            match n {
-                0 => (Vec::new(), rest),
-                _ => (vec![rest[..n].parse().map_err(|_| bad(i))?], &rest[n..]),
-            }
-        };
-        let rest = rest.trim_start();
-        let two = !before.is_empty() && rest.starts_with(order);
-        if rest.is_empty() || two && !rest.starts_with(before) || is_field_list(rest) {
-            return Err(bad(i));
-        }
-        let code = if rest.starts_with(order) {
-            rest.to_string()
-        } else {
-            format!("{before}{rest}")
-        };
+        let (dtype, shape) = parse_part(s, i, part)?;
         fields.push(Field {
             shape,
-            ..Field::new("", DType::parse(&code)?)
+            ..Field::new("", dtype)
         });
     }
     StructLayout::packed(fields, false)
@@ -732,12 +871,33 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
     let from = src.dtype();
     let refuse = || Error::CastError { from, to };
     match (from.fields(), to.fields()) {
-        (None, None) if from.kind_char() == 'V' && to.kind_char() == 'V' => {
+        // NumPy casts void to text only where there is no element: the dtype takes its width.
+        (None, None) if from.kind_char() == 'V' && src.is_empty() && to.is_text() => {
+            let n = u32::try_from(from.size()).map_err(|_| refuse())?;
+            let to = match to {
+                DType::Bytes(0) => DType::Bytes(n),
+                DType::Str(0) => DType::Str(n),
+                sized => sized,
+            };
+            Array::zeros(to, src.shape(), Order::C)
+        }
+        // Anything becomes void with its bytes, cut or padded; a void without a size takes theirs.
+        (None, None) if to.kind_char() == 'V' => {
+            let to = match to {
+                DType::Opaque { size: 0, .. } => DType::opaque(from.size(), 1)?,
+                sized => sized,
+            };
             let mut bytes = Vec::with_capacity(src.len() * to.size());
-            for b in src.element_bytes() {
+            for b in src.try_element_bytes()? {
                 crate::strings::pad(b, to.size(), &mut bytes);
             }
             Array::from_bytes(to, src.shape(), &bytes)
+        }
+        // A void is true unless all its bytes are zero.
+        (None, None) if from.kind_char() == 'V' && to == DType::Bool => {
+            let set = src.try_element_bytes()?;
+            let set = set.into_iter().map(|b| b.iter().any(|&x| x != 0));
+            Array::from_vec(set.map(RawBool::from).collect(), src.shape())
         }
         (Some(a), Some(b)) if a.fields.len() == b.fields.len() => {
             let out = Array::zeros(to, src.shape(), Order::C)?;
@@ -767,6 +927,27 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         }
         _ => Err(refuse()),
     }
+}
+
+/// Whether each record of `a` has a field that is not zero, as `nonzero` asks.
+pub(crate) fn truth(a: &Array) -> Result<Array> {
+    let layout = layout_of(a)?;
+    let mut set = vec![false; a.len()];
+    for f in &layout.fields {
+        let values = field_of(a, f)?;
+        let values = if values.dtype().fields().is_some() {
+            truth(&values)?
+        } else {
+            values.astype(DType::Bool)?
+        };
+        let values: Vec<RawBool> = (values.ravel(Order::C)?.to_vec()).ok_or(Error::InvalidValue)?;
+        // Each record has as many values as the field has elements.
+        let each = values.len() / a.len().max(1);
+        for (i, v) in values.into_iter().enumerate() {
+            set[i / each] |= bool::from(v);
+        }
+    }
+    Array::from_vec(set.into_iter().map(RawBool::from).collect(), a.shape())
 }
 
 /// `a` with `n` axes of length one after its own, to broadcast over the shape of a field.
@@ -810,7 +991,8 @@ fn raw_field(a: &Array, f: &Field) -> Result<Array> {
 /// let a = Array::zeros(DType::parse("i4,(2,)f4")?, &[3], Order::C)?;
 /// let x = structured::field(&a, "f1")?;
 /// assert_eq!(x.shape(), &[3, 2]);
-/// x.set_scalar(&[1, 0], Scalar::F32(2.5))?;
+/// // SAFETY: `x` shares `a`'s memory; nothing borrows from it while it is written.
+/// unsafe { x.writer_shared() }.set_scalar(&[1, 0], Scalar::F32(2.5))?;
 /// assert_eq!(a.element(&[1])?.text()?, "(0, [2.5, 0.0])");
 /// # Ok::<(), numers::Error>(())
 /// ```
@@ -826,7 +1008,7 @@ fn field_of(a: &Array, f: &Field) -> Result<Array> {
     if let Ok(v) = a.view_with_dtype(f.dtype, f.offset as isize, &shape, &strides) {
         return Ok(v);
     }
-    let bytes = raw_field(a, f)?.element_bytes().concat();
+    let bytes = raw_field(a, f)?.try_element_bytes()?.concat();
     let mut out = Array::from_bytes(f.dtype, &shape, &bytes)?;
     if !a.is_writeable() {
         out.set_read_only();
@@ -834,9 +1016,57 @@ fn field_of(a: &Array, f: &Field) -> Result<Array> {
     Ok(out)
 }
 
+/// The `dtype` values `offset` bytes into every element of `a` (`a.getfield(dtype, offset)`): a
+/// view with the shape of `a`. Values the kernels cannot reach where they lie (unaligned) come as
+/// a read-only copy, so that no write is lost; [`setfield`] writes them.
+///
+/// ```
+/// use numers::{Array, DType, Order, structured};
+///
+/// let a = Array::zeros(DType::parse("i4")?, &[3], Order::C)?;
+/// assert_eq!(structured::getfield(&a, DType::I16, 2)?.strides(), &[4]);
+/// assert!(structured::getfield(&a, DType::I16, 3).is_err());
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn getfield(a: &Array, dtype: DType, offset: isize) -> Result<Array> {
+    let mut out = field_of(a, &field_at(a, dtype, offset)?)?;
+    if !out.shares_storage(a) {
+        out.set_read_only();
+    }
+    Ok(out)
+}
+
+/// Writes `values`, broadcast and cast to `dtype`, `offset` bytes into every element of `a`
+/// (`a.setfield(values, dtype, offset)`).
+pub fn setfield(a: ArrayMut<'_>, values: &Array, dtype: DType, offset: isize) -> Result<()> {
+    let a = a.get();
+    if !a.is_writeable() {
+        return Err(Error::ReadOnly); // before the field is looked at, as NumPy does
+    }
+    put(a, &field_at(a, dtype, offset)?, values)
+}
+
+/// A `dtype` at `offset` of the elements of `a` as a field without a name.
+fn field_at(a: &Array, dtype: DType, offset: isize) -> Result<Field> {
+    let (new, old) = (dtype.size(), a.itemsize());
+    if new > old {
+        return Err(Error::value("new type is larger than original type"));
+    }
+    let offset = usize::try_from(offset).map_err(|_| Error::value("offset is negative"))?;
+    if offset > old - new {
+        return Err(Error::value(
+            "new type plus offset is larger than original type",
+        ));
+    }
+    let mut field = Field::new("", dtype);
+    field.offset = offset;
+    Ok(field)
+}
+
 /// Writes `value`, broadcast and cast, into the field `name` of every record of `a`
 /// (`a['x'] = value`).
-pub fn set_field(a: &Array, name: &str, value: &Array) -> Result<()> {
+pub fn set_field(a: ArrayMut<'_>, name: &str, value: &Array) -> Result<()> {
+    let a = a.get();
     put(a, find(layout_of(a)?, name)?, value)
 }
 
@@ -846,9 +1076,16 @@ fn put(a: &Array, f: &Field, value: &Array) -> Result<()> {
     }
     let mut shape = a.shape().to_vec();
     shape.extend_from_slice(&f.shape);
-    let v = value.astype(f.dtype)?.broadcast_to(&shape)?;
+    // Cast at the value's own shape, then broadcast.
+    let v = broadcast_value(&value.astype(f.dtype)?, &shape)
+        .map_err(|_| Error::no_broadcast(value.shape(), &shape))?;
     let raw = raw_field(a, f)?;
-    let v = Array::from_bytes(raw.dtype(), a.shape(), &v.element_bytes().concat())?;
+    let v = if f.shape.is_empty() {
+        // A view: nothing as large as `a` is built for a value that is broadcast.
+        v.view_with_dtype(raw.dtype(), 0, a.shape(), v.strides())?
+    } else {
+        Array::from_bytes(raw.dtype(), a.shape(), &v.try_element_bytes()?.concat())?
+    };
     copy_into(&v, &raw)
 }
 
@@ -862,7 +1099,10 @@ pub(crate) fn copy_fields(src: &Array, dst: &Array) -> Option<Result<()>> {
     }
     let owned;
     let src = if dst.may_overlap(src) {
-        owned = src.copy(Order::C);
+        owned = match src.try_copy(Order::C) {
+            Ok(copy) => copy,
+            Err(e) => return Some(Err(e)),
+        };
         &owned
     } else {
         src
@@ -911,7 +1151,8 @@ pub fn leaves(dtype: DType) -> Vec<(usize, DType)> {
 /// let a = Array::zeros(DType::parse("f8,(2,)f8")?, &[2], Order::C)?;
 /// let v = unstructured_view(&a)?.unwrap();
 /// assert_eq!(v.shape(), &[2, 3]);
-/// v.set_scalar(&[1, 2], Scalar::F64(4.0))?;
+/// // SAFETY: `v` shares `a`'s memory; nothing borrows from it while it is written.
+/// unsafe { v.writer_shared() }.set_scalar(&[1, 2], Scalar::F64(4.0))?;
 /// assert_eq!(a.element(&[1])?.text()?, "(0.0, [0.0, 4.0])");
 /// # Ok::<(), numers::Error>(())
 /// ```
@@ -1025,7 +1266,12 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Option<Casting> {
         (Some(a), Some(b)) => (a, b),
         (Some(_), None) if matches!(to, DType::Opaque { size: 0, .. }) => return Some(Casting::No),
         // A record of one field casts like the field, but only where anything goes.
-        (Some(a), None) => return (a.fields.len() == 1).then_some(Casting::Unsafe),
+        (Some(a), None) => {
+            let [field] = &a.fields[..] else {
+                return None;
+            };
+            return crate::element::cast_safety(field.dtype, to).map(|_| Casting::Unsafe);
+        }
         (None, Some(_)) => return Some(Casting::Unsafe),
         (None, None) => {
             let void = from.kind_char() == 'V';
@@ -1069,7 +1315,26 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Option<Casting> {
 /// `op` on operands of which at least one is of this family; `dtype` is the `dtype=` of the
 /// call. Returns a new array of the broadcast shape. NumPy has no ufunc loops for records: `==` and
 /// `!=` on them are [`compare`].
-pub(crate) fn ufunc(op: Ufunc, args: &[Input], _dtype: Option<DType>) -> Result<Array> {
+pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<Array> {
+    // The logical ufuncs read a void as whether any of its bytes is set.
+    let logical = matches!(op, Ufunc::LogicalAnd | Ufunc::LogicalOr | Ufunc::LogicalXor);
+    let void = |d: DType| matches!(d, DType::Opaque { .. });
+    if logical
+        && dtype.is_none()
+        && args
+            .iter()
+            .any(|a| matches!(a, Input::Array(a) if void(a.dtype())))
+    {
+        let bools = args
+            .iter()
+            .map(|a| match a {
+                Input::Array(a) => a.astype(DType::Bool),
+                _ => Err(element::no_loop(op.name().to_str().unwrap_or("logical"))),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bools: Vec<Input> = bools.iter().map(Input::Array).collect();
+        return Ok(crate::ufunc::call_inputs(op, &bools, None, None, Casting::SameKind)?.array);
+    }
     element::no_ufunc(op, args)
 }
 
@@ -1125,9 +1390,9 @@ fn equal(x: &Array, y: &Array) -> Result<Array> {
     let Some(layout) = common.fields() else {
         let (a, b) = (x.broadcast_to(&shape)?, y.broadcast_to(&shape)?);
         let same: Vec<bool> = a
-            .element_bytes()
+            .try_element_bytes()?
             .iter()
-            .zip(b.element_bytes())
+            .zip(b.try_element_bytes()?)
             .map(|(p, q)| *p == q)
             .collect();
         let same: Vec<u8> = same.into_iter().map(u8::from).collect();
@@ -1191,11 +1456,14 @@ pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
     let dtype = arrays[0].dtype();
     let flat: Vec<Array> = arrays
         .iter()
-        .map(|a| {
-            a.reshape(&[a.len()])
-                .unwrap_or_else(|| a.copy(Order::C).reshape(&[a.len()]).expect("contiguous"))
+        .map(|a| match a.reshape(&[a.len()]) {
+            Some(flat) => Ok(flat),
+            None => Ok(a
+                .try_copy(Order::C)?
+                .reshape(&[a.len()])
+                .expect("contiguous")),
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let refs: Vec<&Array> = flat.iter().collect();
     let all = crate::shape::concatenate(&refs, Some(0))?;
     let n = all.len();
@@ -1203,14 +1471,14 @@ pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
     let mut keys: Vec<Vec<RankKey>> = vec![Vec::new(); n];
     match dtype.fields() {
         None => {
-            for (k, b) in keys.iter_mut().zip(all.element_bytes()) {
+            for (k, b) in keys.iter_mut().zip(all.try_element_bytes()?) {
                 k.extend(b.iter().map(|&v| RankKey::Unsigned(u64::from(v))));
             }
         }
         Some(layout) => {
             for f in &layout.fields {
                 let per: usize = f.shape.iter().product();
-                let column = field_of(&all, f)?.copy(Order::C);
+                let column = field_of(&all, f)?.try_copy(Order::C)?;
                 let column = column.reshape(&[n * per]).ok_or(Error::InvalidValue)?;
                 let column = if f.dtype.is_numeric() || f.dtype.is_time() {
                     column
@@ -1256,7 +1524,7 @@ pub(crate) fn void_text(bytes: &[u8]) -> String {
 /// The elements of the 1-d `a` as `numpy.array2string` writes them: each field is formatted over
 /// all records, so that columns line up.
 pub(crate) fn words(a: &Array, o: &PrintOptions) -> Result<Vec<String>> {
-    let records = a.element_bytes();
+    let records = a.try_element_bytes()?;
     let Some(layout) = a.dtype().fields() else {
         return Ok(records.iter().map(|b| void_text(b)).collect());
     };
@@ -1338,11 +1606,11 @@ mod tests {
         // `x` lies aligned and is a view; `y` lies 4 bytes in and is a copy, written back.
         let x = field(&a, "x").unwrap();
         assert!(x.shares_storage(&a));
-        x.set_scalar(&[1], Scalar::I32(7)).unwrap();
+        x.write_scalar(&[1], Scalar::I32(7)).unwrap();
         let y = field(&a, "y").unwrap();
         assert!(!y.shares_storage(&a));
-        y.set_scalar(&[2], Scalar::F64(2.5)).unwrap();
-        set_field(&a, "y", &y).unwrap();
+        y.write_scalar(&[2], Scalar::F64(2.5)).unwrap();
+        set_field(ArrayMut::alias(&a), "y", &y).unwrap();
         assert_eq!(a.element(&[1]).unwrap().text().unwrap(), "(7, 0.0)");
         assert_eq!(a.element(&[2]).unwrap().text().unwrap(), "(0, 2.5)");
         // A view of `y` alone leaves `x` alone when written whole.
@@ -1355,7 +1623,12 @@ mod tests {
         assert!(select_fields(&a, &["x", "x"]).is_err());
         // Records compare field by field; NumPy's ufuncs have no loops for them.
         let b = a.copy(Order::C);
-        set_field(&b, "x", &Array::from_scalar(Scalar::I32(0)).unwrap()).unwrap();
+        set_field(
+            ArrayMut::alias(&b),
+            "x",
+            &Array::from_scalar(Scalar::I32(0)).unwrap(),
+        )
+        .unwrap();
         let ne = compare(&a, &b, true).unwrap();
         let ne: Vec<_> = (0..3).map(|i| ne.get_scalar(&[i]).unwrap()).collect();
         assert_eq!(ne, [false, true, false].map(Scalar::Bool));
@@ -1368,14 +1641,14 @@ mod tests {
         assert_eq!(compare(&e, &e, false).unwrap().shape(), &[0]);
         assert_eq!(field(&e, "f1").unwrap().shape(), &[0]);
         let d = DType::parse("M8[D],i4").unwrap();
-        let a = Array::zeros(d, &[2], Order::C).unwrap();
-        let days = field(&a, "f0").unwrap();
+        let mut a = Array::zeros(d, &[2], Order::C).unwrap();
+        let mut days = field(&a, "f0").unwrap();
         let DType::Datetime(unit) = days.dtype() else {
             unreachable!()
         };
         days.set_scalar(&[0], Scalar::Datetime(NAT, unit)).unwrap();
         // Records of 12 bytes: the field is a copy, written back.
-        set_field(&a, "f0", &days).unwrap();
+        set_field(a.writer().unwrap(), "f0", &days).unwrap();
         // NaT sorts after every time.
         let r = ranks(&[&a]).unwrap().remove(0);
         assert_eq!(r.to_vec::<i64>().unwrap(), [1, 0]);
@@ -1461,7 +1734,7 @@ mod tests {
             .collect();
         assert_eq!(offsets, [0, 8, 16]);
         assert_eq!(from_pep3118("5w", 20), Some(DType::Str(5)));
-        for bad in ["T{i:a:", "T{i:a:}x", "T{g:a:}", "T{", "d", "T{>i:a:}"] {
+        for bad in ["T{i:a:", "T{i:a:}x", "T{g:a:}", "T{", "d"] {
             assert_eq!(from_pep3118(bad, 4), None, "{bad}");
         }
     }

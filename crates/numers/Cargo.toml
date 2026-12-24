@@ -4,18 +4,37 @@ description = "NumPy-style n-dimensional arrays in pure Rust"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# numers itself is MIT; the code that it takes from NumPy and others is in THIRD_PARTY.md.
+license = "MIT AND BSD-3-Clause"
 repository.workspace = true
 readme = "README.md"
 keywords = ["numpy", "array", "ndarray", "linear-algebra", "numerics"]
 categories = ["science", "mathematics"]
+# The tests are not compiled for users of the crate, and are 1.9 MB of its download.
+exclude = ["tests/"]
+
+[package.metadata.docs.rs]
+features = ["faer"]
+
+[features]
+default = ["io", "ma", "random"]
+# `.npy` and `.npz` files and memory-mapped arrays.
+io = ["dep:miniz_oxide"]
+# Masked arrays, `numpy.ma`.
+ma = []
+# Random numbers, `numpy.random`.
+random = []
+# `Array::as_faer` and `ArrayMut::into_faer_mut`. Puts faer's version in the public API.
+faer = []
 
 [dependencies]
 rayon = "1.12"
 # Raw DEFLATE for .npz archives.
-miniz_oxide = "0.8"
+miniz_oxide = { version = "0.8", optional = true }
 # With rayon, on numers' own pool: see `par::faer`.
 faer = { version = "0.24", default-features = false, features = ["std", "linalg", "rayon"] }
+# Memory-mapped files: numpy.memmap.
+memmap2 = "0.9"
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }

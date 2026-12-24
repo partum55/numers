@@ -1,9 +1,14 @@
 [workspace]
-members = ["crates/numers", "crates/numers-py"]
+members = [
+    "crates/numers",
+    "crates/numers-py",
+    "crates/numers-pyo3",
+    "crates/numers-pyo3-test",
+]
 resolver = "3"
 
 [workspace.package]
-version = "1.1.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"

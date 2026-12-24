@@ -103,7 +103,8 @@ fn check_zip_lanes(case: &LaneCase) {
     let calls = AtomicUsize::new(0);
     input
         .zip_lanes_into(
-            &out,
+            // SAFETY: a single thread, and no element is borrowed during the write.
+            unsafe { out.writer_shared() },
             case.axis,
             case.lane_work,
             || (),
@@ -170,14 +171,16 @@ fn check_rows(spec: &ViewSpec, axis: usize, negative: bool) {
     assert!(seen.values().all(|&k| k == 1));
 
     let mut seen = HashMap::new();
-    a.for_each_row_mut(arg, |o: &[usize], lane: &mut [i64]| {
-        *seen.entry(o.to_vec()).or_insert(0) += 1;
-        let d = digest(lane);
-        for (j, x) in lane.iter_mut().enumerate() {
-            *x = x.wrapping_add(d.wrapping_add(j as i64));
-        }
-    })
-    .unwrap();
+    // SAFETY: a single thread, and no element is borrowed during the write.
+    unsafe { a.writer_shared() }
+        .for_each_row_mut(arg, |o: &[usize], lane: &mut [i64]| {
+            *seen.entry(o.to_vec()).or_insert(0) += 1;
+            let d = digest(lane);
+            for (j, x) in lane.iter_mut().enumerate() {
+                *x = x.wrapping_add(d.wrapping_add(j as i64));
+            }
+        })
+        .unwrap();
     assert_eq!(seen.len(), lanes.len());
     assert!(seen.values().all(|&k| k == 1));
     let mut want = data.clone();
@@ -306,7 +309,8 @@ fn compose(a: &Array, m: &Model, key: &[Key]) -> Option<(Array, Model, bool)> {
             Key::Ellipsis => unreachable!(),
         }
     }
-    let scalar = r.shape.is_empty() && (used_int || key.is_empty());
+    // With an ellipsis, one element is an array without axes, as in NumPy.
+    let scalar = r.shape.is_empty() && (used_int || key.is_empty()) && dots == 0;
     Some((v, r, scalar))
 }
 
@@ -321,7 +325,9 @@ fn check_index(spec: &ViewSpec, key: &[Key], fill: i64, with_array: bool) {
     let Some((v, r, scalar)) = compose(&a, &m, key) else {
         assert!(got.is_err(), "{key:?} on {:?} should fail", m.shape);
         assert!(
-            a.set(&items, IndexValue::Scalar(Scalar::I64(fill)))
+            // SAFETY: a single thread, and no element is borrowed during the write.
+            unsafe { a.writer_shared() }
+                .set(&items, IndexValue::Scalar(Scalar::I64(fill)))
                 .is_err()
         );
         return;
@@ -347,10 +353,15 @@ fn check_index(spec: &ViewSpec, key: &[Key], fill: i64, with_array: bool) {
             .map(|k| fill.wrapping_add(k as i64))
             .collect();
         let src = Array::from_vec(src.clone(), &r.shape).unwrap();
-        a.set(&items, IndexValue::Array(&src)).unwrap();
+        // SAFETY: a single thread, and no element is borrowed during the write.
+        unsafe { a.writer_shared() }
+            .set(&items, IndexValue::Array(&src))
+            .unwrap();
         src.to_vec().unwrap()
     } else {
-        a.set(&items, IndexValue::Scalar(Scalar::I64(fill)))
+        // SAFETY: a single thread, and no element is borrowed during the write.
+        unsafe { a.writer_shared() }
+            .set(&items, IndexValue::Scalar(Scalar::I64(fill)))
             .unwrap();
         vec![fill; r.count()]
     };

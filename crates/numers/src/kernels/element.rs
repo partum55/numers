@@ -168,7 +168,7 @@ pub trait Cast<U> {
 macro_rules! float_trait {
     ($($name:ident $(= $rust:ident)?,)* ; $($odd:ident $(= $odd_rust:ident)?,)*) => {
         /// `f32` and `f64`. The functions have their NumPy names.
-        pub trait Float: Number {
+        pub trait Float: Number + crate::kernels::avx512::Blocks {
             const MAX_FINITE: Self;
             const MIN_FINITE: Self;
             /// The nearest number of this type.

@@ -9,7 +9,7 @@ use numers::linalg::{self as la, EinsumOptimize, MatrixNormOrd, NormOrd, Toleran
 use numers::{Array, Casting};
 
 use crate::array::{PyArray, axes_of, result};
-use crate::convert::{parse_order, to_array};
+use crate::convert::{check_len, parse_order, sized, to_array};
 use crate::error::guard;
 use crate::methods::{dtype_opt, into_out};
 
@@ -42,7 +42,13 @@ pub fn _product(
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
     let (x, y) = (arr(a)?, arr(b)?);
-    let r = guard(py, kind, || match kind {
+    // The ufunc or function that NumPy's own computes with, which its warnings name.
+    let op = match kind {
+        "inner" => "dot",
+        "outer" | "kron" => "multiply",
+        _ => kind,
+    };
+    let r = guard(py, op, || match kind {
         "dot" => la::dot(&x, &y),
         "vdot" => la::vdot(&x, &y),
         "inner" => la::inner(&x, &y),
@@ -79,7 +85,7 @@ fn axis_list(o: &Obj<'_>, nd: usize) -> PyResult<Vec<usize>> {
     let raw: Vec<isize> = o
         .extract::<isize>()
         .map(|i| vec![i])
-        .or_else(|_| o.extract())?;
+        .or_else(|_| sized(o))?;
     raw.into_iter()
         .map(|i| {
             let j = if i < 0 { i + nd as isize } else { i };
@@ -117,7 +123,7 @@ pub fn tensordot(
             axis_list(&pair.get_item(1)?, y.ndim())?,
         ),
     };
-    let r = guard(py, "tensordot", || la::tensordot(&x, &y, &ax, &bx))?;
+    let r = guard(py, "dot", || la::tensordot(&x, &y, &ax, &bx))?;
     Ok(Py::new(py, PyArray::new(r))?.into_any())
 }
 
@@ -153,6 +159,7 @@ fn einsum_args<'py>(args: &Bound<'py, PyTuple>) -> PyResult<(String, Vec<Array>)
     }
     let term = |labels: Obj<'py>| -> PyResult<String> {
         let mut s = String::new();
+        check_len(&labels)?;
         for l in labels.try_iter()? {
             let l = l?;
             if l.is(args.py().Ellipsis()) {
@@ -245,7 +252,7 @@ pub fn einsum_path(
 #[pyo3(signature = (arrays, *, out=None))]
 pub fn multi_dot(
     py: Python<'_>,
-    arrays: Vec<Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = sized)] arrays: Vec<Bound<'_, PyAny>>,
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
     let ops = arrays.iter().map(arr).collect::<PyResult<Vec<_>>>()?;
@@ -304,7 +311,7 @@ pub fn norm(
     let axes = axes_of(axis)?;
     new(
         py,
-        guard(py, "norm", || la::norm(&a, ord, axes.as_deref(), keepdims))?,
+        guard(py, "dot", || la::norm(&a, ord, axes.as_deref(), keepdims))?,
     )
 }
 
@@ -368,7 +375,7 @@ pub fn cond(py: Python<'_>, x: &Obj<'_>, p: Option<&Obj<'_>>) -> PyResult<Py<PyA
 #[pyfunction]
 pub fn matrix_power(py: Python<'_>, a: &Obj<'_>, n: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let x = arr(a)?;
-    let n: i64 = n
+    let n: i128 = n
         .extract()
         .map_err(|e: PyErr| match e.is_instance_of::<PyTypeError>(py) {
             true => PyTypeError::new_err("exponent must be an integer"),
@@ -440,6 +447,7 @@ pub fn _decomp(
             let (q, r) = guard(py, kind, || la::qr(&x, flag))?;
             tuple(py, vec![q, r])
         }
+        "qr_economic" => new(py, guard(py, kind, || la::qr_economic(&x))?),
         "qr_raw" => {
             let (h, tau) = guard(py, kind, || la::qr_raw(&x))?;
             tuple(py, vec![h, tau])
@@ -486,7 +494,7 @@ pub fn tensorsolve(
     py: Python<'_>,
     a: &Obj<'_>,
     b: &Obj<'_>,
-    axes: Option<Vec<isize>>,
+    #[pyo3(from_py_with = sized)] axes: Option<Vec<isize>>,
 ) -> PyResult<Py<PyAny>> {
     let (x, y) = (arr(a)?, arr(b)?);
     new(

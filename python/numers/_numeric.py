@@ -1,9 +1,11 @@
 """Numerical helpers: comparisons, differences, convolution, interpolation, histograms, complex helpers."""
 
 from . import _numers as _n
-from ._numers import (convolve, corrcoef, correlate, cov, diff, digitize, ediff1d, gradient, histogram,
-                      histogram_bin_edges, interp, iscomplexobj, isrealobj, nan_to_num, real_if_close, trapezoid,
-                      unwrap)
+from ._methods import _masked_aware
+from ._numers import (convolve, corrcoef, correlate, cov, digitize, ediff1d, histogram, histogram_bin_edges, interp,
+                      iscomplexobj, isrealobj, nan_to_num, real_if_close, trapezoid, unwrap)
+
+diff, gradient = _masked_aware(_n.diff), _masked_aware(_n.gradient)
 
 
 def isclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
@@ -25,11 +27,11 @@ def array_equiv(a1, a2):
 def _unary(kind):
     def f(x, out=None):
         return _n._unary(kind, x, out=out)
-    f.__name__ = kind
+    f.__name__ = f.__qualname__ = kind
     return f
 
 
-isposinf, isneginf, fix = _unary("isposinf"), _unary("isneginf"), _unary("fix")
+isposinf, isneginf, fix = _unary("isposinf"), _unary("isneginf"), _masked_aware(_unary("fix"))
 
 
 def sinc(x):
@@ -57,27 +59,22 @@ def angle(z, deg=False):
 
 
 def real(val):
-    if isinstance(val, _n.Array):  # no conversion to make: skip the import
+    if isinstance(val, (_n.Array, int, float, complex)):  # a number stays a number, as in NumPy
         return val.real
     from . import asarray
     return asarray(val).real
 
 
 def imag(val):
-    if isinstance(val, _n.Array):
+    if isinstance(val, (_n.Array, int, float, complex)):
         return val.imag
     from . import asarray
     return asarray(val).imag
 
 
 def histogramdd(sample, bins=10, range=None, density=None, weights=None):
-    from . import asarray
-    s = asarray(sample)
-    cols = [s[:, k] for k in builtins_range(s.shape[1])] if s.ndim == 2 else list(sample)
-    if isinstance(bins, (int, str)):
-        bins = [bins] * len(cols)
     range = None if range is None else list(range)
-    return _n._histogramdd(cols, list(bins), range, bool(density), weights)
+    return _n._histogramdd(sample, bins, range, bool(density), weights)
 
 
 def histogram2d(x, y, bins=10, range=None, density=None, weights=None):

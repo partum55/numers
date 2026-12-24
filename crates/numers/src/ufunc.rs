@@ -518,7 +518,7 @@ macro_rules! ufuncs {
     };
     // Functions of some 2 to 10 ns an element: threads from fewer elements.
     (@loop $op:ident one_fp_slow $f:expr) => {
-        |c| crate::kernels::ufunc_loops::one_fp_grain::<T, _>(c, #[inline(always)] |x| ($f)(x), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o), crate::kernels::walk::SLOW_GRAIN)
+        |c| crate::kernels::ufunc_loops::one_fp_grain::<T, _>(c, #[inline(always)] |x| ($f)(x), None, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o), crate::kernels::walk::SLOW_GRAIN)
     };
     // Through the C library, some 10 ns an element: threads from fewer elements.
     (@loop $op:ident two_fp_slow $f:expr) => {

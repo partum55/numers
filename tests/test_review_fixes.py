@@ -100,7 +100,7 @@ def test_array_interface_that_leaves_its_buffer(more):
 
 def test_array_interface_without_data_on_an_object_that_is_no_buffer():
     class Nothing:
-        __array_interface__ = {"version": 3, "typestr": "|u1", "shape": (2,)}
+        __array_interface__ = {"version": 3, "typestr": "|u1", "shape": (2,)}  # noqa: RUF012
 
     with pytest.raises(ValueError, match="data"):
         nm.asarray(Nothing())

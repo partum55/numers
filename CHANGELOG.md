@@ -76,7 +76,7 @@ Python package keeps its API. It adds `numers-pyo3` for extension modules of you
 
 ### Changed
 
-- Optimized builds have less code to compile: the loop, sort and row drivers are no longer copied for every
+- Optimized builds have less code to compile: the loop and row drivers are no longer copied for every
   element type and closure they run.
 - The `AttributeError` for `object_`, `f2py`, `core`, `get_include` and `test` says why numers leaves them out.
 - Arrays pickle in native byte order, as NumPy's do.

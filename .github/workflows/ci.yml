@@ -56,6 +56,27 @@ jobs:
         if: runner.os == 'Linux'
         run: NUMERS_CPU=avx2 cargo test -p numers --release && NUMERS_CPU=generic cargo test -p numers --release
 
+  # A program with Cargo's default release profile (ThinLTO over 16 code units) must build on an
+  # ordinary machine: with rustc 1.101 one change of the radix sorts made it need more than 13 GB.
+  downstream-memory:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build a program on numers within 8 GB
+        run: |
+          cargo init -q --lib --name consumer "$RUNNER_TEMP/consumer"
+          cd "$RUNNER_TEMP/consumer"
+          sed -i "s#^\[dependencies\]#&\nnumers = { path = \"$GITHUB_WORKSPACE/crates/numers\" }#" Cargo.toml
+          cargo fetch -q
+          group=/sys/fs/cgroup/consumer
+          sudo mkdir $group
+          echo 8G | sudo tee $group/memory.max
+          echo 0 | sudo tee $group/memory.swap.max
+          echo $$ | sudo tee $group/cgroup.procs
+          cargo build --release
+          echo "peak $(( $(cat $group/memory.peak) / 1048576 )) MB"
+
   # Undefined behaviour in the storage that arrays share, which views and exports lean on.
   miri:
     runs-on: ubuntu-latest
@@ -147,11 +168,9 @@ jobs:
         python: ["3.12", "3.14"] # the oldest, and the first whose calls borrow references
     runs-on: ubuntu-latest
     env:
-      # "off", not "false": "false" still runs ThinLTO across the code units, and with it the runner
-      # died of the build. Two jobs keep fewer code units in memory at once.
+      # "off" as for the Rust tests: "false" still runs ThinLTO across the code units.
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

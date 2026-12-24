@@ -5,12 +5,16 @@
 //! which numers keeps as `float64`.
 //!
 //! ```
+//! use numers::reduce::ReduceOptions;
+//! use numers::ufunc::Ufunc;
 //! use numers::{Array, DType};
 //!
 //! let a = Array::from_strs(&["0.1", "0.2"], &[2])?.astype(DType::F128)?;
-//! assert_eq!(a.to_strings()?, ["0.1", "0.2"]);
-//! let sum = a.sum()?;
-//! assert_eq!(sum.to_strings()?, ["0.3"]); // float64 gives 0.30000000000000004
+//! let text = |a: &Array| a.astype(DType::Str(48))?.to_strings();
+//! assert_eq!(text(&a)?, ["0.1", "0.2"]);
+//! let sum = Ufunc::Add.reduce(&a, None, ReduceOptions::default())?;
+//! // 34 digits where float64 gives 0.30000000000000004.
+//! assert_eq!(text(&sum)?, ["0.30000000000000000000000000000000004"]);
 //! # Ok::<(), numers::Error>(())
 //! ```
 

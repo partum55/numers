@@ -261,6 +261,9 @@ fn texts(a: &Array, shape: &[usize]) -> Result<Texts> {
             t.chars.extend(v.chars().map(u32::from));
             t.ends.push(t.chars.len());
         }
+    } else if let Some(rows) = Rows::of(a)? {
+        t.reserve(a.len())?;
+        rows.iter().for_each(|x| t.push(x));
     } else {
         let str = matches!(a.dtype(), DType::Str(_));
         for b in a.try_element_bytes()? {
@@ -271,6 +274,71 @@ fn texts(a: &Array, shape: &[usize]) -> Result<Texts> {
     t.index = index;
     t.len = shape.iter().product();
     Ok(t)
+}
+
+/// The strings of a `str_` array where they lie, for the usual array: contiguous, in native byte
+/// order, and not of width 0.
+pub(crate) struct Rows {
+    units: Array,
+    width: usize,
+}
+
+impl Rows {
+    pub(crate) fn of(a: &Array) -> Result<Option<Rows>> {
+        let DType::Str(width @ 1..) = a.dtype() else {
+            return Ok(None);
+        };
+        if a.ndim() == 0 || a.is_empty() || !a.dtype().is_native() || !a.is_c_contiguous() {
+            return Ok(None);
+        }
+        Ok(Some(Rows {
+            units: a.view_as(DType::U32)?,
+            width: width as usize,
+        }))
+    }
+
+    /// Each string without its padding.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u32]> + Clone {
+        let units: &[u32] = self.units.as_slice().expect("contiguous code units");
+        units.chunks_exact(self.width).map(unpadded)
+    }
+}
+
+/// `t` without the zeros at its end.
+#[inline]
+fn unpadded(t: &[u32]) -> &[u32] {
+    let mut n = t.len();
+    while n > 0 && t[n - 1] == 0 {
+        n -= 1;
+    }
+    &t[..n]
+}
+
+/// A `str_` array of `shape` of `n` strings `width` wide, which `write` puts into zeros.
+pub(crate) fn written(
+    shape: &[usize],
+    n: usize,
+    width: usize,
+    write: impl FnOnce(std::slice::ChunksExactMut<'_, u32>),
+) -> Result<Array> {
+    let to = Kind::Str.dtype(width)?;
+    let width = width_of(to);
+    crate::memory::check(n, width.saturating_mul(4))?;
+    let mut v = vec![0u32; n * width];
+    write(v.chunks_exact_mut(width));
+    let flat = Array::from_vec(v, &[n * width])?;
+    flat.view_as(to)?.reshape(shape).ok_or(Error::InvalidValue)
+}
+
+/// Copies the few characters of `from` to the start of `to`: sooner than a call would.
+#[inline]
+pub(crate) fn put(to: &mut [u32], from: &[u32]) {
+    if from.len() > 32 {
+        return to[..from.len()].copy_from_slice(from);
+    }
+    for (o, &c) in to.iter_mut().zip(from) {
+        *o = c;
+    }
 }
 
 /// Appends the characters of the element `b` of a `str_` array (`str`) or a `bytes_` one.
@@ -298,6 +366,9 @@ fn each_text(
     if a.shape() != shape || a.dtype().is_vstring() {
         let t = texts(a, shape)?;
         return t.iter().enumerate().try_for_each(|(i, t)| f(i, t));
+    }
+    if let Some(rows) = Rows::of(a)? {
+        return rows.iter().enumerate().try_for_each(|(i, t)| f(i, t));
     }
     let str = matches!(a.dtype(), DType::Str(_));
     let mut buf = Vec::new();
@@ -794,8 +865,7 @@ pub fn strip(a: &Array, chars: Option<&Array>, side: Side) -> Result<Array> {
         Error::value("Can only strip null values that are strings or NaN-like values")
     })?;
     let chars = chars.map(|c| texts(c, &shape)).transpose()?;
-    let mut out = Texts::with_capacity(shape.iter().product());
-    each_text(a, &shape, |i, t| {
+    let stripped = |i: usize, t: &[u32]| {
         let gone = |c: &u32| match &chars {
             Some(set) => set[i].contains(c),
             None => has(kind, Class::Space, *c),
@@ -808,7 +878,21 @@ pub fn strip(a: &Array, chars: Option<&Array>, side: Side) -> Result<Array> {
             Side::Left => t.len(),
             _ => t.iter().rposition(|c| !gone(c)).map_or(from, |p| p + 1),
         };
-        out.push(&t[from..to.max(from)]);
+        from..to.max(from)
+    };
+    if a.shape() == shape
+        && !chars_in.dtype().is_vstring()
+        && let Some(rows) = Rows::of(a)?
+    {
+        return written(&shape, a.len(), rows.width, |out| {
+            for (i, (t, o)) in rows.iter().zip(out).enumerate() {
+                put(o, &t[stripped(i, t)]);
+            }
+        });
+    }
+    let mut out = Texts::with_capacity(shape.iter().product());
+    each_text(a, &shape, |i, t| {
+        out.push(&t[stripped(i, t)]);
         Ok(())
     })?;
     strings(
@@ -938,6 +1022,24 @@ pub fn zfill(a: &Array, width: &Array) -> Result<Array> {
     let width = ints(width, &shape, "width")?;
     let zero = u32::from(b'0');
     crate::memory::check(width.total(), 4)?;
+    if width.v.len() == 1
+        && a.shape() == shape
+        && let Some(rows) = Rows::of(a)?
+    {
+        let to = kind.room(i128::from(width[0].max(0)))?;
+        let longest = rows.iter().map(<[u32]>::len).max().unwrap_or(0);
+        return written(&shape, a.len(), longest.max(to), |out| {
+            for (t, o) in rows.iter().zip(out) {
+                let fill = to.saturating_sub(t.len());
+                o[..fill].fill(zero);
+                put(&mut o[fill..], t);
+                let sign = |c| c == u32::from(b'+') || c == u32::from(b'-');
+                if fill > 0 && t.first().is_some_and(|&c| sign(c)) {
+                    o.swap(0, fill);
+                }
+            }
+        });
+    }
     let mut out = Texts::with_capacity(width.len());
     let mut r = Text::new();
     each_text(a, &shape, |i, t| {

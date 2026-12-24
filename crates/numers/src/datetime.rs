@@ -913,11 +913,68 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
     };
     let (u, v) = (unit_of(from), unit_of(to));
     let ints = src.view_as(DType::I64)?;
+    if let Some(r) = rescaled(&ints, u, v, matches!(from, DType::Datetime(_)))? {
+        return r.view_as(to);
+    }
     let mut out = Vec::with_capacity(src.len());
     for x in ints.values::<i64>()? {
         out.push(convert(x, u, v)?);
     }
     Array::from_vec(out, src.shape())?.view_as(to)
+}
+
+/// The counts `x` of `from` in units of `to`, rounded down, where one unit is a whole number of the
+/// others; `None` for other units and for counts that may not fit.
+fn rescaled(x: &Array, from: TimeUnit, to: TimeUnit, dated: bool) -> Result<Option<Array>> {
+    // Weeks of datetimes are left to the calendar, like months.
+    let first = if dated { Day } else { Week };
+    let plain = |u: TimeUnit| u.base >= first && u.base < Generic;
+    if !plain(from) || !plain(to) {
+        return Ok(None);
+    }
+    let Some(steps) = factor(from.base.min(to.base), from.base.max(to.base)) else {
+        return Ok(None);
+    };
+    let (up, down) = match from.base <= to.base {
+        true => (steps, 1),
+        false => (1, steps),
+    };
+    let up = up.checked_mul(from.count.into());
+    let down = down.checked_mul(to.count.into());
+    let (Some(up), Some(down)) = (up, down) else {
+        return Ok(None);
+    };
+    let g = gcd(up, down);
+    let (Ok(up), Ok(down)) = (i64::try_from(up / g), i64::try_from(down / g)) else {
+        return Ok(None);
+    };
+    let nat = |v: i64, r: i64| if v == NAT { NAT } else { r };
+    if down == 1 {
+        let most = i64::MAX / up;
+        return x.map_binary_checked(
+            &Array::from_scalar(Scalar::I64(up))?,
+            |v, up| nat(v, v.wrapping_mul(up)),
+            |v, _, _| (v == NAT) | (v <= most) & (v >= -most),
+        );
+    }
+    if up != 1 {
+        return Ok(None);
+    }
+    // Floats divide several at a time. The quotient of whole numbers below 2**52 does not round
+    // up to the next whole number, as it is at least one part in 2**52 below that.
+    const EXACT: i64 = 1 << 52;
+    let down = Array::from_scalar(Scalar::I64(down))?;
+    let quick = x.map_binary_checked(
+        &down,
+        |v: i64, down: i64| nat(v, (v as f64 / down as f64).floor() as i64),
+        |v, _, _| (v == NAT) | (v < EXACT) & (v > -EXACT),
+    )?;
+    match quick {
+        Some(r) => Ok(Some(r)),
+        None => x
+            .map_binary(&down, |v: i64, down: i64| nat(v, v.div_euclid(down)))
+            .map(Some),
+    }
 }
 
 /// How long NumPy makes the text of a datetime in `base`, without a time zone.
@@ -1077,13 +1134,21 @@ fn operand(i: &Input) -> Result<Array> {
     }
 }
 
-/// The values of `a` broadcast to `shape`, in C order: times in the unit of `to`, numbers as
-/// `i64`.
+/// The values of `a` as `i64`: times in the unit of `to`, numbers as they are.
+fn counts(a: &Array, to: Option<DType>) -> Result<Array> {
+    match to {
+        Some(t) => cast(a, t)?.view_as(DType::I64),
+        None => a.astype(DType::I64),
+    }
+}
+
+/// [`counts`] broadcast to `shape`, in C order.
 fn ints(a: &Array, to: Option<DType>, shape: &[usize]) -> Result<Vec<i64>> {
-    let a = match to {
-        Some(t) => cast(a, t)?.view_as(DType::I64)?,
-        None => a.astype(DType::I64)?,
-    };
+    spread(&counts(a, to)?, shape)
+}
+
+/// The values of `a`, an `i64` array, broadcast to `shape`, in C order.
+fn spread(a: &Array, shape: &[usize]) -> Result<Vec<i64>> {
     a.broadcast_to(shape)?.to_vec().ok_or(Error::InvalidValue)
 }
 
@@ -1134,22 +1199,44 @@ fn no_loop(op: Ufunc, arrays: &[Array]) -> Error {
 }
 
 /// `f` on pairs of values, with NaT in where either is NaT.
-fn pairs(x: &[i64], y: &[i64], f: impl Fn(i64, i64) -> i64) -> Vec<i64> {
-    let f = |(&a, &b)| if a == NAT || b == NAT { NAT } else { f(a, b) };
-    x.iter().zip(y).map(f).collect()
+fn pairs(x: &Array, y: &Array, f: impl Fn(i64, i64) -> i64 + Sync) -> Result<Array> {
+    x.map_binary(y, |a, b| {
+        let v = f(a, b);
+        if (a == NAT) | (b == NAT) { NAT } else { v }
+    })
 }
 
-/// `f` on pairs of values as [`pairs`] does; a result that does not fit, or lands on NaT, is
-/// NumPy's `OverflowError`.
-fn checked_pairs(x: &[i64], y: &[i64], f: impl Fn(i64, i64) -> Option<i64>) -> Result<Vec<i64>> {
-    let f = |(&a, &b)| {
-        if a == NAT || b == NAT {
-            Ok(NAT)
-        } else {
-            f(a, b).filter(|&v| v != NAT).ok_or(Error::Overflow)
-        }
-    };
-    x.iter().zip(y).map(f).collect()
+/// `f` on pairs of values as [`pairs`] does; a result that `fits` says is too big, or that lands
+/// on NaT, is NumPy's `OverflowError`.
+fn checked_pairs(
+    x: &Array,
+    y: &Array,
+    f: impl Fn(i64, i64) -> i64 + Sync,
+    fits: impl Fn(i64, i64, i64) -> bool + Sync,
+) -> Result<Array> {
+    let nat = |a, b| (a == NAT) | (b == NAT);
+    let r = x.map_binary_checked(
+        y,
+        |a, b| {
+            let v = f(a, b);
+            if nat(a, b) { NAT } else { v }
+        },
+        |a, b, v| nat(a, b) | (fits(a, b, v) & (v != NAT)),
+    )?;
+    r.ok_or(Error::Overflow)
+}
+
+/// `test` on pairs of values, `of_nat` where either is NaT.
+fn compared(
+    x: &Array,
+    y: &Array,
+    of_nat: bool,
+    test: impl Fn(i64, i64) -> bool + Sync,
+) -> Result<Array> {
+    x.map_binary(y, |a: i64, b: i64| {
+        let nat = (a == NAT) | (b == NAT);
+        RawBool::from(nat & of_nat | !nat & test(a, b))
+    })
 }
 
 /// `op` on operands of which at least one is of this family and none a string or record;
@@ -1177,11 +1264,15 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
         Array::from_vec(v, &shape)
     };
     if let [a] = arrays.as_slice() {
-        let x = ints(a, Some(a.dtype()), &shape)?;
         let delta = matches!(kinds[0], Some(Delta(_)));
+        let own = counts(a, Some(a.dtype()))?;
+        match op {
+            Ufunc::Isnan => return own.map_unary(|v: i64| RawBool::from(v == NAT)),
+            Ufunc::Isfinite => return own.map_unary(|v: i64| RawBool::from(v != NAT)),
+            _ => {}
+        }
+        let x = spread(&own, &shape)?;
         return match op {
-            Ufunc::Isnan => truth(x.iter().map(|&v| v == NAT).collect()),
-            Ufunc::Isfinite => truth(x.iter().map(|&v| v != NAT).collect()),
             Ufunc::Isinf => truth(vec![false; x.len()]),
             Ufunc::Negative if delta => {
                 done(x.iter().map(|v| v.wrapping_neg()).collect(), a.dtype())
@@ -1211,13 +1302,16 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
     };
     let both = |u: TimeUnit, v: TimeUnit, strict: bool| common_unit(u, v, strict);
     // The two operands as counts of one unit, which the result has unless said otherwise.
-    let joined = |w: TimeUnit| -> Result<(Vec<i64>, Vec<i64>)> {
+    let joined = |w: TimeUnit| -> Result<(Array, Array)> {
         let to = |k: Kind| match k {
             Date(_) => Some(DType::Datetime(w)),
             Delta(_) => Some(DType::Timedelta(w)),
             _ => None,
         };
-        Ok((ints(a, to(ka), &shape)?, ints(b, to(kb), &shape)?))
+        Ok((counts(a, to(ka))?, counts(b, to(kb))?))
+    };
+    let spread_out = |(x, y): (Array, Array)| -> Result<(Vec<i64>, Vec<i64>)> {
+        Ok((spread(&x, &shape)?, spread(&y, &shape)?))
     };
     // Which pairs of kinds `op` takes, and in which unit.
     let unit = match (ka, kb) {
@@ -1228,36 +1322,22 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
         (Delta(u), Int) | (Int, Delta(u)) => Some((u, false, false)),
         _ => None,
     };
-    let compare: Option<fn(&i64, &i64) -> bool> = match op {
-        Ufunc::Equal => Some(i64::eq),
-        Ufunc::NotEqual => Some(i64::ne),
-        Ufunc::Less => Some(i64::lt),
-        Ufunc::LessEqual => Some(i64::le),
-        Ufunc::Greater => Some(i64::gt),
-        Ufunc::GreaterEqual => Some(i64::ge),
-        _ => None,
-    };
     let date_and_date = matches!((ka, kb), (Date(_), Date(_)));
     let date_and_int = matches!((ka, kb), (Date(_), Int) | (Int, Date(_)));
     let date_and_delta = matches!((ka, kb), (Date(_), Delta(_)) | (Delta(_), Date(_)));
-    if let Some(keep) = compare {
+    if op.compares() {
         let Some((w, _, _)) = unit.filter(|_| !date_and_delta && !date_and_int) else {
             return Err(refuse());
         };
         let (x, y) = joined(w)?;
-        let ne = op == Ufunc::NotEqual;
-        let found = x.iter().zip(&y);
-        return truth(
-            found
-                .map(|(p, q)| {
-                    if *p == NAT || *q == NAT {
-                        ne
-                    } else {
-                        keep(p, q)
-                    }
-                })
-                .collect(),
-        );
+        return match op {
+            Ufunc::Equal => compared(&x, &y, false, |p, q| p == q),
+            Ufunc::NotEqual => compared(&x, &y, true, |p, q| p != q),
+            Ufunc::Less => compared(&x, &y, false, |p, q| p < q),
+            Ufunc::LessEqual => compared(&x, &y, false, |p, q| p <= q),
+            Ufunc::Greater => compared(&x, &y, false, |p, q| p > q),
+            _ => compared(&x, &y, false, |p, q| p >= q),
+        };
     }
     match op {
         Ufunc::LogicalAnd | Ufunc::LogicalOr | Ufunc::LogicalXor
@@ -1309,31 +1389,30 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
             } else {
                 DType::Timedelta(w)
             };
-            let v = match op {
-                Ufunc::Add => checked_pairs(&x, &y, i64::checked_add)?,
-                Ufunc::Subtract => checked_pairs(&x, &y, i64::checked_sub)?,
+            match op {
+                // The sum has the sign of an operand unless it overflowed.
+                Ufunc::Add => {
+                    checked_pairs(&x, &y, i64::wrapping_add, |p, q, v| (p ^ v) & (q ^ v) >= 0)
+                }
+                Ufunc::Subtract => {
+                    checked_pairs(&x, &y, i64::wrapping_sub, |p, q, v| (p ^ q) & (p ^ v) >= 0)
+                }
                 Ufunc::Maximum => pairs(&x, &y, i64::max),
                 Ufunc::Minimum => pairs(&x, &y, i64::min),
-                _ => {
-                    let max = op == Ufunc::Fmax;
-                    let f = |(&p, &q): (&i64, &i64)| match (p == NAT, q == NAT) {
-                        (true, _) => q,
-                        (_, true) => p,
-                        _ if max => p.max(q),
-                        _ => p.min(q),
-                    };
-                    x.iter().zip(&y).map(f).collect()
-                }
-            };
-            done(v, to)
+                // NaT is the least of all.
+                Ufunc::Fmax => x.map_binary(&y, i64::max),
+                _ => x.map_binary(&y, |p: i64, q: i64| {
+                    let least = p.min(q);
+                    if least == NAT { p.max(q) } else { least }
+                }),
+            }?
+            .view_as(to)
         }
         Ufunc::Multiply => match (ka, kb) {
             (Delta(u), Int) | (Int, Delta(u)) => {
                 let (x, y) = joined(u)?;
-                done(
-                    checked_pairs(&x, &y, i64::checked_mul)?,
-                    DType::Timedelta(u),
-                )
+                let fits = |p: i64, q: i64, _| p.checked_mul(q).is_some();
+                checked_pairs(&x, &y, i64::wrapping_mul, fits)?.view_as(DType::Timedelta(u))
             }
             (Delta(u), Float) | (Float, Delta(u)) => {
                 let (t, f) = if matches!(ka, Delta(_)) {
@@ -1353,7 +1432,7 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
             let floor = op == Ufunc::FloorDivide;
             match (ka, kb) {
                 (Delta(u), Delta(v)) => {
-                    let (x, y) = joined(both(u, v, true)?)?;
+                    let (x, y) = spread_out(joined(both(u, v, true)?)?)?;
                     let w = both(u, v, true)?;
                     let nat = |p: i64, q: i64| p == NAT || q == NAT;
                     let it = x.iter().zip(&y);
@@ -1408,7 +1487,7 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                 }
                 // NumPy divides timedeltas by integers, not by `bool`.
                 (Delta(u), Int) if op != Ufunc::Remainder && !b.dtype().is_bool() => {
-                    let (x, y) = joined(u)?;
+                    let (x, y) = spread_out(joined(u)?)?;
                     if y.contains(&0) {
                         report(FpFlags::DIVIDE, "divide")?;
                     }
@@ -1467,9 +1546,8 @@ fn unit_of(d: DType) -> TimeUnit {
 }
 
 /// `f` of every value of `a`, as an `i64` array of its shape.
-fn mapped(a: &Array, f: impl Fn(i64) -> i64) -> Result<Array> {
-    let v: Vec<i64> = a.view_as(DType::I64)?.to_vec().ok_or(Error::InvalidValue)?;
-    Array::from_vec(v.into_iter().map(f).collect(), a.shape())
+fn mapped(a: &Array, f: impl Fn(i64) -> i64 + Sync) -> Result<Array> {
+    a.view_as(DType::I64)?.map_unary(f)
 }
 
 /// `f` of the values of two `i64` arrays of one shape.
@@ -1492,6 +1570,24 @@ fn wide_sums(x: &Array, f: impl Fn(&Array) -> Result<Array>) -> Result<(Vec<usiz
     let wide = p.into_iter().zip(q);
     let wide = wide.map(|(p, q)| (i128::from(p) << 32) + i128::from(q));
     Ok((hi.shape().to_vec(), wide.collect()))
+}
+
+/// Whether the numbers of `x`, all of them added up as `opts` says, are neither NaT nor so big that
+/// a sum may not fit.
+fn few(x: &Array, opts: &ReduceOptions<'_>) -> Result<bool> {
+    if x.is_empty() || opts.where_.is_some() || opts.initial.is_some() {
+        return Ok(false);
+    }
+    let edge = |what| crate::reduce::reduce(x, what, None, false, 0)?.get_scalar(&[]);
+    let (least, most) = (
+        edge(Reduction::Min)?.to_i64(),
+        edge(Reduction::Max)?.to_i64(),
+    );
+    let (Some(least), Some(most)) = (least, most) else {
+        return Ok(false);
+    };
+    let biggest = u128::from(least.unsigned_abs().max(most.unsigned_abs()));
+    Ok(least != NAT && biggest * (x.len() as u128) < i64::MAX as u128)
 }
 
 /// `what` over `axes` of an array of this family. NaT wins `min`, `max`, `sum` and `mean`, and
@@ -1549,6 +1645,13 @@ pub(crate) fn reduce(
             Argmin,
             num,
         )?,
+        Sum | Mean if !dated && few(&x, &num)? => {
+            let s = run(&x, Sum, num.dup())?;
+            match (what, a.len() / s.len()) {
+                (Mean, each) => mapped(&s, |s| s / each as i64)?,
+                _ => s,
+            }
+        }
         Sum | Mean if !dated => {
             let zeroed = mapped(a, |v| if v == NAT { 0 } else { v })?;
             let plain = ReduceOptions {
@@ -1781,6 +1884,105 @@ fn lossless(m: Moment) -> TimeBase {
     }
 }
 
+/// What [`datetime_as_string`] writes of `a` in `unit`, `width` characters each, digit by digit:
+/// `None` for units without days or finer than nanoseconds, and for years of other than four digits.
+fn plain_texts(a: &Array, unit: TimeUnit, utc: bool, width: u32) -> Result<Option<Array>> {
+    // NumPy writes weeks as the days they are, not the first day of their week.
+    let unit = match unit.base {
+        Week => TimeUnit {
+            base: Day,
+            count: 1,
+        },
+        _ => unit,
+    };
+    if !(Day..=Nano).contains(&unit.base) {
+        return Ok(None);
+    }
+    let steps = |coarse| factor(coarse, unit.base).map_or(1, |n| n as i64);
+    let per_day = steps(Day);
+    let per_second = if unit.base > Second { steps(Second) } else { 1 };
+    let seconds_each = match unit.base {
+        Hour => 3600,
+        Minute => 60,
+        _ => 1,
+    };
+    let to = DType::Str(width);
+    let (size, z) = (to.size(), utc && unit.base >= Hour);
+    let total = a.len().saturating_mul(size);
+    crate::memory::fits::<u8>(total)?;
+    let values = ints(a, Some(DType::Datetime(unit)), a.shape())?;
+    let mut bytes = vec![0u8; total];
+    let two = |at: &mut [u8], n: i64| {
+        at[0] = b'0' + (n / 10) as u8;
+        at[1] = b'0' + (n % 10) as u8;
+    };
+    for (&v, out) in values.iter().zip(bytes.chunks_exact_mut(size)) {
+        // The longest is `2000-01-01T00:00:00.000000000Z`.
+        let mut text = [0u8; 32];
+        if v == NAT {
+            text[..3].copy_from_slice(b"NaT");
+        } else {
+            let Some(n) = v.checked_mul(unit.count.into()) else {
+                return Ok(None);
+            };
+            // A day of the calendar as in `civil_from_days`, in 64 bits.
+            let days = n.div_euclid(per_day);
+            if !(-720_000..=2_940_000).contains(&days) {
+                return Ok(None);
+            }
+            let z0 = days + 719_468;
+            let (era, doe) = (z0.div_euclid(146_097), z0.rem_euclid(146_097));
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let month = if mp < 10 { mp + 3 } else { mp - 9 };
+            let year = yoe + era * 400 + i64::from(month <= 2);
+            if !(0..=9999).contains(&year) {
+                return Ok(None);
+            }
+            two(&mut text[0..], year / 100);
+            two(&mut text[2..], year % 100);
+            text[4] = b'-';
+            two(&mut text[5..], month);
+            text[7] = b'-';
+            two(&mut text[8..], doy - (153 * mp + 2) / 5 + 1);
+            let mut end = 10;
+            if unit.base >= Hour {
+                let rest = n.rem_euclid(per_day);
+                let (second, mut part) = (rest / per_second * seconds_each, rest % per_second);
+                text[10] = b'T';
+                two(&mut text[11..], second / 3600);
+                end = 13;
+                if unit.base >= Minute {
+                    text[13] = b':';
+                    two(&mut text[14..], second / 60 % 60);
+                    end = 16;
+                }
+                if unit.base >= Second {
+                    text[16] = b':';
+                    two(&mut text[17..], second % 60);
+                    end = 19;
+                }
+                if unit.base > Second {
+                    text[19] = b'.';
+                    end = 20 + 3 * (unit.base as usize - Second as usize);
+                    for digit in text[20..end].iter_mut().rev() {
+                        *digit = b'0' + (part % 10) as u8;
+                        part /= 10;
+                    }
+                }
+            }
+            if z {
+                text[end] = b'Z';
+            }
+        }
+        for (code, &c) in out.chunks_exact_mut(4).zip(&text) {
+            code.copy_from_slice(&u32::from(c).to_ne_bytes());
+        }
+    }
+    Array::from_bytes(to, a.shape(), &bytes).map(Some)
+}
+
 /// `numpy.datetime_as_string`: the datetimes of `a` as ISO 8601 text, in their own unit, in
 /// `unit` (a base such as `h`, cast from theirs by `casting`) or, for `auto`, in the finest that
 /// each needs. `utc` adds `Z` to times of day.
@@ -1829,6 +2031,9 @@ pub fn datetime_as_string(
         None => iso_len(own.base),
     };
     crate::memory::fits::<String>(a.len())?;
+    if !auto && let Some(texts) = plain_texts(a, to.unwrap_or(own), utc, width)? {
+        return Ok(texts);
+    }
     let mut texts = Vec::with_capacity(a.len());
     let mut done = Ok(());
     a.for_each_scalar(|_, s| {

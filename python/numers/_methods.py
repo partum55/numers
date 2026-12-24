@@ -145,6 +145,8 @@ around = round
 
 def _of_plain_matrix(a, name, *args):
     """``a.name(*args)``, but of a matrix the plain array's: NumPy's function gives it 1-D (or a scalar)."""
+    if type(a) is _n.Array:  # the common case, without the import
+        return getattr(a, name)(*args)
     from . import matrix
     a = _a(a)
     return getattr(_n.Array, name)(a, *args) if isinstance(a, matrix) else getattr(a, name)(*args)

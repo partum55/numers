@@ -585,14 +585,22 @@ impl Array {
         {
             return Err(Error::NotAPermutation);
         }
-        let shape: Vec<_> = perm.iter().map(|&p| self.shape()[p]).collect();
-        let strides: Vec<_> = perm.iter().map(|&p| self.strides()[p]).collect();
+        let mut shape = crate::layout::Dims::filled(n, 0)?;
+        let mut strides = crate::layout::Strides::filled(n, 0)?;
+        for (i, &p) in perm.iter().enumerate() {
+            shape[i] = self.shape()[p];
+            strides[i] = self.strides()[p];
+        }
         self.view(0, &shape, &strides)
     }
 
     /// Full axis reversal transpose without copying.
     pub fn t(&self) -> Self {
-        let perm: Vec<_> = (0..self.ndim()).rev().collect();
+        let n = self.ndim();
+        let mut perm = crate::layout::Dims::filled(n, 0).expect("an array has few enough axes");
+        for (i, p) in perm.iter_mut().enumerate() {
+            *p = n - 1 - i;
+        }
         self.permute(&perm).expect("a reversal is a permutation")
     }
 

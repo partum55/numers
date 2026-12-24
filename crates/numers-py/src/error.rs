@@ -59,8 +59,14 @@ pub fn run_sized<T: Send>(
     work: usize,
     f: impl FnOnce() -> numers::Result<T> + Send,
 ) -> PyResult<numers::Result<T>> {
-    // With all errors ignored the loops need not look for any.
-    let action = match work >= LOOK_AHEAD && crate::options::all_ignored(py)? {
+    // A view does no arithmetic, so has no floating point errors to catch.
+    if work == 0 {
+        return Ok(f());
+    }
+    // With all errors ignored the loops need not look for any. A call of unknown size does not
+    // look either: most are small, for which looking costs more than it saves.
+    let sized = (LOOK_AHEAD..usize::MAX).contains(&work);
+    let action = match sized && crate::options::all_ignored(py)? {
         true => ErrAction::Ignore,
         false => ErrAction::Warn,
     };

@@ -46,10 +46,28 @@ pub fn axis_order(ndim: usize, strides: &[&[isize]]) -> [usize; MAX_NDIM] {
 pub(crate) fn walk<const N: usize>(
     shape: &[usize],
     strides: [&[isize]; N],
-    run: impl FnMut([isize; N], usize, [isize; N]),
+    mut run: impl FnMut([isize; N], usize, [isize; N]),
 ) {
+    if let Some((n, step)) = flat(shape, strides) {
+        if n > 0 {
+            run([0; N], n, step);
+        }
+        return;
+    }
     if let Some(plan) = Plan::new(shape, strides) {
         plan.range(0, plan.len(), run);
+    }
+}
+
+/// The length and steps of a walk of at most one axis, without a [`Plan`], which sets up room
+/// for every axis there could be; `None` for more axes.
+#[inline(always)]
+fn flat<const N: usize>(shape: &[usize], strides: [&[isize]; N]) -> Option<(usize, [isize; N])> {
+    match *shape {
+        [] => Some((1, [0; N])),
+        [1] => Some((1, [0; N])),
+        [n] => Some((n, strides.map(|s| s[0]))),
+        _ => None,
     }
 }
 
@@ -103,6 +121,20 @@ pub(crate) unsafe fn walk_par_grain<const N: usize>(
     grain: usize,
     run: impl Fn([isize; N], usize, [isize; N]),
 ) {
+    if let Some((n, step)) = flat(shape, strides) {
+        if n == 0 {
+            return;
+        }
+        if n > 1 && step[..outs].contains(&0) {
+            return run([0; N], n, step);
+        }
+        // SAFETY: as the caller promises.
+        return unsafe {
+            crate::kernels::par::pieces(n, grain, |from, to| {
+                run(step.map(|s| s * from as isize), to - from, step)
+            })
+        };
+    }
     let Some(plan) = Plan::new(shape, strides) else {
         return;
     };

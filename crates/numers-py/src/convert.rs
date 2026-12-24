@@ -1190,9 +1190,9 @@ pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
     if let Ok(s) = k.cast::<PySlice>() {
         let part = |name| -> PyResult<Option<isize>> { s.getattr(name)?.extract() };
         return Ok(IndexItem::Slice {
-            start: part("start")?,
-            stop: part("stop")?,
-            step: part("step")?,
+            start: part(pyo3::intern!(py, "start"))?,
+            stop: part(pyo3::intern!(py, "stop"))?,
+            step: part(pyo3::intern!(py, "step"))?,
         });
     }
     let integral = !k.is_instance_of::<PyFloat>()

@@ -1630,23 +1630,25 @@ pub fn arcsin(x: f64) -> f64 {
     } else {
         0.25
     };
-    let near = s_ + s_ * asin_r(s_ * s_);
+    // One `asin_r`, one square root and one division for both forms: each lane picks its
+    // argument first, so that the values are those of computing every form.
     let b = if small { 0.75 } else { a };
-    let z = (1.0 - b) * 0.5;
-    let s = z.sqrt();
+    let z_far = (1.0 - b) * 0.5;
+    let z = if small { s_ * s_ } else { z_far };
     let r = asin_r(z);
+    // Beyond ±1 the root of 1 - |x|, NaN with the invalid error of sqrt.
+    let root = (if inside { z } else { 1.0 - f64::from_bits(abs) }).sqrt();
+    let near = s_ + s_ * r;
+    let s = root;
     let steep = PIO2_HI - (2.0 * (s + s * r) - PIO2_LO);
     let f = f64::from_bits(s.to_bits() & 0xffff_ffff_0000_0000);
-    let c = (z - f * f) / (s + f);
+    // Small lanes and ±1, where s may be 0, divide by 1 instead: no error from a value not used.
+    let c = (z - f * f) / if small || !inside { 1.0 } else { s + f };
     let mid = 0.5 * PIO2_HI - (2.0 * s * r - (PIO2_LO - 2.0 * c) - (0.5 * PIO2_HI - 2.0 * f));
     let far = if b >= 0.975 { steep } else { mid };
     let v = if small { near } else { far };
-    // ±1 give ±pi/2; beyond, NaN with the invalid error of sqrt, and NaN quietly.
-    let edge = if one {
-        PIO2_HI
-    } else {
-        (1.0 - f64::from_bits(abs)).sqrt()
-    };
+    // ±1 give ±pi/2.
+    let edge = if one { PIO2_HI } else { root };
     let v = if inside { v } else { edge };
     let v = v + if tiny { f64::from_bits(abs) } else { 0.0 };
     f64::from_bits(v.to_bits() | (x.to_bits() & (1 << 63)))
@@ -1671,26 +1673,29 @@ pub fn arccos(x: f64) -> f64 {
     } else {
         0.25
     };
-    let near = PIO2_HI - (s_ - (PIO2_LO - s_ * asin_r(s_ * s_)));
+    // One `asin_r`, one square root and one division for both forms, as in [`arcsin`].
     let b = if small { 0.75 } else { a };
-    let z = (1.0 - b) * 0.5;
-    let s = z.sqrt();
+    let z_far = (1.0 - b) * 0.5;
+    let z = if small { s_ * s_ } else { z_far };
     let r = asin_r(z);
+    // Beyond ±1 the root of 1 - |x|, NaN with the invalid error of sqrt.
+    let s = (if inside { z } else { 1.0 - f64::from_bits(abs) }).sqrt();
+    let near = PIO2_HI - (s_ - (PIO2_LO - s_ * r));
     // x below -1/2: pi - 2 asin(s).
     let w = r * s - PIO2_LO;
     let below = 2.0 * (PIO2_HI - (s + w));
-    // x above 1/2: 2 asin(s), with s in two parts.
+    // x above 1/2: 2 asin(s), with s in two parts; small lanes and ±1 divide by 1 instead.
     let df = f64::from_bits(s.to_bits() & 0xffff_ffff_0000_0000);
-    let c = (z - df * df) / (s + df);
+    let c = (z - df * df) / if small || !inside { 1.0 } else { s + df };
     let w = r * s + c;
     let above = 2.0 * (df + w);
     let far = if negative { below } else { above };
     let v = if small { near } else { far };
-    // 1 gives 0, -1 gives pi; beyond, NaN with the invalid error of sqrt, and NaN quietly.
+    // 1 gives 0, -1 gives pi.
     let edge = if one {
         if negative { 2.0 * PIO2_HI } else { 0.0 }
     } else {
-        (1.0 - f64::from_bits(abs)).sqrt()
+        s
     };
     if inside { v } else { edge }
 }

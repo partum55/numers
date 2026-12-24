@@ -504,7 +504,13 @@ macro_rules! ufuncs {
             #[inline(always)] |x| T::trig_needs_full(x),
             #[inline(always)] |o| T::quiet(Ufunc::$op, o),
             |a, o| T::check_unary_fp(Ufunc::$op, a, o),
+            // tan, some 5 ns an element, takes threads sooner than sin and cos.
+            if Ufunc::$op == Ufunc::Tan { crate::kernels::walk::SLOW_GRAIN } else { crate::kernels::walk::GRAIN },
         )
+    };
+    // Functions of some 2 to 10 ns an element: threads from fewer elements.
+    (@loop $op:ident one_fp_slow $f:expr) => {
+        |c| crate::kernels::ufunc_loops::one_fp_grain::<T, _>(c, #[inline(always)] |x| ($f)(x), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o), crate::kernels::walk::SLOW_GRAIN)
     };
     // Through the C library, some 10 ns an element: threads from fewer elements.
     (@loop $op:ident two_fp_slow $f:expr) => {
@@ -613,7 +619,7 @@ ufuncs! {
         Divide = c"divide" two_fp Same, float, reports: T::divide;
         TrueDivide = c"true_divide" two_fp Same, float, reports: T::divide;
         FloatPower = c"float_power" two_fp_slow Same, float, reports: T::power;
-        Arctan2 = c"arctan2" two_fp Same, float, reports: T::arctan2;
+        Arctan2 = c"arctan2" two_fp_slow Same, float, reports: T::arctan2;
         Hypot = c"hypot" two_fp Same, float, reports: T::hypot;
         Copysign = c"copysign" two Same, float: T::copysign;
         Heaviside = c"heaviside" two Same, float: T::heaviside;
@@ -622,7 +628,7 @@ ufuncs! {
         Nextafter = c"nextafter" two_fp Same, float, reports: T::nextafter;
         Spacing = c"spacing" one_fp Same, float, reports: T::spacing;
         Sqrt = c"sqrt" one_fp Same, float, reports: T::sqrt;
-        Cbrt = c"cbrt" one_fp Same, float, reports: T::cbrt;
+        Cbrt = c"cbrt" one_fp_slow Same, float, reports: T::cbrt;
         Exp = c"exp" one_fp Same, float, reports: T::exp;
         Exp2 = c"exp2" one_fp Same, float, reports: T::exp2;
         Expm1 = c"expm1" one_fp Same, float, reports: T::expm1;
@@ -633,15 +639,15 @@ ufuncs! {
         Sin = c"sin" trig Same, float, reports: (T::sin_medium, T::sin);
         Cos = c"cos" trig Same, float, reports: (T::cos_medium, T::cos);
         Tan = c"tan" trig Same, float, reports: (T::tan_medium, T::tan);
-        Arcsin = c"arcsin" one_fp Same, float, reports: T::arcsin;
-        Arccos = c"arccos" one_fp Same, float, reports: T::arccos;
+        Arcsin = c"arcsin" one_fp_slow Same, float, reports: T::arcsin;
+        Arccos = c"arccos" one_fp_slow Same, float, reports: T::arccos;
         Arctan = c"arctan" one_fp Same, float, reports: T::arctan;
         Sinh = c"sinh" one_fp Same, float, reports: T::sinh;
         Cosh = c"cosh" one_fp Same, float, reports: T::cosh;
-        Tanh = c"tanh" one_fp Same, float, reports: T::tanh;
-        Arcsinh = c"arcsinh" one_fp Same, float, reports: T::arcsinh;
-        Arccosh = c"arccosh" one_fp Same, float, reports: T::arccosh;
-        Arctanh = c"arctanh" one_fp Same, float, reports: T::arctanh;
+        Tanh = c"tanh" one_fp_slow Same, float, reports: T::tanh;
+        Arcsinh = c"arcsinh" one_fp_slow Same, float, reports: T::arcsinh;
+        Arccosh = c"arccosh" one_fp_slow Same, float, reports: T::arccosh;
+        Arctanh = c"arctanh" one_fp_slow Same, float, reports: T::arctanh;
         Deg2rad = c"deg2rad" one Same, float: T::radians;
         Radians = c"radians" one Same, float: T::radians;
         Rad2deg = c"rad2deg" one Same, float: T::degrees;

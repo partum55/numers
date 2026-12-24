@@ -365,15 +365,21 @@ fn argsort_as<T: Copy + Sync, K: Key, P: Index, O: Index>(
         .enumerate()
         .map(|(i, &v)| (key(v), P::at(i)))
         .collect();
+    sort_pairs(&mut pairs);
+    for (o, (_, p)) in out.iter_mut().zip(pairs) {
+        *o = O::at(p.get());
+    }
+}
+
+/// Sorts pairs of a key and a position by the key, stably. A function of its own, compiled once
+/// for each type of key and position, not once for each element type and order.
+fn sort_pairs<K: Key, P: Index>(pairs: &mut [(K, P)]) {
     if pairs.len() <= SMALL {
         pairs.sort_unstable();
     } else {
         // Pairs of a key and a position sort no faster by comparison: the positions are
         // compared too, and a stable comparison sort moves them more.
-        sort_by(&mut pairs, |(k, _)| k, true, false);
-    }
-    for (o, (_, p)) in out.iter_mut().zip(pairs) {
-        *o = O::at(p.get());
+        sort_by(pairs, |(k, _)| k, true, false);
     }
 }
 

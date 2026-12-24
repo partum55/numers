@@ -67,6 +67,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Changed
 
+- Optimized builds have less code to compile: the loop, sort and row drivers are no longer copied for every
+  element type and closure they run.
 - The `AttributeError` for `object_`, `f2py`, `core`, `get_include` and `test` says why numers leaves them out.
 - Arrays pickle in native byte order, as NumPy's do.
 

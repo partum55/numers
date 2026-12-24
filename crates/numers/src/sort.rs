@@ -623,6 +623,26 @@ fn argsort_impl(a: &Array, axis: Option<isize>, kind: SortKind, descending: bool
     Ok(out)
 }
 
+/// Fills `pairs` with the positions and elements of `row` in sorted order, by comparison. It does
+/// not depend on the type of the indices, so it is compiled once for each element type.
+fn sort_indexed<T: Sortable>(row: &[T], pairs: &mut Vec<(usize, T)>, kind: SortKind, desc: bool) {
+    let cmp = if desc {
+        T::numpy_cmp_desc
+    } else {
+        T::numpy_cmp
+    };
+    pairs.clear();
+    pairs.extend(row.iter().copied().enumerate());
+    match kind {
+        SortKind::Quicksort | SortKind::Heapsort => {
+            pairs.sort_unstable_by(|&(ia, va), &(ib, vb)| cmp(va, vb).then_with(|| ia.cmp(&ib)));
+        }
+        SortKind::Mergesort | SortKind::Stable => {
+            pairs.sort_by(|&(_, va), &(_, vb)| cmp(va, vb));
+        }
+    }
+}
+
 /// The argsort of each row of `src` along `ax` into the C-contiguous `out` of its shape.
 fn argsort_rows<T: Sortable, O: radix::Index + Item>(
     src: &Array,
@@ -652,23 +672,7 @@ fn argsort_rows<T: Sortable, O: radix::Index + Item>(
             &mut strided[..]
         };
         if !T::radix_argsort(row, descending, dst) {
-            let cmp = if descending {
-                T::numpy_cmp_desc
-            } else {
-                T::numpy_cmp
-            };
-            pairs.clear();
-            pairs.extend(row.iter().copied().enumerate());
-            match kind {
-                SortKind::Quicksort | SortKind::Heapsort => {
-                    pairs.sort_unstable_by(|&(ia, va), &(ib, vb)| {
-                        cmp(va, vb).then_with(|| ia.cmp(&ib))
-                    });
-                }
-                SortKind::Mergesort | SortKind::Stable => {
-                    pairs.sort_by(|&(_, va), &(_, vb)| cmp(va, vb));
-                }
-            }
+            sort_indexed(row, &mut pairs, kind, descending);
             for (o, &(i, _)) in dst.iter_mut().zip(&pairs) {
                 *o = O::at(i);
             }

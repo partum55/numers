@@ -55,7 +55,7 @@ pub(crate) fn walk<const N: usize>(
         return;
     }
     if let Some(plan) = Plan::new(shape, strides) {
-        plan.range(0, plan.len(), run);
+        plan.range(0, plan.len(), &mut run);
     }
 }
 
@@ -121,6 +121,22 @@ pub(crate) unsafe fn walk_par_grain<const N: usize>(
     grain: usize,
     run: impl Fn([isize; N], usize, [isize; N]),
 ) {
+    // SAFETY: as the caller promises.
+    unsafe { walk_par_dyn(shape, strides, outs, grain, &run) }
+}
+
+/// The body of [`walk_par_grain`], compiled once for each `N` rather than for every loop: only
+/// `run`, which does a whole run of elements a call, is worth a copy of its own.
+///
+/// # Safety
+/// As for [`walk_par_grain`].
+unsafe fn walk_par_dyn<const N: usize>(
+    shape: &[usize],
+    strides: [&[isize]; N],
+    outs: usize,
+    grain: usize,
+    run: &dyn Fn([isize; N], usize, [isize; N]),
+) {
     if let Some((n, step)) = flat(shape, strides) {
         if n == 0 {
             return;
@@ -144,10 +160,10 @@ pub(crate) unsafe fn walk_par_grain<const N: usize>(
         !crate::layout::elements_distinct(1, axes)
     };
     if (0..outs).any(shared) {
-        return plan.range(0, n, run);
+        return plan.range(0, n, &mut { run });
     }
     // SAFETY: as the caller promises.
-    unsafe { crate::kernels::par::pieces(n, grain, |from, to| plan.range(from, to, &run)) };
+    unsafe { crate::kernels::par::pieces(n, grain, |from, to| plan.range(from, to, &mut { run })) };
 }
 
 /// The axes of a walk, outermost first: in the order that walks memory best, without those of
@@ -198,12 +214,8 @@ impl<const N: usize> Plan<N> {
     }
 
     /// Calls `run` for the elements from number `from` to before `to`, in the order of the walk.
-    pub(crate) fn range(
-        &self,
-        from: usize,
-        to: usize,
-        mut run: impl FnMut([isize; N], usize, [isize; N]),
-    ) {
+    /// `run` is a trait object, so that this is not compiled again for every loop.
+    fn range(&self, from: usize, to: usize, run: &mut dyn FnMut([isize; N], usize, [isize; N])) {
         let (dims, steps, inner) = (&self.dims, &self.steps, self.inner);
         let mut index = [0usize; MAX_NDIM];
         let mut at = [0isize; N];
@@ -253,6 +265,15 @@ pub fn lines<const N: usize>(
     shape: &[usize],
     strides: [&[isize]; N],
     mut run: impl FnMut(&[usize], [isize; N]),
+) {
+    lines_dyn(shape, strides, &mut run);
+}
+
+/// The body of [`lines`], compiled once for each `N`.
+fn lines_dyn<const N: usize>(
+    shape: &[usize],
+    strides: [&[isize]; N],
+    run: &mut dyn FnMut(&[usize], [isize; N]),
 ) {
     if shape.contains(&0) {
         return;

@@ -1436,6 +1436,15 @@ impl Array {
         axis: isize,
         mut f: impl FnMut(&[usize], &[T]),
     ) -> Result<()> {
+        self.for_each_row_dyn(axis, &mut f)
+    }
+
+    /// The body of [`Array::for_each_row`], compiled once for each element type.
+    fn for_each_row_dyn<T: Item>(
+        &self,
+        axis: isize,
+        f: &mut dyn FnMut(&[usize], &[T]),
+    ) -> Result<()> {
         self.check_dtype(T::DTYPE)?;
         let ax = crate::layout::resolve_axis(axis, self.ndim())?;
         if self.is_empty() {
@@ -1480,6 +1489,15 @@ impl Array {
         axis: isize,
         mut f: impl FnMut(&[usize], &mut [T]),
     ) -> Result<()> {
+        self.update_rows_dyn(axis, &mut f)
+    }
+
+    /// The body of [`Array::update_rows`], compiled once for each element type.
+    fn update_rows_dyn<T: Item>(
+        &self,
+        axis: isize,
+        f: &mut dyn FnMut(&[usize], &mut [T]),
+    ) -> Result<()> {
         self.check_write_target(T::DTYPE)?;
         let ax = crate::layout::resolve_axis(axis, self.ndim())?;
         if self.is_empty() {
@@ -1523,6 +1541,20 @@ impl Array {
         lane_work: usize,
         init: impl Fn() -> S + Sync,
         f: impl Fn(&mut S, &[I], &mut [O]) + Sync,
+    ) -> Result<()> {
+        self.zip_lanes_dyn(out, axis, lane_work, &init, &f)
+    }
+
+    /// The body of [`Array::zip_lanes_into`], compiled once for each combination of types: `f` does
+    /// a whole lane a call, so calling it through a pointer costs next to nothing.
+    #[allow(clippy::type_complexity)]
+    fn zip_lanes_dyn<I: Item, O: Item, S>(
+        &self,
+        out: ArrayMut<'_>,
+        axis: usize,
+        lane_work: usize,
+        init: &(dyn Fn() -> S + Sync),
+        f: &(dyn Fn(&mut S, &[I], &mut [O]) + Sync),
     ) -> Result<()> {
         let out = out.get();
         out.check_write_target(O::DTYPE)?;

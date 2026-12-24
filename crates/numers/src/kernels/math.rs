@@ -790,10 +790,9 @@ pub fn arctanh(x: f64) -> f64 {
     // On the bits: comparisons with NaN raise the invalid error. At 1, 2b / (1 - b) is inf with
     // the divide error, beyond 1 a negative number or NaN that log1p meets with the invalid error.
     let small = b.to_bits() < 0.5f64.to_bits();
-    let c = if small { b } else { 0.25 };
-    let near = 2.0 * c + 2.0 * c * c / (1.0 - c);
-    let far = 2.0 * b / (1.0 - b);
-    let arg = if small { near } else { far };
+    // One division for both: `2b^2 / (1 - b)`, plus 2b, below 0.5 and `2b / (1 - b)` above.
+    let d = (if small { 2.0 * b * b } else { 2.0 * b }) / (1.0 - b);
+    let arg = if small { 2.0 * b + d } else { d };
     let v = 0.5 * log1p(arg);
     if tiny { x } else { v.copysign(x) }
 }
@@ -808,17 +807,18 @@ pub fn arcsinh(x: f64) -> f64 {
     // One log1p for all three: of `|x| + x^2 / (1 + sqrt(1 + x^2))` up to 2, of
     // `2|x| + 1 / (sqrt(x^2 + 1) + |x|) - 1` (at least 3.2, so the 1 costs nothing) up to 2^28,
     // and of `|x| - 1`, plus ln 2, above.
-    let s = a.min(2.0);
-    let small = s + s * s / (1.0 + (1.0 + s * s).sqrt());
-    let m = a.clamp(2.0, 268435456.0);
-    let mid = (2.0 * m + 1.0 / ((m * m + 1.0).sqrt() + m)) - 1.0;
-    let large = a - 1.0;
-    let arg = if a <= 2.0 {
-        small
+    // One square root and one division for the first two: `sqrt(1 + u^2)` of u = |x| up to 2
+    // and of |x| up to 2^28 above, then `u^2 / (1 + sqrt)` or `1 / (sqrt + u)`.
+    let near = a <= 2.0;
+    let u = if near { a } else { a.min(268435456.0) };
+    let r = (u * u + 1.0).sqrt();
+    let d = if near { u * u } else { 1.0 } / if near { 1.0 + r } else { r + u };
+    let arg = if near {
+        u + d
     } else if a < 268435456.0 {
-        mid
+        (2.0 * u + d) - 1.0
     } else {
-        large
+        a - 1.0
     };
     let v = log1p(arg)
         + if a < 268435456.0 {
@@ -841,16 +841,23 @@ pub fn arccosh(x: f64) -> f64 {
     // One log1p for all three: of `t + sqrt(2t + t^2)` with `t = x - 1` up to 2, with the sum
     // and the square root in two parts each, which the steep start of arcosh would otherwise
     // magnify; of `2x - 1 / (x + sqrt(x^2 - 1)) - 1` up to 2^28; of `x - 1`, plus ln 2, above.
+    // One square root and one division for the first two: of q = 2t + t^2 up to 2, with
+    // `(q - r^2) / 2r` the low part of the root, and of `x^2 - 1` up to 2^28, with `1 / (x + r)`.
+    let near = a <= 2.0;
     let t = a.min(2.0) - 1.0;
     let q = t.mul_add(t, 2.0 * t);
-    let r = q.sqrt();
-    let r_lo = (-r).mul_add(r, q) / (2.0 * r).max(f64::MIN_POSITIVE);
-    let hi = t + r;
-    let lo = (r - (hi - t)) + r_lo;
     let m = a.clamp(2.0, 268435456.0);
-    let mid = (2.0 * m - 1.0 / (m + (m * m - 1.0).sqrt())) - 1.0;
+    let r = (if near { q } else { m * m - 1.0 }).sqrt();
+    let quot = if near { (-r).mul_add(r, q) } else { 1.0 }
+        / if near {
+            (2.0 * r).max(f64::MIN_POSITIVE)
+        } else {
+            m + r
+        };
+    let hi = t + r;
+    let lo = (r - (hi - t)) + quot;
+    let mid = (2.0 * m - quot) - 1.0;
     let large = a - 1.0;
-    let near = a <= 2.0;
     let arg = if near {
         hi
     } else if a < 268435456.0 {

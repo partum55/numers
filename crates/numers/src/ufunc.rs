@@ -484,6 +484,7 @@ macro_rules! ufuncs {
     };
     (@inputs one) => { 1 };
     (@inputs one_fp) => { 1 };
+    (@inputs one_fp_slow) => { 1 };
     (@inputs two_fp_slow) => { 2 };
     (@inputs trig) => { 1 };
     (@inputs one_num_fp) => { 1 };
@@ -514,7 +515,7 @@ macro_rules! ufuncs {
     };
     // Through the C library, some 10 ns an element: threads from fewer elements.
     (@loop $op:ident two_fp_slow $f:expr) => {
-        |c| two_fp_grain::<T, _>(c, $f, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::SLOW_GRAIN)
+        |c| two_fp_grain::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::SLOW_GRAIN)
     };
     (@loop $op:ident two_fp $f:expr) => {
         |c| two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))

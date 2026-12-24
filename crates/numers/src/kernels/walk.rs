@@ -55,7 +55,9 @@ pub(crate) fn walk<const N: usize>(
         return;
     }
     if let Some(plan) = Plan::new(shape, strides) {
-        plan.range(0, plan.len(), &mut run);
+        plan.range(0, plan.len(), &mut |at, len, step, rows, next| {
+            each_row(at, len, step, rows, next, &mut run)
+        });
     }
 }
 
@@ -121,12 +123,32 @@ pub(crate) unsafe fn walk_par_grain<const N: usize>(
     grain: usize,
     run: impl Fn([isize; N], usize, [isize; N]),
 ) {
+    let block = |at, len, step, rows, next| each_row(at, len, step, rows, next, &run);
     // SAFETY: as the caller promises.
-    unsafe { walk_par_dyn(shape, strides, outs, grain, &run) }
+    unsafe { walk_par_dyn(shape, strides, outs, grain, &block) }
+}
+
+/// Calls `run` for `rows` runs that lie `next` apart. Compiled for every loop, so that `run` is
+/// inlined here: the shared walks call a trait object once for a block of rows, not for each.
+#[inline]
+fn each_row<const N: usize>(
+    mut at: [isize; N],
+    len: usize,
+    step: [isize; N],
+    rows: usize,
+    next: [isize; N],
+    mut run: impl FnMut([isize; N], usize, [isize; N]),
+) {
+    for _ in 0..rows {
+        run(at, len, step);
+        for k in 0..N {
+            at[k] += next[k];
+        }
+    }
 }
 
 /// The body of [`walk_par_grain`], compiled once for each `N` rather than for every loop: only
-/// `run`, which does a whole run of elements a call, is worth a copy of its own.
+/// `run`, which does a whole block of rows a call, is worth a copy of its own.
 ///
 /// # Safety
 /// As for [`walk_par_grain`].
@@ -135,19 +157,19 @@ unsafe fn walk_par_dyn<const N: usize>(
     strides: [&[isize]; N],
     outs: usize,
     grain: usize,
-    run: &dyn Fn([isize; N], usize, [isize; N]),
+    run: &dyn Fn([isize; N], usize, [isize; N], usize, [isize; N]),
 ) {
     if let Some((n, step)) = flat(shape, strides) {
         if n == 0 {
             return;
         }
         if n > 1 && step[..outs].contains(&0) {
-            return run([0; N], n, step);
+            return run([0; N], n, step, 1, [0; N]);
         }
         // SAFETY: as the caller promises.
         return unsafe {
             crate::kernels::par::pieces(n, grain, |from, to| {
-                run(step.map(|s| s * from as isize), to - from, step)
+                run(step.map(|s| s * from as isize), to - from, step, 1, [0; N])
             })
         };
     }
@@ -213,9 +235,16 @@ impl<const N: usize> Plan<N> {
         self.dims[..=self.inner].iter().product()
     }
 
-    /// Calls `run` for the elements from number `from` to before `to`, in the order of the walk.
-    /// `run` is a trait object, so that this is not compiled again for every loop.
-    fn range(&self, from: usize, to: usize, run: &mut dyn FnMut([isize; N], usize, [isize; N])) {
+    /// Calls `run` for the elements from number `from` to before `to`, in the order of the walk:
+    /// with the first run of a block, the length and steps of its runs, their number, and the steps
+    /// from one to the next. `run` is a trait object, so this is not compiled for every loop.
+    #[allow(clippy::type_complexity)]
+    fn range(
+        &self,
+        from: usize,
+        to: usize,
+        run: &mut dyn FnMut([isize; N], usize, [isize; N], usize, [isize; N]),
+    ) {
         let (dims, steps, inner) = (&self.dims, &self.steps, self.inner);
         let mut index = [0usize; MAX_NDIM];
         let mut at = [0isize; N];
@@ -230,8 +259,22 @@ impl<const N: usize> Plan<N> {
         let mut left = to - from;
         while left > 0 {
             let len = (dims[inner] - index[inner]).min(left);
-            run(at, len, steps[inner]);
-            left -= len;
+            // Whole rows that follow one another along the axis before go in one call.
+            let (mut rows, mut next) = (1, [0; N]);
+            if inner > 0 && len == dims[inner] {
+                (rows, next) = (
+                    (dims[inner - 1] - index[inner - 1]).min(left / len),
+                    steps[inner - 1],
+                );
+            }
+            run(at, len, steps[inner], rows, next);
+            if rows > 1 {
+                index[inner - 1] += rows - 1;
+                for k in 0..N {
+                    at[k] += next[k] * (rows - 1) as isize;
+                }
+            }
+            left -= len * rows;
             if left == 0 {
                 return;
             }
@@ -265,15 +308,6 @@ pub fn lines<const N: usize>(
     shape: &[usize],
     strides: [&[isize]; N],
     mut run: impl FnMut(&[usize], [isize; N]),
-) {
-    lines_dyn(shape, strides, &mut run);
-}
-
-/// The body of [`lines`], compiled once for each `N`.
-fn lines_dyn<const N: usize>(
-    shape: &[usize],
-    strides: [&[isize]; N],
-    run: &mut dyn FnMut(&[usize], [isize; N]),
 ) {
     if shape.contains(&0) {
         return;
@@ -1104,5 +1138,31 @@ unsafe fn binary2_run<A: Copy, B: Copy, O1, O2>(
         [1, 1, 1, 0] => run!(1, 1, 1, 0),
         [1, 1, 0, 1] => run!(1, 1, 0, 1),
         [so1, so2, sa, sb] => run!(so1, so2, sa, sb),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Plan, each_row};
+
+    #[test]
+    fn every_piece_of_a_walk_visits_its_elements_in_order() {
+        // Axes that do not merge, so that the walk has blocks of rows.
+        let (shape, strides) = ([3, 4, 2], [20, 3, 1]);
+        let all: Vec<isize> = (0..3)
+            .flat_map(|i| (0..4).flat_map(move |j| (0..2).map(move |k| 20 * i + 3 * j + k)))
+            .collect();
+        let plan = Plan::new(&shape, [&strides[..]]).unwrap();
+        for from in 0..=all.len() {
+            for to in from..=all.len() {
+                let mut seen = Vec::new();
+                plan.range(from, to, &mut |at, len, step, rows, next| {
+                    each_row(at, len, step, rows, next, |at, len, step| {
+                        seen.extend((0..len as isize).map(|i| at[0] + i * step[0]));
+                    });
+                });
+                assert_eq!(seen, all[from..to], "{from}..{to}");
+            }
+        }
     }
 }

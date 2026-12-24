@@ -1439,15 +1439,6 @@ impl Array {
         axis: isize,
         mut f: impl FnMut(&[usize], &[T]),
     ) -> Result<()> {
-        self.for_each_row_dyn(axis, &mut f)
-    }
-
-    /// The body of [`Array::for_each_row`], compiled once for each element type.
-    fn for_each_row_dyn<T: Item>(
-        &self,
-        axis: isize,
-        f: &mut dyn FnMut(&[usize], &[T]),
-    ) -> Result<()> {
         self.check_dtype(T::DTYPE)?;
         let ax = crate::layout::resolve_axis(axis, self.ndim())?;
         if self.is_empty() {
@@ -1491,15 +1482,6 @@ impl Array {
         &self,
         axis: isize,
         mut f: impl FnMut(&[usize], &mut [T]),
-    ) -> Result<()> {
-        self.update_rows_dyn(axis, &mut f)
-    }
-
-    /// The body of [`Array::update_rows`], compiled once for each element type.
-    fn update_rows_dyn<T: Item>(
-        &self,
-        axis: isize,
-        f: &mut dyn FnMut(&[usize], &mut [T]),
     ) -> Result<()> {
         self.check_write_target(T::DTYPE)?;
         let ax = crate::layout::resolve_axis(axis, self.ndim())?;

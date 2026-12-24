@@ -2755,12 +2755,53 @@ fn push_adjoint_row_major<T: SolverScalar>(out: &mut Vec<T>, m: faer::MatRef<'_,
     }
 }
 
-fn near_singular_lu<T: SolverScalar>(lu: &faer::linalg::solvers::PartialPivLu<T>) -> bool {
+/// Whether `a`, with the factors `lu` of it, is singular by LAPACK's test: a pivot of exactly 0.
+/// Bad scaling leaves small pivots, which are not 0. Rounding depends on the order of the sums, so
+/// where faer's smallest pivot is within rounding of 0, LAPACK's order decides.
+fn singular_lu<T: SolverScalar>(a: &[T], lu: &faer::linalg::solvers::PartialPivLu<T>) -> bool {
     let u = lu.U();
-    let (low, high) = (0..u.nrows())
+    let m = u.nrows();
+    let (low, high) = (0..m)
         .map(|i| u[(i, i)].abs_val())
         .fold((f64::INFINITY, 0.0f64), |(l, h), x| (l.min(x), h.max(x)));
-    low <= u.nrows() as f64 * f64::EPSILON * high
+    low == 0.0 || (low <= m as f64 * f64::EPSILON * high && lapack_zero_pivot(a, m))
+}
+
+/// Whether LU with partial pivoting meets a pivot of exactly 0 when each column is computed from
+/// those before it, the order of LAPACK's `getrf`. `a` is `m` by `m` in row-major order.
+fn lapack_zero_pivot<T: SolverScalar>(a: &[T], m: usize) -> bool {
+    // LAPACK's `i?amax` compares complex numbers by this, not by their modulus.
+    let size = |x: T| x.real_part().abs() + x.imag_part().abs();
+    let mut lu = a.to_vec();
+    for j in 0..m {
+        for i in 1..m {
+            let mut v = lu[i * m + j];
+            for k in 0..i.min(j) {
+                v -= lu[i * m + k] * lu[k * m + j];
+            }
+            lu[i * m + j] = v;
+        }
+        let mut p = j;
+        for i in j + 1..m {
+            if size(lu[i * m + j]) > size(lu[p * m + j]) {
+                p = i;
+            }
+        }
+        if p != j {
+            for k in 0..m {
+                lu.swap(j * m + k, p * m + k);
+            }
+        }
+        let pivot = lu[j * m + j];
+        if pivot.abs_val() == 0.0 {
+            return true;
+        }
+        let inverse = T::from_real(1.0) / pivot;
+        for i in j + 1..m {
+            lu[i * m + j] *= inverse;
+        }
+    }
+    false
 }
 
 fn solver_work_dtype(work_dt: DType) -> DType {
@@ -2857,7 +2898,7 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
                 }
                 let am = mat_from_row_major(ai, m, m);
                 let lu = am.as_ref().partial_piv_lu();
-                if near_singular_lu(&lu) {
+                if singular_lu(ai, &lu) {
                     return Err(Error::Singular);
                 }
                 let bm = mat_from_row_major(bi, m, nrhs);
@@ -2931,7 +2972,7 @@ pub fn inv(a: &Array) -> Result<Array> {
                 }
                 let am = mat_from_row_major(ai, m, m);
                 let lu = am.as_ref().partial_piv_lu();
-                if near_singular_lu(&lu) {
+                if singular_lu(ai, &lu) {
                     return Err(Error::Singular);
                 }
                 let inv_m = lu.inverse();
@@ -3130,14 +3171,6 @@ pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
                     .llt(side)
                     .map_err(|_| Error::NotPositiveDefinite)?;
                 let l = chol.L();
-                let (low, high) = (0..m)
-                    .map(|i| l[(i, i)].real_part().powi(2))
-                    .fold((f64::INFINITY, 0.0f64), |(lo, hi), x| {
-                        (lo.min(x), hi.max(x))
-                    });
-                if low <= m as f64 * f64::EPSILON * high {
-                    return Err(Error::NotPositiveDefinite);
-                }
                 let start = res.len();
                 if upper {
                     push_adjoint_row_major(&mut res, l);

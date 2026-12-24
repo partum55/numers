@@ -44,6 +44,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Fixed
 
+- `linalg.solve`, `inv` and `matrix_power` refused badly scaled matrices, such as `diag(1, 1e-17)`, as singular,
+  and `cholesky` refused them as not positive definite. Both now fail as LAPACK does: on a pivot of exactly 0, or
+  one that is not positive.
 - Threads no longer write an output whose elements share memory (`as_strided(writeable=True)`): it is written in
   order, as NumPy writes it.
 - Unaligned foreign memory (a field of a packed NumPy record) is imported as a read-only copy, so a write raises

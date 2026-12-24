@@ -1,6 +1,7 @@
 """Products and numers.linalg (expected values checked against NumPy 2.x)."""
 
 import numers as nr
+import numpy as np
 import pytest
 
 LA = nr.linalg
@@ -57,3 +58,31 @@ def test_linalg():
     assert LA.tensorinv(nr.eye(4).reshape(4, 2, 2), 1).shape == (2, 2, 4)
     with pytest.raises(LA.LinAlgError, match="Singular matrix"):
         LA.inv(nr.zeros((2, 2)))
+
+
+@pytest.mark.parametrize("d", [1e-17, 1e-200])
+def test_small_pivots_are_not_singular(d):
+    for call in (
+        lambda lib: lib.linalg.solve(lib.asarray([[1.0, 0.0], [0.0, d]]), lib.asarray([1.0, d])),
+        lambda lib: lib.linalg.inv(lib.asarray([[1.0, 0.0], [0.0, d]])),
+        lambda lib: lib.linalg.cholesky(lib.asarray([[1.0, 0.0], [0.0, d]])),
+    ):
+        np.testing.assert_allclose(np.asarray(call(nr)), call(np), rtol=1e-15)
+
+
+def test_an_ill_conditioned_system_is_solved():
+    h = 1.0 / (1 + np.add.outer(np.arange(14), np.arange(14)))
+    x = np.asarray(LA.solve(nr.asarray(h), nr.ones(14)))
+    np.testing.assert_allclose(h @ x, 1.0, atol=1e-4)
+
+
+SINGULAR = [np.arange(k * k).reshape(k, k) + start for k in range(3, 7) for start in (0, 1)]
+SINGULAR += [np.zeros((3, 3)), np.ones((3, 3)), np.array([[1, 2], [2, 4]]), np.array([[0.1, 0.2], [0.3, 0.6]])]
+SINGULAR += [a * 1j for a in SINGULAR[:4]]
+
+
+@pytest.mark.parametrize("a", SINGULAR, ids=lambda a: f"{a.dtype}-{len(a)}-{a[0, -1]}")
+def test_singular_where_numpy_says_so(a):
+    for lib in (np, nr):
+        with pytest.raises(lib.linalg.LinAlgError, match="Singular matrix"):
+            lib.linalg.inv(lib.asarray(a.tolist()))

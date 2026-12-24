@@ -107,7 +107,7 @@ assert_eq!(a.set_scalar(&[0], Scalar::F64(0.0)), Err(Error::Shared));
 
 // SAFETY: nothing borrows elements of this memory, and no other thread uses it.
 let through_the_view = unsafe { view.writer_shared() };
-manip::copyto_scalar(through_the_view, Scalar::F64(7.0), Default::default(), None)?;
+manip::copyto_scalar(through_the_view, Scalar::F64(7.0), numers::Casting::SameKind, None)?;
 assert_eq!(a.to_vec::<f64>(), Some(vec![9.0, 7.0, 7.0]));
 # Ok::<(), numers::Error>(())
 ```
@@ -165,7 +165,40 @@ assert_eq!(b.to_vec::<i8>(), Some(vec![2, 3, 4]));
 
 The third argument is `out=`. `ufunc::call_with` adds `where=` and `casting=`.
 
-There are no operator overloads (`&a + &b`) yet: every operation is a call.
+`+`, `-`, `*`, `/` and unary `-` work on `&Array`, with broadcasting and promotion as above. An
+operator cannot return a `Result`: as in `ndarray`, it panics on shapes that cannot be broadcast,
+and on every other error of the ufunc. Use `call` to get the error.
+
+```rust
+use numers::Array;
+
+let a = Array::from_vec(vec![1.0_f64, 2.0], &[2])?;
+assert_eq!((-&(&a + &a)).to_vec::<f64>(), Some(vec![-2.0, -4.0]));
+# Ok::<(), numers::Error>(())
+```
+
+## faer matrices
+
+With the `faer` feature, a 2-d array of `f32`, `f64`, `Complex<f32>` or `Complex<f64>` is a matrix
+of [faer](https://docs.rs/faer) 0.24 without a copy, whatever its strides: `a.as_faer::<T>()` gives
+a `MatRef`, and `a.writer()?.into_faer_mut::<T>()` a `MatMut`, which refuses elements that share
+memory. A faer result goes into an array through the latter:
+
+```bash
+cargo add numers --features faer
+cargo add faer@0.24
+```
+
+```rust
+use numers::{Array, DType, Order};
+
+let a = Array::from_vec(vec![1.0_f64, 2.0, 3.0, 4.0], &[2, 2])?;
+let product = a.as_faer::<f64>()? * a.t().as_faer::<f64>()?;
+let mut out = Array::zeros(DType::F64, &[2, 2], Order::C)?;
+out.writer()?.into_faer_mut::<f64>()?.copy_from(&product);
+assert_eq!(out.to_vec::<f64>(), Some(vec![5.0, 11.0, 11.0, 25.0]));
+# Ok::<(), numers::Error>(())
+```
 
 ## Errors
 
@@ -245,6 +278,9 @@ Integer division by zero and integer overflow in ufuncs give NumPy's results and
   them from several threads at once. Safe writes need an array that no one else holds (see
   [Writing](#writing)). To write parts of one array from several threads, make views that do not
   overlap (`may_overlap` checks) and write them with the `unsafe` `writer_shared`.
+- **One pool for your library.** `numers::threads::install(|| ...)` runs a closure on numers'
+  pool, so rayon work inside it starts no second pool; without a pool it runs on your thread.
+  Thread-local state is then the pool thread's, and `linalg` takes one thread per call inside it.
 - **Thread-local state.** The floating-point `ErrState` and the print options are per thread,
   as in NumPy. A new thread starts with the defaults.
 - **Random numbers.** A `Generator` is not shared. Give each thread its own with
@@ -331,7 +367,7 @@ under `numers::`.
 
 | NumPy | numers |
 | --- | --- |
-| `a + b`, `np.add(a, b)` | `ufunc::call(Ufunc::Add, &[Arg::Array(&a), Arg::Array(&b)], None)` |
+| `a + b`, `np.add(a, b)` | `&a + &b`, or `ufunc::call(Ufunc::Add, &[Arg::Array(&a), Arg::Array(&b)], None)` |
 | `np.sqrt`, `exp`, `log`, `sin`, ... | `Ufunc::Sqrt`, `Exp`, `Log`, `Sin`, ... (all in `Ufunc::ALL`) |
 | `np.add(a, b, out=o, where=m)` | `ufunc::call_with(Ufunc::Add, &args, Some(o.writer()?), Some(&m), Casting::SameKind)` |
 | `np.where(c, x, y)` | `c.where_select(&x, &y)` |

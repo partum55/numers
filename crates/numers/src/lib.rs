@@ -46,7 +46,10 @@ pub mod structured;
 pub mod testing;
 pub mod vstring;
 
+#[cfg(feature = "faer")]
+mod faer_views;
 mod kernels;
+mod ops;
 mod overlap;
 
 pub mod busday;
@@ -63,6 +66,11 @@ mod random_mt19937;
 pub mod string_ops;
 pub mod ufunc;
 
+/// The pool of threads that numers runs long loops on.
+pub mod threads {
+    pub use crate::kernels::par::install;
+}
+
 pub use array::{Array, ArrayMut};
 pub use dtype::{
     Casting, DType, Field, INTP, Item, Operand, StructLayout, TimeBase, TimeUnit, UINTP, can_cast,
@@ -74,6 +82,8 @@ pub use err_state::{
     with_errstate,
 };
 pub use error::{Error, Result};
+#[cfg(feature = "faer")]
+pub use faer_views::FaerItem;
 pub use half::f16;
 pub use io::{NpyError, read_npy, write_npy};
 pub use kernels::complex::Complex;

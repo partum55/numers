@@ -13,6 +13,13 @@ categories = ["science", "mathematics"]
 # The tests are not compiled for users of the crate, and are 1.9 MB of its download.
 exclude = ["tests/"]
 
+[features]
+# `Array::as_faer` and `ArrayMut::into_faer_mut`. Puts faer's version in the public API.
+faer = []
+
+[package.metadata.docs.rs]
+features = ["faer"]
+
 [dependencies]
 rayon = "1.12"
 # Raw DEFLATE for .npz archives.

@@ -34,6 +34,27 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
     (*pid == std::process::id()).then_some(pool)
 }
 
+/// Runs `f` on numers' pool of threads and returns its result, so that a library with parallel
+/// work of its own does not start a second pool: rayon's `join`, `scope` and parallel iterators
+/// inside `f` share numers' threads (`NUMERS_NUM_THREADS` of them). Where there is no pool (one
+/// thread, or a child process after `fork`), `f` runs on the calling thread.
+///
+/// Thread-local state is that of the thread that runs `f`: set an [`ErrState`](crate::ErrState),
+/// print options or [`capture_events`](crate::capture_events) inside `f`, not around this call.
+/// As with any rayon pool, `f` should not wait for other threads. Matrix products and
+/// decompositions of [`linalg`](crate::linalg) called inside `f` take one thread each.
+///
+/// ```
+/// let (a, b) = numers::threads::install(|| rayon::join(|| 6 * 7, || "done"));
+/// assert_eq!((a, b), (42, "done"));
+/// ```
+pub fn install<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    match pool() {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
 /// The floating point errors this thread has raised, which it forgets: the low bits of MXCSR on
 /// x86-64 and of FPSR on ARM, where the C library's `fetestexcept` finds them too.
 #[inline]
@@ -492,20 +513,28 @@ mod team {
 // ponytail: the broadcast in `faer` sets this floor; collect the errors without it to go lower.
 pub(crate) const GEMM_THREADS: usize = 1 << 29;
 
-/// `f(par)`, with `par` numers' pool for faer to use, or one thread where there is none or the work
-/// is too small to share. `f` runs on the pool then, and errors raised on any thread of the pool
-/// meanwhile are raised here. faer's own process-wide setting is neither read nor changed.
+/// `f(par)`, with `par` numers' pool for faer to use, or one thread where there is none, the work
+/// is too small to share or the caller is itself on one of numers' threads. With a pool, `f` runs on it, and
+/// errors raised on any of its threads meanwhile are raised here. faer's own process-wide setting
+/// is neither read nor changed.
 pub(crate) fn faer<R: Send>(threads: bool, f: impl FnOnce(faer::Par) -> R + Send) -> R {
-    let Some(pool) = threads.then(pool).flatten() else {
+    // On a pool thread (inside `install`), and in a piece of a loop (whose caller may be a pool
+    // thread that spins until the piece is done), one thread: waiting for `FAER` or for the pool
+    // there could deadlock, and the errors stay on this thread.
+    let Some(pool) = threads
+        .then(pool)
+        .flatten()
+        .filter(|pool| pool.current_thread_index().is_none() && !team::IN_TEAM.get())
+    else {
         return f(faer::Par::Seq);
     };
     let par = faer::Par::rayon(pool.current_num_threads());
-    if pool.current_thread_index().is_some() {
-        return f(par); // inside an outer call, which collects the errors
-    }
     // One call at a time: the threads of two would take each other's errors.
     let _alone = FAER.lock().unwrap_or_else(PoisonError::into_inner);
     let mine = take_errors();
+    // Code run by `install` may have left errors on the threads, which are not this call's.
+    // ponytail: such code running during this call still adds to its errors.
+    pool.broadcast(|_| take_errors());
     let r = pool.install(move || {
         take_errors();
         let r = black_box(f(par));
@@ -554,6 +583,25 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         assert_eq!(errors & 0x04, 0x04);
         let _ = errors;
+    }
+
+    /// Waiting for the pool from one of these threads could deadlock.
+    #[test]
+    fn faer_takes_one_thread_on_numers_threads() {
+        let one = || super::faer(true, |par| matches!(par, faer::Par::Seq));
+        assert!(super::install(one));
+        // SAFETY: the closure shares nothing.
+        unsafe { super::pieces(2, 1, |_, _| assert!(one())) };
+    }
+
+    /// Errors that `install`ed code left on the threads are not a later `faer` call's.
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn installed_code_leaves_no_errors_to_faer() {
+        super::install(|| rayon::broadcast(|_| super::raise(0x01)));
+        super::take_errors();
+        super::faer(true, |_| ());
+        assert_eq!(super::take_errors() & 0x01, 0);
     }
 
     /// A job on a pool thread must not clear the bits a `faer` call left on it.

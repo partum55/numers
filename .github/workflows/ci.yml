@@ -44,9 +44,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format and lints
         if: runner.os == 'Linux'
-        run: cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p numers --all-targets --features faer -- -D warnings
       - name: Tests
-        run: cargo test -p numers --release --no-fail-fast
+        run: cargo test -p numers --release --features faer --no-fail-fast
       - name: Tests of the loops for older processors
         if: runner.os == 'Linux'
         run: NUMERS_CPU=avx2 cargo test -p numers --release && NUMERS_CPU=generic cargo test -p numers --release
@@ -59,7 +59,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - run: cargo miri test -p numers --lib -- array::tests kernels::ufunc_loops kernels::gather kernels::shape
+      - run: cargo miri test -p numers --features faer --lib -- array::tests faer_views kernels::ufunc_loops kernels::gather kernels::shape
 
   # THIRD_PARTY_DEPENDENCIES.md, which ships in the wheels, follows Cargo.lock.
   licenses:
@@ -78,7 +78,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.89 # AVX-512 target features
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace
+      - run: cargo check --workspace --features numers/faer
 
   # One abi3 wheel per platform serves Python 3.12 and every later version.
   wheels:

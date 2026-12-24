@@ -15,7 +15,7 @@ use crate::array::{PyArray, axes_of, result};
 use crate::convert::{check_len, sized, to_array, to_array_kept};
 use crate::dtype::shaped_dtype;
 use crate::error::{
-    broadcast_error, cast_error, check_imaginary, deprecated, guard, guard_sized, run,
+    broadcast_error, cast_error, check_imaginary, deprecated, guard, guard_view, run,
 };
 use crate::methods::dtype_opt;
 use crate::scalar::Operand;
@@ -325,10 +325,7 @@ pub fn flip(m: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
     let p = arr(m)?;
     let (x, axes) = (p.borrow().inner.clone(), axes_of(axis)?);
     // A view: no work to time or errors to look for.
-    view(
-        &p,
-        guard_sized(m.py(), "flip", 0, || x.flip(axes.as_deref()))?,
-    )
+    view(&p, guard_view(m.py(), "flip", || x.flip(axes.as_deref()))?)
 }
 
 /// The `k` of `rot90`: NumPy still takes a float, with a warning.
@@ -412,7 +409,7 @@ pub fn broadcast_shapes<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, 
     if let Some(e) = broadcast_error(&refs) {
         return Err(e);
     }
-    let out = guard_sized(args.py(), "broadcast_shapes", 0, || {
+    let out = guard_view(args.py(), "broadcast_shapes", || {
         numers::broadcast_many(&refs)
     })?;
     PyTuple::new(args.py(), out.as_slice())

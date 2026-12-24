@@ -14,7 +14,7 @@ use numers::{Array, DType, IndexMode, Order};
 use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::{check_len, native, parse_order, sized, to_array};
 use crate::dtype::to_dtype;
-use crate::error::{check_imaginary, deprecated, guard, guard_sized};
+use crate::error::{check_imaginary, deprecated, guard, guard_sized, guard_view};
 use crate::scalar::{Operand, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -875,7 +875,7 @@ impl PyArray {
         let (a, axes) = (inner(slf), axes_of(axis)?);
         view(
             slf,
-            guard_sized(slf.py(), "squeeze", 0, || a.squeeze(axes.as_deref()))?,
+            guard_view(slf.py(), "squeeze", || a.squeeze(axes.as_deref()))?,
         )
     }
 
@@ -886,7 +886,7 @@ impl PyArray {
         let a = inner(slf);
         view(
             slf,
-            guard_sized(slf.py(), "swapaxes", 0, || a.swapaxes(axis1, axis2))?,
+            guard_view(slf.py(), "swapaxes", || a.swapaxes(axis1, axis2))?,
         )
     }
 
@@ -903,7 +903,7 @@ impl PyArray {
         let a = inner(slf);
         view(
             slf,
-            guard_sized(slf.py(), "diagonal", 0, || {
+            guard_view(slf.py(), "diagonal", || {
                 numers::linalg::diagonal(&a, offset, axis1, axis2)
             })?,
         )
@@ -1215,7 +1215,7 @@ impl PyArray {
     #[setter(real)]
     fn set_real(slf: &Bound<'_, Self>, value: &Obj<'_>) -> PyResult<()> {
         let a = inner(slf);
-        let v = guard_sized(slf.py(), "real", 0, || numers::complex::real(&a))?;
+        let v = guard_view(slf.py(), "real", || numers::complex::real(&a))?;
         crate::convert::set(slf.py(), &v, &[numers::index::IndexItem::Ellipsis], value)
     }
 
@@ -1227,7 +1227,7 @@ impl PyArray {
                 "array does not have imaginary part to set",
             ));
         }
-        let v = guard_sized(slf.py(), "imag", 0, || numers::complex::imag(&a))?;
+        let v = guard_view(slf.py(), "imag", || numers::complex::imag(&a))?;
         crate::convert::set(slf.py(), &v, &[numers::index::IndexItem::Ellipsis], value)
     }
 

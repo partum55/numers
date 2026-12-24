@@ -142,3 +142,9 @@ def test_copies_of_unaligned_memory_stay_writable():
         got += 1
         assert got.tolist() == [1, 1, 1, 1]
     assert not rec["b"].any()
+
+
+@pytest.mark.parametrize("name", ["mean", "std", "var"])
+def test_a_reduction_of_an_empty_array_warns(name):
+    with pytest.warns(RuntimeWarning, match="invalid value"):
+        assert np.isnan(getattr(nm.asarray([]), name)())

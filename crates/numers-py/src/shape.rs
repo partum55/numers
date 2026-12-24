@@ -324,7 +324,11 @@ pub fn rollaxis(a: &Obj<'_>, axis: isize, start: isize) -> PyResult<Py<PyAny>> {
 pub fn flip(m: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
     let p = arr(m)?;
     let (x, axes) = (p.borrow().inner.clone(), axes_of(axis)?);
-    view(&p, guard(m.py(), "flip", || x.flip(axes.as_deref()))?)
+    // A view: no work to time or errors to look for.
+    view(
+        &p,
+        guard_sized(m.py(), "flip", 0, || x.flip(axes.as_deref()))?,
+    )
 }
 
 /// The `k` of `rot90`: NumPy still takes a float, with a warning.

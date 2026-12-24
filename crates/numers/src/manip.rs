@@ -1396,14 +1396,13 @@ pub fn select_with(conds: &[Array], choices: &[Array], default: &Array) -> Resul
         .map(|c| c.broadcast_to(&out_shape))
         .collect::<Result<_>>()?;
 
-    let total: usize = out_shape.iter().product();
-    let mut out_scalars = Vec::with_capacity(total);
-    let mut cond_flags: Vec<Vec<RawBool>> = Vec::with_capacity(b_conds.len());
-    for c in &b_conds {
-        cond_flags.push(c.values::<RawBool>()?);
-    }
-    let hit = |flat: usize| cond_flags.iter().position(|c| bool::from(c[flat]));
     if !dtype.is_numeric() {
+        let total: usize = out_shape.iter().product();
+        let mut cond_flags: Vec<Vec<RawBool>> = Vec::with_capacity(b_conds.len());
+        for c in &b_conds {
+            cond_flags.push(c.values::<RawBool>()?);
+        }
+        let hit = |flat: usize| cond_flags.iter().position(|c| bool::from(c[flat]));
         let mut picks = vec![Vec::new(); b_choices.len() + 1];
         for at in 0..total {
             picks[hit(at).unwrap_or(b_choices.len())].push(at);
@@ -1414,17 +1413,13 @@ pub fn select_with(conds: &[Array], choices: &[Array], default: &Array) -> Resul
             b_choices.iter().chain([&b_default]).zip(picks),
         );
     }
-    let mut coord = vec![0usize; out_shape.len()];
-    #[allow(clippy::needless_range_loop)]
-    for flat in 0..total {
-        flat_to_coord(flat, &out_shape, &mut coord);
-        let val = match hit(flat) {
-            Some(k) => b_choices[k].get_scalar(&coord)?,
-            None => b_default.get_scalar(&coord)?,
-        };
-        out_scalars.push(val);
+    // As NumPy does it: the default, then each choice where its condition holds, the last first,
+    // so that the first condition that holds wins.
+    let out = b_default.try_copy(Order::C)?;
+    for (cond, choice) in b_conds.iter().zip(&b_choices).rev() {
+        copyto(&out, choice, Casting::No, Some(cond))?;
     }
-    vec_from_scalars(out_scalars, dtype, &out_shape)
+    Ok(out)
 }
 
 /// An array of `shape` with the elements of each choice at the positions picked for it.

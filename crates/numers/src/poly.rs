@@ -313,12 +313,47 @@ pub fn polyval(p: &Array, x: &Array) -> Result<Array> {
 
 /// `numpy.polyadd`.
 pub fn polyadd(a: &Array, b: &Array) -> Result<Array> {
+    if let Some(out) = add_f64(a, b, 1.0)? {
+        return Ok(out);
+    }
     store(on_pair!(load(a)?, load(b)?, (a, b) => Num::wrap(add_aligned(&a, &b, true, 1.0))))
 }
 
 /// `numpy.polysub`.
 pub fn polysub(a: &Array, b: &Array) -> Result<Array> {
+    if let Some(out) = add_f64(a, b, -1.0)? {
+        return Ok(out);
+    }
     store(on_pair!(load(a)?, load(b)?, (a, b) => Num::wrap(add_aligned(&a, &b, true, -1.0))))
+}
+
+/// [`add_aligned`] at the end for contiguous float64 vectors, read in place into one new vector:
+/// the general way copies each operand twice. None for anything else.
+fn add_f64(a: &Array, b: &Array, sign: f64) -> Result<Option<Array>> {
+    if a.ndim() != 1 || b.ndim() != 1 || a.dtype() != DType::F64 || b.dtype() != DType::F64 {
+        return Ok(None);
+    }
+    let (Some(x), Some(y)) = (a.as_slice::<f64>(), b.as_slice::<f64>()) else {
+        return Ok(None);
+    };
+    let n = x.len().max(y.len());
+    crate::memory::fits::<f64>(n)?;
+    let (px, py) = (n - x.len(), n - y.len());
+    // Every element `x + sign * y` with a missing one 0, as [`add_aligned`] computes it.
+    let mut out = Vec::with_capacity(n);
+    if px > 0 {
+        out.extend(y[..px].iter().map(|&v| 0.0 + sign * v));
+    } else {
+        out.extend(x[..py].iter().map(|&u| u + sign * 0.0));
+    }
+    let start = px.max(py);
+    out.extend(
+        x[start - px..]
+            .iter()
+            .zip(&y[start - py..])
+            .map(|(&u, &v)| u + sign * v),
+    );
+    Ok(Some(Array::from_vec(out, &[n])?))
 }
 
 /// `numpy.polymul`.

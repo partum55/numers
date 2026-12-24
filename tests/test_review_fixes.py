@@ -38,7 +38,7 @@ def test_an_overlapping_output_of_take_is_written_as_numpy_writes_it():
 
 
 RACE = """
-import os, threading, numers as nm
+import os, threading, time, numers as nm
 big, small, rhs = nm.ones((1100, 1100)), nm.eye(300), nm.ones(300)
 big @ big
 nm.linalg.solve(small, rhs)
@@ -53,6 +53,11 @@ for _ in range(20):
     big @ big
 stop = True
 other.join()
+# Before Python 3.13, `join` returns while the thread is still leaving. A pool's threads never leave.
+for _ in range(100):
+    if len(os.listdir("/proc/self/task")) <= before:
+        break
+    time.sleep(0.01)
 print(len(os.listdir("/proc/self/task")) - before)
 """
 

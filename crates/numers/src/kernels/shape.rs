@@ -398,6 +398,94 @@ pub(crate) fn copy_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
     Ok(())
 }
 
+/// `parts`, of one dtype, one after the other along `axis` of `out`, whose length there is the
+/// sum of theirs.
+pub(crate) fn join_into(parts: &[crate::Array], out: &crate::Array, axis: usize) -> Result<()> {
+    let mut at = 0usize;
+    for a in parts {
+        let len = a.shape()[axis];
+        if len > 0 {
+            copy_into(a, &out.slice(axis, at, 1, len)?)?;
+            at += len;
+        }
+    }
+    match at == out.shape()[axis] {
+        true => Ok(()),
+        false => Err(Error::ShapeMismatch),
+    }
+}
+
+/// [`join_into`] a new array of `shape`.
+pub(crate) fn joined(
+    parts: &[crate::Array],
+    dtype: crate::DType,
+    shape: &[usize],
+    axis: usize,
+) -> Result<crate::Array> {
+    if shape.contains(&0) {
+        return crate::Array::zeros(dtype, shape, crate::Order::C);
+    }
+    // SAFETY: `join_into` writes every element, or fails and the array is dropped unread.
+    let out = unsafe { crate::Array::uninit(dtype, shape, crate::Order::C)? };
+    join_into(parts, &out, axis)?;
+    Ok(out)
+}
+
+/// The elements of `rows` one after another in a new array; `None` unless they are contiguous 1-D
+/// arrays of numbers of one native dtype, and few enough for one thread to copy.
+pub(crate) fn lined_up(rows: &[&crate::Array]) -> Result<Option<crate::Array>> {
+    let dtype = rows[0].dtype();
+    let usual = |a: &&crate::Array| a.dtype() == dtype && a.ndim() == 1 && a.is_c_contiguous();
+    if !(dtype.is_numeric() && dtype.is_native() && rows.iter().all(usual)) {
+        return Ok(None);
+    }
+    let total: usize = rows.iter().map(|a| a.len()).sum();
+    if total * dtype.size() > 1 << 18 {
+        return Ok(None);
+    }
+    // SAFETY: the copies below write all `total` elements.
+    let out = unsafe { crate::Array::uninit(dtype, &[total], crate::Order::C)? };
+    let mut to = out.as_ptr();
+    for a in rows {
+        let bytes = a.len() * dtype.size();
+        // SAFETY: `a` is contiguous, and `out` is new and has room for it after those before.
+        unsafe {
+            to.copy_from_nonoverlapping(a.as_ptr().cast_const(), bytes);
+            to = to.add(bytes);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// [`roll_into`] a new array.
+pub(crate) fn rolled(src: &crate::Array, shifts: &[isize]) -> Result<crate::Array> {
+    // SAFETY: `roll_into` writes every element, or fails and the array is dropped unread.
+    let out = unsafe { crate::Array::uninit(src.dtype(), src.shape(), crate::Order::C)? };
+    roll_into(src, &out, shifts)?;
+    Ok(out)
+}
+
+/// [`repeat_into`] a new array of `shape`.
+pub(crate) fn repeated(
+    src: &crate::Array,
+    shape: &[usize],
+    axis: usize,
+    repeats: &[usize],
+) -> Result<crate::Array> {
+    // SAFETY: `repeat_into` writes every element, or fails and the array is dropped unread.
+    let out = unsafe { crate::Array::uninit(src.dtype(), shape, crate::Order::C)? };
+    repeat_into(src, &out, axis, repeats)?;
+    Ok(out)
+}
+
+/// [`tile_into`] a new array of `shape`.
+pub(crate) fn tiled(src: &crate::Array, shape: &[usize]) -> Result<crate::Array> {
+    // SAFETY: `tile_into` writes every element, or fails and the array is dropped unread.
+    let out = unsafe { crate::Array::uninit(src.dtype(), shape, crate::Order::C)? };
+    tile_into(src, &out)?;
+    Ok(out)
+}
+
 /// Safe wrapper shifting `src` along multiple axes by `shifts` into `dst`.
 pub(crate) fn roll_into(src: &crate::Array, dst: &crate::Array, shifts: &[isize]) -> Result<()> {
     if src.dtype() != dst.dtype() {
@@ -714,8 +802,11 @@ unsafe fn put_typed<T: Copy>(dst: *mut u8, vals: *const u8, pos: &[usize], n: us
                 d.add(p).write_unaligned(x);
             }
         } else {
-            for (k, &p) in pos.iter().enumerate() {
-                d.add(p).write_unaligned(v.add(k % n).read_unaligned());
+            // The values again and again, without a division for each.
+            for part in pos.chunks(n) {
+                for (k, &p) in part.iter().enumerate() {
+                    d.add(p).write_unaligned(v.add(k).read_unaligned());
+                }
             }
         }
     }

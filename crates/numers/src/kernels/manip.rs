@@ -143,6 +143,9 @@ pub fn resolve_index(
     }
 }
 
+/// Indices that the loops below take at a time.
+const BLOCK: usize = 512;
+
 /// Converts multi-dimensional coordinate arrays into flat linear indices; `modes` repeats over the
 /// axes.
 pub fn ravel_multi_index_raw(
@@ -172,15 +175,70 @@ pub fn ravel_multi_index_raw(
             strides[d] = strides[d + 1].checked_mul(dims[d + 1]).ok_or(IndexError)?;
         }
     }
-    for (k, slot) in out.iter_mut().enumerate().take(n) {
-        let mut flat = 0usize;
+    if multi_index.iter().any(|m| m.len() < n) {
+        return Err(IndexError);
+    }
+    // One axis after another over a block of the results, which stays in the cache.
+    for (b, block) in out.chunks_mut(BLOCK).enumerate() {
+        block.fill(0);
         for d in 0..ndim {
-            let coord = resolve_index(multi_index[d][k], dims[d], modes[d % modes.len()])?;
-            flat += coord * strides[d];
+            let coords = &multi_index[d][b * BLOCK..][..block.len()];
+            let (dim, stride) = (dims[d], strides[d] as i64);
+            match modes[d % modes.len()] {
+                IndexMode::Raise => {
+                    let good = super::walk::simd(
+                        #[inline(always)]
+                        || {
+                            block.iter_mut().zip(coords).fold(true, |good, (slot, &c)| {
+                                *slot = slot.wrapping_add(c.wrapping_mul(stride));
+                                good & ((c as u64) < dim as u64)
+                            })
+                        },
+                    );
+                    if !good {
+                        return Err(IndexError);
+                    }
+                }
+                mode => {
+                    for (slot, &c) in block.iter_mut().zip(coords) {
+                        *slot += resolve_index(c, dim, mode)? as i64 * stride;
+                    }
+                }
+            }
         }
-        *slot = flat as i64;
     }
     Ok(())
+}
+
+/// Divides each of `rest`, all less than `total`, by `dim`, and appends the remainders to `out`.
+fn split_off(rest: &mut [i64], dim: usize, total: usize, out: &mut Vec<i64>) {
+    // Floats divide several at a time, which integers do not. A quotient of whole numbers below
+    // 2**52 is either whole or at least one part in 2**52 below the next whole number, so it does
+    // not round up to that.
+    if total <= 1 << 52 {
+        let by = dim as f64;
+        super::walk::simd(
+            #[inline(always)]
+            || {
+                let from = out.len();
+                out.extend_from_slice(rest);
+                for (x, m) in rest.iter_mut().zip(&mut out[from..]) {
+                    let whole = *x as f64 / by;
+                    // SAFETY: `x` is from 0 to 2**52 and `dim` is not 0, as `x` is less than a
+                    // multiple of it: the quotient is finite and fits.
+                    let quotient = unsafe { whole.to_int_unchecked::<i64>() };
+                    *m = m.wrapping_sub(quotient.wrapping_mul(dim as i64));
+                    *x = quotient;
+                }
+            },
+        );
+        return;
+    }
+    out.extend(rest.iter_mut().map(|x| {
+        let m = *x % dim as i64;
+        *x /= dim as i64;
+        m
+    }));
 }
 
 /// Converts flat linear indices into multi-dimensional coordinate columns.
@@ -202,22 +260,34 @@ pub fn unravel_index_raw(
         col.clear();
         col.reserve(indices.len());
     }
-    for &idx in indices {
-        if idx < 0 || idx as usize >= total {
-            return Err(IndexError);
+    let bounded = super::walk::simd(
+        #[inline(always)]
+        || {
+            indices
+                .iter()
+                .fold(true, |ok, &i| ok & ((i as u64) < total as u64))
+        },
+    );
+    if !bounded {
+        return Err(IndexError);
+    }
+    // The axes from the one whose index changes the fastest to the slowest, whose index is what
+    // the others leave.
+    let axes: Vec<usize> = match f_order {
+        true => (0..shape.len()).collect(),
+        false => (0..shape.len()).rev().collect(),
+    };
+    let Some((&slowest, others)) = axes.split_last() else {
+        return Ok(());
+    };
+    let mut at = [0i64; BLOCK];
+    for block in indices.chunks(BLOCK) {
+        let rest = &mut at[..block.len()];
+        rest.copy_from_slice(block);
+        for &d in others {
+            split_off(rest, shape[d], total, &mut outs[d]);
         }
-        let mut rem = idx as usize;
-        if f_order {
-            for (d, &dim) in shape.iter().enumerate() {
-                outs[d].push((rem % dim) as i64);
-                rem /= dim;
-            }
-        } else {
-            for (d, &dim) in shape.iter().enumerate().rev() {
-                outs[d].push((rem % dim) as i64);
-                rem /= dim;
-            }
-        }
+        outs[slowest].extend_from_slice(rest);
     }
     Ok(())
 }

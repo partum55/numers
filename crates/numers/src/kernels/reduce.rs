@@ -5,7 +5,7 @@ pub const NUMPY_BUFFER: usize = 8192;
 
 /// Elements in a piece of [`dot`]. Threads take whole pieces and the sums of the pieces are added
 /// in order, so the result does not depend on the number of threads.
-const DOT_PIECE: usize = 1 << 16;
+const DOT_PIECE: usize = 1 << 14;
 
 /// `sum(a[i] * b[i])` over the shorter of the two, in 32 lanes of partial sums per piece, as BLAS
 /// does it: faster and more accurate than one running sum (NumPy's order comes from its BLAS, so
@@ -13,7 +13,7 @@ const DOT_PIECE: usize = 1 << 16;
 pub(crate) fn dot<T: super::element::Element>(a: &[T], b: &[T]) -> T {
     let n = a.len().min(b.len());
     let pieces = n.div_ceil(DOT_PIECE);
-    let sums = super::par::map_pieces(pieces, 2, |from, to| {
+    let sums = super::par::map_pieces(pieces, 1, |from, to| {
         (from..to)
             .map(|p| {
                 let (lo, hi) = (p * DOT_PIECE, ((p + 1) * DOT_PIECE).min(n));

@@ -814,6 +814,25 @@ pub fn find(a: &Array, sub: &Array, start: &Array, end: &Array, how: Find) -> Re
     })?;
     let s = texts(sub, &shape)?;
     let (start, end) = (ints(start, &shape, "start")?, ints(end, &shape, "end")?);
+    if affix
+        && gone.is_none()
+        && sub.len() == 1
+        && let ([from], [to]) = (&start.v[..], &end.v[..])
+        && *from == 0
+        && *to >= i64::from(i32::MAX)
+        && a.shape() == shape
+        && let Some(rows) = Rows::of(a)?
+    {
+        // One affix for all, and nothing cut off.
+        let (starts, first) = (how == Find::StartsWith, &s[0]);
+        return bools(
+            rows.iter().map(|t| match starts {
+                true => t.starts_with(first),
+                false => t.ends_with(first),
+            }),
+            &shape,
+        );
+    }
     let mut found = Vec::with_capacity(s.len());
     each_text(a, &shape, |i, t| {
         let (from, to) = bounds(t.len(), start[i], end[i]);

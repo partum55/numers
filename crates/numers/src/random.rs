@@ -2921,6 +2921,18 @@ pub(crate) fn unit_f64(bits: u64) -> f64 {
     whole_f64(bits >> 11) * (1.0 / ((1u64 << 53) as f64))
 }
 
+/// The geometric draw for a small `p` that belongs to the exponential draw `x`; `log_q` is
+/// `log1p(-p)`.
+#[inline]
+fn geometric_inversion(x: f64, log_q: f64) -> i64 {
+    let z = (-x / log_q).ceil();
+    if z >= 9.223_372_036_854_776e18 {
+        i64::MAX
+    } else {
+        z as i64
+    }
+}
+
 /// The state of a 128-bit LCG `delta` steps ahead, in `O(log delta)` time.
 pub(crate) fn pcg_advance(state: u128, inc: u128, mult: u128, mut delta: u128) -> u128 {
     let (mut cur_mult, mut cur_plus) = (mult, inc);
@@ -3016,10 +3028,10 @@ impl Pcg64 {
         self.next_u64()
     }
 
-    /// [`Self::next_f64`] for every element. Each state is made of the one before it, so the
+    /// `f` of [`Self::next_u64`] for every element. Each state is made of the one before it, so the
     /// processor waits for the multiplications; four sequences, each four steps at a time, do not
     /// wait for each other.
-    fn fill_f64(&mut self, out: &mut [f64]) {
+    fn fill_with<T>(&mut self, out: &mut [T], f: impl Fn(u64) -> T) {
         const LANES: usize = 4;
         let few = out.len() < 4 * LANES;
         let mut parts = out.chunks_exact_mut(if few { usize::MAX } else { LANES });
@@ -3035,14 +3047,22 @@ impl Pcg64 {
             for part in &mut parts {
                 self.state = lanes[LANES - 1];
                 for k in 0..LANES {
-                    part[k] = unit_f64(pcg_output(lanes[k]));
+                    part[k] = f(pcg_output(lanes[k]));
                     lanes[k] = lanes[k].wrapping_mul(mult).wrapping_add(inc);
                 }
             }
         }
         for x in parts.into_remainder() {
-            *x = self.next_f64();
+            *x = f(self.next_u64());
         }
+    }
+
+    fn fill_f64(&mut self, out: &mut [f64]) {
+        self.fill_with(out, unit_f64);
+    }
+
+    fn fill_u64(&mut self, out: &mut [u64]) {
+        self.fill_with(out, |bits| bits);
     }
 
     /// Advances the internal 128-bit LCG state by `delta` steps in `O(log delta)` time.
@@ -3154,6 +3174,36 @@ impl BitGenerator {
             let part = &mut part[..(n - out.len()).min(256)];
             each!(self, r => r.fill_f64(part));
             out.extend(part.iter().map(|&u| f(u)));
+        }
+        out
+    }
+
+    /// The first `n` results of `f` of [`Self::next_f64`] that are some.
+    fn of_uniforms(&mut self, n: usize, f: impl Fn(f64) -> Option<f64>) -> Vec<f64> {
+        let mut out = Vec::with_capacity(n);
+        let mut part = [0.0; 256];
+        while out.len() < n {
+            let part = &mut part[..(n - out.len()).min(256)];
+            each!(self, r => r.fill_f64(part));
+            out.extend(part.iter().filter_map(|&u| f(u)));
+        }
+        out
+    }
+
+    /// The first `n` results of `f` of [`Self::next_u32`] that count, those with true.
+    fn of_words<T: Copy>(&mut self, n: usize, none: T, f: impl Fn(u32) -> (bool, T)) -> Vec<T> {
+        let mut out = Vec::with_capacity(n);
+        let (mut words, mut kept) = ([0; 256], [none; 256]);
+        while out.len() < n {
+            let words = &mut words[..(n - out.len()).min(256)];
+            each!(self, r => r.fill_u32(words));
+            let mut count = 0;
+            for &mut word in words {
+                let (counts, x) = f(word);
+                kept[count] = x;
+                count += usize::from(counts);
+            }
+            out.extend_from_slice(&kept[..count]);
         }
         out
     }
@@ -3350,11 +3400,107 @@ macro_rules! fill_one_by_one {
                     *x = self.next_f64();
                 }
             }
+
+            fn fill_u64(&mut self, out: &mut [u64]) {
+                for x in out {
+                    *x = self.next_u64();
+                }
+            }
         }
     )*};
 }
 
 fill_one_by_one!(Mt19937, Pcg64Dxsm, Philox, Sfc64);
+
+/// [`BitGenerator::next_u32`] for every element, of generators of 64 bits.
+macro_rules! fill_halves {
+    ($($bit_generator:ty),*) => {$(
+        impl $bit_generator {
+            fn fill_u32(&mut self, mut out: &mut [u32]) {
+                if self.has_uint32
+                    && let Some((first, rest)) = std::mem::take(&mut out).split_first_mut()
+                {
+                    *first = self.next_u32();
+                    out = rest;
+                }
+                let mut words = [0; 128];
+                for part in out.chunks_mut(2 * words.len()) {
+                    let (pairs, last) = part.as_chunks_mut::<2>();
+                    let words = &mut words[..pairs.len()];
+                    self.fill_u64(words);
+                    for (pair, &mut word) in pairs.iter_mut().zip(words) {
+                        *pair = [word as u32, (word >> 32) as u32];
+                    }
+                    if let [last] = last {
+                        *last = self.next_u32();
+                    }
+                }
+            }
+        }
+    )*};
+}
+
+fill_halves!(Pcg64, Pcg64Dxsm, Philox, Sfc64);
+
+impl Mt19937 {
+    fn fill_u32(&mut self, out: &mut [u32]) {
+        for x in out {
+            *x = self.next_u32();
+        }
+    }
+}
+
+/// Random words of 64 bits, taken from the generator in blocks for a number of draws that take one
+/// or more each: never more than these need, so that the generator ends where it would have.
+struct Words<'a> {
+    rng: &'a mut BitGenerator,
+    block: [u64; 256],
+    at: usize,
+    end: usize,
+}
+
+impl<'a> Words<'a> {
+    fn new(rng: &'a mut BitGenerator) -> Self {
+        Self {
+            rng,
+            block: [0; 256],
+            at: 0,
+            end: 0,
+        }
+    }
+
+    /// The next word, when `left` draws are not done yet, the one that asks among them.
+    #[inline(always)]
+    fn next(&mut self, left: usize) -> u64 {
+        if self.at == self.end {
+            self.refill(left);
+        }
+        let word = self.block[self.at];
+        self.at += 1;
+        word
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self, left: usize) {
+        self.end = left.clamp(1, self.block.len());
+        self.at = 0;
+        let block = &mut self.block[..self.end];
+        each!(&mut *self.rng, r => r.fill_u64(block));
+    }
+
+    /// What [`BitGenerator::next_f64`] makes of the next word.
+    fn next_f64(&mut self, left: usize) -> f64 {
+        let word = self.next(left);
+        match self.rng {
+            BitGenerator::Mt19937(_) => {
+                let (first, second) = (word >> 32, word & 0xffff_ffff);
+                unit_f64((first >> 5 << 26 | second >> 6) << 11)
+            }
+            _ => unit_f64(word),
+        }
+    }
+}
 
 /// What a binomial draw by inversion needs to know of `n` and `p`.
 struct Inversion {
@@ -4186,6 +4332,34 @@ impl Generator {
         }
     }
 
+    /// An array of `shape` of what `f` makes of [`Self::standard_exponential_f64`].
+    fn exponentials<T: Item>(&mut self, shape: &[usize], f: impl Fn(f64) -> T) -> Result<Array> {
+        use ziggurat_tables::{FE_DOUBLE, KE_DOUBLE, WE_DOUBLE};
+        let n: usize = shape.iter().product();
+        let mut words = Words::new(&mut self.rng);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let left = n - i;
+            let x = loop {
+                let word = words.next(left) >> 3;
+                let (idx, ri) = ((word & 0xff) as usize, word >> 8);
+                let x = whole_f64(ri) * WE_DOUBLE[idx];
+                if ri < KE_DOUBLE[idx] {
+                    break x;
+                }
+                if idx == 0 {
+                    break ZIGGURAT_EXP_R_F64 - (-words.next_f64(left)).ln_1p();
+                }
+                let (fe, above) = (FE_DOUBLE[idx], FE_DOUBLE[idx - 1]);
+                if (above - fe) * words.next_f64(left) + fe < (-x).exp() {
+                    break x;
+                }
+            };
+            out.push(f(x));
+        }
+        Array::from_vec(out, shape)
+    }
+
     /// Single `f32` standard exponential `Exp(1)` sample matching NumPy's Ziggurat bit-for-bit.
     #[inline]
     pub fn standard_exponential_f32(&mut self) -> f32 {
@@ -4480,13 +4654,37 @@ impl Generator {
             };
         }
         macro_rules! wide {
-            ($t:ty) => {
+            ($t:ty) => {{
+                // The usual case, where a draw takes one word of 32 bits or more: words in blocks.
+                if let Some((lo, span)) = same
+                    && (1..u64::from(u32::MAX)).contains(&span)
+                {
+                    let lo = lo as $t;
+                    let v = if masked {
+                        let mask = u32::MAX >> (span as u32).leading_zeros();
+                        rng.of_words(n, lo, |word| {
+                            let v = word & mask;
+                            (u64::from(v) <= span, lo.wrapping_add(v as $t))
+                        })
+                    } else {
+                        let count = span + 1;
+                        let threshold = ((1 << 32) - count) % count;
+                        rng.of_words(n, lo, |word| {
+                            let m = u64::from(word) * count;
+                            (
+                                m & 0xffff_ffff >= threshold,
+                                lo.wrapping_add((m >> 32) as $t),
+                            )
+                        })
+                    };
+                    return Array::from_vec(v, &out_shape);
+                }
                 fill!($t, |r, span| if masked {
                     r.random_interval(span)
                 } else {
                     r.bounded_u64(span)
                 })
-            };
+            }};
         }
         match dtype {
             DType::Bool => {
@@ -5553,18 +5751,8 @@ impl Generator {
             }
             return Ok(x);
         }
-        Ok(self.geometric_inversion((-p).ln_1p()))
-    }
-
-    /// A geometric draw for a small `p`, of which it needs `log1p(-p)`.
-    #[inline]
-    fn geometric_inversion(&mut self, log_q: f64) -> i64 {
-        let z = (-self.standard_exponential_f64() / log_q).ceil();
-        if z >= 9.223_372_036_854_776e18 {
-            i64::MAX
-        } else {
-            z as i64
-        }
+        let x = self.standard_exponential_f64();
+        Ok(geometric_inversion(x, (-p).ln_1p()))
     }
 
     /// One draw from the hypergeometric distribution.
@@ -5950,6 +6138,9 @@ impl Generator {
         let out_shape = resolve_sample_shape(&[param_shape(&scale)], size)?;
         let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let params = [&s];
+        if let Some([scale]) = ResolvedF64::same(params) {
+            return self.exponentials(&out_shape, |x| scale * x);
+        }
         self.draws(&out_shape, params, |g, [a]| g.exponential_scalar(a))
     }
 
@@ -6009,6 +6200,13 @@ impl Generator {
         let l = checked(loc, &out_shape, "loc", Cons::Any)?;
         let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let params = [&l, &s];
+        if let Some([loc, scale]) = ResolvedF64::same(params) {
+            let drawn = self.rng.of_uniforms(out_shape.iter().product(), |u| {
+                let u = 1.0 - u;
+                (u < 1.0).then(|| loc - scale * (-u.ln()).ln())
+            });
+            return Array::from_vec(drawn, &out_shape);
+        }
         self.draws(&out_shape, params, |g, [a, b]| g.gumbel_scalar(a, b))
     }
 
@@ -6023,6 +6221,20 @@ impl Generator {
         let l = checked(loc, &out_shape, "loc", Cons::Any)?;
         let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let params = [&l, &s];
+        if let Some([loc, scale]) = ResolvedF64::same(params) {
+            let drawn = self.rng.of_uniforms(out_shape.iter().product(), |u| {
+                let above = u >= 0.5;
+                let log = (if above { 2.0 - u - u } else { u + u }).ln();
+                (u > 0.0).then(|| {
+                    if above {
+                        loc - scale * log
+                    } else {
+                        loc + scale * log
+                    }
+                })
+            });
+            return Array::from_vec(drawn, &out_shape);
+        }
         self.draws(&out_shape, params, |g, [a, b]| g.laplace_scalar(a, b))
     }
 
@@ -6037,6 +6249,12 @@ impl Generator {
         let l = checked(loc, &out_shape, "loc", Cons::Any)?;
         let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let params = [&l, &s];
+        if let Some([loc, scale]) = ResolvedF64::same(params) {
+            let drawn = self.rng.of_uniforms(out_shape.iter().product(), |u| {
+                (u > 0.0).then(|| loc + scale * (u / (1.0 - u)).ln())
+            });
+            return Array::from_vec(drawn, &out_shape);
+        }
         self.draws(&out_shape, params, |g, [a, b]| g.logistic_scalar(a, b))
     }
 
@@ -6096,6 +6314,9 @@ impl Generator {
         let out_shape = resolve_sample_shape(&[param_shape(&a)], size)?;
         let pa = checked(a, &out_shape, "a", Cons::Positive)?;
         let params = [&pa];
+        if let Some([a]) = ResolvedF64::same(params) {
+            return self.exponentials(&out_shape, |x| (x / a).exp_m1());
+        }
         self.draws(&out_shape, params, |g, [a]| g.pareto_scalar(a))
     }
 
@@ -6104,6 +6325,9 @@ impl Generator {
         let out_shape = resolve_sample_shape(&[param_shape(&a)], size)?;
         let pa = checked(a, &out_shape, "a", Cons::Positive)?;
         let params = [&pa];
+        if let Some([a]) = ResolvedF64::same(params) {
+            return self.exponentials(&out_shape, |x| (-(-x).exp_m1()).powf(1.0 / a));
+        }
         self.draws(&out_shape, params, |g, [a]| g.power_scalar(a))
     }
 
@@ -6112,6 +6336,9 @@ impl Generator {
         let out_shape = resolve_sample_shape(&[param_shape(&scale)], size)?;
         let s = checked(scale, &out_shape, "scale", Cons::NonNegative)?;
         let params = [&s];
+        if let Some([a]) = ResolvedF64::same(params) {
+            return self.exponentials(&out_shape, |x| a * (2.0 * x).sqrt());
+        }
         self.draws(&out_shape, params, |g, [a]| g.rayleigh_scalar(a))
     }
 
@@ -6170,6 +6397,11 @@ impl Generator {
         let out_shape = resolve_sample_shape(&[param_shape(&a)], size)?;
         let pa = checked(a, &out_shape, "a", Cons::NonNegative)?;
         let params = [&pa];
+        if let Some([a]) = ResolvedF64::same(params)
+            && a != 0.0
+        {
+            return self.exponentials(&out_shape, |x| x.powf(1.0 / a));
+        }
         self.draws(&out_shape, params, |g, [a]| g.weibull_scalar(a))
     }
 
@@ -6361,7 +6593,7 @@ impl Generator {
             && p < 1.0 / 3.0
         {
             let log_q = (-p).ln_1p();
-            return self.draws(&out_shape, [], |g, []| Ok(g.geometric_inversion(log_q)));
+            return self.exponentials(&out_shape, |x| geometric_inversion(x, log_q));
         }
         self.draws(&out_shape, params, |g, [a]| g.geometric_scalar(a))
     }

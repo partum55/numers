@@ -1226,19 +1226,6 @@ fn checked_pairs(
     r.ok_or(Error::Overflow)
 }
 
-/// `test` on pairs of values, `of_nat` where either is NaT.
-fn compared(
-    x: &Array,
-    y: &Array,
-    of_nat: bool,
-    test: impl Fn(i64, i64) -> bool + Sync,
-) -> Result<Array> {
-    x.map_binary(y, |a: i64, b: i64| {
-        let nat = (a == NAT) | (b == NAT);
-        RawBool::from(nat & of_nat | !nat & test(a, b))
-    })
-}
-
 /// `op` on operands of which at least one is of this family and none a string or record;
 /// `dtype` is the `dtype=` of the call. Returns a new array of the broadcast shape.
 ///
@@ -1330,13 +1317,14 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
             return Err(refuse());
         };
         let (x, y) = joined(w)?;
+        // NaT is the least integer, so that the operand which isn't greater tells of both.
         return match op {
-            Ufunc::Equal => compared(&x, &y, false, |p, q| p == q),
-            Ufunc::NotEqual => compared(&x, &y, true, |p, q| p != q),
-            Ufunc::Less => compared(&x, &y, false, |p, q| p < q),
-            Ufunc::LessEqual => compared(&x, &y, false, |p, q| p <= q),
-            Ufunc::Greater => compared(&x, &y, false, |p, q| p > q),
-            _ => compared(&x, &y, false, |p, q| p >= q),
+            Ufunc::Equal => x.map_binary(&y, |p: i64, q| RawBool::from((p == q) & (p != NAT))),
+            Ufunc::NotEqual => x.map_binary(&y, |p: i64, q| RawBool::from((p != q) | (p == NAT))),
+            Ufunc::Less => x.map_binary(&y, |p: i64, q| RawBool::from((p < q) & (p != NAT))),
+            Ufunc::LessEqual => x.map_binary(&y, |p: i64, q| RawBool::from((p <= q) & (p != NAT))),
+            Ufunc::Greater => x.map_binary(&y, |p: i64, q| RawBool::from((p > q) & (q != NAT))),
+            _ => x.map_binary(&y, |p: i64, q| RawBool::from((p >= q) & (q != NAT))),
         };
     }
     match op {
@@ -1976,8 +1964,8 @@ fn plain_texts(a: &Array, unit: TimeUnit, utc: bool, width: u32) -> Result<Optio
                 text[end] = b'Z';
             }
         }
-        for (code, &c) in out.chunks_exact_mut(4).zip(&text) {
-            code.copy_from_slice(&u32::from(c).to_ne_bytes());
+        for (code, &c) in out.as_chunks_mut::<4>().0.iter_mut().zip(&text) {
+            *code = u32::from(c).to_ne_bytes();
         }
     }
     Array::from_bytes(to, a.shape(), &bytes).map(Some)

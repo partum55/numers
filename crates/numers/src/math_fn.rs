@@ -628,6 +628,7 @@ pub fn i0(a: &Array) -> Result<Array> {
     }
 }
 
+#[inline(always)]
 fn unwrap_lane<T: Float>(row: &mut [T], discont: f64, period: f64) {
     if row.len() <= 1 {
         return;
@@ -642,13 +643,14 @@ fn unwrap_lane<T: Float>(row: &mut [T], discont: f64, period: f64) {
     for slot in row.iter_mut().skip(1) {
         let cur = *slot;
         let dd = cur.subtract(prev);
-        let mut ddmod = dd.subtract(low).remainder(per).add(low);
-        if ddmod == low && dd > zero {
-            ddmod = half;
-        }
+        // The usual step is no jump, and needs no remainder.
         let corr = if dd.absolute() < disc {
             zero
         } else {
+            let mut ddmod = dd.subtract(low).remainder(per).add(low);
+            if ddmod == low && dd > zero {
+                ddmod = half;
+            }
             ddmod.subtract(dd)
         };
         acc = acc.add(corr);
@@ -671,10 +673,16 @@ pub fn unwrap(p: &Array, discont: Option<f64>, axis: isize, period: f64) -> Resu
     let out = cast_checked_array(p, dt)?.try_copy_with(CopyOrder::K)?;
     match dt {
         DType::F32 => out.update_rows::<f32>(ax as isize, |_, row| {
-            unwrap_lane(row, disc, period);
+            crate::kernels::walk::simd(
+                #[inline(always)]
+                || unwrap_lane(row, disc, period),
+            );
         })?,
         DType::F64 => out.update_rows::<f64>(ax as isize, |_, row| {
-            unwrap_lane(row, disc, period);
+            crate::kernels::walk::simd(
+                #[inline(always)]
+                || unwrap_lane(row, disc, period),
+            );
         })?,
         _ => unreachable!(),
     }

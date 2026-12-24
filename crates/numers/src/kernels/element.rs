@@ -80,6 +80,13 @@ pub trait Number: Element {
     fn divmod(self, other: Self) -> (Self, Self) {
         (self.floor_divide(other), self.remainder(other))
     }
+    /// The results of [`Number::divmod`] and [`Number::fmod`] for each pair, by a vectorized loop
+    /// that gives the same bits. None where there is no such loop, or a pair is not one of numbers
+    /// of moderate size.
+    #[inline]
+    fn divmod_block(_: &[Self; BLOCK], _: &[Self; BLOCK]) -> Option<[[Self; BLOCK]; 3]> {
+        None
+    }
     /// C-style remainder (`%`), keeping the sign of the dividend. Integers modulo zero give 0.
     fn fmod(self, other: Self) -> Self;
     /// `fmod` that cannot be represented: integer modulo zero.
@@ -684,6 +691,146 @@ impl ExactRem for f32 {
     }
 }
 
+/// Pairs that [`Number::divmod_block`] takes at once.
+pub(crate) const BLOCK: usize = 64;
+
+/// The places of `//`, `%` and `fmod` in what [`Number::divmod_block`] gives.
+pub(crate) const DIV: u8 = 0;
+pub(crate) const MODULO: u8 = 1;
+pub(crate) const FMOD: u8 = 2;
+
+/// `//`, `%` or `fmod` for contiguous elements, or one for all where a step is 0: the loop of
+/// blocks behind [`crate::kernels::avx512::Pair`].
+///
+/// # Safety
+/// `n` elements, `sa` and `sb` (0 or 1) apart, are valid at `a` and `b`, and as many can be written
+/// at `out`.
+pub(crate) unsafe fn quotients<T: Number, const WHICH: u8>(
+    a: *const T,
+    sa: usize,
+    b: *const T,
+    sb: usize,
+    out: *mut T,
+    n: usize,
+) {
+    let mut i = 0;
+    while i < n {
+        let len = BLOCK.min(n - i);
+        // SAFETY: elements `i..i + len` are valid; nothing is written before all of them are read.
+        unsafe {
+            let (a, b) = (a.add(i * sa), b.add(i * sb));
+            let (mut x, mut y) = ([*a; BLOCK], [*b; BLOCK]);
+            if sa == 1 {
+                std::ptr::copy_nonoverlapping(a, x.as_mut_ptr(), len);
+            }
+            if sb == 1 {
+                std::ptr::copy_nonoverlapping(b, y.as_mut_ptr(), len);
+            }
+            let own = match T::divmod_block(&x, &y) {
+                Some(all) => all[WHICH as usize],
+                None => {
+                    for k in 0..len {
+                        x[k] = match WHICH {
+                            DIV => x[k].floor_divide(y[k]),
+                            MODULO => x[k].remainder(y[k]),
+                            _ => x[k].fmod(y[k]),
+                        };
+                    }
+                    x
+                }
+            };
+            std::ptr::copy_nonoverlapping(own.as_ptr(), out.add(i), len);
+        }
+        i += len;
+    }
+}
+
+/// The exponent of a float as its bits hold it, from which its size is known without a comparison
+/// of floats.
+macro_rules! exponent {
+    (f64 $x:expr) => {
+        ($x.to_bits() >> 52 & 0x7ff) as i32
+    };
+    (f32 $x:expr) => {
+        ($x.to_bits() >> 23 & 0xff) as i32
+    };
+}
+
+/// The body of [`Number::divmod_block`]: [`ExactRem`] and what [`Number::divmod`] makes of it, with
+/// choices in place of branches, which the signs of the operands make at random.
+macro_rules! divmod_block {
+    ($t:ident, $quotient_bits:literal, $least:literal, $greatest:literal, $rest:expr) => {
+        #[inline]
+        fn divmod_block(x: &[$t; BLOCK], y: &[$t; BLOCK]) -> Option<[[$t; BLOCK]; 3]> {
+            #[cfg(target_arch = "x86_64")]
+            let fused = super::walk::level() > super::walk::Level::Generic;
+            #[cfg(not(target_arch = "x86_64"))]
+            let fused = cfg!(target_feature = "neon");
+            if !fused {
+                return None;
+            }
+            super::walk::simd(
+                    #[inline(always)]
+                    || {
+                        let mut ok = true;
+                        for k in 0..BLOCK {
+                            let (ex, ey) = (exponent!($t x[k]), exponent!($t y[k]));
+                            ok &= (ex <= $greatest)
+                                & (ey >= $least)
+                                & (ey <= $greatest)
+                                & (ex - ey < $quotient_bits);
+                        }
+                        if !ok {
+                            return None;
+                        }
+                        let mut out = [[0.0; BLOCK]; 3];
+                        let [div, modulo, fmod] = &mut out;
+                        for k in 0..BLOCK {
+                            let (x, y) = (x[k], y[k]);
+                            let rem = ($rest)(x.abs(), y.abs()).copysign(x);
+                            let zero = rem == 0.0;
+                            let apart = !zero & ((y < 0.0) != (rem < 0.0));
+                            let q = (x - rem) / y;
+                            let q = if apart { q - 1.0 } else { q };
+                            let floor = q.floor();
+                            let floor = if q - floor > 0.5 { floor + 1.0 } else { floor };
+                            let nothing = (0.0 as $t).copysign(x) * (1.0 as $t).copysign(y);
+                            div[k] = if q == 0.0 { nothing } else { floor };
+                            let own = if apart { rem + y } else { rem };
+                            modulo[k] = if zero { (0.0 as $t).copysign(y) } else { own };
+                            fmod[k] = rem;
+                        }
+                        Some(out)
+                    },
+                )
+        }
+    };
+}
+
+/// The remainder of numbers above zero, as [`ExactRem`] finds it.
+#[inline(always)]
+fn rest_f64(x: f64, y: f64) -> f64 {
+    let rest = (x / y).trunc().mul_add(-y, x);
+    if rest < 0.0 { rest + y } else { rest }
+}
+
+#[inline(always)]
+fn rest_f32(x: f32, y: f32) -> f32 {
+    let (x, y) = (f64::from(x), f64::from(y));
+    let rest = x - (x / y).trunc() * y;
+    (if rest < 0.0 { rest + y } else { rest }) as f32
+}
+
+macro_rules! by_blocks {
+    // The quotient stays below 2**51, and the divisor above 2**-600.
+    (f64) => {
+        divmod_block!(f64, 51, 423, 2046, rest_f64);
+    };
+    (f32) => {
+        divmod_block!(f32, 27, 1, 254, rest_f32);
+    };
+}
+
 macro_rules! floats {
     ($($t:ident)*) => {$(
         impl sealed::Sealed for $t {}
@@ -731,6 +878,7 @@ macro_rules! floats {
                 };
                 (div, modulo)
             }
+            by_blocks!($t);
             #[inline(always)] fn fmod(self, other: Self) -> Self { self.exact_rem(other) }
             #[inline(always)] fn fmod_fails(self, _: Self) -> bool { false }
             #[inline(always)] fn power(self, exponent: Self) -> Self { self.powf(exponent) }

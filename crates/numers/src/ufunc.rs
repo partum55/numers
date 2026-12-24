@@ -25,11 +25,13 @@ use crate::error::{Error, Result};
 use crate::index::{IndexItem, IndexOutput};
 use crate::kernels::avx512::Op as BlockOp;
 use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
-use crate::kernels::element::{Bits, Cast, Element, Float, Integer, Number, RawBool};
+use crate::kernels::element::{
+    BLOCK, Bits, Cast, DIV, Element, FMOD, Float, Integer, MODULO, Number, RawBool, quotients,
+};
 use crate::kernels::ufunc_loops::{
     Loop, Operand, Slot, binary2_into, checked, one, one_fp, one_fp_block, one_fp_split, run_loop,
-    slot_get, slot_put, slot_put_scalar, two, two_fp, two_fp_block, two_fp_grain, unary2_into,
-    with_real,
+    slot_get, slot_put, slot_put_scalar, two, two_fp, two_fp_block, two_fp_grain, two_fp_with,
+    unary2_into, with_real,
 };
 use crate::layout::{
     Dims, MAX_NDIM, Order, axis_order, broadcast_many, broadcast_strides, normalize_axes,
@@ -575,21 +577,22 @@ macro_rules! ufuncs {
             }
         }
     };
+    // ($f, the loop of blocks for floats).
     (@loop $op:ident division $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp_with::<T, _>(c, #[inline(always)] |a, b| (($f).0)(a, b), Some(($f).1), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::GRAIN)
             } else {
-                checked::<T>(c, int_div_flag, $f)
+                checked::<T>(c, int_div_flag, ($f).0)
             }
         }
     };
     (@loop $op:ident fmod $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp_with::<T, _>(c, #[inline(always)] |a, b| (($f).0)(a, b), Some(($f).1), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::GRAIN)
             } else {
-                checked::<T>(c, int_fmod_flag, $f)
+                checked::<T>(c, int_fmod_flag, ($f).0)
             }
         }
     };
@@ -633,9 +636,9 @@ ufuncs! {
     }
     NumberLoop number {
         Subtract = c"subtract" two_num_fp Same, reports: T::subtract;
-        FloorDivide = c"floor_divide" division Same, reports: T::floor_divide;
-        Remainder = c"remainder" fmod Same, reports: T::remainder;
-        Fmod = c"fmod" fmod Same, reports: T::fmod;
+        FloorDivide = c"floor_divide" division Same, reports: (T::floor_divide, quotients::<T, DIV>);
+        Remainder = c"remainder" fmod Same, reports: (T::remainder, quotients::<T, MODULO>);
+        Fmod = c"fmod" fmod Same, reports: (T::fmod, quotients::<T, FMOD>);
         Power = c"power" power Same, reports: T::power;
         Negative = c"negative" one Same: T::negative;
         Positive = c"positive" one Same: |x| x;
@@ -4205,8 +4208,14 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
     let fp_flags = AtomicU8::new(0);
     let track = fp_tracking_enabled();
     macro_rules! run_divmod {
-        ($t:ty, $is_flt:expr) => {
-            binary2_into::<$t, $t, $t, $t>(&a, &b, &q, &r, |x, y| {
+        ($t:ty, $is_flt:expr) => {{
+            // The pairs of such a block have nothing to report.
+            let block = <$t as Number>::divmod_block;
+            let block = |x: &[$t; BLOCK], y: &[$t; BLOCK]| {
+                let [q, r, _] = block(x, y)?;
+                Some((q, r))
+            };
+            binary2_into::<$t, $t, $t, $t>(&a, &b, &q, &r, block, |x, y| {
                 let (qv, rv) = <$t as Number>::divmod(x, y);
                 if !$is_flt && <$t as Number>::division_fails(x, y) {
                     failed.store(true, Ordering::Relaxed);
@@ -4221,7 +4230,7 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
                 }
                 (qv, rv)
             })?
-        };
+        }};
     }
     match run {
         DType::I8 => run_divmod!(i8, false),

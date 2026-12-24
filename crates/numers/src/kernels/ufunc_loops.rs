@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::dtype::{DType, Item};
 use crate::error::{Error, Result};
-use crate::kernels::element::{Cast, RawBool};
+use crate::kernels::element::{BLOCK, Cast, RawBool};
 use crate::kernels::walk::{binary, binary2, simd, unary, unary2, walk_par};
 use crate::layout::{MAX_NDIM, Order, broadcast_strides};
 use crate::{Array, Scalar};
@@ -669,7 +669,7 @@ pub(crate) fn two_fp_block<A: Item, O: Item>(
     two_fp_with(c, f, block, quiet, settled, fp, grain)
 }
 
-fn two_fp_with<A: Item, O: Item>(
+pub(crate) fn two_fp_with<A: Item, O: Item>(
     c: &Call,
     f: impl Fn(A, A) -> O + Sync,
     block: Option<crate::kernels::avx512::Pair<A, A, O>>,
@@ -830,11 +830,14 @@ pub(crate) fn unary2_into<A: Item, O1: Item, O2: Item>(
 }
 
 /// Writes both fields of `f(a, b)` to `o1` and `o2`, broadcasting `a` and `b`.
+///
+/// `block` may do a block of contiguous elements at once.
 pub(crate) fn binary2_into<A: Item, B: Item, O1: Item, O2: Item>(
     a: &Array,
     b: &Array,
     o1: &Array,
     o2: &Array,
+    block: impl Fn(&[A; BLOCK], &[B; BLOCK]) -> Option<([O1; BLOCK], [O2; BLOCK])> + Sync,
     f: impl Fn(A, B) -> (O1, O2) + Sync,
 ) -> Result<()> {
     check_outs(o1, O1::DTYPE, o2, O2::DTYPE)?;
@@ -854,6 +857,7 @@ pub(crate) fn binary2_into<A: Item, B: Item, O1: Item, O2: Item>(
             (b.as_ptr().cast_const().cast(), &sb),
             (o1.as_ptr().cast(), &s1),
             (o2.as_ptr().cast(), &s2),
+            block,
             f,
         )
     }

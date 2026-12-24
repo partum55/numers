@@ -15,10 +15,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
     `sum(axis=1)` and `trace`;
   - every call on small arrays does less besides its work: ufuncs, slices, `ravel`, `reshape`, `take`, `a[idx]`,
     `concatenate`, `tolist`, `tobytes`, reductions of a whole array;
-  - `sort`, `partition` and `argpartition` of `float64` and `int64` with AVX-512, `unique`, `argmax`, `argmin`,
-    `lexsort`, `bincount`, `ravel_multi_index`, `unravel_index`;
+  - copies of transposed arrays and of columns, and so `ascontiguousarray`, `asfortranarray`, `column_stack`,
+    `dstack` and `c_`; `add.at`;
+  - `sort`, `partition` and `argpartition` of `float64` and `int64` with AVX-512, also on threads, `unique`, `argmax`,
+    `argmin`, `lexsort`, `bincount`, `ravel_multi_index`, `unravel_index`;
   - arithmetic, comparisons, sums and unit casts of dates, `datetime_as_string`, `busday_offset`, `numers.strings`,
-    `divmod` and `%` of floats;
+    `divmod`, `//`, `%` and `fmod` of floats;
   - `numers.random`: every distribution that draws floats, `integers`, `binomial`, and all of the legacy
     `RandomState`. The numbers drawn for a seed are the same.
 - With several threads, matrix decompositions of 192x192 and larger may differ from before in the last digits, as

@@ -1,5 +1,6 @@
 //! Loops over strided memory.
 
+use super::element::BLOCK;
 use crate::layout::MAX_NDIM;
 
 /// The axes from outermost to innermost, in the order that walks memory best.
@@ -1117,6 +1118,7 @@ unsafe fn unary2_run<A: Copy, O1, O2>(
 }
 
 /// Writes both fields of `f(a, b)` to `out1` and `out2` for every element. Strides count elements.
+/// `block` is tried first for blocks of contiguous elements; `f` does those for which it gives none.
 ///
 /// # Safety
 /// As for [`binary`], for both outputs.
@@ -1127,6 +1129,7 @@ pub unsafe fn binary2<A: Copy, B: Copy, O1, O2>(
     b: (*const B, &[isize]),
     out1: (*mut O1, &[isize]),
     out2: (*mut O2, &[isize]),
+    block: impl Fn(&[A; BLOCK], &[B; BLOCK]) -> Option<([O1; BLOCK], [O2; BLOCK])> + Sync,
     f: impl Fn(A, B) -> (O1, O2) + Sync,
 ) {
     // SAFETY: the caller's promises; `f` is `Sync`.
@@ -1136,22 +1139,51 @@ pub unsafe fn binary2<A: Copy, B: Copy, O1, O2>(
             let (a, b) = (a.0.offset(at[2]), b.0.offset(at[3]));
             simd(
                 #[inline(always)]
-                || binary2_run(o1, o2, a, b, len, step, &f),
+                || binary2_run(o1, o2, a, b, len, step, &block, &f),
             )
         })
     }
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn binary2_run<A: Copy, B: Copy, O1, O2>(
-    o1: *mut O1,
-    o2: *mut O2,
-    a: *const A,
-    b: *const B,
-    len: usize,
+    mut o1: *mut O1,
+    mut o2: *mut O2,
+    mut a: *const A,
+    mut b: *const B,
+    mut len: usize,
     step: [isize; 4],
+    block: &impl Fn(&[A; BLOCK], &[B; BLOCK]) -> Option<([O1; BLOCK], [O2; BLOCK])>,
     f: &impl Fn(A, B) -> (O1, O2),
 ) {
+    if let [1, 1, sa @ (0 | 1), sb @ (0 | 1)] = step {
+        while len >= BLOCK {
+            // SAFETY: the caller's promises, for the next `BLOCK` elements.
+            unsafe {
+                let (mut x, mut y) = ([*a; BLOCK], [*b; BLOCK]);
+                if sa == 1 {
+                    a.copy_to_nonoverlapping(x.as_mut_ptr(), BLOCK);
+                }
+                if sb == 1 {
+                    b.copy_to_nonoverlapping(y.as_mut_ptr(), BLOCK);
+                }
+                if let Some((r1, r2)) = block(&x, &y) {
+                    o1.cast::<[O1; BLOCK]>().write(r1);
+                    o2.cast::<[O2; BLOCK]>().write(r2);
+                } else {
+                    for k in 0..BLOCK {
+                        let (r1, r2) = f(x[k], y[k]);
+                        o1.add(k).write(r1);
+                        o2.add(k).write(r2);
+                    }
+                }
+                (a, b) = (a.offset(BLOCK as isize * sa), b.offset(BLOCK as isize * sb));
+                (o1, o2) = (o1.add(BLOCK), o2.add(BLOCK));
+            }
+            len -= BLOCK;
+        }
+    }
     macro_rules! run {
         ($so1:expr, $so2:expr, $sa:expr, $sb:expr) => {
             for i in 0..len as isize {

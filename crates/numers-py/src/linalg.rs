@@ -10,7 +10,7 @@ use numers::{Array, Casting};
 
 use crate::array::{PyArray, axes_of, result};
 use crate::convert::{check_len, parse_order, sized, to_array};
-use crate::error::guard;
+use crate::error::{guard, guard_sized};
 use crate::methods::{dtype_opt, into_out};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -48,7 +48,15 @@ pub fn _product(
         "outer" | "kron" => "multiply",
         _ => kind,
     };
-    let r = guard(py, op, || match kind {
+    let work = match kind {
+        "vdot" => x.len(),
+        "dot" | "inner" | "matmul" => {
+            let columns = y.shape().get(1..).map_or(1, |s| s.iter().product());
+            x.len().saturating_mul(columns)
+        }
+        _ => x.len().saturating_mul(y.len()),
+    };
+    let r = guard_sized(py, op, work, || match kind {
         "dot" => la::dot(&x, &y),
         "vdot" => la::vdot(&x, &y),
         "inner" => la::inner(&x, &y),
@@ -64,7 +72,11 @@ pub fn _product(
 #[pyo3(signature = (x1, x2, axis=-1))]
 pub fn _vecdot(py: Python<'_>, x1: &Obj<'_>, x2: &Obj<'_>, axis: isize) -> PyResult<Py<PyAny>> {
     let (x, y) = (arr(x1)?, arr(x2)?);
-    new(py, guard(py, "vecdot", || la::vecdot(&x, &y, axis))?)
+    let work = x.len().max(y.len());
+    new(
+        py,
+        guard_sized(py, "vecdot", work, || la::vecdot(&x, &y, axis))?,
+    )
 }
 
 #[pyfunction]

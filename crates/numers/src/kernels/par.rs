@@ -272,6 +272,17 @@ fn threads_for(n: usize, grain: usize) -> Option<usize> {
     Some((n / grain.max(1)).min(pool.current_num_threads()))
 }
 
+/// The number of pieces that [`threads_for`] cuts `0..n` into: 1 for one thread.
+#[inline]
+pub(crate) fn count_for(n: usize, grain: usize) -> usize {
+    threads_for(n, grain).unwrap_or(1)
+}
+
+/// Multiplications of a matrix product for each thread, at least: some 60 x 60 x 60 in all.
+/// The threads of the team, which are still awake after a loop or a product shortly before, start
+/// within 2 microseconds, and one that sleeps costs nothing, as its piece is done by another.
+pub(crate) const GEMM_GRAIN: usize = 1 << 17;
+
 /// `job(i)` for every `i < count`, shared among the threads, with the errors they raise raised
 /// here and a panic of any of them resumed here once all have finished.
 fn spread(count: usize, job: &(dyn Fn(usize) + Sync)) {
@@ -504,14 +515,6 @@ mod team {
         }
     }
 }
-
-/// Multiplications in a matrix product from which threads pay off: some 810 x 810 x 810. Below,
-/// waking every thread of the pool (see `faer`) can cost a time slice of the system's scheduler
-/// on a busy machine, more than the work saves, the more so with NumPy's BLAS threads beside,
-/// which wait awake after each call: measured on 4 cores with NumPy called in between, threads
-/// made 256 to 700 slower and 1000 two to three times faster.
-// ponytail: the broadcast in `faer` sets this floor; collect the errors without it to go lower.
-pub(crate) const GEMM_THREADS: usize = 1 << 29;
 
 /// `f(par)`, with `par` numers' pool for faer to use, or one thread where there is none, the work
 /// is too small to share or the caller is itself on one of numers' threads. With a pool, `f` runs on it, and

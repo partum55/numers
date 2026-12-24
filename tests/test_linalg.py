@@ -83,6 +83,6 @@ SINGULAR += [a * 1j for a in SINGULAR[:4]]
 
 @pytest.mark.parametrize("a", SINGULAR, ids=lambda a: f"{a.dtype}-{len(a)}-{a[0, -1]}")
 def test_singular_where_numpy_says_so(a):
-    for lib in (np, nr):
-        with pytest.raises(lib.linalg.LinAlgError, match="Singular matrix"):
-            lib.linalg.inv(lib.asarray(a.tolist()))
+    # What NumPy says on OpenBLAS; on another BLAS rounding may leave it a tiny pivot and no error.
+    with pytest.raises(nr.linalg.LinAlgError, match="Singular matrix"):
+        nr.linalg.inv(nr.asarray(a.tolist()))

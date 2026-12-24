@@ -10,9 +10,10 @@ use std::collections::HashSet;
 use std::f64::consts::PI;
 use std::hash::{BuildHasher, Hasher};
 
-use faer::{Mat, Side};
+use faer::Mat;
 
 use crate::complex::Complex;
+use crate::kernels::decomp;
 use crate::{
     Array, DType, Error, INTP, Item, MAX_NDIM, Order, RawBool, Result, broadcast_many,
     broadcast_shapes, resolve_axis,
@@ -6115,12 +6116,9 @@ impl Generator {
                 }
             }
             MvNormMethod::Eigh => {
-                let eig = mat
-                    .as_ref()
-                    .self_adjoint_eigen(Side::Lower)
-                    .map_err(|_| Error::NoConvergence)?;
-                let s = eig.S().column_vector();
-                let u = eig.U();
+                let mut u = faer::Mat::<f64>::zeros(d, d);
+                let par = faer::Par::Seq;
+                let s = decomp::self_adjoint_eigen(mat.as_ref(), Some(u.as_mut()), par)?;
                 for i in 0..d {
                     let lam = s[i];
                     if check_psd && lam < -tol {
@@ -6133,10 +6131,8 @@ impl Generator {
                 }
             }
             MvNormMethod::Svd => {
-                let svd = mat.as_ref().svd().map_err(|_| Error::NoConvergence)?;
-                let s = svd.S().column_vector();
-                let u = svd.U();
-                let v = svd.V();
+                let svd = decomp::svd(mat.as_ref(), decomp::Vectors::Full, faer::Par::Seq)?;
+                let (s, u, v) = (&svd.s, &svd.u, &svd.v);
                 if check_psd {
                     for i in 0..d {
                         for j in 0..i {

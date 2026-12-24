@@ -4,6 +4,7 @@ pub(crate) mod avx512;
 pub(crate) mod bits;
 pub(crate) mod complex;
 pub(crate) mod create;
+pub(crate) mod decomp;
 pub(crate) mod element;
 pub(crate) mod extra;
 pub(crate) mod extreme;

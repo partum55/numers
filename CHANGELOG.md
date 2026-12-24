@@ -44,6 +44,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Fixed
 
+- Linear algebra no longer sets faer's parallelism, one setting of the whole process: a Rust program that uses faer
+  too keeps its own.
 - `linalg.solve`, `inv` and `matrix_power` refused badly scaled matrices, such as `diag(1, 1e-17)`, as singular,
   and `cholesky` refused them as not positive definite. Both now fail as LAPACK does: on a pivot of exactly 0, or
   one that is not positive.

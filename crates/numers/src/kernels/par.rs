@@ -1,9 +1,8 @@
 //! Threads for long loops. The results are those of one thread, to the bit.
 
-use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{OnceLock, PoisonError, RwLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::err_state::FpFlags;
 
@@ -493,35 +492,23 @@ mod team {
 // ponytail: the broadcast in `faer` sets this floor; collect the errors without it to go lower.
 pub(crate) const GEMM_THREADS: usize = 1 << 29;
 
-/// `f()` on the pool, with faer's parallelism set to it, or on one thread where there is none
-/// or the work is too small to share. Errors raised on any thread of the pool meanwhile are
-/// raised here.
-pub(crate) fn faer<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
-    faer_on(threads, f)
-}
-
-fn faer_on<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
-    let Some(pool) = pool() else {
-        // Not faer's own default: that would start rayon's global pool.
-        faer::set_global_parallelism(faer::Par::Seq);
-        return f();
+/// `f(par)`, with `par` numers' pool for faer to use, or one thread where there is none or the work
+/// is too small to share. `f` runs on the pool then, and errors raised on any thread of the pool
+/// meanwhile are raised here. faer's own process-wide setting is neither read nor changed.
+pub(crate) fn faer<R: Send>(threads: bool, f: impl FnOnce(faer::Par) -> R + Send) -> R {
+    let Some(pool) = threads.then(pool).flatten() else {
+        return f(faer::Par::Seq);
     };
-    if pool.current_thread_index().is_some() || IN_FAER.get() {
-        return f(); // inside an outer call, which has set faer up and collects the errors
+    let par = faer::Par::rayon(pool.current_num_threads());
+    if pool.current_thread_index().is_some() {
+        return f(par); // inside an outer call, which collects the errors
     }
-    let _inside = Inside::new();
-    if !threads {
-        // Shared: every holder sets the same value.
-        let _one = FAER.read().unwrap_or_else(PoisonError::into_inner);
-        faer::set_global_parallelism(faer::Par::Seq);
-        return f();
-    }
-    let _alone = FAER.write().unwrap_or_else(PoisonError::into_inner);
-    faer::set_global_parallelism(faer::Par::rayon(pool.current_num_threads()));
+    // One call at a time: the threads of two would take each other's errors.
+    let _alone = FAER.lock().unwrap_or_else(PoisonError::into_inner);
     let mine = take_errors();
     let r = pool.install(move || {
         take_errors();
-        let r = black_box(f());
+        let r = black_box(f(par));
         (r, take_errors())
     });
     let others = pool
@@ -533,29 +520,8 @@ fn faer_on<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
     r
 }
 
-/// faer's parallelism is one setting for the whole process. A call holds this from setting it
-/// until it is done: shared by calls on one thread, alone by a call on the pool.
-static FAER: RwLock<()> = RwLock::new(());
-
-thread_local! {
-    /// Whether this thread holds [`FAER`], which it must not take twice.
-    static IN_FAER: Cell<bool> = const { Cell::new(false) };
-}
-
-struct Inside;
-
-impl Inside {
-    fn new() -> Self {
-        IN_FAER.set(true);
-        Inside
-    }
-}
-
-impl Drop for Inside {
-    fn drop(&mut self) {
-        IN_FAER.set(false);
-    }
-}
+/// Held by the call of [`faer`] that is on the pool.
+static FAER: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {

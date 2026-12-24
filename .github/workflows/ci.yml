@@ -147,9 +147,10 @@ jobs:
         python: ["3.12", "3.14"] # the oldest, and the first whose calls borrow references
     runs-on: ubuntu-latest
     env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
+      # "off", not "false": "false" still runs ThinLTO across the code units, and with it the runner
+      # died of the build. Two jobs keep fewer code units in memory at once.
+      CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-      # Fewer code generation threads: without the dependencies in the cache the runner died of the build.
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v7

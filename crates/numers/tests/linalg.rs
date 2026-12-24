@@ -423,6 +423,28 @@ fn norms_and_trace_dtypes() {
 }
 
 #[test]
+fn small_pivots_are_not_singular() {
+    for d in [1e-17, 1e-200] {
+        let a = f64a(&[1.0, 0.0, 0.0, d], &[2, 2]);
+        let x = linalg::solve(&a, &f64a(&[1.0, d], &[2])).unwrap();
+        close(&reals(&x), &[1.0, 1.0], 1e-15);
+        let i = linalg::inv(&a).unwrap();
+        assert!((reals(&i)[3] * d - 1.0).abs() < 1e-15, "{i:?}");
+        linalg::cholesky(&a, false).unwrap();
+    }
+    for v in [
+        vec![0.0; 9],
+        vec![1.0; 9],
+        vec![0.0, 1.0, 2.0, 0.0, 3.0, 4.0, 0.0, 5.0, 7.0],
+        // Exactly 0 only when the sums are taken in LAPACK's order.
+        (1..=9).map(f64::from).collect(),
+    ] {
+        let a = f64a(&v, &[3, 3]);
+        assert_eq!(linalg::inv(&a).unwrap_err(), Error::Singular, "{v:?}");
+    }
+}
+
+#[test]
 fn error_variants() {
     let sing = f64a(&[1.0, 2.0, 2.0, 4.0], &[2, 2]);
     assert_eq!(linalg::inv(&sing).unwrap_err(), Error::Singular);

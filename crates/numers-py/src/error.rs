@@ -26,7 +26,18 @@ pub fn guard<T: Send>(
     run(py, op, f)?.map_err(|e| to_py(py, e, op))
 }
 
-/// [`guard`] for a call that works on about `work` elements, 0 for one that only makes a view.
+/// [`guard`] for a call that only makes a view: it does no arithmetic, so there are no floating
+/// point errors to catch, and it keeps the GIL.
+pub fn guard_view<T>(
+    py: Python<'_>,
+    op: &str,
+    f: impl FnOnce() -> numers::Result<T>,
+) -> PyResult<T> {
+    f().map_err(|e| to_py(py, e, op))
+}
+
+/// [`guard`] for a call that works on about `work` elements. One on an empty array still reports:
+/// the mean of nothing is an invalid value.
 pub fn guard_sized<T: Send>(
     py: Python<'_>,
     op: &str,
@@ -59,8 +70,10 @@ pub fn run_sized<T: Send>(
     work: usize,
     f: impl FnOnce() -> numers::Result<T> + Send,
 ) -> PyResult<numers::Result<T>> {
-    // With all errors ignored the loops need not look for any.
-    let action = match work >= LOOK_AHEAD && crate::options::all_ignored(py)? {
+    // With all errors ignored the loops need not look for any. A call of unknown size does not
+    // look either: most are small, for which looking costs more than it saves.
+    let sized = (LOOK_AHEAD..usize::MAX).contains(&work);
+    let action = match sized && crate::options::all_ignored(py)? {
         true => ErrAction::Ignore,
         false => ErrAction::Warn,
     };

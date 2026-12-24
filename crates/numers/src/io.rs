@@ -411,7 +411,9 @@ fn parse_field_descr(p: &mut Parser<'_>, depth: u8) -> Option<(DType, Vec<usize>
         p.expect(b')')?;
         return Some((dtype, shape));
     }
-    Some((DType::parse(p.string()?).ok()?, Vec::new()))
+    let dtype = DType::parse(p.string()?).ok()?;
+    // As in a plain dtype: a 16-byte float is the writer's `longdouble`.
+    (dtype.native() != DType::F128).then_some((dtype, Vec::new()))
 }
 
 /// What the header of a `.npy` file says of the array.
@@ -507,7 +509,13 @@ impl<'a> Parser<'a> {
         let s = self
             .string()
             .ok_or_else(|| NpyError::BadHeader("no dtype".into()))?;
-        DType::parse(s).map_err(|_| NpyError::UnsupportedDtype(s.into()))
+        match DType::parse(s) {
+            // A 16-byte float in a .npy file is its writer's `longdouble`: 80-bit extended on
+            // x86, not the binary128 of `float128`.
+            Ok(d) if d.native() == DType::F128 => Err(NpyError::UnsupportedDtype(s.into())),
+            Ok(d) => Ok(d),
+            Err(_) => Err(NpyError::UnsupportedDtype(s.into())),
+        }
     }
 
     fn eat(&mut self, b: u8) -> bool {

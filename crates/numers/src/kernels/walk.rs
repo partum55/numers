@@ -46,10 +46,28 @@ pub fn axis_order(ndim: usize, strides: &[&[isize]]) -> [usize; MAX_NDIM] {
 pub(crate) fn walk<const N: usize>(
     shape: &[usize],
     strides: [&[isize]; N],
-    run: impl FnMut([isize; N], usize, [isize; N]),
+    mut run: impl FnMut([isize; N], usize, [isize; N]),
 ) {
+    if let Some((n, step)) = flat(shape, strides) {
+        if n > 0 {
+            run([0; N], n, step);
+        }
+        return;
+    }
     if let Some(plan) = Plan::new(shape, strides) {
         plan.range(0, plan.len(), run);
+    }
+}
+
+/// The length and steps of a walk of at most one axis, without a [`Plan`], which sets up room
+/// for every axis there could be; `None` for more axes.
+#[inline(always)]
+fn flat<const N: usize>(shape: &[usize], strides: [&[isize]; N]) -> Option<(usize, [isize; N])> {
+    match *shape {
+        [] => Some((1, [0; N])),
+        [1] => Some((1, [0; N])),
+        [n] => Some((n, strides.map(|s| s[0]))),
+        _ => None,
     }
 }
 
@@ -61,7 +79,7 @@ pub(crate) const GRAIN: usize = 1 << 16;
 pub(crate) const SLOW_GRAIN: usize = 1 << 14;
 
 /// [`walk`], with pieces of large arrays on several threads, unless the first array, which is
-/// written, has the same element in several places.
+/// written, has elements that share memory.
 ///
 /// # Safety
 /// `run` may be called from several threads at once, for different elements.
@@ -76,7 +94,7 @@ pub(crate) unsafe fn walk_par<const N: usize>(
 }
 
 /// [`walk`], splitting large arrays across threads unless any of the first `outs` arrays has
-/// repeated elements.
+/// elements that share memory. Strides count elements.
 ///
 /// # Safety
 /// `run` may be called from several threads at once, for different elements.
@@ -103,11 +121,29 @@ pub(crate) unsafe fn walk_par_grain<const N: usize>(
     grain: usize,
     run: impl Fn([isize; N], usize, [isize; N]),
 ) {
+    if let Some((n, step)) = flat(shape, strides) {
+        if n == 0 {
+            return;
+        }
+        if n > 1 && step[..outs].contains(&0) {
+            return run([0; N], n, step);
+        }
+        // SAFETY: as the caller promises.
+        return unsafe {
+            crate::kernels::par::pieces(n, grain, |from, to| {
+                run(step.map(|s| s * from as isize), to - from, step)
+            })
+        };
+    }
     let Some(plan) = Plan::new(shape, strides) else {
         return;
     };
     let n = plan.len();
-    if (0..=plan.inner).any(|axis| plan.dims[axis] > 1 && plan.steps[axis][..outs].contains(&0)) {
+    let shared = |k: usize| {
+        let axes = (0..=plan.inner).map(|axis| (plan.dims[axis], plan.steps[axis][k]));
+        !crate::layout::elements_distinct(1, axes)
+    };
+    if (0..outs).any(shared) {
         return plan.range(0, n, run);
     }
     // SAFETY: as the caller promises.
@@ -247,6 +283,8 @@ pub fn lines<const N: usize>(
 
 /// The vector instructions the loops are compiled for. Every level gives the same results, only
 /// faster: the compiler never fuses `a * b + c` by itself, only `mul_add` does.
+/// x86-64 only: elsewhere the loops are compiled once, for the target.
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Level {
     Generic,
@@ -258,6 +296,7 @@ pub(crate) enum Level {
 
 /// The best level the processor has, or a lower one that `NUMERS_CPU` (`generic`, `avx2`) asks
 /// for, to test the others.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn level() -> Level {
     static LEVEL: std::sync::OnceLock<Level> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
@@ -266,7 +305,6 @@ pub(crate) fn level() -> Level {
             Ok("avx2") => Level::Avx2,
             _ => Level::Avx512,
         };
-        #[cfg(target_arch = "x86_64")]
         {
             use std::arch::is_x86_feature_detected as has;
             let avx2 = has!("avx2") && has!("fma");
@@ -281,12 +319,7 @@ pub(crate) fn level() -> Level {
                 (_, true) => Level::Avx2,
                 _ => Level::Generic,
             };
-            return best.min(cap);
-        }
-        #[allow(unreachable_code)]
-        {
-            let _ = cap;
-            Level::Generic
+            best.min(cap)
         }
     })
 }

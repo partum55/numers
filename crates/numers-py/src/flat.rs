@@ -13,7 +13,7 @@ use numers::{Array, Error, INTP, Order};
 
 use crate::array::PyArray;
 use crate::convert::{index_item, sized, to_array};
-use crate::error::{check_imaginary, guard, guard_casts, guard_sized};
+use crate::error::{check_imaginary, guard, guard_casts, guard_sized, guard_view};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -179,7 +179,7 @@ impl FlatIter {
             return Ok(None);
         }
         let at = IndexItem::Int(self.index as isize);
-        let item = guard_sized(py, "flat", 0, || flat_get(&a, &at))?;
+        let item = guard_view(py, "flat", || flat_get(&a, &at))?;
         self.index += 1;
         self.wrap(py, item).map(Some)
     }

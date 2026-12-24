@@ -410,12 +410,16 @@ pub(crate) fn gather(
     let da = At::block(block, &ds[insert..insert + b]);
     // SAFETY: the coordinates are below the lengths of their axes and the tile offsets come from
     // the arrays' own strides over their own shapes, so every element is inside its array, whose
-    // layout is valid. The destination is writeable, its elements are distinct and it shares no
-    // memory with the source; different positions `m` write different elements.
+    // layout is valid. The destination is writeable and shares no memory with the source; threads are
+    // used only when its elements are distinct, and different positions `m` write different ones.
     unsafe {
         dispatch(
             count,
-            true,
+            // A view whose elements share memory is written by one thread, in order.
+            crate::layout::elements_distinct(
+                dst.itemsize(),
+                dst.shape().iter().copied().zip(ds.iter().copied()),
+            ),
             src.as_ptr(),
             sa,
             dst.as_ptr(),

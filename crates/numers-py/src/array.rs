@@ -43,7 +43,7 @@ use crate::convert::{index_key, parse_order, sized, tolist};
 use crate::dtype::{PyDType, shaped_dtype, to_dtype};
 use crate::error::{
     check_cast, check_imaginary, check_scalar_cast, complex_warning, deprecated, guard,
-    guard_casts, guard_sized,
+    guard_casts, guard_sized, guard_view,
 };
 use crate::memmap::Memmap;
 use crate::scalar::{self, Operand};
@@ -173,7 +173,7 @@ impl PyArray {
                 return Err(PyValueError::new_err(refused));
             }
         }
-        Self::wrap_view(slf, guard_sized(slf.py(), "view", 0, || a.view_as(to))?)
+        Self::wrap_view(slf, guard_view(slf.py(), "view", || a.view_as(to))?)
     }
 
     /// [`PyArray::derived`] as an object: a `memmap` if `slf` is one and shares its file.
@@ -282,6 +282,11 @@ fn numpy_for<'py>(
         };
         if class.is_subclass_of::<PyArray>()? {
             continue; // the common `view(numers class)`
+        }
+        // A numers scalar type, which holds its dtype: no NumPy class.
+        let dtype = class.getattr_opt(pyo3::intern!(py, "dtype"))?;
+        if dtype.is_some_and(|d| d.is_instance_of::<crate::dtype::PyDType>()) {
+            continue;
         }
         let modules = py.import("sys")?.getattr("modules")?;
         let numpy = modules.cast_into::<PyDict>()?.get_item("numpy")?;
@@ -1412,7 +1417,7 @@ impl PyArray {
                 "matrix transpose with ndim < 2 is undefined",
             ));
         }
-        Self::wrap_view(slf, guard(slf.py(), "mT", || a.m_t())?)
+        Self::wrap_view(slf, guard_view(slf.py(), "mT", || a.m_t())?)
     }
 
     /// The object whose memory this array uses, or None.
@@ -1441,7 +1446,10 @@ impl PyArray {
         if !a.dtype().native().is_complex() {
             return Ok(slf.clone().unbind());
         }
-        Self::part(slf, guard(slf.py(), "real", || numers::complex::real(&a))?)
+        Self::part(
+            slf,
+            guard_view(slf.py(), "real", || numers::complex::real(&a))?,
+        )
     }
 
     /// The imaginary part of the array.
@@ -1450,7 +1458,10 @@ impl PyArray {
     #[getter]
     fn imag(slf: &Bound<'_, Self>) -> PyResult<Py<PyArray>> {
         let a = slf.borrow().inner.clone();
-        Self::part(slf, guard(slf.py(), "imag", || numers::complex::imag(&a))?)
+        Self::part(
+            slf,
+            guard_view(slf.py(), "imag", || numers::complex::imag(&a))?,
+        )
     }
 
     /// A memoryview of the array's data.
@@ -1695,12 +1706,16 @@ impl PyArray {
     #[pyo3(signature = (order="C"))]
     fn copy(&self, py: Python<'_>, order: &str) -> PyResult<PyArray> {
         let order = parse_order(Some(order))?;
-        let copy = guard(py, "copy", || self.inner.try_copy_with(order))?;
+        let copy = guard_sized(py, "copy", self.inner.len(), || {
+            self.inner.try_copy_with(order)
+        })?;
         Ok(PyArray::new(copy))
     }
 
     fn __copy__(&self, py: Python<'_>) -> PyResult<PyArray> {
-        let copy = guard(py, "copy", || self.inner.try_copy_with(CopyOrder::K))?;
+        let copy = guard_sized(py, "copy", self.inner.len(), || {
+            self.inner.try_copy_with(CopyOrder::K)
+        })?;
         Ok(PyArray::new(copy))
     }
 
@@ -1852,9 +1867,9 @@ impl PyArray {
                     _ => args.extract::<Vec<isize>>()?,
                 };
                 let key: Vec<IndexItem> = key.into_iter().map(IndexItem::Int).collect();
-                match guard_sized(py, "item", 0, || a.get(&key))? {
+                match guard_view(py, "item", || a.get(&key))? {
                     IndexOutput::Scalar(s) => Element::Scalar(s),
-                    IndexOutput::Element(e) => guard_sized(py, "item", 0, || e.element(&[]))?,
+                    IndexOutput::Element(e) => guard_view(py, "item", || e.element(&[]))?,
                     IndexOutput::Array(_) => {
                         return Err(PyValueError::new_err(
                             "incorrect number of indices for array",
@@ -1872,7 +1887,9 @@ impl PyArray {
     #[pyo3(signature = (order="C"))]
     fn tobytes<'py>(&self, py: Python<'py>, order: &str) -> PyResult<Bound<'py, PyBytes>> {
         let order = memory_order(&self.inner, parse_order(Some(order))?);
-        let c = guard(py, "tobytes", || self.inner.try_copy(order))?;
+        let c = guard_sized(py, "tobytes", self.inner.len(), || {
+            self.inner.try_copy(order)
+        })?;
         let n = c.nbytes();
         let bytes = guard(py, "tobytes", || {
             c.view_with_dtype(DType::U8, 0, &[n], &[1])
@@ -2022,7 +2039,7 @@ impl PyArray {
         let a = slf.borrow().inner.clone();
         Self::wrap_view(
             slf,
-            guard_sized(slf.py(), "transpose", 0, || a.transpose(axes.as_deref()))?,
+            guard_view(slf.py(), "transpose", || a.transpose(axes.as_deref()))?,
         )
     }
 }
@@ -2039,7 +2056,7 @@ impl PyArray {
     /// The element at a position in C order.
     fn flat_element(&self, py: Python<'_>, at: usize) -> PyResult<Element> {
         let a = &self.inner;
-        guard_sized(py, "item", 0, || {
+        guard_view(py, "item", || {
             let mut index = vec![0; a.ndim()];
             let mut rest = at;
             for (i, &n) in index.iter_mut().zip(a.shape()).rev() {

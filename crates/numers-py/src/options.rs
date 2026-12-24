@@ -41,8 +41,9 @@ fn state_var(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
 
 /// The error state of the running context.
 pub fn err_state(py: Python<'_>) -> PyResult<ErrState> {
-    let (divide, over, under, invalid): (String, String, String, String) =
-        state_var(py)?.call_method0("get")?.extract()?;
+    let (divide, over, under, invalid): (String, String, String, String) = state_var(py)?
+        .call_method0(pyo3::intern!(py, "get"))?
+        .extract()?;
     let parse = |s: &str| ErrAction::parse(s).map_err(|e| crate::error::to_py(py, e, "errstate"));
     Ok(ErrState {
         divide: parse(&divide)?,
@@ -54,7 +55,7 @@ pub fn err_state(py: Python<'_>) -> PyResult<ErrState> {
 
 /// Whether the context ignores every error, without making its `ErrState`.
 pub fn all_ignored(py: Python<'_>) -> PyResult<bool> {
-    let state = state_var(py)?.call_method0("get")?;
+    let state = state_var(py)?.call_method0(pyo3::intern!(py, "get"))?;
     for action in state.try_iter()? {
         if action?.cast::<PyString>()?.to_str()? != "ignore" {
             return Ok(false);

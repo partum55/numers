@@ -14,7 +14,7 @@ use numers::{Array, DType, IndexMode, Order};
 use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::{check_len, native, parse_order, sized, to_array};
 use crate::dtype::to_dtype;
-use crate::error::{check_imaginary, deprecated, guard, guard_sized};
+use crate::error::{check_imaginary, deprecated, guard, guard_sized, guard_view};
 use crate::scalar::{Operand, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -692,7 +692,7 @@ impl PyArray {
     ) -> PyResult<()> {
         let a = ordered(inner(slf), order)?;
         let (kind, descending) = sort_args(kind, order, stable, descending)?;
-        guard(slf.py(), "sort", || match descending {
+        guard_sized(slf.py(), "sort", a.len(), || match descending {
             true => numers::sort::sort_descending_in_place(&a, axis, kind),
             false => a.sort_in_place(axis, kind),
         })
@@ -712,7 +712,7 @@ impl PyArray {
     ) -> PyResult<Py<PyAny>> {
         let a = ordered(values(slf)?, order)?;
         let (kind, descending) = sort_args(kind, order, stable, descending)?;
-        let r = guard(slf.py(), "argsort", || match descending {
+        let r = guard_sized(slf.py(), "argsort", a.len(), || match descending {
             true => numers::sort::argsort_descending(&a, axis, kind),
             false => a.argsort(axis, kind),
         })?;
@@ -731,7 +731,9 @@ impl PyArray {
         order: Option<&Obj<'_>>,
     ) -> PyResult<()> {
         let (a, kth) = (ordered(inner(slf), order)?, kth_of(kth, kind)?);
-        guard(slf.py(), "partition", || a.partition_in_place(&kth, axis))
+        guard_sized(slf.py(), "partition", a.len(), || {
+            a.partition_in_place(&kth, axis)
+        })
     }
 
     /// The indices that partition the array around the kth element.
@@ -746,7 +748,9 @@ impl PyArray {
         order: Option<&Obj<'_>>,
     ) -> PyResult<Py<PyAny>> {
         let (a, kth) = (ordered(values(slf)?, order)?, kth_of(kth, kind)?);
-        let r = guard(slf.py(), "argpartition", || a.argpartition(&kth, axis))?;
+        let r = guard_sized(slf.py(), "argpartition", a.len(), || {
+            a.argpartition(&kth, axis)
+        })?;
         result(slf.py(), r, None)
     }
 
@@ -859,7 +863,7 @@ impl PyArray {
     fn flatten(slf: &Bound<'_, Self>, order: &str) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
         let order = layout_order(&a, order)?;
-        let flat = guard(slf.py(), "flatten", || a.try_flatten(order))?;
+        let flat = guard_sized(slf.py(), "flatten", a.len(), || a.try_flatten(order))?;
         result(slf.py(), flat, None)
     }
 
@@ -871,7 +875,7 @@ impl PyArray {
         let (a, axes) = (inner(slf), axes_of(axis)?);
         view(
             slf,
-            guard_sized(slf.py(), "squeeze", 0, || a.squeeze(axes.as_deref()))?,
+            guard_view(slf.py(), "squeeze", || a.squeeze(axes.as_deref()))?,
         )
     }
 
@@ -882,7 +886,7 @@ impl PyArray {
         let a = inner(slf);
         view(
             slf,
-            guard_sized(slf.py(), "swapaxes", 0, || a.swapaxes(axis1, axis2))?,
+            guard_view(slf.py(), "swapaxes", || a.swapaxes(axis1, axis2))?,
         )
     }
 
@@ -899,7 +903,7 @@ impl PyArray {
         let a = inner(slf);
         view(
             slf,
-            guard_sized(slf.py(), "diagonal", 0, || {
+            guard_view(slf.py(), "diagonal", || {
                 numers::linalg::diagonal(&a, offset, axis1, axis2)
             })?,
         )
@@ -918,7 +922,7 @@ impl PyArray {
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
         let (a, dtype) = (values(slf)?, dtype_opt(dtype)?);
-        let r = guard(slf.py(), "trace", || {
+        let r = guard_sized(slf.py(), "trace", a.len(), || {
             numers::linalg::trace(&a, offset, axis1, axis2, dtype)
         })?;
         into_out(slf.py(), r, out)
@@ -948,7 +952,9 @@ impl PyArray {
         if out.is_none() && a.dtype().is_numeric() && !a.dtype().is_complex() {
             return Ok(slf.clone().into_any().unbind());
         }
-        let r = guard(slf.py(), "conjugate", || numers::complex::conj(&a, None))?;
+        let r = guard_sized(slf.py(), "conjugate", a.len(), || {
+            numers::complex::conj(&a, None)
+        })?;
         // As the ufunc writes it: broadcast to `out`, and a `same_kind` cast only.
         if let Some(o) = &out {
             write_out(slf.py(), &r, o, "conjugate", "")?;
@@ -989,7 +995,7 @@ impl PyArray {
                  future versions (Deprecated NumPy 2.5)",
             )?;
         }
-        let r = guard(slf.py(), "take", || {
+        let r = guard_sized(slf.py(), "take", a.len(), || {
             numers::index::take_with(&a, &idx, axis, mode)
         })?;
         exact_out(slf.py(), r, out, "ndarray.take")
@@ -1003,7 +1009,7 @@ impl PyArray {
         let (a, idx) = (inner(slf), index_array(indices)?);
         let vals = to_array(values, Some(a.dtype()))?.0;
         let mode = index_mode(mode)?;
-        guard(slf.py(), "put", || {
+        guard_sized(slf.py(), "put", a.len(), || {
             numers::manip::put(&a, &idx, &vals, mode)
         })
     }
@@ -1072,7 +1078,7 @@ impl PyArray {
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
         let (a, cond) = (inner(slf), to_array(condition, None)?.0);
-        let r = guard(slf.py(), "compress", || {
+        let r = guard_sized(slf.py(), "compress", a.len(), || {
             numers::manip::compress(&cond, &a, axis)
         })?;
         into_out(slf.py(), r, out)
@@ -1115,7 +1121,7 @@ impl PyArray {
     fn byteswap(slf: &Bound<'_, Self>, inplace: bool) -> PyResult<Py<PyAny>> {
         let (py, a) = (slf.py(), inner(slf));
         if !inplace {
-            let r = guard(py, "byteswap", || numers::manip::byteswap(&a))?;
+            let r = guard_sized(py, "byteswap", a.len(), || numers::manip::byteswap(&a))?;
             return Ok(Py::new(py, PyArray::new(r))?.into_any());
         }
         if !a.is_writeable() {
@@ -1158,7 +1164,7 @@ impl PyArray {
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.nonzero.html
     fn nonzero<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
         let a = values(slf)?;
-        let parts = guard(slf.py(), "nonzero", || a.nonzero())?;
+        let parts = guard_sized(slf.py(), "nonzero", a.len(), || a.nonzero())?;
         let items = parts
             .into_iter()
             .map(|p| Py::new(slf.py(), PyArray::new(p)))
@@ -1209,7 +1215,7 @@ impl PyArray {
     #[setter(real)]
     fn set_real(slf: &Bound<'_, Self>, value: &Obj<'_>) -> PyResult<()> {
         let a = inner(slf);
-        let v = guard(slf.py(), "real", || numers::complex::real(&a))?;
+        let v = guard_view(slf.py(), "real", || numers::complex::real(&a))?;
         crate::convert::set(slf.py(), &v, &[numers::index::IndexItem::Ellipsis], value)
     }
 
@@ -1221,7 +1227,7 @@ impl PyArray {
                 "array does not have imaginary part to set",
             ));
         }
-        let v = guard(slf.py(), "imag", || numers::complex::imag(&a))?;
+        let v = guard_view(slf.py(), "imag", || numers::complex::imag(&a))?;
         crate::convert::set(slf.py(), &v, &[numers::index::IndexItem::Ellipsis], value)
     }
 

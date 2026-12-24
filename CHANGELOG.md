@@ -6,6 +6,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Licenses
+
+- The notices of the code that numers takes from NumPy, fdlibm and musl, and the licenses of the Rust libraries in
+  the wheels, ship with the wheels and the crate. Both declare `MIT AND BSD-3-Clause`.
+
 ### Breaking (Rust library)
 
 - Safe code could change the elements behind a `&[T]` it held, through another handle of the same array. Every write

@@ -61,6 +61,17 @@ jobs:
           components: miri
       - run: cargo miri test -p numers --lib -- array::tests kernels::ufunc_loops kernels::gather kernels::shape
 
+  # THIRD_PARTY_DEPENDENCIES.md, which ships in the wheels, follows Cargo.lock.
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --locked --features cli cargo-about@0.9.3
+      - run: cargo fetch --locked
+      - run: python3 tools/third_party.py --dependencies && git diff --exit-code THIRD_PARTY_DEPENDENCIES.md
+
   msrv:
     runs-on: ubuntu-latest
     steps:

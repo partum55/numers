@@ -198,4 +198,5 @@ and follows the behaviour of [NumPy](https://numpy.org).
 
 ## License
 
-[MIT](https://github.com/partum55/numers/blob/main/LICENSE)
+[MIT](https://github.com/partum55/numers/blob/main/LICENSE). Parts follow NumPy and other libraries, whose notices are in
+[THIRD_PARTY.md](https://github.com/partum55/numers/blob/main/THIRD_PARTY.md).

@@ -1,6 +1,7 @@
 //! The other 64-bit bit generators of `numpy.random`: `PCG64DXSM`, `Philox` and `SFC64`.
 //!
-//! Ported from NumPy's `pcg64.h`, `philox.h` and `sfc64.h` (MIT), after O'Neill's PCG, the Random123
+//! Ported from NumPy's `pcg64.h`, `philox.h` and `sfc64.h` (MIT; `philox.h` is
+//! BSD-3-Clause; see THIRD_PARTY.md), after O'Neill's PCG, the Random123
 //! library and Doty-Humphrey's PractRand.
 
 #![forbid(unsafe_code)]

@@ -1,6 +1,7 @@
 //! NumPy's printing of arrays: `repr`, `str` and `array2string` of an [`Array`].
 //!
-//! A port of `numpy/_core/arrayprint.py` (NumPy 2.x, no legacy modes). Rust's shortest
+//! A port of `numpy/_core/arrayprint.py` (NumPy 2.x, no legacy modes; BSD-3-Clause, see
+//! THIRD_PARTY.md). Rust's shortest
 //! round-trip formatting of `f32` and `f64` stands in for Dragon4's unique digits, and its
 //! exact formatting for Dragon4's rounding to a precision.
 

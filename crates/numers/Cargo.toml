@@ -4,7 +4,8 @@ description = "NumPy-style n-dimensional arrays in pure Rust"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# numers itself is MIT; the code that it takes from NumPy and others is in THIRD_PARTY.md.
+license = "MIT AND BSD-3-Clause"
 repository.workspace = true
 readme = "README.md"
 keywords = ["numpy", "array", "ndarray", "linear-algebra", "numerics"]

@@ -2580,6 +2580,22 @@ fn extract_axis0_indices(indices: &Array, len: usize) -> Result<Vec<usize>> {
     // The usual index dtypes, read straight from memory.
     macro_rules! typed {
         ($t:ty) => {{
+            // All of them in range, as is usual: two loops that vectorize.
+            if let (Some(all), Ok(end)) = (indices.as_slice::<$t>(), <$t>::try_from(len)) {
+                let (low, high) = crate::kernels::walk::simd(
+                    #[inline(always)]
+                    || {
+                        all.iter().fold((0, 0), |(low, high): ($t, $t), &i| {
+                            (low.min(i), high.max(i))
+                        })
+                    },
+                );
+                if low >= -end && high < end {
+                    crate::memory::fits::<usize>(all.len())?;
+                    let from_end = |i: $t| (i + (i >> (<$t>::BITS - 1) & end)) as usize;
+                    return Ok(all.iter().map(|&i| from_end(i)).collect());
+                }
+            }
             let mut out = crate::memory::room(indices.len())?;
             let mut err = None;
             indices.for_each_strided::<$t>(|v| {

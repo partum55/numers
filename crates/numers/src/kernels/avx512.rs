@@ -52,7 +52,8 @@ impl Blocks for f64 {
         #[cfg(target_arch = "x86_64")]
         if crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512 {
             return Some(match op {
-                Op::Arctan | Op::Cbrt => return None,
+                Op::Cbrt => return None,
+                Op::Arctan => x86::arctan_f64,
                 Op::Arcsin => x86::arcsin_f64,
                 Op::Arccos => x86::arccos_f64,
                 Op::Tanh => x86::tanh_f64,
@@ -87,6 +88,20 @@ pub fn power_block<T: 'static>() -> Option<Pair<T>> {
         && crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512
     {
         let f: Pair<f64> = x86::pow_f64;
+        // SAFETY: `T` is `f64`, so the two are the same type.
+        return Some(unsafe { std::mem::transmute_copy::<Pair<f64>, Pair<T>>(&f) });
+    }
+    None
+}
+
+/// The kernel of `arctan2` for `T`, if there is one and the processor can run it.
+#[inline]
+pub fn arctan2_block<T: 'static>() -> Option<Pair<T>> {
+    #[cfg(target_arch = "x86_64")]
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>()
+        && crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512
+    {
+        let f: Pair<f64> = x86::arctan2_f64;
         // SAFETY: `T` is `f64`, so the two are the same type.
         return Some(unsafe { std::mem::transmute_copy::<Pair<f64>, Pair<T>>(&f) });
     }
@@ -1495,6 +1510,195 @@ mod x86 {
         // SAFETY: the caller's promises.
         unsafe { each(a, out, n, |x| arccos_vec(x)) }
     }
+    /// [`crate::kernels::math::arctan`] of `a`, from 2^-27 to 2^66, plus a small correction `c`
+    /// added before the last rounding: fdlibm's four reference points and polynomial.
+    #[inline(always)]
+    unsafe fn atan_core(a: __m512d, cor: __m512d) -> __m512d {
+        const ATANHI: [f64; 4] = [
+            0.4636476090008061,
+            std::f64::consts::FRAC_PI_4,
+            0.982793723247329,
+            std::f64::consts::FRAC_PI_2,
+        ];
+        const ATANLO: [f64; 4] = [
+            2.2698777452961687e-17,
+            3.061616997868383e-17,
+            1.3903311031230998e-17,
+            6.123233995736766e-17,
+        ];
+        const AT: [f64; 11] = [
+            0.3333333333333293,
+            -0.19999999999876483,
+            0.14285714272503466,
+            -0.11111110405462356,
+            0.09090887133436507,
+            -0.0769187620504483,
+            0.06661073137387531,
+            -0.058335701337905735,
+            0.049768779946159324,
+            -0.036531572744216916,
+            0.016285820115365782,
+        ];
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let ge = |t: f64| _mm512_cmp_pd_mask::<_CMP_GE_OQ>(a, c(t));
+            let (id0, id1, id2, id3) = (
+                ge(7.0 / 16.0),
+                ge(11.0 / 16.0),
+                ge(19.0 / 16.0),
+                ge(39.0 / 16.0),
+            );
+            let num = _mm512_mask_blend_pd(id0, a, _mm512_fmsub_pd(c(2.0), a, c(1.0)));
+            let num = _mm512_mask_blend_pd(id1, num, _mm512_sub_pd(a, c(1.0)));
+            let num = _mm512_mask_blend_pd(id2, num, _mm512_sub_pd(a, c(1.5)));
+            let num = _mm512_mask_blend_pd(id3, num, c(-1.0));
+            let den = _mm512_mask_blend_pd(id0, c(1.0), _mm512_add_pd(c(2.0), a));
+            let den = _mm512_mask_blend_pd(id1, den, _mm512_add_pd(a, c(1.0)));
+            let den = _mm512_mask_blend_pd(id2, den, _mm512_fmadd_pd(c(1.5), a, c(1.0)));
+            let den = _mm512_mask_blend_pd(id3, den, a);
+            let y = _mm512_div_pd(num, den);
+            let z = _mm512_mul_pd(y, y);
+            let w = _mm512_mul_pd(z, z);
+            let mut s1 = c(AT[10]);
+            for k in [8, 6, 4, 2, 0] {
+                s1 = _mm512_fmadd_pd(w, s1, c(AT[k]));
+            }
+            let s1 = _mm512_mul_pd(z, s1);
+            let mut s2 = c(AT[9]);
+            for k in [7, 5, 3, 1] {
+                s2 = _mm512_fmadd_pd(w, s2, c(AT[k]));
+            }
+            let s2 = _mm512_mul_pd(w, s2);
+            let pick = |t: &[f64; 4]| {
+                let v = _mm512_mask_blend_pd(id1, c(t[0]), c(t[1]));
+                let v = _mm512_mask_blend_pd(id2, v, c(t[2]));
+                _mm512_mask_blend_pd(id3, v, c(t[3]))
+            };
+            let (hi, lo) = (pick(&ATANHI), pick(&ATANLO));
+            let ys = _mm512_mul_pd(y, _mm512_add_pd(s1, s2));
+            let near = _mm512_sub_pd(y, _mm512_sub_pd(ys, cor));
+            let far = _mm512_sub_pd(
+                hi,
+                _mm512_sub_pd(_mm512_sub_pd(_mm512_sub_pd(ys, lo), cor), y),
+            );
+            _mm512_mask_blend_pd(id0, near, far)
+        }
+    }
+
+    /// `atan x` as [`crate::kernels::math::arctan`]: `x` itself below 2^-27 and for NaN.
+    #[inline(always)]
+    unsafe fn arctan_vec(x: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let abs = _mm512_abs_pd(x);
+            let a = _mm512_min_pd(
+                _mm512_max_pd(abs, c(f(0x3e40_0000_0000_0000))),
+                c(f(0x4410_0000_0000_0000)),
+            );
+            let v = with_sign(atan_core(a, _mm512_setzero_pd()), x);
+            // Below 2^-27 and NaN: x.
+            let keep = _mm512_cmp_pd_mask::<_CMP_NGE_UQ>(abs, c(f(0x3e40_0000_0000_0000)));
+            _mm512_mask_blend_pd(keep, v, x)
+        }
+    }
+
+    /// `atan2(y, x)` over a run, `y` from `a` and `x` from `b`: see [`super::Pair`]. Lanes where
+    /// either is 0, infinite or NaN, where their exponents are more than 60 apart, or where both
+    /// are below 2^-400 are left to [`crate::kernels::math::arctan2`]; the rest compute
+    /// `atan(|y| / |x|)` with the rounding error of the division added back, as it does.
+    ///
+    /// # Safety
+    /// As for [`pow_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arctan2_f64(
+        a: *const f64,
+        sa: usize,
+        b: *const f64,
+        sb: usize,
+        out: *mut f64,
+        n: usize,
+    ) {
+        const PI_HI: f64 = std::f64::consts::PI;
+        const PI_LO: f64 = 1.2246467991473532e-16;
+        // SAFETY: the caller's promises; masked lanes are not touched.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let load = |p: *const f64, s: usize, i: usize, m: __mmask8| {
+                if s == 0 {
+                    _mm512_set1_pd(*p)
+                } else {
+                    _mm512_maskz_loadu_pd(m, p.add(i))
+                }
+            };
+            let mut i = 0;
+            while i < n {
+                let m: __mmask8 = if n - i >= 8 {
+                    0xff
+                } else {
+                    (1u8 << (n - i)) - 1
+                };
+                let (y, x) = (load(a, sa, i, m), load(b, sb, i, m));
+                let (ay, ax) = (_mm512_abs_pd(y), _mm512_abs_pd(x));
+                let usable = |v: __m512d| {
+                    _mm512_cmp_pd_mask::<_CMP_LT_OQ>(v, c(f64::INFINITY))
+                        & _mm512_cmp_pd_mask::<_CMP_GT_OQ>(v, _mm512_setzero_pd())
+                };
+                let gap = _mm512_abs_pd(_mm512_sub_pd(_mm512_getexp_pd(ay), _mm512_getexp_pd(ax)));
+                let tiny_both = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(
+                    _mm512_max_pd(ay, ax),
+                    c(f(0x26f0_0000_0000_0000)),
+                );
+                let regular = usable(ay)
+                    & usable(ax)
+                    & _mm512_cmp_pd_mask::<_CMP_LE_OQ>(gap, c(60.0))
+                    & !tiny_both;
+                let one = c(1.0);
+                let (fy, fx) = (
+                    _mm512_mask_blend_pd(regular, one, ay),
+                    _mm512_mask_blend_pd(regular, one, ax),
+                );
+                let q = _mm512_div_pd(fy, fx);
+                let r = _mm512_fnmadd_pd(q, fx, fy);
+                // (r / x) / (1 + q^2) as one quotient; where that denominator would overflow the
+                // correction is far below an ULP, and the largest double makes it so.
+                let den = _mm512_min_pd(_mm512_mul_pd(fx, _mm512_fmadd_pd(q, q, one)), c(f64::MAX));
+                let cor = div(r, den);
+                let qa = _mm512_max_pd(q, c(f(0x3e40_0000_0000_0000)));
+                let v = atan_core(qa, cor);
+                // Ratios below 2^-27: the ratio itself, as `arctan` takes them.
+                let small = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(q, c(f(0x3e40_0000_0000_0000)));
+                let v = _mm512_mask_blend_pd(small, v, q);
+                let left = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(x, _mm512_setzero_pd());
+                let w = _mm512_sub_pd(c(PI_HI), _mm512_sub_pd(v, c(PI_LO)));
+                let v = with_sign(_mm512_mask_blend_pd(left, v, w), y);
+                _mm512_mask_storeu_pd(out.add(i), m, v);
+                let mut rest = !regular & m;
+                if rest != 0 {
+                    let (mut ys, mut xs) = ([0.0; 8], [0.0; 8]);
+                    _mm512_storeu_pd(ys.as_mut_ptr(), y);
+                    _mm512_storeu_pd(xs.as_mut_ptr(), x);
+                    while rest != 0 {
+                        let j = rest.trailing_zeros() as usize;
+                        *out.add(i + j) = crate::kernels::math::arctan2(ys[j], xs[j]);
+                        rest &= rest - 1;
+                    }
+                }
+                i += 8;
+            }
+        }
+    }
+
+    /// `arctan` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arctan_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| arctan_vec(x)) }
+    }
 }
 
 #[cfg(test)]
@@ -1565,7 +1769,7 @@ mod tests {
     fn kernels_match_the_portable_functions() {
         // The kernel, the portable function and how far apart they may be, in ULPs.
         type Case = (Op, fn(f64) -> f64, f64);
-        let cases: [Case; 15] = [
+        let cases: [Case; 16] = [
             (Op::Exp, math::exp, 2.0),
             (Op::Exp2, math::exp2, 2.0),
             (Op::Log, math::log, 2.0),
@@ -1581,6 +1785,7 @@ mod tests {
             (Op::Arctanh, math::arctanh, 2.0),
             (Op::Arcsin, math::arcsin, 2.0),
             (Op::Arccos, math::arccos, 2.0),
+            (Op::Arctan, math::arctan, 2.0),
         ];
         let x = inputs();
         for (op, portable, limit) in cases {
@@ -1612,6 +1817,37 @@ mod tests {
                     );
                     assert!(ulps(sep[k], out[k]) == 0.0);
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn arctan2_matches_the_portable_function() {
+        let Some(block) = super::arctan2_block::<f64>() else {
+            return; // no AVX-512 here
+        };
+        let x = inputs();
+        let y: Vec<f64> = x.iter().rev().copied().collect();
+        let mut out = vec![0.0; x.len()];
+        // SAFETY: all hold `x.len()` elements.
+        unsafe { block(y.as_ptr(), 1, x.as_ptr(), 1, out.as_mut_ptr(), x.len()) };
+        for k in 0..x.len() {
+            let want = math::arctan2(y[k], x[k]);
+            assert!(
+                ulps(out[k], want) <= 2.0,
+                "atan2({:e}, {:e}) = {:e}, portable {want:e}",
+                y[k],
+                x[k],
+                out[k]
+            );
+        }
+        // One y for all, and one x for all.
+        for (sy, sx) in [(0, 1), (1, 0)] {
+            unsafe { block(y.as_ptr(), sy, x.as_ptr(), sx, out.as_mut_ptr(), x.len()) };
+            for k in 0..x.len() {
+                let want = math::arctan2(y[k * sy], x[k * sx]);
+                assert!(ulps(out[k], want) <= 2.0);
             }
         }
     }

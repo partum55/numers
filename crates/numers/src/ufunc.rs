@@ -572,6 +572,10 @@ macro_rules! ufuncs {
             }
         }
     };
+    // A kernel of two inputs, with threads from fewer elements.
+    (@loop $op:ident pair_slow $f:expr) => {
+        |c| two_fp_block::<T, _>(c, #[inline(always)] |a, b| (($f).0)(a, b), ($f).1, |_| false, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+    };
     (@has $flag:ident) => { false };
     (@has float float $($rest:ident)*) => { true };
     (@has reports reports $($rest:ident)*) => { true };
@@ -627,7 +631,7 @@ ufuncs! {
         Divide = c"divide" two_fp Same, float, reports: T::divide;
         TrueDivide = c"true_divide" two_fp Same, float, reports: T::divide;
         FloatPower = c"float_power" power Same, float, reports: T::power;
-        Arctan2 = c"arctan2" two_fp_slow Same, float, reports: T::arctan2;
+        Arctan2 = c"arctan2" pair_slow Same, float, reports: (T::arctan2, crate::kernels::avx512::arctan2_block::<T>());
         Hypot = c"hypot" two_fp Same, float, reports: T::hypot;
         Copysign = c"copysign" two Same, float: T::copysign;
         Heaviside = c"heaviside" two Same, float: T::heaviside;

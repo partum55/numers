@@ -2752,7 +2752,7 @@ fn lapack_zero_pivot<T: SolverScalar>(a: &[T], m: usize) -> bool {
             for k in 0..i.min(j) {
                 dot = dot.add_product(lu[i * m + k], lu[k * m + j]);
             }
-            lu[i * m + j] = lu[i * m + j] - dot;
+            lu[i * m + j] -= dot;
         }
         let mut p = j;
         for i in j + 1..m {

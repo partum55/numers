@@ -505,7 +505,10 @@ macro_rules! ufuncs {
     };
     // sin, cos and tan: ($medium, $full), the medium version for blocks without huge inputs.
     (@loop $op:ident trig $f:expr) => {
-        |c| one_fp_split::<T, _>(
+        |c| match if Ufunc::$op == Ufunc::Tan { T::block(BlockOp::Tan) } else { None } {
+            // The kernel does the medium reduction itself and leaves the rest to the full one.
+            Some(block) => crate::kernels::ufunc_loops::one_fp_grain::<T, _>(c, #[inline(always)] |x| (($f).1)(x), Some(block), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o), crate::kernels::walk::SLOW_GRAIN),
+            None => one_fp_split::<T, _>(
             c,
             #[inline(always)] |x| (($f).0)(x),
             #[inline(always)] |x| (($f).1)(x),
@@ -514,11 +517,12 @@ macro_rules! ufuncs {
             |a, o| T::check_unary_fp(Ufunc::$op, a, o),
             // tan, some 5 ns an element, takes threads sooner than sin and cos.
             if Ufunc::$op == Ufunc::Tan { crate::kernels::walk::SLOW_GRAIN } else { crate::kernels::walk::GRAIN },
-        )
+        ),
+        }
     };
     // Functions of some 2 to 10 ns an element: threads from fewer elements.
     (@loop $op:ident one_fp_slow $f:expr) => {
-        |c| crate::kernels::ufunc_loops::one_fp_grain::<T, _>(c, #[inline(always)] |x| ($f)(x), None, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o), crate::kernels::walk::SLOW_GRAIN)
+        |c| crate::kernels::ufunc_loops::one_fp_grain::<T, _>(c, #[inline(always)] |x| (($f).0)(x), T::block(($f).1), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, o| T::check_unary_fp(Ufunc::$op, a, o), crate::kernels::walk::SLOW_GRAIN)
     };
     // Through the C library, some 10 ns an element: threads from fewer elements.
     (@loop $op:ident two_fp_slow $f:expr) => {
@@ -571,6 +575,10 @@ macro_rules! ufuncs {
                 checked::<T>(c, int_power_flag, $f)
             }
         }
+    };
+    // A kernel of two inputs, with threads from fewer elements.
+    (@loop $op:ident pair_slow $f:expr) => {
+        |c| two_fp_block::<T, _>(c, #[inline(always)] |a, b| (($f).0)(a, b), ($f).1, |_| false, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
     };
     (@has $flag:ident) => { false };
     (@has float float $($rest:ident)*) => { true };
@@ -627,7 +635,7 @@ ufuncs! {
         Divide = c"divide" two_fp Same, float, reports: T::divide;
         TrueDivide = c"true_divide" two_fp Same, float, reports: T::divide;
         FloatPower = c"float_power" power Same, float, reports: T::power;
-        Arctan2 = c"arctan2" two_fp_slow Same, float, reports: T::arctan2;
+        Arctan2 = c"arctan2" pair_slow Same, float, reports: (T::arctan2, crate::kernels::avx512::arctan2_block::<T>());
         Hypot = c"hypot" two_fp Same, float, reports: T::hypot;
         Copysign = c"copysign" two Same, float: T::copysign;
         Heaviside = c"heaviside" two Same, float: T::heaviside;
@@ -636,7 +644,7 @@ ufuncs! {
         Nextafter = c"nextafter" two_fp Same, float, reports: T::nextafter;
         Spacing = c"spacing" one_fp Same, float, reports: T::spacing;
         Sqrt = c"sqrt" one_fp Same, float, reports: T::sqrt;
-        Cbrt = c"cbrt" one_fp_slow Same, float, reports: T::cbrt;
+        Cbrt = c"cbrt" one_fp_slow Same, float, reports: (T::cbrt, BlockOp::Cbrt);
         Exp = c"exp" one_fp_block Same, float, reports: (T::exp, BlockOp::Exp);
         Exp2 = c"exp2" one_fp_block Same, float, reports: (T::exp2, BlockOp::Exp2);
         Expm1 = c"expm1" one_fp_block Same, float, reports: (T::expm1, BlockOp::Expm1);
@@ -647,15 +655,15 @@ ufuncs! {
         Sin = c"sin" trig Same, float, reports: (T::sin_medium, T::sin);
         Cos = c"cos" trig Same, float, reports: (T::cos_medium, T::cos);
         Tan = c"tan" trig Same, float, reports: (T::tan_medium, T::tan);
-        Arcsin = c"arcsin" one_fp_slow Same, float, reports: T::arcsin;
-        Arccos = c"arccos" one_fp_slow Same, float, reports: T::arccos;
-        Arctan = c"arctan" one_fp Same, float, reports: T::arctan;
+        Arcsin = c"arcsin" one_fp_slow Same, float, reports: (T::arcsin, BlockOp::Arcsin);
+        Arccos = c"arccos" one_fp_slow Same, float, reports: (T::arccos, BlockOp::Arccos);
+        Arctan = c"arctan" one_fp_slow Same, float, reports: (T::arctan, BlockOp::Arctan);
         Sinh = c"sinh" one_fp_block Same, float, reports: (T::sinh, BlockOp::Sinh);
         Cosh = c"cosh" one_fp_block Same, float, reports: (T::cosh, BlockOp::Cosh);
-        Tanh = c"tanh" one_fp_slow Same, float, reports: T::tanh;
-        Arcsinh = c"arcsinh" one_fp_slow Same, float, reports: T::arcsinh;
-        Arccosh = c"arccosh" one_fp_slow Same, float, reports: T::arccosh;
-        Arctanh = c"arctanh" one_fp_slow Same, float, reports: T::arctanh;
+        Tanh = c"tanh" one_fp_slow Same, float, reports: (T::tanh, BlockOp::Tanh);
+        Arcsinh = c"arcsinh" one_fp_slow Same, float, reports: (T::arcsinh, BlockOp::Arcsinh);
+        Arccosh = c"arccosh" one_fp_slow Same, float, reports: (T::arccosh, BlockOp::Arccosh);
+        Arctanh = c"arctanh" one_fp_slow Same, float, reports: (T::arctanh, BlockOp::Arctanh);
         Deg2rad = c"deg2rad" one Same, float: T::radians;
         Radians = c"radians" one Same, float: T::radians;
         Rad2deg = c"rad2deg" one Same, float: T::degrees;

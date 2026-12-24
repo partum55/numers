@@ -20,6 +20,15 @@ pub enum Op {
     Cosh,
     Expm1,
     Log1p,
+    Tanh,
+    Arcsinh,
+    Arccosh,
+    Arctanh,
+    Arcsin,
+    Arccos,
+    Arctan,
+    Cbrt,
+    Tan,
 }
 
 /// A kernel: `out[i] = f(a[i])` for `i < n`. `out` may be `a`.
@@ -44,6 +53,15 @@ impl Blocks for f64 {
         #[cfg(target_arch = "x86_64")]
         if crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512 {
             return Some(match op {
+                Op::Cbrt => x86::cbrt_f64,
+                Op::Tan => x86::tan_f64,
+                Op::Arctan => x86::arctan_f64,
+                Op::Arcsin => x86::arcsin_f64,
+                Op::Arccos => x86::arccos_f64,
+                Op::Tanh => x86::tanh_f64,
+                Op::Arcsinh => x86::arcsinh_f64,
+                Op::Arccosh => x86::arccosh_f64,
+                Op::Arctanh => x86::arctanh_f64,
                 Op::Exp => x86::exp_f64,
                 Op::Exp2 => x86::exp2_f64,
                 Op::Log => x86::log_f64,
@@ -72,6 +90,20 @@ pub fn power_block<T: 'static>() -> Option<Pair<T>> {
         && crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512
     {
         let f: Pair<f64> = x86::pow_f64;
+        // SAFETY: `T` is `f64`, so the two are the same type.
+        return Some(unsafe { std::mem::transmute_copy::<Pair<f64>, Pair<T>>(&f) });
+    }
+    None
+}
+
+/// The kernel of `arctan2` for `T`, if there is one and the processor can run it.
+#[inline]
+pub fn arctan2_block<T: 'static>() -> Option<Pair<T>> {
+    #[cfg(target_arch = "x86_64")]
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>()
+        && crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512
+    {
+        let f: Pair<f64> = x86::arctan2_f64;
         // SAFETY: `T` is `f64`, so the two are the same type.
         return Some(unsafe { std::mem::transmute_copy::<Pair<f64>, Pair<T>>(&f) });
     }
@@ -1120,6 +1152,805 @@ mod x86 {
         // SAFETY: the caller's promises.
         unsafe { each(a, out, n, |x| log_base::<true>(x)) }
     }
+    /// The sign of `from` on `v`, whose sign bit is clear.
+    #[inline(always)]
+    unsafe fn with_sign(v: __m512d, from: __m512d) -> __m512d {
+        // SAFETY: AVX-512 DQ, which the caller has.
+        unsafe { _mm512_or_pd(v, _mm512_and_pd(from, _mm512_set1_pd(-0.0))) }
+    }
+
+    /// `tanh x` as [`crate::kernels::math::tanh`]: its polynomial below 0.625 and
+    /// `1 - 2 / (e^2|x| + 1)` above, with [`exp_vec`]; `x` itself below 2^-28 and for NaN.
+    #[inline(always)]
+    unsafe fn tanh_vec(x: __m512d) -> __m512d {
+        const P: [f64; 12] = [
+            -0.3333333333333333,
+            0.1333333333333305,
+            -0.05396825396790577,
+            0.02186948851935735,
+            -0.00886323511036136,
+            0.003592121835933438,
+            -0.0014557760415549023,
+            0.000589663660532036,
+            -0.00023759985285443604,
+            9.258867998788127e-05,
+            -3.121994989253582e-05,
+            6.493921966644326e-06,
+        ];
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let a = _mm512_abs_pd(x);
+            let s = _mm512_min_pd(a, c(300.0));
+            let z = _mm512_mul_pd(s, s);
+            let mut p = c(P[11]);
+            for k in (0..11).rev() {
+                p = _mm512_fmadd_pd(p, z, c(P[k]));
+            }
+            let near = _mm512_fmadd_pd(_mm512_mul_pd(s, z), p, s);
+            let e = exp_vec(_mm512_add_pd(s, s));
+            let far = _mm512_sub_pd(c(1.0), _mm512_div_pd(c(2.0), _mm512_add_pd(e, c(1.0))));
+            let small = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(a, c(0.625));
+            let v = with_sign(_mm512_mask_blend_pd(small, far, near), x);
+            // NaN and below 2^-28: x.
+            let keep =
+                _mm512_cmp_pd_mask::<_CMP_NGE_UQ>(a, c(f64::from_bits(0x3e30_0000_0000_0000)));
+            _mm512_mask_blend_pd(keep, v, x)
+        }
+    }
+
+    /// `artanh x` as [`crate::kernels::math::arctanh`]: `0.5 log1p(2b + 2b^2 / (1 - b))` below
+    /// 0.5 and `0.5 log1p(2b / (1 - b))` above, `b = |x|`, with [`log1p_vec`]. ±1 give ±inf,
+    /// beyond them NaN; `x` itself below 2^-54 and for NaN.
+    #[inline(always)]
+    unsafe fn arctanh_vec(x: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let b = _mm512_abs_pd(x);
+            let small = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(b, c(0.5));
+            let b2 = _mm512_add_pd(b, b);
+            let num = _mm512_mask_mul_pd(b2, small, b2, b);
+            let d = _mm512_div_pd(num, _mm512_sub_pd(c(1.0), b));
+            let arg = _mm512_mask_add_pd(d, small, b2, d);
+            let v = with_sign(_mm512_mul_pd(c(0.5), log1p_vec(arg)), x);
+            let keep =
+                _mm512_cmp_pd_mask::<_CMP_NGE_UQ>(b, c(f64::from_bits(0x3c90_0000_0000_0000)));
+            _mm512_mask_blend_pd(keep, v, x)
+        }
+    }
+
+    /// `arsinh x` as [`crate::kernels::math::arcsinh`]: `log1p(u + u^2 / (1 + sqrt(1 + u^2)))` up
+    /// to 2, `log1p(2u + 1 / (sqrt(u^2 + 1) + u) - 1)` up to 2^28 and `log1p(u - 1) + ln 2`
+    /// above, `u = |x|`; `x` itself below 2^-54, for infinities and NaN.
+    #[inline(always)]
+    unsafe fn arcsinh_vec(x: __m512d) -> __m512d {
+        const BIG: f64 = 268435456.0;
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let a = _mm512_abs_pd(x);
+            let finite = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(a, c(f64::INFINITY));
+            let a = _mm512_mask_blend_pd(finite, c(1.0), a);
+            let near = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(a, c(2.0));
+            let large = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(a, c(BIG));
+            let u = _mm512_min_pd(a, c(BIG));
+            let uu = _mm512_mul_pd(u, u);
+            let r = _mm512_sqrt_pd(_mm512_add_pd(uu, c(1.0)));
+            let num = _mm512_mask_blend_pd(near, c(1.0), uu);
+            let den = _mm512_mask_blend_pd(near, _mm512_add_pd(r, u), _mm512_add_pd(c(1.0), r));
+            let d = _mm512_div_pd(num, den);
+            let mid = _mm512_sub_pd(_mm512_add_pd(_mm512_add_pd(u, u), d), c(1.0));
+            let arg = _mm512_mask_blend_pd(near, mid, _mm512_add_pd(u, d));
+            let arg = _mm512_mask_blend_pd(large, arg, _mm512_sub_pd(a, c(1.0)));
+            let v = log1p_vec(arg);
+            let v = _mm512_mask_add_pd(v, large, v, c(std::f64::consts::LN_2));
+            let v = with_sign(v, x);
+            let tiny = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(
+                _mm512_abs_pd(x),
+                c(f64::from_bits(0x3c90_0000_0000_0000)),
+            );
+            _mm512_mask_blend_pd(tiny | !finite, v, x)
+        }
+    }
+
+    /// `arcosh x` as [`crate::kernels::math::arccosh`]: `log1p(t + sqrt(2t + t^2))`, `t = x - 1`,
+    /// with the root and the sum in two parts, up to 2; `log1p(2x - 1 / (x + sqrt(x^2 - 1)) - 1)`
+    /// up to 2^28 and `log1p(x - 1) + ln 2` above. Below 1 NaN, +inf itself.
+    #[inline(always)]
+    unsafe fn arccosh_vec(x: __m512d) -> __m512d {
+        const BIG: f64 = 268435456.0;
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            // 1 and above, finite (NaN is not).
+            let ok = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(x, c(1.0))
+                & _mm512_cmp_pd_mask::<_CMP_LT_OQ>(x, c(f64::INFINITY));
+            let a = _mm512_mask_blend_pd(ok, c(1.0), x);
+            let near = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(a, c(2.0));
+            let large = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(a, c(BIG));
+            let t = _mm512_sub_pd(_mm512_min_pd(a, c(2.0)), c(1.0));
+            let q = _mm512_fmadd_pd(t, t, _mm512_add_pd(t, t));
+            let m = _mm512_min_pd(_mm512_max_pd(a, c(2.0)), c(BIG));
+            let sq = _mm512_mask_blend_pd(near, _mm512_fmsub_pd(m, m, c(1.0)), q);
+            let r = _mm512_sqrt_pd(sq);
+            let num = _mm512_mask_blend_pd(near, c(1.0), _mm512_fnmadd_pd(r, r, q));
+            let den = _mm512_mask_blend_pd(
+                near,
+                _mm512_add_pd(m, r),
+                _mm512_max_pd(_mm512_add_pd(r, r), c(f64::MIN_POSITIVE)),
+            );
+            let quot = _mm512_div_pd(num, den);
+            let hi = _mm512_add_pd(t, r);
+            let lo = _mm512_add_pd(_mm512_sub_pd(r, _mm512_sub_pd(hi, t)), quot);
+            let mid = _mm512_sub_pd(_mm512_sub_pd(_mm512_add_pd(m, m), quot), c(1.0));
+            let arg = _mm512_mask_blend_pd(near, mid, hi);
+            let arg = _mm512_mask_blend_pd(large, arg, _mm512_sub_pd(a, c(1.0)));
+            let v = log1p_vec(arg);
+            let corr = _mm512_div_pd(lo, _mm512_add_pd(c(1.0), hi));
+            let v = _mm512_mask_add_pd(v, near, v, corr);
+            let v = _mm512_mask_add_pd(v, large, v, c(std::f64::consts::LN_2));
+            // NaN stays itself, +inf too; anything else below 1 is NaN.
+            let edge = _mm512_mask_blend_pd(
+                _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(x, x)
+                    | _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(x, c(f64::INFINITY)),
+                c(f64::from_bits(0xfff8_0000_0000_0000)),
+                _mm512_add_pd(x, x),
+            );
+            _mm512_mask_blend_pd(ok, edge, v)
+        }
+    }
+
+    /// `tanh` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn tanh_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| tanh_vec(x)) }
+    }
+
+    /// `arctanh` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arctanh_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| arctanh_vec(x)) }
+    }
+
+    /// `arcsinh` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arcsinh_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| arcsinh_vec(x)) }
+    }
+
+    /// `arccosh` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arccosh_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| arccosh_vec(x)) }
+    }
+    /// `n / d` without a division instruction, for `d` that is normal and finite: the 14-bit
+    /// reciprocal estimate, two Newton steps and the remainder of the quotient added back, which
+    /// leaves it within an ULP of the correctly rounded quotient, mostly on it.
+    #[inline(always)]
+    unsafe fn div(n: __m512d, d: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let one = _mm512_set1_pd(1.0);
+            let r = _mm512_rcp14_pd(d);
+            let r = _mm512_fmadd_pd(r, _mm512_fnmadd_pd(d, r, one), r);
+            let r = _mm512_fmadd_pd(r, _mm512_fnmadd_pd(d, r, one), r);
+            let q = _mm512_mul_pd(n, r);
+            _mm512_fmadd_pd(r, _mm512_fnmadd_pd(d, q, n), q)
+        }
+    }
+
+    /// fdlibm's rational `R(z)` of [`crate::kernels::math::arcsin`], for `z` up to 1/4, where its
+    /// denominator stays between 0.4 and 1.
+    #[inline(always)]
+    unsafe fn asin_r_vec(z: __m512d) -> __m512d {
+        const PS: [f64; 6] = [
+            0.16666666666666666,
+            -0.3255658186224009,
+            0.20121253213486293,
+            -0.04005553450067941,
+            0.0007915349942898145,
+            3.479331075960212e-05,
+        ];
+        const QS: [f64; 4] = [
+            -2.403394911734414,
+            2.0209457602335057,
+            -0.6882839716054533,
+            0.07703815055590194,
+        ];
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let mut p = c(PS[5]);
+            for k in (0..5).rev() {
+                p = _mm512_fmadd_pd(p, z, c(PS[k]));
+            }
+            let p = _mm512_mul_pd(p, z);
+            let mut q = c(QS[3]);
+            for k in (0..3).rev() {
+                q = _mm512_fmadd_pd(q, z, c(QS[k]));
+            }
+            let q = _mm512_fmadd_pd(q, z, c(1.0));
+            div(p, q)
+        }
+    }
+
+    const PIO2_HI: f64 = std::f64::consts::FRAC_PI_2;
+    const PIO2_LO: f64 = 6.123233995736766e-17;
+
+    /// What [`arcsin_vec`] and [`arccos_vec`] share: for `|x|` below 1/2 `z = x^2`, above
+    /// `z = (1 - |x|) / 2`; `R(z)`, `s = sqrt(z)` (beyond ±1 the NaN of `sqrt(1 - |x|)`), `s` cut to
+    /// its high 26 bits, `f`, and `c = (z - f^2) / (s + f)`, so that `s = f + c` to twice the
+    /// precision.
+    #[inline(always)]
+    unsafe fn asin_parts(
+        abs: __m512d,
+        small: __mmask8,
+        inside: __mmask8,
+        s_: __m512d,
+    ) -> (__m512d, __m512d, __m512d, __m512d, __m512d, __m512d) {
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let a = _mm512_mask_blend_pd(inside, c(0.75), abs);
+            let b = _mm512_mask_blend_pd(small, a, c(0.75));
+            let z_far = _mm512_mul_pd(_mm512_sub_pd(c(1.0), b), c(0.5));
+            let z = _mm512_mask_blend_pd(small, z_far, _mm512_mul_pd(s_, s_));
+            let r = asin_r_vec(z);
+            let root_of = _mm512_mask_blend_pd(inside, _mm512_sub_pd(c(1.0), abs), z);
+            let s = _mm512_sqrt_pd(root_of);
+            let f = _mm512_castsi512_pd(_mm512_and_si512(
+                _mm512_castpd_si512(s),
+                _mm512_set1_epi64(0xffff_ffff_0000_0000_u64 as i64),
+            ));
+            let den = _mm512_mask_blend_pd(small | !inside, _mm512_add_pd(s, f), c(1.0));
+            let cc = div(_mm512_fnmadd_pd(f, f, z), den);
+            (b, z, r, s, f, cc)
+        }
+    }
+
+    /// `asin x` as [`crate::kernels::math::arcsin`], without its divisions.
+    #[inline(always)]
+    unsafe fn arcsin_vec(x: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let abs = _mm512_abs_pd(x);
+            let tiny = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, c(f(0x3e50_0000_0000_0000)));
+            let small = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, c(0.5));
+            let inside = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, c(1.0));
+            let one = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(abs, c(1.0));
+            let s_ = _mm512_mask_blend_pd(small, c(0.25), abs);
+            let s_ = _mm512_mask_blend_pd(tiny, s_, _mm512_setzero_pd());
+            let (b, _z, r, s, f, cc) = asin_parts(abs, small, inside, s_);
+            let near = _mm512_fmadd_pd(s_, r, s_);
+            let two = c(2.0);
+            let steep = _mm512_sub_pd(
+                c(PIO2_HI),
+                _mm512_sub_pd(_mm512_mul_pd(two, _mm512_fmadd_pd(s, r, s)), c(PIO2_LO)),
+            );
+            // pi/4 - (2 s r - (PIO2_LO - 2 c) - (pi/4 - 2 f)).
+            let t1 = _mm512_mul_pd(_mm512_mul_pd(two, s), r);
+            let t2 = _mm512_fnmadd_pd(two, cc, c(PIO2_LO));
+            let t3 = _mm512_fnmadd_pd(two, f, c(0.5 * PIO2_HI));
+            let mid = _mm512_sub_pd(c(0.5 * PIO2_HI), _mm512_sub_pd(_mm512_sub_pd(t1, t2), t3));
+            let is_steep = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(b, c(0.975));
+            let far = _mm512_mask_blend_pd(is_steep, mid, steep);
+            let v = _mm512_mask_blend_pd(small, far, near);
+            let edge = _mm512_mask_blend_pd(one, s, c(PIO2_HI));
+            let v = _mm512_mask_blend_pd(inside, edge, v);
+            let v = _mm512_mask_add_pd(v, tiny, v, abs);
+            with_sign(v, x)
+        }
+    }
+
+    /// `acos x` as [`crate::kernels::math::arccos`], without its divisions.
+    #[inline(always)]
+    unsafe fn arccos_vec(x: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let abs = _mm512_abs_pd(x);
+            let negative = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(x, _mm512_setzero_pd());
+            let small = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, c(0.5));
+            let inside = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, c(1.0));
+            let one = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(abs, c(1.0));
+            let below_57 = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, c(f(0x3c60_0000_0000_0000)));
+            let s_ = _mm512_mask_blend_pd(small, c(0.25), x);
+            let s_ = _mm512_mask_blend_pd(below_57, s_, _mm512_setzero_pd());
+            let (_b, _z, r, s, f, cc) = asin_parts(abs, small, inside, s_);
+            // pi/2 - (s_ - (PIO2_LO - s_ r)).
+            let near = _mm512_sub_pd(
+                c(PIO2_HI),
+                _mm512_sub_pd(s_, _mm512_fnmadd_pd(s_, r, c(PIO2_LO))),
+            );
+            let two = c(2.0);
+            let w = _mm512_fmsub_pd(r, s, c(PIO2_LO));
+            let below = _mm512_mul_pd(two, _mm512_sub_pd(c(PIO2_HI), _mm512_add_pd(s, w)));
+            let w = _mm512_fmadd_pd(r, s, cc);
+            let above = _mm512_mul_pd(two, _mm512_add_pd(f, w));
+            let far = _mm512_mask_blend_pd(negative, above, below);
+            let v = _mm512_mask_blend_pd(small, far, near);
+            let edge_one = _mm512_mask_blend_pd(negative, _mm512_setzero_pd(), c(2.0 * PIO2_HI));
+            let edge = _mm512_mask_blend_pd(one, s, edge_one);
+            _mm512_mask_blend_pd(inside, edge, v)
+        }
+    }
+
+    /// `arcsin` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arcsin_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| arcsin_vec(x)) }
+    }
+
+    /// `arccos` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arccos_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| arccos_vec(x)) }
+    }
+    /// [`crate::kernels::math::arctan`] of `a`, from 2^-27 to 2^66, plus a small correction `c`
+    /// added before the last rounding: fdlibm's four reference points and polynomial.
+    #[inline(always)]
+    unsafe fn atan_core(a: __m512d, cor: __m512d) -> __m512d {
+        const ATANHI: [f64; 4] = [
+            0.4636476090008061,
+            std::f64::consts::FRAC_PI_4,
+            0.982793723247329,
+            std::f64::consts::FRAC_PI_2,
+        ];
+        const ATANLO: [f64; 4] = [
+            2.2698777452961687e-17,
+            3.061616997868383e-17,
+            1.3903311031230998e-17,
+            6.123233995736766e-17,
+        ];
+        const AT: [f64; 11] = [
+            0.3333333333333293,
+            -0.19999999999876483,
+            0.14285714272503466,
+            -0.11111110405462356,
+            0.09090887133436507,
+            -0.0769187620504483,
+            0.06661073137387531,
+            -0.058335701337905735,
+            0.049768779946159324,
+            -0.036531572744216916,
+            0.016285820115365782,
+        ];
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let ge = |t: f64| _mm512_cmp_pd_mask::<_CMP_GE_OQ>(a, c(t));
+            let (id0, id1, id2, id3) = (
+                ge(7.0 / 16.0),
+                ge(11.0 / 16.0),
+                ge(19.0 / 16.0),
+                ge(39.0 / 16.0),
+            );
+            let num = _mm512_mask_blend_pd(id0, a, _mm512_fmsub_pd(c(2.0), a, c(1.0)));
+            let num = _mm512_mask_blend_pd(id1, num, _mm512_sub_pd(a, c(1.0)));
+            let num = _mm512_mask_blend_pd(id2, num, _mm512_sub_pd(a, c(1.5)));
+            let num = _mm512_mask_blend_pd(id3, num, c(-1.0));
+            let den = _mm512_mask_blend_pd(id0, c(1.0), _mm512_add_pd(c(2.0), a));
+            let den = _mm512_mask_blend_pd(id1, den, _mm512_add_pd(a, c(1.0)));
+            let den = _mm512_mask_blend_pd(id2, den, _mm512_fmadd_pd(c(1.5), a, c(1.0)));
+            let den = _mm512_mask_blend_pd(id3, den, a);
+            let y = _mm512_div_pd(num, den);
+            let z = _mm512_mul_pd(y, y);
+            let w = _mm512_mul_pd(z, z);
+            let mut s1 = c(AT[10]);
+            for k in [8, 6, 4, 2, 0] {
+                s1 = _mm512_fmadd_pd(w, s1, c(AT[k]));
+            }
+            let s1 = _mm512_mul_pd(z, s1);
+            let mut s2 = c(AT[9]);
+            for k in [7, 5, 3, 1] {
+                s2 = _mm512_fmadd_pd(w, s2, c(AT[k]));
+            }
+            let s2 = _mm512_mul_pd(w, s2);
+            let pick = |t: &[f64; 4]| {
+                let v = _mm512_mask_blend_pd(id1, c(t[0]), c(t[1]));
+                let v = _mm512_mask_blend_pd(id2, v, c(t[2]));
+                _mm512_mask_blend_pd(id3, v, c(t[3]))
+            };
+            let (hi, lo) = (pick(&ATANHI), pick(&ATANLO));
+            let ys = _mm512_mul_pd(y, _mm512_add_pd(s1, s2));
+            let near = _mm512_sub_pd(y, _mm512_sub_pd(ys, cor));
+            let far = _mm512_sub_pd(
+                hi,
+                _mm512_sub_pd(_mm512_sub_pd(_mm512_sub_pd(ys, lo), cor), y),
+            );
+            _mm512_mask_blend_pd(id0, near, far)
+        }
+    }
+
+    /// `atan x` as [`crate::kernels::math::arctan`]: `x` itself below 2^-27 and for NaN.
+    #[inline(always)]
+    unsafe fn arctan_vec(x: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let abs = _mm512_abs_pd(x);
+            let a = _mm512_min_pd(
+                _mm512_max_pd(abs, c(f(0x3e40_0000_0000_0000))),
+                c(f(0x4410_0000_0000_0000)),
+            );
+            let v = with_sign(atan_core(a, _mm512_setzero_pd()), x);
+            // Below 2^-27 and NaN: x.
+            let keep = _mm512_cmp_pd_mask::<_CMP_NGE_UQ>(abs, c(f(0x3e40_0000_0000_0000)));
+            _mm512_mask_blend_pd(keep, v, x)
+        }
+    }
+
+    /// `atan2(y, x)` over a run, `y` from `a` and `x` from `b`: see [`super::Pair`]. Lanes where
+    /// either is 0, infinite or NaN, where their exponents are more than 60 apart, or where both
+    /// are below 2^-400 are left to [`crate::kernels::math::arctan2`]; the rest compute
+    /// `atan(|y| / |x|)` with the rounding error of the division added back, as it does.
+    ///
+    /// # Safety
+    /// As for [`pow_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arctan2_f64(
+        a: *const f64,
+        sa: usize,
+        b: *const f64,
+        sb: usize,
+        out: *mut f64,
+        n: usize,
+    ) {
+        const PI_HI: f64 = std::f64::consts::PI;
+        const PI_LO: f64 = 1.2246467991473532e-16;
+        // SAFETY: the caller's promises; masked lanes are not touched.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let load = |p: *const f64, s: usize, i: usize, m: __mmask8| {
+                if s == 0 {
+                    _mm512_set1_pd(*p)
+                } else {
+                    _mm512_maskz_loadu_pd(m, p.add(i))
+                }
+            };
+            let mut i = 0;
+            while i < n {
+                let m: __mmask8 = if n - i >= 8 {
+                    0xff
+                } else {
+                    (1u8 << (n - i)) - 1
+                };
+                let (y, x) = (load(a, sa, i, m), load(b, sb, i, m));
+                let (ay, ax) = (_mm512_abs_pd(y), _mm512_abs_pd(x));
+                let usable = |v: __m512d| {
+                    _mm512_cmp_pd_mask::<_CMP_LT_OQ>(v, c(f64::INFINITY))
+                        & _mm512_cmp_pd_mask::<_CMP_GT_OQ>(v, _mm512_setzero_pd())
+                };
+                let gap = _mm512_abs_pd(_mm512_sub_pd(_mm512_getexp_pd(ay), _mm512_getexp_pd(ax)));
+                let tiny_both = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(
+                    _mm512_max_pd(ay, ax),
+                    c(f(0x26f0_0000_0000_0000)),
+                );
+                let regular = usable(ay)
+                    & usable(ax)
+                    & _mm512_cmp_pd_mask::<_CMP_LE_OQ>(gap, c(60.0))
+                    & !tiny_both;
+                let one = c(1.0);
+                let (fy, fx) = (
+                    _mm512_mask_blend_pd(regular, one, ay),
+                    _mm512_mask_blend_pd(regular, one, ax),
+                );
+                let q = _mm512_div_pd(fy, fx);
+                let r = _mm512_fnmadd_pd(q, fx, fy);
+                // (r / x) / (1 + q^2) as one quotient; where that denominator would overflow the
+                // correction is far below an ULP, and the largest double makes it so.
+                let den = _mm512_min_pd(_mm512_mul_pd(fx, _mm512_fmadd_pd(q, q, one)), c(f64::MAX));
+                let cor = div(r, den);
+                let qa = _mm512_max_pd(q, c(f(0x3e40_0000_0000_0000)));
+                let v = atan_core(qa, cor);
+                // Ratios below 2^-27: the ratio itself, as `arctan` takes them.
+                let small = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(q, c(f(0x3e40_0000_0000_0000)));
+                let v = _mm512_mask_blend_pd(small, v, q);
+                let left = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(x, _mm512_setzero_pd());
+                let w = _mm512_sub_pd(c(PI_HI), _mm512_sub_pd(v, c(PI_LO)));
+                let v = with_sign(_mm512_mask_blend_pd(left, v, w), y);
+                _mm512_mask_storeu_pd(out.add(i), m, v);
+                let mut rest = !regular & m;
+                if rest != 0 {
+                    let (mut ys, mut xs) = ([0.0; 8], [0.0; 8]);
+                    _mm512_storeu_pd(ys.as_mut_ptr(), y);
+                    _mm512_storeu_pd(xs.as_mut_ptr(), x);
+                    while rest != 0 {
+                        let j = rest.trailing_zeros() as usize;
+                        *out.add(i + j) = crate::kernels::math::arctan2(ys[j], xs[j]);
+                        rest &= rest - 1;
+                    }
+                }
+                i += 8;
+            }
+        }
+    }
+
+    /// `arctan` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn arctan_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| arctan_vec(x)) }
+    }
+    // m^(-1/3) on [1, 2) in 16 pieces, as A + B m: the tangent at each middle, within 2.1e-4.
+    const CBRT_A: [f64; 16] = [
+        1.319726941759874,
+        1.2940946683747128,
+        1.270344430946058,
+        1.2482469887376806,
+        1.2276110165974794,
+        1.2082753369589778,
+        1.1901030223683013,
+        1.1729768567158307,
+        1.1567957988097761,
+        1.141472195859549,
+        1.126929565238307,
+        1.1131008119590569,
+        1.0999267838361806,
+        1.087355090966775,
+        1.0753391340113472,
+        1.0638372988241342,
+    ];
+    const CBRT_B: [f64; 16] = [
+        -0.31993380406299976,
+        -0.2957930670570772,
+        -0.274669066150499,
+        -0.2560506643564473,
+        -0.23953385689706913,
+        -0.2247954115272517,
+        -0.21157387064325356,
+        -0.1996556351856733,
+        -0.188864620213841,
+        -0.17905446209561554,
+        -0.17010257588502745,
+        -0.1619055726485901,
+        -0.15437568895946394,
+        -0.1474379784361729,
+        -0.14102808314902915,
+        -0.1350904506443345,
+    ];
+
+    /// `x^(1/3)` without a division: `|x| = m 2^e` by `vgetmantpd` and `vgetexppd` (subnormal
+    /// numbers too), `e = 3q + k`, `u = m 2^k`; `m^(-1/3)` from a table and two Newton steps,
+    /// which need no division for the inverse root, then `u^(1/3) = u y^2` and one more step on it
+    /// with `u - t^3` to twice the precision, and `2^q`. Zeros, infinities and NaN are themselves.
+    #[inline(always)]
+    unsafe fn cbrt_vec(x: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let a = _mm512_abs_pd(x);
+            let m = _mm512_getmant_pd::<_MM_MANT_NORM_1_2, _MM_MANT_SIGN_ZERO>(a);
+            let e = _mm512_getexp_pd(a);
+            let q =
+                _mm512_roundscale_pd::<0x09>(_mm512_mul_pd(_mm512_add_pd(e, c(0.5)), c(1.0 / 3.0)));
+            let k = _mm512_fnmadd_pd(c(3.0), q, e);
+            let idx = _mm512_srli_epi64::<48>(_mm512_castpd_si512(m));
+            let mut y = _mm512_fmadd_pd(lookup(&CBRT_B, idx), m, lookup(&CBRT_A, idx));
+            let third = c(1.0 / 3.0);
+            for _ in 0..2 {
+                // y + y (1 - m y^3) / 3.
+                let d = _mm512_fnmadd_pd(_mm512_mul_pd(m, y), _mm512_mul_pd(y, y), c(1.0));
+                y = _mm512_fmadd_pd(_mm512_mul_pd(y, third), d, y);
+            }
+            // u^(-1/3) = m^(-1/3) 2^(-k/3).
+            let k1 = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(k, c(1.0));
+            let k2 = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(k, c(2.0));
+            let kf = _mm512_mask_blend_pd(k1, c(1.0), c(0.7937005259840998));
+            let kf = _mm512_mask_blend_pd(k2, kf, c(0.6299605249474366));
+            let y = _mm512_mul_pd(y, kf);
+            let u = _mm512_scalef_pd(m, k);
+            let y2 = _mm512_mul_pd(y, y);
+            let t = _mm512_mul_pd(u, y2);
+            // t + (u - t^3) y^2 / 3, with t^2 in two parts.
+            let t2 = _mm512_mul_pd(t, t);
+            let t2_lo = _mm512_fmsub_pd(t, t, t2);
+            let r = _mm512_fnmadd_pd(t2_lo, t, _mm512_fnmadd_pd(t2, t, u));
+            let t = _mm512_fmadd_pd(r, _mm512_mul_pd(y2, third), t);
+            let v = with_sign(_mm512_scalef_pd(t, q), x);
+            // 0, infinities and NaN: x.
+            let plain = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(a, c(f64::INFINITY))
+                & _mm512_cmp_pd_mask::<_CMP_GT_OQ>(a, _mm512_setzero_pd());
+            _mm512_mask_blend_pd(plain, x, v)
+        }
+    }
+
+    /// `cbrt` over a run.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn cbrt_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises.
+        unsafe { each(a, out, n, |x| cbrt_vec(x)) }
+    }
+    /// The low 32 bits of each lane cleared.
+    #[inline(always)]
+    unsafe fn high_word(v: __m512d) -> __m512d {
+        // SAFETY: AVX-512 F, which the caller has.
+        unsafe {
+            _mm512_castsi512_pd(_mm512_and_si512(
+                _mm512_castpd_si512(v),
+                _mm512_set1_epi64(0xffff_ffff_0000_0000_u64 as i64),
+            ))
+        }
+    }
+
+    /// `tan x` as [`crate::kernels::math::tan`] for `|x|` below
+    /// [`crate::kernels::math::TRIG_MEDIUM`]: fdlibm's reduction by pi/2 in four parts and its
+    /// `__kernel_tan`. Lanes at or above it (finite) come back in the mask, for the full reduction.
+    #[inline(always)]
+    unsafe fn tan_vec(x: __m512d) -> (__m512d, __mmask8) {
+        const INVPIO2: f64 = std::f64::consts::FRAC_2_PI;
+        const PIO2_1: f64 = 1.5707963267341256;
+        const PIO2_2: f64 = 6.077100506303966e-11;
+        const PIO2_3: f64 = 2.0222662487111665e-21;
+        const PIO2_3T: f64 = 8.4784276603689e-32;
+        const T: [f64; 13] = [
+            0.3333333333333341,
+            0.13333333333320124,
+            0.05396825397622605,
+            0.021869488294859542,
+            0.0088632398235993,
+            0.0035920791075913124,
+            0.0014562094543252903,
+            0.0005880412408202641,
+            0.0002464631348184699,
+            7.817944429395571e-5,
+            7.140724913826082e-5,
+            -1.8558637485527546e-5,
+            2.590730518636337e-5,
+        ];
+        const PIO4: f64 = std::f64::consts::FRAC_PI_4;
+        const PIO4LO: f64 = 3.061616997868383e-17;
+        // SAFETY: AVX-512 F and DQ, which the caller has.
+        unsafe {
+            let c = |v: f64| _mm512_set1_pd(v);
+            let abs = _mm512_abs_pd(x);
+            let medium = c(f(crate::kernels::math::TRIG_MEDIUM));
+            let full = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(abs, medium)
+                & _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, c(f64::INFINITY));
+            // Below 2^-27: 2^-27 of the sign for the arithmetic, x itself at the end.
+            let tiny = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, c(f(0x3e40_0000_0000_0000)));
+            let xs = _mm512_mask_blend_pd(tiny, x, with_sign(c(f(0x3e40_0000_0000_0000)), x));
+            // Lanes for the full reduction and infinities compute with 1.
+            let usable = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs, medium);
+            let xs = _mm512_mask_blend_pd(usable, c(1.0), xs);
+            let k = _mm512_add_pd(_mm512_mul_pd(xs, c(INVPIO2)), c(MAGIC));
+            let n = _mm512_castpd_si512(k);
+            let fk = _mm512_sub_pd(k, c(MAGIC));
+            let r = _mm512_fnmadd_pd(fk, c(PIO2_1), xs);
+            let w = _mm512_mul_pd(fk, c(PIO2_2));
+            let t = r;
+            let r = _mm512_sub_pd(t, w);
+            let e2 = _mm512_sub_pd(_mm512_sub_pd(t, r), w);
+            let w = _mm512_mul_pd(fk, c(PIO2_3));
+            let t = r;
+            let r = _mm512_sub_pd(t, w);
+            let e3 = _mm512_sub_pd(_mm512_sub_pd(t, r), w);
+            let w = _mm512_sub_pd(_mm512_sub_pd(_mm512_mul_pd(fk, c(PIO2_3T)), e3), e2);
+            let y0 = _mm512_sub_pd(r, w);
+            let y1 = _mm512_sub_pd(_mm512_sub_pd(r, y0), w);
+            let odd = _mm512_test_epi64_mask(n, _mm512_set1_epi64(1));
+            // __kernel_tan of y0 + y1.
+            let negative = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(y0, _mm512_setzero_pd());
+            let big =
+                _mm512_cmp_pd_mask::<_CMP_GE_OQ>(_mm512_abs_pd(y0), c(f(0x3fe5_9428_0000_0000)));
+            let neg = |v: __m512d| _mm512_mask_sub_pd(v, negative, _mm512_setzero_pd(), v);
+            let (xa, ya) = (neg(y0), neg(y1));
+            let xb = _mm512_add_pd(_mm512_sub_pd(c(PIO4), xa), _mm512_sub_pd(c(PIO4LO), ya));
+            let x0 = _mm512_mask_blend_pd(big, y0, xb);
+            let y = _mm512_mask_blend_pd(big, y1, _mm512_setzero_pd());
+            let z = _mm512_mul_pd(x0, x0);
+            let w = _mm512_mul_pd(z, z);
+            let mut rr = c(T[11]);
+            for kk in [9, 7, 5, 3, 1] {
+                rr = _mm512_add_pd(c(T[kk]), _mm512_mul_pd(w, rr));
+            }
+            let mut vv = c(T[12]);
+            for kk in [10, 8, 6, 4, 2] {
+                vv = _mm512_add_pd(c(T[kk]), _mm512_mul_pd(w, vv));
+            }
+            let vv = _mm512_mul_pd(z, vv);
+            let s = _mm512_mul_pd(z, x0);
+            let rr = _mm512_add_pd(
+                y,
+                _mm512_mul_pd(z, _mm512_add_pd(_mm512_mul_pd(s, _mm512_add_pd(rr, vv)), y)),
+            );
+            let rr = _mm512_add_pd(rr, _mm512_mul_pd(c(T[0]), s));
+            let ww = _mm512_add_pd(x0, rr);
+            let iy = _mm512_mask_blend_pd(odd, c(1.0), c(-1.0));
+            let sign = _mm512_mask_blend_pd(negative, c(1.0), c(-1.0));
+            let num = _mm512_mask_blend_pd(big, c(-1.0), _mm512_mul_pd(ww, ww));
+            let den = _mm512_mask_blend_pd(big, ww, _mm512_add_pd(ww, iy));
+            let qv = _mm512_div_pd(num, den);
+            let far = _mm512_mul_pd(
+                sign,
+                _mm512_sub_pd(
+                    iy,
+                    _mm512_mul_pd(c(2.0), _mm512_sub_pd(x0, _mm512_sub_pd(qv, rr))),
+                ),
+            );
+            // -1 / (x + r), with the error of the division corrected.
+            let zh = high_word(_mm512_mask_blend_pd(big, ww, c(1.0)));
+            let v_ = _mm512_sub_pd(rr, _mm512_sub_pd(zh, x0));
+            let tt = high_word(qv);
+            let s2 = _mm512_add_pd(c(1.0), _mm512_mul_pd(tt, zh));
+            let inverse = _mm512_add_pd(
+                tt,
+                _mm512_mul_pd(qv, _mm512_add_pd(s2, _mm512_mul_pd(tt, v_))),
+            );
+            let near = _mm512_mask_blend_pd(odd, ww, inverse);
+            let v = _mm512_mask_blend_pd(big, near, far);
+            // Tiny lanes: x itself; infinities and NaN: x * 0, NaN.
+            let v = _mm512_mask_blend_pd(tiny, v, x);
+            let v = _mm512_mask_blend_pd(usable | full, _mm512_mul_pd(x, _mm512_setzero_pd()), v);
+            (v, full)
+        }
+    }
+
+    /// `tan` over a run, lanes beyond [`crate::kernels::math::TRIG_MEDIUM`] by the portable
+    /// function with the full reduction.
+    ///
+    /// # Safety
+    /// As for [`exp_f64`].
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+    pub(super) unsafe fn tan_f64(a: *const f64, out: *mut f64, n: usize) {
+        // SAFETY: the caller's promises; masked lanes are not touched.
+        unsafe {
+            let mut i = 0;
+            while i < n {
+                let m: __mmask8 = if n - i >= 8 {
+                    0xff
+                } else {
+                    (1u8 << (n - i)) - 1
+                };
+                let x = _mm512_maskz_loadu_pd(m, a.add(i));
+                let (v, full) = tan_vec(x);
+                _mm512_mask_storeu_pd(out.add(i), m, v);
+                let mut rest = full & m;
+                if rest != 0 {
+                    let mut xs = [0.0; 8];
+                    _mm512_storeu_pd(xs.as_mut_ptr(), x);
+                    while rest != 0 {
+                        let j = rest.trailing_zeros() as usize;
+                        *out.add(i + j) = crate::kernels::math::tan(xs[j]);
+                        rest &= rest - 1;
+                    }
+                }
+                i += 8;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1190,7 +2021,7 @@ mod tests {
     fn kernels_match_the_portable_functions() {
         // The kernel, the portable function and how far apart they may be, in ULPs.
         type Case = (Op, fn(f64) -> f64, f64);
-        let cases: [Case; 9] = [
+        let cases: [Case; 18] = [
             (Op::Exp, math::exp, 2.0),
             (Op::Exp2, math::exp2, 2.0),
             (Op::Log, math::log, 2.0),
@@ -1200,6 +2031,15 @@ mod tests {
             (Op::Cosh, math::cosh, 2.0),
             (Op::Expm1, math::expm1, 2.5),
             (Op::Log1p, math::log1p, 2.0),
+            (Op::Tanh, math::tanh, 2.0),
+            (Op::Arcsinh, math::arcsinh, 2.0),
+            (Op::Arccosh, math::arccosh, 2.0),
+            (Op::Arctanh, math::arctanh, 2.0),
+            (Op::Arcsin, math::arcsin, 2.0),
+            (Op::Arccos, math::arccos, 2.0),
+            (Op::Arctan, math::arctan, 2.0),
+            (Op::Cbrt, math::cbrt, 2.0),
+            (Op::Tan, math::tan, 2.0),
         ];
         let x = inputs();
         for (op, portable, limit) in cases {
@@ -1231,6 +2071,37 @@ mod tests {
                     );
                     assert!(ulps(sep[k], out[k]) == 0.0);
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn arctan2_matches_the_portable_function() {
+        let Some(block) = super::arctan2_block::<f64>() else {
+            return; // no AVX-512 here
+        };
+        let x = inputs();
+        let y: Vec<f64> = x.iter().rev().copied().collect();
+        let mut out = vec![0.0; x.len()];
+        // SAFETY: all hold `x.len()` elements.
+        unsafe { block(y.as_ptr(), 1, x.as_ptr(), 1, out.as_mut_ptr(), x.len()) };
+        for k in 0..x.len() {
+            let want = math::arctan2(y[k], x[k]);
+            assert!(
+                ulps(out[k], want) <= 2.0,
+                "atan2({:e}, {:e}) = {:e}, portable {want:e}",
+                y[k],
+                x[k],
+                out[k]
+            );
+        }
+        // One y for all, and one x for all.
+        for (sy, sx) in [(0, 1), (1, 0)] {
+            unsafe { block(y.as_ptr(), sy, x.as_ptr(), sx, out.as_mut_ptr(), x.len()) };
+            for k in 0..x.len() {
+                let want = math::arctan2(y[k * sy], x[k * sx]);
+                assert!(ulps(out[k], want) <= 2.0);
             }
         }
     }

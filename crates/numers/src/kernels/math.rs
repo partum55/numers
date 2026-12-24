@@ -1128,8 +1128,9 @@ pub fn arctan2(y: f64, x: f64) -> f64 {
     // with the real inputs.
     let (keep, add) = if special { (0.0, fixed) } else { (1.0, 0.0) };
     let v = v * keep + add;
-    // x negative or -0 (and y not NaN): pi minus the angle; both infinite: 3pi/4.
-    let left = negative && !nan;
+    // x negative or -0 (and y not NaN): pi minus the angle; both infinite: 3pi/4. Not where the
+    // angle is pi/2 already: pi minus it would be an ULP above.
+    let left = negative && !nan && !steep;
     let w = if both_inf {
         3.0 * std::f64::consts::FRAC_PI_4
     } else {

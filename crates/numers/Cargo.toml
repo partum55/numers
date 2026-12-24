@@ -9,6 +9,8 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["numpy", "array", "ndarray", "linear-algebra", "numerics"]
 categories = ["science", "mathematics"]
+# The tests are not compiled for users of the crate, and are 1.9 MB of its download.
+exclude = ["tests/"]
 
 [dependencies]
 rayon = "1.12"

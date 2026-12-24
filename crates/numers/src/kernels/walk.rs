@@ -679,11 +679,12 @@ pub unsafe fn unary_fp_split<A: Copy, O: Copy>(
     needs_full: impl Fn(A) -> bool + Sync,
     quiet: impl Fn(O) -> bool + Sync,
     fp: impl Fn(A, O) -> u8 + Sync,
+    grain: usize,
 ) -> u8 {
     let flags = std::sync::atomic::AtomicU8::new(0);
     // SAFETY: the caller's promises; the closures are `Sync`.
     unsafe {
-        walk_par(shape, [out.1, a.1], |at, len, step| {
+        walk_par_grain(shape, [out.1, a.1], 1, grain, |at, len, step| {
             let (o, a) = (out.0.offset(at[0]), a.0.offset(at[1]));
             let fl = simd(
                 #[inline(always)]

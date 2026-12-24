@@ -20,6 +20,14 @@ pub enum Op {
     Cosh,
     Expm1,
     Log1p,
+    Tanh,
+    Arcsinh,
+    Arccosh,
+    Arctanh,
+    Arcsin,
+    Arccos,
+    Arctan,
+    Cbrt,
 }
 
 /// A kernel: `out[i] = f(a[i])` for `i < n`. `out` may be `a`.
@@ -44,6 +52,14 @@ impl Blocks for f64 {
         #[cfg(target_arch = "x86_64")]
         if crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512 {
             return Some(match op {
+                Op::Tanh
+                | Op::Arcsinh
+                | Op::Arccosh
+                | Op::Arctanh
+                | Op::Arcsin
+                | Op::Arccos
+                | Op::Arctan
+                | Op::Cbrt => return None,
                 Op::Exp => x86::exp_f64,
                 Op::Exp2 => x86::exp2_f64,
                 Op::Log => x86::log_f64,

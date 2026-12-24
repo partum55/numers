@@ -1,0 +1,14 @@
+[package]
+name = "numers-pyo3"
+description = "Pass numers arrays between Rust extension modules and Python without copying"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["numpy", "numers", "pyo3", "array", "ffi"]
+categories = ["api-bindings", "science"]
+
+[dependencies]
+numers = { path = "../numers", version = "1.1.0" }
+pyo3 = "0.30"

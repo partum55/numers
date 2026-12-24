@@ -266,6 +266,23 @@ assert_eq!(array_repr(&a, &get_printoptions()), "array([1. , 2.5, 3. ])");
 # Ok::<(), numers::Error>(())
 ```
 
+## In a Python extension module
+
+The `numers-pyo3` crate passes the arrays of the Python package numers to a [PyO3](https://pyo3.rs) module of your
+own and back, without copying. `Arg` takes anything that `numers.asarray` takes, as a read-only `Array`; `guard` runs a
+computation under `numers.errstate` and raises its errors as numers does; `to_python` gives the result to Python.
+
+```rust,ignore
+#[pyfunction]
+fn solve<'py>(py: Python<'py>, a: Arg, b: Arg) -> PyResult<Bound<'py, PyAny>> {
+    let x = guard(py, "solve", || linalg::solve(&a.0, &b.0))?;
+    to_python(py, x)
+}
+```
+
+An `Arg` is on Python's memory, as any buffer is: Python code must not write the object while a slice of it is
+borrowed. Keep the GIL, and call no Python, while you hold one.
+
 ## From NumPy to numers
 
 The common functions, with `use numers::*` for the names at the top level. Module paths are

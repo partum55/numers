@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/numers", "crates/numers-py"]
+members = [
+    "crates/numers",
+    "crates/numers-py",
+    "crates/numers-pyo3",
+    "crates/numers-pyo3-test",
+]
 resolver = "3"
 
 [workspace.package]

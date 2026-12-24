@@ -143,5 +143,7 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - name: Build
         run: uv venv --python ${{ matrix.python }} && uv pip install maturin pytest "numpy>=2" && .venv/bin/maturin develop --release
+      # The extension module of tests/test_bridge.py, which drives numers-pyo3.
+      - run: .venv/bin/maturin develop --release -m crates/numers-pyo3-test/Cargo.toml
       - name: Tests
         run: .venv/bin/python -m pytest -q -p no:cacheprovider tests

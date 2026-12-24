@@ -30,7 +30,7 @@ faer = []
 [dependencies]
 rayon = "1.12"
 # Raw DEFLATE for .npz archives.
-miniz_oxide = { version = "0.8", optional = true }
+miniz_oxide = { version = "0.9", optional = true }
 # With rayon, on numers' own pool: see `par::faer`.
 faer = { version = "0.24", default-features = false, features = ["std", "linalg", "rayon"] }
 # Memory-mapped files: numpy.memmap.

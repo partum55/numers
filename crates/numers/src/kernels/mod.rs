@@ -17,6 +17,7 @@ pub(crate) mod manip;
 pub(crate) mod mask;
 pub(crate) mod math;
 pub(crate) mod par;
+pub(crate) mod quick;
 pub(crate) mod radix;
 pub(crate) mod reduce;
 pub(crate) mod shape;

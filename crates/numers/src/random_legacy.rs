@@ -9,6 +9,7 @@
 
 use std::f64::consts::PI;
 
+use crate::array::ArrayMut;
 use crate::random::{
     BitGenerator, Cons, Generator, IntParam, Mt19937, Param, SeedSequence, any_of, check_counts,
     check_mean_cov, check_pvals, check_triangle, int_param_shape, kahan_sum, loggam, named,
@@ -431,8 +432,9 @@ impl RandomState {
     }
 
     /// `shuffle(a)`: shuffles along the first axis, in place.
-    pub fn shuffle(&mut self, a: &Array) -> Result<()> {
-        self.generator.shuffle(a, 0)
+    pub fn shuffle(&mut self, a: ArrayMut<'_>) -> Result<()> {
+        let a = a.get();
+        self.generator.shuffle(ArrayMut::alias(a), 0)
     }
 
     /// `permutation(a)`: a copy shuffled along the first axis.

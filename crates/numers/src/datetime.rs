@@ -8,6 +8,7 @@
 
 use std::fmt;
 
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType};
 use crate::element::Element;
 use crate::err_state::{FpFlags, report};
@@ -1516,7 +1517,7 @@ pub(crate) fn reduce(
         dtype: None,
         out: None,
         initial,
-        ..opts
+        ..opts.dup()
     };
     let x = a.view_as(DType::I64)?;
     let run = |x: &Array, what, o| crate::reduce::reduce_with(x, what, axes, o);
@@ -1524,18 +1525,16 @@ pub(crate) fn reduce(
     let nat = || {
         let low = ReduceOptions {
             initial: Some(Scalar::I64(i64::MAX)),
-            ..num
+            ..num.dup()
         };
         run(&x, Min, low)
     };
     let r = match what {
-        Min | Argmin | Any | All => run(&x, what, num)?,
-        Fmax => run(&x, Max, num)?,
-        Max => combined(
-            &run(&x, Max, num)?,
-            &nat()?,
-            |m, n| if n == NAT { NAT } else { m },
-        )?,
+        Min | Argmin | Any | All => run(&x, what, num.dup())?,
+        Fmax => run(&x, Max, num.dup())?,
+        Max => combined(&run(&x, Max, num.dup())?, &nat()?, |m, n| {
+            if n == NAT { NAT } else { m }
+        })?,
         Fmin => {
             let m = run(
                 &mapped(a, |v| if v == NAT { i64::MAX } else { v })?,
@@ -1554,9 +1553,9 @@ pub(crate) fn reduce(
             let zeroed = mapped(a, |v| if v == NAT { 0 } else { v })?;
             let plain = ReduceOptions {
                 initial: None,
-                ..num
+                ..num.dup()
             };
-            let (shape, wide) = wide_sums(&zeroed, |p| run(p, Sum, plain))?;
+            let (shape, wide) = wide_sums(&zeroed, |p| run(p, Sum, plain.dup()))?;
             let first = match num.initial {
                 Some(s) => i128::from(s.to_i64().ok_or(Error::InvalidValue)?),
                 None => 0,
@@ -1575,7 +1574,7 @@ pub(crate) fn reduce(
                     Sum,
                     ReduceOptions {
                         initial: None,
-                        ..num
+                        ..num.dup()
                     },
                 )?;
                 combined(
@@ -1593,9 +1592,9 @@ pub(crate) fn reduce(
         Argmin | Argmax | Any | All => r,
         _ => r.view_as(dtype)?,
     };
-    match opts.out {
+    match opts.out() {
         Some(o) => {
-            crate::manip::copyto(o, &r, Casting::SameKind, None)?;
+            crate::manip::copyto(ArrayMut::alias(o), &r, Casting::SameKind, None)?;
             Ok(o.clone())
         }
         None => Ok(r),
@@ -1624,9 +1623,9 @@ pub(crate) fn cumulate(a: &Array, axis: Option<isize>, opts: ReduceOptions<'_>) 
         .map(|(w, n)| if n > 0 { Ok(NAT) } else { fits(w) })
         .collect::<Result<Vec<i64>>>()?;
     let r = Array::from_vec(s, &shape)?.view_as(dtype)?;
-    match opts.out {
+    match opts.out() {
         Some(o) => {
-            crate::manip::copyto(o, &r, Casting::SameKind, None)?;
+            crate::manip::copyto(ArrayMut::alias(o), &r, Casting::SameKind, None)?;
             Ok(o.clone())
         }
         None => Ok(r),

@@ -18,6 +18,7 @@ use crate::array::{_matmul, PyArray, casting_name, no_loop, result, ufunc_with};
 use crate::convert::{check_len, foreign, index_key, parse_order, sized, to_array};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::{check_imaginary, deprecated, guard, run, shape_text, to_py};
+use crate::ffi::shared_mut;
 use crate::scalar::{Operand, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -645,7 +646,10 @@ impl PyUfunc {
             true => format!("scalar {name}"),
             false => name.to_string(),
         };
-        let r = run(py, &what, || op.call(&args, dtype, &refs, mask, casting))?;
+        let r = run(py, &what, || {
+            let into = refs.iter().map(|o| o.map(shared_mut)).collect();
+            op.call(&args, dtype, into, mask, casting)
+        })?;
         let r = r.map_err(|e| match e {
             Error::InvalidValue => no_types(name),
             Error::UnsupportedDType { .. } => no_matching_loop(name),
@@ -768,7 +772,7 @@ impl PyUfunc {
         };
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
         let opts = GufuncOptions {
-            out: o.as_ref(),
+            out: o.as_ref().map(shared_mut),
             dtype,
             casting,
             axes: axes.as_deref(),
@@ -1238,7 +1242,7 @@ impl PyUfunc {
         let opts = ReduceOptions {
             keepdims,
             dtype,
-            out: o.as_ref(),
+            out: o.as_ref().map(shared_mut),
             initial: match initial {
                 Initial::Value(s) => Some(s),
                 _ => None,
@@ -1281,7 +1285,9 @@ impl PyUfunc {
             check_imaginary(py, a.dtype(), d)?;
         }
         let r = run(py, "accumulate", || {
-            numers::reporting_casts("accumulate", || op.accumulate(&a, axis, dtype, o.as_ref()))
+            numers::reporting_casts("accumulate", || {
+                op.accumulate(&a, axis, dtype, o.as_ref().map(shared_mut))
+            })
         })?
         .map_err(|e| reduction_error(py, op, e, "accumulate", dtype.is_some()))?;
         wrapped(py, wrap, result(py, r, out)?)
@@ -1313,7 +1319,9 @@ impl PyUfunc {
             check_imaginary(py, a.dtype(), d)?;
         }
         let r = run(py, "reduceat", || {
-            numers::reporting_casts("reduceat", || op.reduceat(&a, &at, axis, dtype, o.as_ref()))
+            numers::reporting_casts("reduceat", || {
+                op.reduceat(&a, &at, axis, dtype, o.as_ref().map(shared_mut))
+            })
         })?
         .map_err(|e| reduction_error(py, op, e, "reduceat", dtype.is_some()))?;
         wrapped(py, wrap, result(py, r, out)?)
@@ -1369,7 +1377,7 @@ impl PyUfunc {
             let ([out], keep) = out.one()?;
             let o = out.as_ref().map(|o| o.borrow().inner.clone());
             let r = run(py, name, || {
-                op.outer_inputs(x.input(None), y.input(None), o.as_ref())
+                op.outer_inputs(x.input(None), y.input(None), o.as_ref().map(shared_mut))
             })?
             .map_err(|e| match e {
                 Error::InvalidValue => no_loop(op, &[x, y]),
@@ -1437,7 +1445,7 @@ impl PyUfunc {
             .map(|b| operand(name(op), &b))
             .transpose()?;
         run(py, name(op), || {
-            op.at_index(&target, &key, b.as_ref().map(|b| b.input(None)))
+            op.at_index(shared_mut(&target), &key, b.as_ref().map(|b| b.input(None)))
         })?
         .map_err(|e| match e {
             Error::UnsupportedDType { .. } => no_loop(op, &[]),

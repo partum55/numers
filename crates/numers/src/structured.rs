@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{LazyLock, RwLock};
 
+use crate::array::ArrayMut;
 use crate::datetime::NAT;
 use crate::dtype::{Casting, DType, promote_types};
 use crate::element::{self, Element};
@@ -990,7 +991,8 @@ fn raw_field(a: &Array, f: &Field) -> Result<Array> {
 /// let a = Array::zeros(DType::parse("i4,(2,)f4")?, &[3], Order::C)?;
 /// let x = structured::field(&a, "f1")?;
 /// assert_eq!(x.shape(), &[3, 2]);
-/// x.set_scalar(&[1, 0], Scalar::F32(2.5))?;
+/// // SAFETY: `x` shares `a`'s memory; nothing borrows from it while it is written.
+/// unsafe { x.writer_shared() }.set_scalar(&[1, 0], Scalar::F32(2.5))?;
 /// assert_eq!(a.element(&[1])?.text()?, "(0, [2.5, 0.0])");
 /// # Ok::<(), numers::Error>(())
 /// ```
@@ -1036,7 +1038,8 @@ pub fn getfield(a: &Array, dtype: DType, offset: isize) -> Result<Array> {
 
 /// Writes `values`, broadcast and cast to `dtype`, `offset` bytes into every element of `a`
 /// (`a.setfield(values, dtype, offset)`).
-pub fn setfield(a: &Array, values: &Array, dtype: DType, offset: isize) -> Result<()> {
+pub fn setfield(a: ArrayMut<'_>, values: &Array, dtype: DType, offset: isize) -> Result<()> {
+    let a = a.get();
     if !a.is_writeable() {
         return Err(Error::ReadOnly); // before the field is looked at, as NumPy does
     }
@@ -1062,7 +1065,8 @@ fn field_at(a: &Array, dtype: DType, offset: isize) -> Result<Field> {
 
 /// Writes `value`, broadcast and cast, into the field `name` of every record of `a`
 /// (`a['x'] = value`).
-pub fn set_field(a: &Array, name: &str, value: &Array) -> Result<()> {
+pub fn set_field(a: ArrayMut<'_>, name: &str, value: &Array) -> Result<()> {
+    let a = a.get();
     put(a, find(layout_of(a)?, name)?, value)
 }
 
@@ -1147,7 +1151,8 @@ pub fn leaves(dtype: DType) -> Vec<(usize, DType)> {
 /// let a = Array::zeros(DType::parse("f8,(2,)f8")?, &[2], Order::C)?;
 /// let v = unstructured_view(&a)?.unwrap();
 /// assert_eq!(v.shape(), &[2, 3]);
-/// v.set_scalar(&[1, 2], Scalar::F64(4.0))?;
+/// // SAFETY: `v` shares `a`'s memory; nothing borrows from it while it is written.
+/// unsafe { v.writer_shared() }.set_scalar(&[1, 2], Scalar::F64(4.0))?;
 /// assert_eq!(a.element(&[1])?.text()?, "(0.0, [0.0, 4.0])");
 /// # Ok::<(), numers::Error>(())
 /// ```
@@ -1601,11 +1606,11 @@ mod tests {
         // `x` lies aligned and is a view; `y` lies 4 bytes in and is a copy, written back.
         let x = field(&a, "x").unwrap();
         assert!(x.shares_storage(&a));
-        x.set_scalar(&[1], Scalar::I32(7)).unwrap();
+        x.write_scalar(&[1], Scalar::I32(7)).unwrap();
         let y = field(&a, "y").unwrap();
         assert!(!y.shares_storage(&a));
-        y.set_scalar(&[2], Scalar::F64(2.5)).unwrap();
-        set_field(&a, "y", &y).unwrap();
+        y.write_scalar(&[2], Scalar::F64(2.5)).unwrap();
+        set_field(ArrayMut::alias(&a), "y", &y).unwrap();
         assert_eq!(a.element(&[1]).unwrap().text().unwrap(), "(7, 0.0)");
         assert_eq!(a.element(&[2]).unwrap().text().unwrap(), "(0, 2.5)");
         // A view of `y` alone leaves `x` alone when written whole.
@@ -1618,7 +1623,12 @@ mod tests {
         assert!(select_fields(&a, &["x", "x"]).is_err());
         // Records compare field by field; NumPy's ufuncs have no loops for them.
         let b = a.copy(Order::C);
-        set_field(&b, "x", &Array::from_scalar(Scalar::I32(0)).unwrap()).unwrap();
+        set_field(
+            ArrayMut::alias(&b),
+            "x",
+            &Array::from_scalar(Scalar::I32(0)).unwrap(),
+        )
+        .unwrap();
         let ne = compare(&a, &b, true).unwrap();
         let ne: Vec<_> = (0..3).map(|i| ne.get_scalar(&[i]).unwrap()).collect();
         assert_eq!(ne, [false, true, false].map(Scalar::Bool));
@@ -1631,14 +1641,14 @@ mod tests {
         assert_eq!(compare(&e, &e, false).unwrap().shape(), &[0]);
         assert_eq!(field(&e, "f1").unwrap().shape(), &[0]);
         let d = DType::parse("M8[D],i4").unwrap();
-        let a = Array::zeros(d, &[2], Order::C).unwrap();
-        let days = field(&a, "f0").unwrap();
+        let mut a = Array::zeros(d, &[2], Order::C).unwrap();
+        let mut days = field(&a, "f0").unwrap();
         let DType::Datetime(unit) = days.dtype() else {
             unreachable!()
         };
         days.set_scalar(&[0], Scalar::Datetime(NAT, unit)).unwrap();
         // Records of 12 bytes: the field is a copy, written back.
-        set_field(&a, "f0", &days).unwrap();
+        set_field(a.writer().unwrap(), "f0", &days).unwrap();
         // NaT sorts after every time.
         let r = ranks(&[&a]).unwrap().remove(0);
         assert_eq!(r.to_vec::<i64>().unwrap(), [1, 0]);

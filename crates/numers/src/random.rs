@@ -12,6 +12,7 @@ use std::hash::{BuildHasher, Hasher};
 
 use faer::Mat;
 
+use crate::array::ArrayMut;
 use crate::complex::Complex;
 use crate::kernels::decomp;
 use crate::{
@@ -4130,8 +4131,8 @@ impl Generator {
         }
         if out.is_c_contiguous() || out.is_f_contiguous() {
             match out.dtype() {
-                DType::F64 => out.for_each_strided_mut::<f64>(|slot| *slot = draw_f64(self)),
-                DType::F32 => out.for_each_strided_mut::<f32>(|slot| *slot = draw_f32(self)),
+                DType::F64 => out.update_each::<f64>(|slot| *slot = draw_f64(self)),
+                DType::F32 => out.update_each::<f32>(|slot| *slot = draw_f32(self)),
                 _ => unreachable!(),
             }
         } else {
@@ -4139,11 +4140,13 @@ impl Generator {
             match out.dtype() {
                 DType::F64 => {
                     let vals: Vec<f64> = (0..n).map(|_| draw_f64(self)).collect();
-                    Array::from_vec(vals, out.shape())?.map_unary_into::<f64, f64>(out, |x| x)
+                    Array::from_vec(vals, out.shape())?
+                        .map_unary_into::<f64, f64>(ArrayMut::alias(out), |x| x)
                 }
                 DType::F32 => {
                     let vals: Vec<f32> = (0..n).map(|_| draw_f32(self)).collect();
-                    Array::from_vec(vals, out.shape())?.map_unary_into::<f32, f32>(out, |x| x)
+                    Array::from_vec(vals, out.shape())?
+                        .map_unary_into::<f32, f32>(ArrayMut::alias(out), |x| x)
                 }
                 _ => unreachable!(),
             }
@@ -4156,7 +4159,8 @@ impl Generator {
     }
 
     /// `Generator.random(out=out)`: fills existing writable `F64`/`F32` array in place.
-    pub fn random_into(&mut self, out: &Array) -> Result<()> {
+    pub fn random_into(&mut self, out: ArrayMut<'_>) -> Result<()> {
+        let out = out.get();
         self.fill_float_out(out, |g| g.rng.next_f64(), |g| g.rng.next_f32())
     }
 
@@ -4171,7 +4175,8 @@ impl Generator {
     }
 
     /// `Generator.standard_normal(out=out)`: fills existing writable `F64`/`F32` array in place.
-    pub fn standard_normal_into(&mut self, out: &Array) -> Result<()> {
+    pub fn standard_normal_into(&mut self, out: ArrayMut<'_>) -> Result<()> {
+        let out = out.get();
         self.fill_float_out(out, Self::standard_normal_f64, Self::standard_normal_f32)
     }
 
@@ -4186,7 +4191,8 @@ impl Generator {
     }
 
     /// `Generator.standard_exponential(out=out)`: fills existing writable `F64`/`F32` array in place.
-    pub fn standard_exponential_into(&mut self, out: &Array) -> Result<()> {
+    pub fn standard_exponential_into(&mut self, out: ArrayMut<'_>) -> Result<()> {
+        let out = out.get();
         self.fill_float_out(
             out,
             Self::standard_exponential_f64,
@@ -4200,7 +4206,8 @@ impl Generator {
     }
 
     /// [`Generator::standard_exponential_inv`] into an existing writable `F64`/`F32` array.
-    pub fn standard_exponential_inv_into(&mut self, out: &Array) -> Result<()> {
+    pub fn standard_exponential_inv_into(&mut self, out: ArrayMut<'_>) -> Result<()> {
+        let out = out.get();
         self.fill_float_out(out, Self::inverse_f64, Self::inverse_f32)
     }
 
@@ -4489,7 +4496,8 @@ impl Generator {
     }
 
     /// `Generator.shuffle(a, axis)`: shuffles sub-arrays along `axis` in place.
-    pub fn shuffle(&mut self, a: &Array, axis: isize) -> Result<()> {
+    pub fn shuffle(&mut self, a: ArrayMut<'_>, axis: isize) -> Result<()> {
+        let a = a.get();
         if a.ndim() == 0 {
             return Err(Error::Type("len() of unsized object".into()));
         }
@@ -4516,7 +4524,7 @@ impl Generator {
                 order.swap(i, self.rng.random_interval(i as u64) as usize);
             }
             let rows = front.take(&Array::from_vec(order, &[n])?, Some(0))?;
-            return crate::ufunc::assign(&front, &rows);
+            return crate::ufunc::assign(ArrayMut::alias(&front), &rows);
         }
         dispatch_item!(a.dtype(), |T| {
             let mut buf = to_vec_req::<T>(&front)?;
@@ -4529,7 +4537,7 @@ impl Generator {
                 }
             }
             let src = Array::from_vec(buf, front.shape())?;
-            src.map_unary_into::<T, T>(&front, |x| x)
+            src.map_unary_into::<T, T>(ArrayMut::alias(&front), |x| x)
         })
     }
 
@@ -4539,8 +4547,9 @@ impl Generator {
         &mut self,
         a: &Array,
         axis: Option<isize>,
-        out: Option<&Array>,
+        out: Option<ArrayMut<'_>>,
     ) -> Result<Array> {
+        let out = out.map(ArrayMut::get);
         if a.ndim() == 0 {
             return Err(Error::InvalidValue);
         }
@@ -4584,7 +4593,7 @@ impl Generator {
             if out.is_none() {
                 return Ok(taken);
             }
-            crate::ufunc::assign(&target, &taken)?;
+            crate::ufunc::assign(ArrayMut::alias(&target), &taken)?;
             return Ok(target);
         }
         dispatch_item!(a.dtype(), |T| {
@@ -4614,7 +4623,7 @@ impl Generator {
                 }
             }
             let src = Array::from_vec(buf, a.shape())?;
-            src.map_unary_into::<T, T>(&target, |x| x)?;
+            src.map_unary_into::<T, T>(ArrayMut::alias(&target), |x| x)?;
             Ok(target)
         })
     }
@@ -4624,7 +4633,7 @@ impl Generator {
         // No axis to go along is an `AxisError` here, a `TypeError` in `shuffle`, as in NumPy.
         resolve_axis(axis, a.ndim())?;
         let out = a.try_copy(Order::C)?;
-        self.shuffle(&out, axis)?;
+        self.shuffle(ArrayMut::alias(&out), axis)?;
         Ok(out)
     }
 
@@ -5672,7 +5681,8 @@ impl Generator {
     }
 
     /// `Generator.standard_gamma(shape, out=out)`: fills a C-contiguous `F64` or `F32` array.
-    pub fn standard_gamma_into(&mut self, shape: Param<'_>, out: &Array) -> Result<()> {
+    pub fn standard_gamma_into(&mut self, shape: Param<'_>, out: ArrayMut<'_>) -> Result<()> {
+        let out = out.get();
         if !out.is_c_contiguous() || !out.is_writeable() {
             return value_error(
                 "Supplied output array must be C-contiguous, writable, aligned, and in machine \
@@ -5681,10 +5691,10 @@ impl Generator {
         }
         if out.dtype() == DType::F32 {
             let a = self.standard_gamma_f32(shape, Some(out.shape()))?;
-            return a.map_unary_into::<f32, f32>(out, |x| x);
+            return a.map_unary_into::<f32, f32>(ArrayMut::alias(out), |x| x);
         }
         let a = self.standard_gamma(shape, Some(out.shape()))?;
-        a.map_unary_into::<f64, f64>(out, |x| x)
+        a.map_unary_into::<f64, f64>(ArrayMut::alias(out), |x| x)
     }
 
     /// Draws from the Student's t distribution, as `numpy.random.Generator.standard_t`.
@@ -6860,8 +6870,10 @@ mod tests {
     fn shuffle_permuted_permutation_choice_layouts_and_errors() {
         let grid = Array::from_vec((0..12i64).collect::<Vec<_>>(), &[3, 4]).unwrap();
 
-        let a = grid.copy(Order::C);
-        Generator::from_u64(7).shuffle(&a, 1).unwrap();
+        let mut a = grid.copy(Order::C);
+        Generator::from_u64(7)
+            .shuffle(a.writer().unwrap(), 1)
+            .unwrap();
         assert_eq!(
             a.to_vec::<i64>().unwrap(),
             [0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11]
@@ -6885,8 +6897,10 @@ mod tests {
         );
 
         // F-order in-place shuffle, complex, and 10D choice
-        let af = grid.copy(Order::F);
-        Generator::from_u64(3).shuffle(&af, -2).unwrap();
+        let mut af = grid.copy(Order::F);
+        Generator::from_u64(3)
+            .shuffle(af.writer().unwrap(), -2)
+            .unwrap();
         for r in 0..3 {
             let row = &af.to_vec::<i64>().unwrap()[r * 4..(r + 1) * 4];
             assert!(row.windows(2).all(|w| w[1] == w[0] + 1));
@@ -6901,9 +6915,9 @@ mod tests {
             &[3],
         )
         .unwrap();
-        let cz_out = Array::zeros(DType::C128, &[3], Order::C).unwrap();
+        let mut cz_out = Array::zeros(DType::C128, &[3], Order::C).unwrap();
         Generator::from_u64(11)
-            .permuted(&cz, None, Some(&cz_out))
+            .permuted(&cz, None, Some(cz_out.writer().unwrap()))
             .unwrap();
         assert_eq!(cz_out.dtype(), DType::C128);
 
@@ -6931,13 +6945,18 @@ mod tests {
         let mut ro = Array::zeros(DType::F64, &[2, 2], Order::C).unwrap();
         ro.set_read_only();
         assert_eq!(
-            Generator::from_u64(1).random_into(&ro),
+            Generator::from_u64(1).random_into(ro.writer().unwrap()),
             Err(Error::ReadOnly)
         );
-        assert_eq!(Generator::from_u64(1).shuffle(&ro, 0), Err(Error::ReadOnly));
+        assert_eq!(
+            Generator::from_u64(1).shuffle(ro.writer().unwrap(), 0),
+            Err(Error::ReadOnly)
+        );
 
-        let f_out = Array::zeros(DType::F64, &[2, 3], Order::F).unwrap();
-        Generator::from_u64(42).random_into(&f_out).unwrap();
+        let mut f_out = Array::zeros(DType::F64, &[2, 3], Order::F).unwrap();
+        Generator::from_u64(42)
+            .random_into(f_out.writer().unwrap())
+            .unwrap();
         let c_ref = Generator::from_u64(42)
             .random(&[6], DType::F64)
             .unwrap()
@@ -6945,9 +6964,9 @@ mod tests {
             .unwrap();
         assert_eq!(f_out.t().to_vec::<f64>().unwrap(), c_ref);
 
-        let bad_out = Array::zeros(DType::C128, &[2], Order::C).unwrap();
+        let mut bad_out = Array::zeros(DType::C128, &[2], Order::C).unwrap();
         assert!(matches!(
-            Generator::from_u64(1).random_into(&bad_out),
+            Generator::from_u64(1).random_into(bad_out.writer().unwrap()),
             Err(Error::IncompatibleDType { .. })
         ));
     }

@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 
 use crate::array::Array;
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, INTP, can_cast};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
@@ -269,7 +270,7 @@ fn fill_scalar(dst: &Array, val: Scalar) -> Result<()> {
         return Ok(());
     }
     if dst.ndim() == 0 {
-        return dst.set_scalar(&[], val);
+        return dst.write_scalar(&[], val);
     }
     match val {
         Scalar::Datetime(..) | Scalar::Timedelta(..) => {
@@ -277,21 +278,21 @@ fn fill_scalar(dst: &Array, val: Scalar) -> Result<()> {
         }
         Scalar::Bool(v) => {
             let b = RawBool::from(v);
-            dst.for_each_strided_mut::<RawBool>(|s| *s = b)
+            dst.update_each::<RawBool>(|s| *s = b)
         }
-        Scalar::I8(v) => dst.for_each_strided_mut::<i8>(|s| *s = v),
-        Scalar::U8(v) => dst.for_each_strided_mut::<u8>(|s| *s = v),
-        Scalar::I16(v) => dst.for_each_strided_mut::<i16>(|s| *s = v),
-        Scalar::U16(v) => dst.for_each_strided_mut::<u16>(|s| *s = v),
-        Scalar::I32(v) => dst.for_each_strided_mut::<i32>(|s| *s = v),
-        Scalar::U32(v) => dst.for_each_strided_mut::<u32>(|s| *s = v),
-        Scalar::I64(v) => dst.for_each_strided_mut::<i64>(|s| *s = v),
-        Scalar::U64(v) => dst.for_each_strided_mut::<u64>(|s| *s = v),
-        Scalar::F16(v) => dst.for_each_strided_mut::<crate::half::f16>(|s| *s = v),
-        Scalar::F32(v) => dst.for_each_strided_mut::<f32>(|s| *s = v),
-        Scalar::F64(v) => dst.for_each_strided_mut::<f64>(|s| *s = v),
-        Scalar::C64(v) => dst.for_each_strided_mut::<Complex<f32>>(|s| *s = v),
-        Scalar::C128(v) => dst.for_each_strided_mut::<Complex<f64>>(|s| *s = v),
+        Scalar::I8(v) => dst.update_each::<i8>(|s| *s = v),
+        Scalar::U8(v) => dst.update_each::<u8>(|s| *s = v),
+        Scalar::I16(v) => dst.update_each::<i16>(|s| *s = v),
+        Scalar::U16(v) => dst.update_each::<u16>(|s| *s = v),
+        Scalar::I32(v) => dst.update_each::<i32>(|s| *s = v),
+        Scalar::U32(v) => dst.update_each::<u32>(|s| *s = v),
+        Scalar::I64(v) => dst.update_each::<i64>(|s| *s = v),
+        Scalar::U64(v) => dst.update_each::<u64>(|s| *s = v),
+        Scalar::F16(v) => dst.update_each::<crate::half::f16>(|s| *s = v),
+        Scalar::F32(v) => dst.update_each::<f32>(|s| *s = v),
+        Scalar::F64(v) => dst.update_each::<f64>(|s| *s = v),
+        Scalar::C64(v) => dst.update_each::<Complex<f32>>(|s| *s = v),
+        Scalar::C128(v) => dst.update_each::<Complex<f64>>(|s| *s = v),
     }
 }
 
@@ -663,7 +664,11 @@ impl Array {
     /// Guards against read-only destinations, internal write overlap, and source/destination
     /// aliasing (`a[1:] = a[:-1]`, `a[::-1] = a`, `a[idx] = a[rev_idx]`), and follows NumPy's
     /// sequential last-write-wins semantics for duplicate fancy indices.
-    pub fn set(&self, key: &[IndexItem], value: IndexValue<'_>) -> Result<()> {
+    pub fn set(&mut self, key: &[IndexItem], value: IndexValue<'_>) -> Result<()> {
+        self.writer()?.set(key, value)
+    }
+
+    pub(crate) fn assign_key(&self, key: &[IndexItem], value: IndexValue<'_>) -> Result<()> {
         if !self.is_writeable() {
             return Err(Error::ReadOnly);
         }
@@ -926,7 +931,7 @@ pub fn flat_set(a: &Array, key: &IndexItem, values: &Array) -> Result<()> {
         return Ok(());
     }
     let values = values.astype(a.dtype())?;
-    crate::manip::put(a, &positions, &values, IndexMode::Raise)
+    crate::manip::put(ArrayMut::alias(a), &positions, &values, IndexMode::Raise)
 }
 
 /// Takes elements at `indices` along `axis` (or the flattened array when `axis` is `None`).
@@ -1240,7 +1245,7 @@ mod tests {
         let mut s64 = [1usize; MAX_NDIM];
         s64[0] = 2;
         s64[63] = 3;
-        let a64 = Array::from_vec((0..6i32).collect(), &s64).unwrap();
+        let mut a64 = Array::from_vec((0..6i32).collect(), &s64).unwrap();
         match a64
             .get(&[
                 IndexItem::Int(1),
@@ -1413,13 +1418,13 @@ mod tests {
             IndexOutput::Array(v) => v,
             _ => unreachable!(),
         };
-        a.set(&lhs, IndexValue::Array(&rhs_view)).unwrap();
+        a.assign_key(&lhs, IndexValue::Array(&rhs_view)).unwrap();
         assert_eq!(a.to_vec::<i64>().unwrap(), [1, 1, 2, 3, 4]);
 
         // a[::-1] = a
         let b = arr(vec![1i64, 2, 3, 4], &[4]);
         let b_clone = b.clone();
-        b.set(
+        b.assign_key(
             &[IndexItem::Slice {
                 start: None,
                 stop: None,
@@ -1433,7 +1438,7 @@ mod tests {
         let mut ro = arr(vec![1i64, 2, 3], &[3]);
         ro.set_read_only();
         assert_eq!(
-            ro.set(&[IndexItem::Int(0)], IndexValue::Scalar(Scalar::I64(9)))
+            ro.assign_key(&[IndexItem::Int(0)], IndexValue::Scalar(Scalar::I64(9)))
                 .unwrap_err(),
             Error::ReadOnly
         );
@@ -1442,14 +1447,14 @@ mod tests {
         let c = arr(vec![0i64; 4], &[4]);
         let idx = arr(vec![1i64, 3, 1, 1], &[4]);
         let vals = arr(vec![10i64, 20, 30, 40], &[4]);
-        c.set(&[IndexItem::IntArray(idx)], IndexValue::Array(&vals))
+        c.assign_key(&[IndexItem::IntArray(idx)], IndexValue::Array(&vals))
             .unwrap();
         assert_eq!(c.to_vec::<i64>().unwrap(), [0, 40, 0, 20]);
 
         // Overlapping self-mask: mask[mask] = False
         let mask = bool_arr(vec![true, false, true], &[3]);
         let mask_key = mask.clone();
-        mask.set(
+        mask.assign_key(
             &[IndexItem::BoolMask(mask_key)],
             IndexValue::Scalar(Scalar::Bool(false)),
         )
@@ -1464,7 +1469,7 @@ mod tests {
             IndexOutput::Array(v) => v,
             _ => unreachable!(),
         };
-        x.set(
+        x.assign_key(
             &[IndexItem::IntArray(lhs_idx)],
             IndexValue::Array(&rhs_vals),
         )

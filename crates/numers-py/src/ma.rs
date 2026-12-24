@@ -16,6 +16,7 @@ use crate::array::{PyArray, axes_of, result};
 use crate::convert::{check_len, index_key, sized, to_array, to_array_kept};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::guard;
+use crate::ffi::shared_mut;
 use crate::math::conv_mode;
 use crate::methods::{dtype_opt, index_array, index_mode};
 use crate::scalar::{Operand, element_builtin, element_of, element_to_py, is_scalar};
@@ -202,7 +203,7 @@ pub fn _ma_wrap_ufunc(
     };
     let inputs: Vec<_> = ops.iter().map(|o| o.input(None)).collect();
     let r = guard(py, name, || {
-        ma::wrap_ufunc(op, result.as_ref(), &inputs, &masks)
+        ma::wrap_ufunc(op, result.as_ref().map(shared_mut), &inputs, &masks)
     })?;
     optional(py, r)
 }
@@ -223,7 +224,8 @@ pub fn _ma_inplace(
     let om = self::mask(Some(&other.1))?;
     let had = x.mask.is_some();
     guard(py, name, || {
-        x.apply_inplace(
+        crate::ffi::masked_inplace(
+            &mut x,
             op,
             MaskedOperand {
                 data: d.input(None),
@@ -379,9 +381,8 @@ pub fn _ma_setitem(
         Some(v) => Some(masked(v, value_mask)?),
         None => None,
     };
-    guard(py, "setitem", || match &v {
-        Some(v) if masked_key => x.set_by_masked_key(&key, v),
-        _ => x.set(&key, v.as_ref()),
+    guard(py, "setitem", || {
+        crate::ffi::masked_set(&mut x, &key, v.as_ref(), masked_key)
     })?;
     match (x.mask, mask) {
         (Some(m), Some(old)) if !old.is_none() && array(old)?.shares_storage(&m) => {
@@ -1014,7 +1015,9 @@ pub fn _ma_putmask(
     let mut x = masked_kept(data, mask)?;
     x.hard_mask = hard;
     let (cond, values) = (operand_of(&condition)?, operand_of(&values)?);
-    guard(py, "putmask", || x.putmask(&cond, &values))?;
+    guard(py, "putmask", || {
+        crate::ffi::masked_putmask(&mut x, &cond, &values)
+    })?;
     match (x.mask, mask) {
         (Some(m), Some(old)) if !old.is_none() && array(old)?.shares_storage(&m) => {
             Ok(old.clone().unbind())

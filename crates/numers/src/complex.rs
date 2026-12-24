@@ -5,6 +5,7 @@
 
 use std::cmp::Ordering;
 
+use crate::array::ArrayMut;
 pub use crate::kernels::complex::Complex;
 use crate::kernels::complex::{ComplexFloat, cmp_complex};
 use crate::kernels::element::{Cast, RawBool};
@@ -182,7 +183,8 @@ pub fn real_if_close(a: &Array, tol: f64) -> Result<Option<Array>> {
 }
 
 /// `numpy.conjugate`: complex conjugate for complex arrays, or value copy for real numeric arrays.
-pub fn conj(a: &Array, out: Option<&Array>) -> Result<Array> {
+pub fn conj(a: &Array, out: Option<ArrayMut<'_>>) -> Result<Array> {
+    let out = out.map(ArrayMut::get);
     let d = a.dtype();
     if !d.is_numeric() {
         return Err(Error::Type("cannot conjugate non-numeric dtype".into()));
@@ -216,12 +218,16 @@ pub fn conj(a: &Array, out: Option<&Array>) -> Result<Array> {
     }
     macro_rules! map_id {
         ($t:ty) => {
-            a.map_unary_into::<$t, $t>(&target, |x| x)?
+            a.map_unary_into::<$t, $t>(ArrayMut::alias(&target), |x| x)?
         };
     }
     match d {
-        DType::C64 => a.map_unary_into::<Complex<f32>, Complex<f32>>(&target, Complex::conj)?,
-        DType::C128 => a.map_unary_into::<Complex<f64>, Complex<f64>>(&target, Complex::conj)?,
+        DType::C64 => {
+            a.map_unary_into::<Complex<f32>, Complex<f32>>(ArrayMut::alias(&target), Complex::conj)?
+        }
+        DType::C128 => {
+            a.map_unary_into::<Complex<f64>, Complex<f64>>(ArrayMut::alias(&target), Complex::conj)?
+        }
         DType::Bool => map_id!(RawBool),
         DType::I8 => map_id!(i8),
         DType::U8 => map_id!(u8),
@@ -314,7 +320,7 @@ fn is_complex_or_real(a: &Array, want_real: bool) -> Result<Array> {
             if want_real {
                 let b = RawBool::from(true);
                 let out = Array::alloc_k_order(DType::Bool, a.shape(), &[a])?;
-                out.for_each_strided_mut::<RawBool>(|x| *x = b)?;
+                out.update_each::<RawBool>(|x| *x = b)?;
                 Ok(out)
             } else {
                 Array::alloc_k_order(DType::Bool, a.shape(), &[a])
@@ -374,10 +380,10 @@ pub fn sort_complex(a: &Array) -> Result<Array> {
         return Ok(out);
     }
     match out.dtype() {
-        DType::C64 => out.for_each_row_mut::<Complex<f32>>(-1, |_, row| {
+        DType::C64 => out.update_rows::<Complex<f32>>(-1, |_, row| {
             row.sort_unstable_by(cmp_complex);
         })?,
-        DType::C128 => out.for_each_row_mut::<Complex<f64>>(-1, |_, row| {
+        DType::C128 => out.update_rows::<Complex<f64>>(-1, |_, row| {
             row.sort_unstable_by(cmp_complex);
         })?,
         _ => unreachable!(),
@@ -411,19 +417,19 @@ mod tests {
         assert_eq!(i.to_vec::<f64>().unwrap(), [2.0, -4.0]);
 
         // Mutating through view updates original complex array.
-        i.set_scalar(&[0], Scalar::F64(99.0)).unwrap();
+        i.write_scalar(&[0], Scalar::F64(99.0)).unwrap();
         assert_eq!(a.to_vec::<Complex<f64>>().unwrap()[0].im, 99.0);
 
         // Real input -> real shares storage, imag is read-only zeros preserving K-order.
         let f = Array::zeros(DType::F32, &[2, 3], Order::F).unwrap();
-        f.set_scalar(&[1, 2], Scalar::F32(5.5)).unwrap();
+        f.write_scalar(&[1, 2], Scalar::F32(5.5)).unwrap();
         assert!(real(&f).unwrap().shares_storage(&f));
         let zi = imag(&f).unwrap();
         assert_eq!(zi.dtype(), DType::F32);
         assert!(!zi.is_writeable());
         assert!(zi.is_f_contiguous());
         assert_eq!(
-            zi.set_scalar(&[0, 0], Scalar::F32(1.0)),
+            zi.write_scalar(&[0, 0], Scalar::F32(1.0)),
             Err(Error::ReadOnly)
         );
 
@@ -504,7 +510,7 @@ mod tests {
 
         // Overlapping transposed out must not corrupt read-before-write.
         let at = a.t();
-        conj(&a, Some(&at)).unwrap();
+        conj(&a, Some(ArrayMut::alias(&at))).unwrap();
         assert_eq!(
             a.to_vec::<Complex<f64>>().unwrap(),
             [
@@ -521,19 +527,22 @@ mod tests {
             conj(&ri, None).unwrap().to_vec::<i32>().unwrap(),
             [1, -2, 3]
         );
-        conj(&ri, Some(&ri)).unwrap();
+        conj(&ri, Some(ArrayMut::alias(&ri))).unwrap();
 
         let mut ro = Array::zeros(DType::C128, &[2, 2], Order::C).unwrap();
         ro.set_read_only();
-        assert_eq!(conj(&a, Some(&ro)).unwrap_err(), Error::ReadOnly);
+        assert_eq!(
+            conj(&a, Some(ArrayMut::alias(&ro))).unwrap_err(),
+            Error::ReadOnly
+        );
         let bad_shape = Array::zeros(DType::C128, &[4], Order::C).unwrap();
         assert_eq!(
-            conj(&a, Some(&bad_shape)).unwrap_err(),
+            conj(&a, Some(ArrayMut::alias(&bad_shape))).unwrap_err(),
             Error::ShapeMismatch
         );
         let bad_dt = Array::zeros(DType::C64, &[2, 2], Order::C).unwrap();
         assert_eq!(
-            conj(&a, Some(&bad_dt)).unwrap_err(),
+            conj(&a, Some(ArrayMut::alias(&bad_dt))).unwrap_err(),
             Error::IncompatibleDType {
                 expected: DType::C128,
                 got: DType::C64

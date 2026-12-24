@@ -8,6 +8,7 @@
 use std::cmp::Ordering;
 
 use crate::Array;
+use crate::array::ArrayMut;
 use crate::create::{ScalarConv, cast_checked_array, cast_into_array, intp_from_isize};
 use crate::datetime::{NAT, TimeUnit};
 use crate::dtype::{Casting, DType, INTP, can_cast, promote_types};
@@ -203,17 +204,18 @@ fn replace_float<T: Float>(v: T, nan_v: T, pinf_v: T, ninf_v: T) -> T {
 pub fn nan_to_num(a: &Array, nan: f64, posinf: Option<f64>, neginf: Option<f64>) -> Result<Array> {
     a.dtype().native().numeric("nan_to_num")?;
     let out = a.try_copy_with(CopyOrder::K)?;
-    nan_to_num_in_place(&out, nan, posinf, neginf)?;
+    nan_to_num_in_place(ArrayMut::alias(&out), nan, posinf, neginf)?;
     Ok(out)
 }
 
 /// In-place `numpy.nan_to_num(..., copy=False)`, supporting `C64`/`C128`.
 pub fn nan_to_num_in_place(
-    a: &Array,
+    a: ArrayMut<'_>,
     nan: f64,
     posinf: Option<f64>,
     neginf: Option<f64>,
 ) -> Result<()> {
+    let a = a.get();
     if !a.is_writeable() {
         return Err(Error::ReadOnly);
     }
@@ -222,7 +224,7 @@ pub fn nan_to_num_in_place(
     }
     if !a.dtype().is_native() {
         return through_native(a, |a| {
-            nan_to_num_in_place(a, nan, posinf, neginf).map(|()| a.clone())
+            nan_to_num_in_place(ArrayMut::alias(a), nan, posinf, neginf).map(|()| a.clone())
         })
         .map(drop);
     }
@@ -237,7 +239,7 @@ pub fn nan_to_num_in_place(
                 posinf.map_or(f32::MAX_FINITE, |v| v as f32),
                 neginf.map_or(f32::MIN_FINITE, |v| v as f32),
             );
-            a.for_each_strided_mut::<f32>(|v| *v = replace_float(*v, nv, pv, qv))
+            a.update_each::<f32>(|v| *v = replace_float(*v, nv, pv, qv))
         }
         DType::F64 => {
             let (nv, pv, qv) = (
@@ -245,7 +247,7 @@ pub fn nan_to_num_in_place(
                 posinf.unwrap_or(f64::MAX_FINITE),
                 neginf.unwrap_or(f64::MIN_FINITE),
             );
-            a.for_each_strided_mut::<f64>(|v| *v = replace_float(*v, nv, pv, qv))
+            a.update_each::<f64>(|v| *v = replace_float(*v, nv, pv, qv))
         }
         DType::C64 => {
             let (nv, pv, qv) = (
@@ -253,7 +255,7 @@ pub fn nan_to_num_in_place(
                 posinf.map_or(f32::MAX_FINITE, |v| v as f32),
                 neginf.map_or(f32::MIN_FINITE, |v| v as f32),
             );
-            a.for_each_strided_mut::<Complex<f32>>(|z| {
+            a.update_each::<Complex<f32>>(|z| {
                 z.re = replace_float(z.re, nv, pv, qv);
                 z.im = replace_float(z.im, nv, pv, qv);
             })
@@ -264,7 +266,7 @@ pub fn nan_to_num_in_place(
                 posinf.unwrap_or(f64::MAX_FINITE),
                 neginf.unwrap_or(f64::MIN_FINITE),
             );
-            a.for_each_strided_mut::<Complex<f64>>(|z| {
+            a.update_each::<Complex<f64>>(|z| {
                 z.re = replace_float(z.re, nv, pv, qv);
                 z.im = replace_float(z.im, nv, pv, qv);
             })
@@ -668,10 +670,10 @@ pub fn unwrap(p: &Array, discont: Option<f64>, axis: isize, period: f64) -> Resu
     let dt = real_float_for(p.dtype())?;
     let out = cast_checked_array(p, dt)?.try_copy_with(CopyOrder::K)?;
     match dt {
-        DType::F32 => out.for_each_row_mut::<f32>(ax as isize, |_, row| {
+        DType::F32 => out.update_rows::<f32>(ax as isize, |_, row| {
             unwrap_lane(row, disc, period);
         })?,
-        DType::F64 => out.for_each_row_mut::<f64>(ax as isize, |_, row| {
+        DType::F64 => out.update_rows::<f64>(ax as isize, |_, row| {
             unwrap_lane(row, disc, period);
         })?,
         _ => unreachable!(),
@@ -687,7 +689,7 @@ pub fn unwrap_int(p: &Array, discont: Option<f64>, axis: isize, period: i64) -> 
     let disc = discont.unwrap_or(period as f64 / 2.0);
     let high = period / 2;
     let out = p.astype(DType::I64)?.try_copy_with(CopyOrder::K)?;
-    out.for_each_row_mut::<i64>(axis, |_, row| {
+    out.update_rows::<i64>(axis, |_, row| {
         let (mut prev, mut total) = (row.first().copied().unwrap_or(0), 0i64);
         for x in row.iter_mut().skip(1) {
             let step = x.wrapping_sub(prev);
@@ -1072,9 +1074,9 @@ pub fn gradient(
         let plan = GradCoeffs::new(f.shape()[ax], sp, edge_order)?;
         let res = base.try_copy_with(CopyOrder::K)?;
         match dtype {
-            DType::F32 => res.for_each_row_mut::<f32>(ax as isize, |_, row| plan.apply_f32(row))?,
-            DType::F64 => res.for_each_row_mut::<f64>(ax as isize, |_, row| plan.apply_f64(row))?,
-            DType::C64 => res.for_each_row_mut::<Complex<f32>>(ax as isize, |_, row| {
+            DType::F32 => res.update_rows::<f32>(ax as isize, |_, row| plan.apply_f32(row))?,
+            DType::F64 => res.update_rows::<f64>(ax as isize, |_, row| plan.apply_f64(row))?,
+            DType::C64 => res.update_rows::<Complex<f32>>(ax as isize, |_, row| {
                 let mut re: Vec<f32> = row.iter().map(|z| z.re).collect();
                 let mut im: Vec<f32> = row.iter().map(|z| z.im).collect();
                 plan.apply_f32(&mut re);
@@ -1083,7 +1085,7 @@ pub fn gradient(
                     *slot = Complex::new(r, i);
                 }
             })?,
-            DType::C128 => res.for_each_row_mut::<Complex<f64>>(ax as isize, |_, row| {
+            DType::C128 => res.update_rows::<Complex<f64>>(ax as isize, |_, row| {
                 let mut re: Vec<f64> = row.iter().map(|z| z.re).collect();
                 let mut im: Vec<f64> = row.iter().map(|z| z.im).collect();
                 plan.apply_f64(&mut re);
@@ -2702,14 +2704,14 @@ pub fn lexsort(keys: &[Array], axis: isize) -> Result<Array> {
     let out = Array::zeros(INTP, shape, Order::C)?;
     let mut lane_idx = 0usize;
     if INTP == DType::I64 {
-        out.for_each_row_mut::<i64>(ax as isize, |_, row| {
+        out.update_rows::<i64>(ax as isize, |_, row| {
             for (dst, &src) in row.iter_mut().zip(&out_lanes[lane_idx]) {
                 *dst = src as i64;
             }
             lane_idx += 1;
         })?;
     } else {
-        out.for_each_row_mut::<i32>(ax as isize, |_, row| {
+        out.update_rows::<i32>(ax as isize, |_, row| {
             for (dst, &src) in row.iter_mut().zip(&out_lanes[lane_idx]) {
                 *dst = src as i32;
             }
@@ -3161,7 +3163,7 @@ mod tests {
         let mut ro = f.clone();
         ro.set_read_only();
         assert_eq!(
-            nan_to_num_in_place(&ro, 0.0, None, None).unwrap_err(),
+            nan_to_num_in_place(ArrayMut::alias(&ro), 0.0, None, None).unwrap_err(),
             Error::ReadOnly
         );
     }

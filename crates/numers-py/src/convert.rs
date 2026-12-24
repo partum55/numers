@@ -22,6 +22,7 @@ use numers::{
 use crate::array::PyArray;
 use crate::dtype::{array_dtype, shaped_dtype, to_dtype};
 use crate::error::{check_imaginary, guard, guard_casts, guard_sized, unsupported};
+use crate::ffi::shared_mut;
 use crate::scalar::{
     assigned_scalar, builtin, coerce, element_builtin, element_of, infer, is_number, is_scalar,
 };
@@ -847,7 +848,9 @@ fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>, ndmax: usize) -> 
                 unreachable!("only numbers and times write to numbers, and times refuse")
             }
         };
-        flat.set_scalar(&[i], s).map_err(|e| numers_err(py, e))?;
+        shared_mut(&flat)
+            .set_scalar(&[i], s)
+            .map_err(|e| numers_err(py, e))?;
     }
     Ok(out)
 }
@@ -1489,11 +1492,15 @@ pub fn set(py: Python<'_>, a: &Array, key: &[IndexItem], value: &Bound<'_, PyAny
     let value = held.as_ref().unwrap_or(value);
     if a.dtype().is_numeric() && is_number(value)? {
         let s = assigned_scalar(value, a.dtype())?;
-        return guard_sized(py, "setitem", a.len(), || a.set(key, IndexValue::Scalar(s)));
+        return guard_sized(py, "setitem", a.len(), || {
+            shared_mut(a).set(key, IndexValue::Scalar(s))
+        });
     }
     let v = assigned(py, a, key, value, a.dtype())?;
     let work = v.len();
-    guard_casts(py, "setitem", work, || a.set(key, IndexValue::Array(&v)))
+    guard_casts(py, "setitem", work, || {
+        shared_mut(a).set(key, IndexValue::Array(&v))
+    })
 }
 
 /// `value` as `a[key] = value` converts it to `dtype`, at its own shape.

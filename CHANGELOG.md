@@ -6,6 +6,24 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Breaking (Rust library)
+
+- Safe code could change the elements behind a `&[T]` it held, through another handle of the same array. Every write
+  now needs the memory to itself:
+  - `set_scalar`, `set_element`, `set`, `sort_in_place`, `partition_in_place`, `for_each_strided_mut` and
+    `for_each_row_mut` take `&mut self`;
+  - functions that write into an array of yours take an `ArrayMut` instead of `&Array`: `out=` arguments (also in
+    `ReduceOptions` and `GufuncOptions`), `copyto`, `put`, `place`, `putmask`, `fill_diagonal`, `Ufunc::at`, `assign`,
+    `shuffle`, the `*_into` methods and the others;
+  - `Array::writer()` gives one, or `Error::Shared` while a view, a clone or an export uses the memory;
+    `unsafe { a.writer_shared() }` writes through views as NumPy does;
+  - the writes of `MaskedArray` refuse shared data too, and have `unsafe` `*_shared` forms;
+  - `NdIter::new` and `nditer::nested` are `unsafe`.
+
+- `dtype::Item` is sealed: an implementation outside the crate could make safe code read out of bounds.
+
+  The Python package behaves as before.
+
 ### Added
 
 - `numers.typing` (`NDArray`, `ArrayLike`, `DTypeLike`, `NBitBase`); `ndarray`, `dtype` and the number classes take

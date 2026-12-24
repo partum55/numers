@@ -15,20 +15,22 @@ fn floats(v: &[f64]) -> Array {
 #[test]
 fn reductions_follow_the_order_and_the_identity() {
     let a = ints(&[10, 1, 2, 20, 3, 4], &[2, 3]);
-    let plain = ReduceOptions::default();
-    let r = Ufunc::Subtract.reduce(&a, Some(&[1]), plain).unwrap();
+    let plain = ReduceOptions::default;
+    let r = Ufunc::Subtract.reduce(&a, Some(&[1]), plain()).unwrap();
     assert_eq!(r.to_vec::<i64>(), Some(vec![7, 13]));
-    assert!(Ufunc::Subtract.reduce(&a, Some(&[0, 1]), plain).is_err());
-    let r = Ufunc::Hypot.reduce(&floats(&[-3.0]), None, plain).unwrap();
+    assert!(Ufunc::Subtract.reduce(&a, Some(&[0, 1]), plain()).is_err());
+    let r = Ufunc::Hypot
+        .reduce(&floats(&[-3.0]), None, plain())
+        .unwrap();
     assert_eq!(r.get_scalar(&[]).unwrap(), Scalar::F64(3.0));
     let empty = Array::zeros(DType::F64, &[0], Order::C).unwrap();
-    assert!(Ufunc::Arctan2.reduce(&empty, None, plain).is_err());
+    assert!(Ufunc::Arctan2.reduce(&empty, None, plain()).is_err());
 
     let mask = Array::from_vec([true, false, true].map(RawBool::from).to_vec(), &[3]).unwrap();
     let opts = ReduceOptions {
         where_: Some(&mask),
         initial: Some(Scalar::I64(100)),
-        ..plain
+        ..plain()
     };
     let r = Ufunc::Subtract.reduce(&a, Some(&[1]), opts).unwrap();
     assert_eq!(r.to_vec::<i64>(), Some(vec![88, 76]));
@@ -36,9 +38,9 @@ fn reductions_follow_the_order_and_the_identity() {
 
 #[test]
 fn first_element_passes_through_out() {
-    let out = Array::zeros(DType::I64, &[], Order::C).unwrap();
+    let mut out = Array::zeros(DType::I64, &[], Order::C).unwrap();
     let opts = ReduceOptions {
-        out: Some(&out),
+        out: Some(out.writer().unwrap()),
         ..Default::default()
     };
     Ufunc::Divide
@@ -117,12 +119,12 @@ fn complex_zero_powers_and_conjugated_vecmat() {
 fn divmod_keeps_masked_outputs() {
     let a = ints(&[7, 8], &[2]);
     let b = ints(&[3, 0], &[2]);
-    let (q, r) = (ints(&[9, 9], &[2]), ints(&[9, 9], &[2]));
+    let (mut q, mut r) = (ints(&[9, 9], &[2]), ints(&[9, 9], &[2]));
     let mask = Array::from_vec([true, false].map(RawBool::from).to_vec(), &[2]).unwrap();
     let args = [Arg::Array(&a), Arg::Array(&b)];
-    let outs = [Some(&q), Some(&r)];
+    let outs = vec![Some(q.writer().unwrap()), Some(r.writer().unwrap())];
     MixedUfunc::Divmod
-        .call(&args, None, &outs, Some(&mask), Casting::SameKind)
+        .call(&args, None, outs, Some(&mask), Casting::SameKind)
         .unwrap();
     assert_eq!(
         (q.to_vec::<i64>(), r.to_vec::<i64>()),

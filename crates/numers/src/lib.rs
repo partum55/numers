@@ -63,7 +63,7 @@ mod random_mt19937;
 pub mod string_ops;
 pub mod ufunc;
 
-pub use array::Array;
+pub use array::{Array, ArrayMut};
 pub use dtype::{
     Casting, DType, Field, INTP, Item, Operand, StructLayout, TimeBase, TimeUnit, UINTP, can_cast,
     common_type, min_scalar_type, promote_types, result_type,

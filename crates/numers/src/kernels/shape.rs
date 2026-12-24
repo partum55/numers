@@ -806,10 +806,10 @@ mod tests {
                 for (s, o) in swapped.chunks(part).zip(original.chunks(part)) {
                     assert!(s.iter().eq(o.iter().rev()), "byteswap {dtype}");
                 }
-                let target = a.copy(Order::C);
+                let mut target = a.copy(Order::C);
                 let idx = Array::from_vec(vec![5i64, -1, 0, 5, 30], &[5]).unwrap();
                 let vals = a.flip(Some(&[1])).unwrap();
-                crate::manip::put(&target, &idx, &vals, IndexMode::Wrap).unwrap();
+                crate::manip::put(target.writer().unwrap(), &idx, &vals, IndexMode::Wrap).unwrap();
                 let (t, v) = (
                     target.element_bytes().concat(),
                     vals.copy(Order::C).element_bytes().concat(),

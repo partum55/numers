@@ -14,7 +14,7 @@
 //!        out: Option<Bound<'_, PyArray>>, keepdims: bool) -> PyResult<Py<PyAny>> {
 //!     let (axes, dtype) = (axes_of(axis)?, dtype.map(to_dtype).transpose()?);
 //!     let (a, o) = (slf.borrow().inner.clone(), out.as_ref().map(|o| o.borrow().inner.clone()));
-//!     let opts = ReduceOptions { keepdims, dtype, out: o.as_ref(), ..Default::default() };
+//!     let opts = ReduceOptions { keepdims, dtype, out: o.as_ref().map(shared_mut), ..Default::default() };
 //!     let r = guard(slf.py(), "add", || reduce_with(&a, Reduction::Sum, axes.as_deref(), opts))?;
 //!     result(slf.py(), r, out)
 //! }
@@ -45,6 +45,7 @@ use crate::error::{
     check_cast, check_imaginary, check_scalar_cast, complex_warning, deprecated, guard,
     guard_casts, guard_sized, guard_view,
 };
+use crate::ffi::shared_mut;
 use crate::memmap::Memmap;
 use crate::scalar::{self, Operand};
 
@@ -148,7 +149,7 @@ impl PyArray {
         };
         let records = records.bind(py).borrow().inner.clone();
         guard(py, "setitem", || {
-            numers::structured::set_field(&records, name, field)
+            numers::structured::set_field(shared_mut(&records), name, field)
         })
     }
 
@@ -430,8 +431,21 @@ pub fn ufunc_with(
         let inputs: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
         let out_arr = out.as_ref().map(|o| o.borrow().inner.clone());
         let done = guard(py, name, || match dtype {
-            Some(d) => numers::ufunc::call_dtype(op, &inputs, d, out_arr.as_ref(), where_, casting),
-            None => numers::ufunc::call_inputs(op, &inputs, out_arr.as_ref(), where_, casting),
+            Some(d) => numers::ufunc::call_dtype(
+                op,
+                &inputs,
+                d,
+                out_arr.as_ref().map(shared_mut),
+                where_,
+                casting,
+            ),
+            None => numers::ufunc::call_inputs(
+                op,
+                &inputs,
+                out_arr.as_ref().map(shared_mut),
+                where_,
+                casting,
+            ),
         })?;
         return result(py, done.array, out).map(Some);
     }
@@ -544,8 +558,10 @@ pub fn ufunc_with(
     let done = guard_sized(py, &what, work, || {
         let o = out_arr.as_ref();
         let done = match dtype {
-            Some(d) => numers::ufunc::call_dtype(op, &inputs, d, o, where_, casting)?,
-            None => numers::ufunc::call_inputs(op, &inputs, o, where_, casting)?,
+            Some(d) => {
+                numers::ufunc::call_dtype(op, &inputs, d, o.map(shared_mut), where_, casting)?
+            }
+            None => numers::ufunc::call_inputs(op, &inputs, o.map(shared_mut), where_, casting)?,
         };
         negative_power = done.failed && op == Ufunc::Power;
         if negative_power {
@@ -1531,7 +1547,7 @@ impl PyArray {
                 let v = crate::convert::to_array(value, Some(f.dtype))?.0;
                 let a = &self.inner;
                 guard(py, "setitem", || {
-                    numers::structured::set_field(a, &names[0], &v)
+                    numers::structured::set_field(shared_mut(a), &names[0], &v)
                 })?;
             } else {
                 let view = field_view(py, &self.inner, &names, one)?;

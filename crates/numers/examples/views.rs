@@ -23,7 +23,7 @@ fn slice(start: Option<isize>, stop: Option<isize>, step: Option<isize>) -> Inde
 fn main() -> numers::Result<()> {
     // 0..12 as a 3x4 matrix. `reshape` gives a view when no copy is needed.
     let flat = arange(Scalar::I64(0), Scalar::I64(12), Scalar::I64(1), None)?;
-    let m = flat.reshape(&[3, 4]).expect("contiguous");
+    let mut m = flat.reshape(&[3, 4]).expect("contiguous");
     assert!(m.shares_storage(&flat));
     show("m", &m);
 
@@ -36,7 +36,7 @@ fn main() -> numers::Result<()> {
     assert!(!t.is_c_contiguous() && t.is_f_contiguous());
 
     // `m[1:, ::2]` with NumPy's indexing rules: a view on the same memory.
-    let IndexOutput::Array(sub) =
+    let IndexOutput::Array(mut sub) =
         m.get(&[slice(Some(1), None, None), slice(None, None, Some(2))])?
     else {
         unreachable!("a slice gives an array")

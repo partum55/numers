@@ -20,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType};
 use crate::element::Element;
 use crate::err_state::{FpFlags, report};
@@ -514,7 +515,7 @@ pub(crate) fn reduce(
             Array::from_vec(found, &out_shape)?
         }
     };
-    match opts.out {
+    match opts.out() {
         Some(out) => {
             if out.shape() != result.shape() {
                 return Err(Error::Value(format!(
@@ -523,7 +524,7 @@ pub(crate) fn reduce(
                     result.shape()
                 )));
             }
-            crate::manip::copyto(out, &result, Casting::Unsafe, None)?;
+            crate::manip::copyto(ArrayMut::alias(out), &result, Casting::Unsafe, None)?;
             Ok(out.clone())
         }
         None => Ok(result),
@@ -533,7 +534,7 @@ pub(crate) fn reduce(
 /// `numpy.cumsum` of a float128 array.
 pub(crate) fn cumulate(a: &Array, axis: Option<isize>, opts: ReduceOptions<'_>) -> Result<Array> {
     if let Some(d) = opts.dtype.filter(|&d| d != DType::F128) {
-        return crate::reduce::cumsum(&cast(a, d)?, axis, Some(d), opts.out);
+        return crate::reduce::cumsum(&cast(a, d)?, axis, Some(d), opts.out().map(ArrayMut::alias));
     }
     let flat;
     let (a, axis) = match axis {
@@ -552,9 +553,9 @@ pub(crate) fn cumulate(a: &Array, axis: Option<isize>, opts: ReduceOptions<'_>) 
         }
     }
     let result = Array::from_vec(v, shape)?;
-    match opts.out {
+    match opts.out() {
         Some(out) => {
-            crate::manip::copyto(out, &result, Casting::Unsafe, None)?;
+            crate::manip::copyto(ArrayMut::alias(out), &result, Casting::Unsafe, None)?;
             Ok(out.clone())
         }
         None => Ok(result),

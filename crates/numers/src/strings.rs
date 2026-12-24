@@ -319,7 +319,7 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
                 DType::Str(_) => decode(b)?,
                 _ => ascii(trimmed(b))?,
             };
-            flat.set_scalar(&[i], number(&text, to)?)?;
+            flat.write_scalar(&[i], number(&text, to)?)?;
         }
         return flat.reshape(src.shape()).ok_or(Error::InvalidValue);
     }

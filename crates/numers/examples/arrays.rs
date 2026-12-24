@@ -8,7 +8,7 @@ use numers::{result_type, set_printoptions};
 
 fn main() -> numers::Result<()> {
     // From a Vec you own: no copy, row-major (C order). The dtype comes from the element type.
-    let a = Array::from_vec(vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3])?;
+    let mut a = Array::from_vec(vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3])?;
     assert_eq!(
         (a.dtype(), a.shape(), a.len()),
         (DType::F64, &[2, 3][..], 6)

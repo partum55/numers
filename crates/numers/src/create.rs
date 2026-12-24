@@ -3,6 +3,7 @@
 //! `eye`/`identity`/`tri`/`tril`/`triu`/`diag`/`diagflat`/`vander`, grids & index builders,
 //! window functions, and NEP 50 scalar helpers.
 
+use crate::array::ArrayMut;
 use crate::dtype::Casting;
 use crate::dtype::{DType, INTP, Operand, promote_types, result_type};
 use crate::error::{Error, Result};
@@ -338,11 +339,11 @@ pub(crate) fn fill_scalar_in_place(dst: &Array, value: Scalar) -> Result<()> {
         let typed = scalar_to_item::<T>(val)?;
         if dst.is_c_contiguous() {
             let flat = dst.reshape(&[dst.len()]).expect("contiguous");
-            return flat.for_each_row_mut::<T>(0, |_, d| {
+            return flat.update_rows::<T>(0, |_, d| {
                 crate::kernels::par::chunks(d, 1, 1 << 16, true, |_, part| part.fill(typed))
             });
         }
-        dst.for_each_strided_mut::<T>(|slot| *slot = typed)
+        dst.update_each::<T>(|slot| *slot = typed)
     })
 }
 
@@ -357,7 +358,7 @@ pub(crate) fn copy_same_dtype(dst: &Array, src: &Array) -> Result<()> {
     if !dst.dtype().is_numeric() {
         return copy_into(&src.broadcast_to(dst.shape())?, dst);
     }
-    with_item!(dst.dtype(), T => src.map_unary_into::<T, T>(dst, |x| x))
+    with_item!(dst.dtype(), T => src.map_unary_into::<T, T>(ArrayMut::alias(dst), |x| x))
 }
 
 /// Safely casts `src` to `dtype` with checked scalar conversion.
@@ -438,42 +439,48 @@ pub(crate) fn cast_into_array(src: &Array, dst: &Array, unsafe_cast: bool) -> Re
     let to = dst.dtype();
     // `assign` has the loops that find what a cast loses.
     if !from.is_complex() && !to.is_complex() || crate::signals::watched_cast(from, to).is_some() {
-        return crate::ufunc::assign(dst, &b_src);
+        return crate::ufunc::assign(ArrayMut::alias(dst), &b_src);
     }
     match (from, to) {
-        (DType::C64, DType::C64) => b_src.map_unary_into::<Complex<f32>, Complex<f32>>(dst, |z| z),
-        (DType::C128, DType::C128) => {
-            b_src.map_unary_into::<Complex<f64>, Complex<f64>>(dst, |z| z)
+        (DType::C64, DType::C64) => {
+            b_src.map_unary_into::<Complex<f32>, Complex<f32>>(ArrayMut::alias(dst), |z| z)
         }
-        (DType::C64, DType::C128) => b_src.map_unary_into::<Complex<f32>, Complex<f64>>(dst, |z| {
-            Complex::new(f64::from(z.re), f64::from(z.im))
-        }),
-        (DType::C128, DType::C64) => b_src.map_unary_into::<Complex<f64>, Complex<f32>>(dst, |z| {
-            Complex::new(z.re as f32, z.im as f32)
-        }),
+        (DType::C128, DType::C128) => {
+            b_src.map_unary_into::<Complex<f64>, Complex<f64>>(ArrayMut::alias(dst), |z| z)
+        }
+        (DType::C64, DType::C128) => b_src
+            .map_unary_into::<Complex<f32>, Complex<f64>>(ArrayMut::alias(dst), |z| {
+                Complex::new(f64::from(z.re), f64::from(z.im))
+            }),
+        (DType::C128, DType::C64) => b_src
+            .map_unary_into::<Complex<f64>, Complex<f32>>(ArrayMut::alias(dst), |z| {
+                Complex::new(z.re as f32, z.im as f32)
+            }),
         (_, DType::C64) => {
             let f = Array::alloc_k_order(DType::F32, dst.shape(), &[&b_src, dst])?;
-            crate::ufunc::assign(&f, &b_src)?;
-            f.map_unary_into::<f32, Complex<f32>>(dst, |r| Complex::new(r, 0.0))
+            crate::ufunc::assign(ArrayMut::alias(&f), &b_src)?;
+            f.map_unary_into::<f32, Complex<f32>>(ArrayMut::alias(dst), |r| Complex::new(r, 0.0))
         }
         (_, DType::C128) => {
             let f = Array::alloc_k_order(DType::F64, dst.shape(), &[&b_src, dst])?;
-            crate::ufunc::assign(&f, &b_src)?;
-            f.map_unary_into::<f64, Complex<f64>>(dst, |r| Complex::new(r, 0.0))
+            crate::ufunc::assign(ArrayMut::alias(&f), &b_src)?;
+            f.map_unary_into::<f64, Complex<f64>>(ArrayMut::alias(dst), |r| Complex::new(r, 0.0))
         }
-        (DType::C64, DType::Bool) => b_src.map_unary_into::<Complex<f32>, RawBool>(dst, |z| {
-            RawBool::from(z.re != 0.0 || z.im != 0.0)
-        }),
-        (DType::C128, DType::Bool) => b_src.map_unary_into::<Complex<f64>, RawBool>(dst, |z| {
-            RawBool::from(z.re != 0.0 || z.im != 0.0)
-        }),
+        (DType::C64, DType::Bool) => b_src
+            .map_unary_into::<Complex<f32>, RawBool>(ArrayMut::alias(dst), |z| {
+                RawBool::from(z.re != 0.0 || z.im != 0.0)
+            }),
+        (DType::C128, DType::Bool) => b_src
+            .map_unary_into::<Complex<f64>, RawBool>(ArrayMut::alias(dst), |z| {
+                RawBool::from(z.re != 0.0 || z.im != 0.0)
+            }),
         (DType::C64, _) => {
             let re = b_src.map_unary::<Complex<f32>, f32>(|z| z.re)?;
-            crate::ufunc::assign(dst, &re)
+            crate::ufunc::assign(ArrayMut::alias(dst), &re)
         }
         (DType::C128, _) => {
             let re = b_src.map_unary::<Complex<f64>, f64>(|z| z.re)?;
-            crate::ufunc::assign(dst, &re)
+            crate::ufunc::assign(ArrayMut::alias(dst), &re)
         }
         _ => unreachable!(),
     }
@@ -637,7 +644,7 @@ pub fn full_like(
     let out = empty_like(a, dtype, order, shape)?;
     if out.dtype() == DType::F128 {
         let one = Array::full(DType::F128, &[], fill_value, Order::C)?;
-        crate::manip::copyto(&out, &one, Casting::Unsafe, None)?;
+        crate::manip::copyto(ArrayMut::alias(&out), &one, Casting::Unsafe, None)?;
         return Ok(out);
     }
     let val = fill_value.cast_checked(out.dtype())?;
@@ -1276,7 +1283,12 @@ pub fn eye(n: usize, m: Option<usize>, k: isize, dtype: DType, order: Order) -> 
         let out = Array::zeros(dtype, &[n, m], order)?;
         let diagonal = eye(n, Some(m), k, DType::Bool, order)?;
         let one = Array::ones(dtype, &[], Order::C)?;
-        crate::manip::copyto(&out, &one, crate::dtype::Casting::Unsafe, Some(&diagonal))?;
+        crate::manip::copyto(
+            ArrayMut::alias(&out),
+            &one,
+            crate::dtype::Casting::Unsafe,
+            Some(&diagonal),
+        )?;
         return Ok(out);
     }
     let out = Array::zeros(dtype, &[n, m], order)?;
@@ -1340,7 +1352,7 @@ pub fn tri(n: usize, m: Option<usize>, k: isize, dtype: DType) -> Result<Array> 
     }
     with_item!(dtype, T => {
         let one_t = scalar_to_item::<T>(one)?;
-        out.for_each_row_mut::<T>(1, |idx, row| {
+        out.update_rows::<T>(1, |idx, row| {
             let cut = (idx[0] as i128 + k as i128 + 1).clamp(0, m as i128) as usize;
             row[..cut].fill(one_t);
         })?;
@@ -1381,7 +1393,7 @@ fn tri_mask(a: &Array, k: isize, upper: bool) -> Result<Array> {
     let zero = Scalar::zero(out.dtype())?;
     with_item!(out.dtype(), T => {
         let zero_t = scalar_to_item::<T>(zero)?;
-        out.for_each_row_mut::<T>(-1, |idx, row| {
+        out.update_rows::<T>(-1, |idx, row| {
             let r = idx[row_ax] as i128;
             let cut = (r + k as i128 + if upper { 0 } else { 1 }).clamp(0, cols as i128) as usize;
             if upper {
@@ -1508,7 +1520,7 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
     macro_rules! fill_vander {
         ($t:ty, $one:expr, $mul:expr) => {{
             let xs = x_cast.values::<$t>()?;
-            out.for_each_row_mut::<$t>(1, |idx, row| {
+            out.update_rows::<$t>(1, |idx, row| {
                 let xi = xs[idx[0]];
                 let mut acc = $one;
                 if increasing {

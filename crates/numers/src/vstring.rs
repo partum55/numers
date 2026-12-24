@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering as Atomic};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType};
 use crate::element::Element;
 use crate::error::{Error, Result};
@@ -860,7 +861,7 @@ pub(crate) fn reduce(
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
     let spec = spec_of(a)?;
-    let out = opts.out;
+    let out = opts.out();
     let found = match what {
         Reduction::Any | Reduction::All => {
             return crate::reduce::reduce_with(&a.astype(DType::Bool)?, what, axes, opts);
@@ -877,7 +878,7 @@ pub(crate) fn reduce(
             let opts = ReduceOptions {
                 out: None,
                 dtype: None,
-                ..opts
+                ..opts.dup()
             };
             let best = crate::reduce::reduce_with(&rank[0], what, axes, opts)?;
             let found: Vec<Value> = best
@@ -925,7 +926,7 @@ pub(crate) fn reduce(
     };
     match out {
         Some(out) => {
-            crate::manip::copyto(out, &found, Casting::SameKind, None)?;
+            crate::manip::copyto(ArrayMut::alias(out), &found, Casting::SameKind, None)?;
             Ok(out.clone())
         }
         None => Ok(found),
@@ -957,9 +958,9 @@ pub(crate) fn cumulate(a: &Array, axis: Option<isize>, opts: ReduceOptions<'_>) 
         })
         .collect::<Result<Vec<Value>>>()?;
     let found = from_values(spec, a.shape(), &found)?;
-    match opts.out {
+    match opts.out() {
         Some(out) => {
-            crate::manip::copyto(out, &found, Casting::SameKind, None)?;
+            crate::manip::copyto(ArrayMut::alias(out), &found, Casting::SameKind, None)?;
             Ok(out.clone())
         }
         None => Ok(found),

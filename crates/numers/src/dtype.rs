@@ -562,13 +562,31 @@ impl std::fmt::Display for DType {
 }
 
 /// Rust primitive type corresponding to a primitive [`DType`].
-pub trait Item: Copy + Send + Sync + 'static {
+///
+/// Sealed: arrays hand out their memory as `&[T]`, so a type of another size, or one for which some
+/// bytes are not a value, would let safe code read out of bounds.
+///
+/// ```compile_fail,E0277
+/// #[derive(Clone, Copy)]
+/// struct Wide([u64; 4]);
+/// impl numers::dtype::Item for Wide {
+///     const DTYPE: numers::DType = numers::DType::U8;
+/// }
+/// ```
+pub trait Item: sealed::Sealed + Copy + Send + Sync + 'static {
     /// The dtype of arrays with elements of this type.
     const DTYPE: DType;
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
 macro_rules! items {
-    ($($t:ty => $d:ident),*) => { $(impl Item for $t { const DTYPE: DType = DType::$d; })* };
+    ($($t:ty => $d:ident),*) => { $(
+        impl sealed::Sealed for $t {}
+        impl Item for $t { const DTYPE: DType = DType::$d; }
+    )* };
 }
 items!(
     RawBool => Bool,

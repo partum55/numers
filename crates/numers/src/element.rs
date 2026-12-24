@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, Operand, can_cast, result_type};
 use crate::error::{Error, Result};
 use crate::kernels::shape::copy_into;
@@ -27,7 +28,7 @@ use crate::{Array, INTP, Scalar, datetime, f128, float128, strings, structured, 
 /// ```
 /// use numers::{Array, DType, Element, Scalar};
 ///
-/// let a = Array::from_strs(&["one", "two"], &[2])?;
+/// let mut a = Array::from_strs(&["one", "two"], &[2])?;
 /// assert_eq!(a.element(&[1])?, Element::Str("two".into()));
 /// a.set_element(&[1], &Element::Scalar(Scalar::I64(2)))?;
 /// assert_eq!(a.to_strings()?, ["one", "2"]);
@@ -189,7 +190,11 @@ impl Array {
     }
 
     /// Writes `value` at `index`, converted as [`Element::write`] does.
-    pub fn set_element(&self, index: &[usize], value: &Element) -> Result<()> {
+    pub fn set_element(&mut self, index: &[usize], value: &Element) -> Result<()> {
+        self.writer()?.set_element(index, value)
+    }
+
+    pub(crate) fn write_element(&self, index: &[usize], value: &Element) -> Result<()> {
         let view = self.view(self.layout().offset_of(index)?, &[], &[])?;
         copy_into(&value.to_array(self.dtype())?, &view)
     }
@@ -350,7 +355,7 @@ pub(crate) fn ufunc(
                 Some(o) => o.clone(),
                 None => Array::zeros(r.dtype(), &shape, Order::C)?,
             };
-            crate::manip::copyto(&o, &r, casting, mask)?;
+            crate::manip::copyto(ArrayMut::alias(&o), &r, casting, mask)?;
             o
         }
     };
@@ -522,7 +527,7 @@ pub(crate) fn where_select(cond: &Array, x: Input, y: Input) -> Result<Array> {
     let shape = broadcast_many(&[cond.shape(), x.shape(), y.shape()])?;
     let cond = cond.astype(DType::Bool)?.broadcast_to(&shape)?;
     let out = y.broadcast_to(&shape)?.try_copy(Order::C)?;
-    crate::manip::copyto(&out, &x, Casting::No, Some(&cond))?;
+    crate::manip::copyto(ArrayMut::alias(&out), &x, Casting::No, Some(&cond))?;
     Ok(out)
 }
 
@@ -580,7 +585,7 @@ pub(crate) fn put_at(a: &Array, to: &[usize], values: &Array, from: Vec<usize>) 
             a,
         );
     }
-    a.set(&key, crate::index::IndexValue::Array(&picked))
+    a.assign_key(&key, crate::index::IndexValue::Array(&picked))
 }
 
 #[cfg(test)]
@@ -589,13 +594,13 @@ mod tests {
 
     #[test]
     fn elements_of_every_family() {
-        let s = Array::from_strs(&["ab", "c"], &[2]).unwrap();
+        let mut s = Array::from_strs(&["ab", "c"], &[2]).unwrap();
         s.set_element(&[0], &Element::Str("xyz".into())).unwrap();
         assert_eq!(s.to_strings().unwrap(), ["xy", "c"]);
         assert_eq!(s.element(&[1]).unwrap().dtype(), DType::Str(1));
 
         let d = DType::parse("M8[D]").unwrap();
-        let t = Array::zeros(d, &[2], Order::C).unwrap();
+        let mut t = Array::zeros(d, &[2], Order::C).unwrap();
         t.set_element(&[1], &Element::Str("1970-01-03".into()))
             .unwrap();
         assert_eq!(t.element(&[1]).unwrap().text().unwrap(), "1970-01-03");
@@ -605,7 +610,7 @@ mod tests {
         );
 
         let r = DType::parse("i4,(2,)f4,S2").unwrap();
-        let r = Array::filled(r, &[2], &Element::Scalar(Scalar::I64(3)), Order::C).unwrap();
+        let mut r = Array::filled(r, &[2], &Element::Scalar(Scalar::I64(3)), Order::C).unwrap();
         assert_eq!(
             r.element(&[0]).unwrap().text().unwrap(),
             "(3, [3.0, 3.0], b'3')"
@@ -622,7 +627,7 @@ mod tests {
 
     #[test]
     fn numbers_go_through_the_same_door() {
-        let a = Array::from_vec(vec![1i32, 2], &[2]).unwrap();
+        let mut a = Array::from_vec(vec![1i32, 2], &[2]).unwrap();
         a.set_element(&[0], &Element::Scalar(Scalar::F64(7.9)))
             .unwrap();
         assert_eq!(a.to_vec::<i32>(), Some(vec![7, 2]));

@@ -825,8 +825,8 @@ mod tests {
             Array::ones(DType::I32, &[2], Order::C).unwrap(),
         );
         assert!(assert_array_equal(&a, &a, true).is_ok());
-        let c = a.copy(Order::C);
-        crate::structured::set_field(&c, "f0", &b).unwrap();
+        let mut c = a.copy(Order::C);
+        crate::structured::set_field(c.writer().unwrap(), "f0", &b).unwrap();
         assert!(assert_array_equal(&a, &c, true).is_err());
     }
 

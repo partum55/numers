@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::ArrayMut;
 use crate::complex::{Complex, alloc_k_order_like, cast_real_to_float, complex_dtype, real_dtype};
 use crate::kernels::complex::ComplexFloat;
 pub use crate::kernels::fft::Norm;
@@ -135,7 +136,7 @@ where
     let plan = Plan1d::<T>::get(n, inverse);
     let scale = norm.scale::<T>(n, inverse);
     x.zip_lanes_into::<R, Complex<T>, _>(
-        out,
+        ArrayMut::alias(out),
         ax,
         lane_work(n),
         || vec![Complex::<T>::zero(); plan.scratch_len()],
@@ -171,7 +172,7 @@ where
         n
     };
     x.zip_lanes_into::<T, Complex<T>, _>(
-        out,
+        ArrayMut::alias(out),
         ax,
         lane_work(n),
         || {
@@ -208,7 +209,7 @@ where
     let plan = IrfftPlan::<T>::get(n);
     let scale = norm.scale::<T>(n, true);
     x.zip_lanes_into::<R, T, _>(
-        out,
+        ArrayMut::alias(out),
         ax,
         lane_work(n),
         || {

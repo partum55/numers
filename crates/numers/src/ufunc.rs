@@ -18,6 +18,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, INTP, Item, can_cast, promote_types};
 use crate::err_state::{ErrAction, FpFlags, get_err, report};
 use crate::error::{Error, Result};
@@ -1544,18 +1545,18 @@ impl Ufunc {
         opts: ReduceOptions<'_>,
     ) -> Result<Array> {
         self.check_binary("reduce")?;
-        if let Some(out) = opts.out.filter(|o| !o.dtype().is_native()) {
+        if let Some(out) = opts.out().filter(|o| !o.dtype().is_native()) {
             return through_native(out, |out| {
-                let out = Some(out);
-                self.reduce(a, axes, ReduceOptions { out, ..opts })
+                let out = Some(ArrayMut::alias(out));
+                self.reduce(a, axes, ReduceOptions { out, ..opts.dup() })
             });
         }
         if !a.dtype().is_native() {
-            return self.reduce(&a.to_native()?, axes, opts);
+            return self.reduce(&a.to_native()?, axes, opts.dup());
         }
         // The reductions of variable-width strings write into `out` themselves.
         if !a.dtype().is_vstring() {
-            crate::element::numbers_only("out=", [opts.out.map(Array::dtype)])?;
+            crate::element::numbers_only("out=", [opts.out().map(Array::dtype)])?;
         }
         // Raw bytes are true when one of them is not zero.
         if matches!(a.dtype(), DType::Opaque { .. })
@@ -1564,11 +1565,11 @@ impl Ufunc {
                 Ufunc::LogicalAnd | Ufunc::LogicalOr | Ufunc::LogicalXor
             )
         {
-            return self.reduce(&a.astype(DType::Bool)?, axes, opts);
+            return self.reduce(&a.astype(DType::Bool)?, axes, opts.dup());
         }
         if !a.dtype().is_numeric() {
             return match self.reduction() {
-                Some(what) => crate::element::reduce(a, what, axes, opts),
+                Some(what) => crate::element::reduce(a, what, axes, opts.dup()),
                 None => Err(Error::NotYet {
                     op: "reduce",
                     dtype: a.dtype(),
@@ -1587,7 +1588,7 @@ impl Ufunc {
                 })?
                 .to_vec(),
         };
-        let dtype = self.reduction_dtype(a.dtype(), opts.dtype, opts.out.map(Array::dtype))?;
+        let dtype = self.reduction_dtype(a.dtype(), opts.dtype, opts.out().map(Array::dtype))?;
         if axes.len() > 1 && !self.reorderable() {
             return Err(Error::Value(format!(
                 "reduction operation '{name}' is not reorderable, so at most one axis may be specified"
@@ -1615,9 +1616,9 @@ impl Ufunc {
             let opts = ReduceOptions {
                 keepdims: false,
                 where_: mask.as_ref(),
-                ..opts
+                ..opts.dup()
             };
-            return self.reduce(&widen(a)?, Some(&[-1]), opts);
+            return self.reduce(&widen(a)?, Some(&[-1]), opts.dup());
         }
         let count: usize = axes.iter().map(|&i| a.shape()[i]).product();
         if count == 0 && start.is_none() {
@@ -1630,19 +1631,19 @@ impl Ufunc {
                 self,
                 Ufunc::LogicalAnd | Ufunc::LogicalOr | Ufunc::LogicalXor
             );
-            let cast = opts.out.is_some_and(|o| o.dtype() != a.dtype());
+            let cast = opts.out().is_some_and(|o| o.dtype() != a.dtype());
             let signed: Vec<isize> = axes.iter().map(|&i| i as isize).collect();
             let opts = ReduceOptions {
                 dtype: (!logical && (opts.dtype.is_some() || cast)).then_some(dtype),
-                ..opts
+                ..opts.dup()
             };
             if matches!(
                 self,
                 Ufunc::BitwiseAnd | Ufunc::BitwiseOr | Ufunc::BitwiseXor
             ) {
-                return reduce_with(&cast_to(a, dtype)?, what, Some(&signed), opts);
+                return reduce_with(&cast_to(a, dtype)?, what, Some(&signed), opts.dup());
             }
-            return reduce_with(a, what, Some(&signed), opts);
+            return reduce_with(a, what, Some(&signed), opts.dup());
         }
 
         // Lanes to reduce: the kept axes, then the reduced ones as one axis.
@@ -1661,7 +1662,7 @@ impl Ufunc {
                 .ok_or(Error::InvalidValue)
         };
         let mut src = lanes(&cast_to(a, dtype)?)?;
-        if let Some(o) = opts.out
+        if let Some(o) = opts.out()
             && o.dtype() != dtype
             && start.is_none()
         {
@@ -1670,7 +1671,10 @@ impl Ufunc {
             let mut one = out_shape.clone();
             one.push(1);
             let first = src.view(0, &one, src.strides())?;
-            assign(&first, &first.astype(o.dtype())?.astype(dtype)?)?;
+            assign(
+                ArrayMut::alias(&first),
+                &first.astype(o.dtype())?.astype(dtype)?,
+            )?;
         }
         let r = if let Some(m) = opts.where_ {
             let mask = lanes(&m.broadcast_to(a.shape())?)?;
@@ -1683,7 +1687,13 @@ impl Ufunc {
             for i in 0..count {
                 let args = [Input::Array(&acc), Input::Array(&step(&src, i)?)];
                 let mask = step(&mask, i)?;
-                let done = call_inputs(self, &args, Some(&acc), Some(&mask), Casting::Unsafe)?;
+                let done = call_inputs(
+                    self,
+                    &args,
+                    Some(ArrayMut::alias(&acc)),
+                    Some(&mask),
+                    Casting::Unsafe,
+                )?;
                 if done.failed && self == Ufunc::Power {
                     return Err(negative_power());
                 }
@@ -1703,7 +1713,7 @@ impl Ufunc {
         } else {
             r
         };
-        store(r, opts.out)
+        store(r, opts.out())
     }
 
     /// Reductions over slices of `axis` (`numpy.<ufunc>.reduceat`): the `i`-th result reduces
@@ -1726,14 +1736,23 @@ impl Ufunc {
         indices: &Array,
         axis: isize,
         dtype: Option<DType>,
-        out: Option<&Array>,
+        out: Option<ArrayMut<'_>>,
     ) -> Result<Array> {
+        let out = out.map(ArrayMut::get);
         self.check_binary("reduceat")?;
         if let Some(out) = out.filter(|o| !o.dtype().is_native()) {
-            return through_native(out, |out| self.reduceat(a, indices, axis, dtype, Some(out)));
+            return through_native(out, |out| {
+                self.reduceat(a, indices, axis, dtype, Some(ArrayMut::alias(out)))
+            });
         }
         if !a.dtype().is_native() {
-            return self.reduceat(&a.to_native()?, indices, axis, dtype, out);
+            return self.reduceat(
+                &a.to_native()?,
+                indices,
+                axis,
+                dtype,
+                out.map(ArrayMut::alias),
+            );
         }
         let out_dtype = out.map(Array::dtype);
         crate::element::numbers_only("reduceat", [Some(a.dtype()), dtype, out_dtype])?;
@@ -2045,17 +2064,20 @@ impl Ufunc {
         a: &Array,
         axis: isize,
         dtype: Option<DType>,
-        out: Option<&Array>,
+        out: Option<ArrayMut<'_>>,
     ) -> Result<Array> {
+        let out = out.map(ArrayMut::get);
         self.check_binary("accumulate")?;
         if let Some(out) = out.filter(|o| !o.dtype().is_native()) {
-            return through_native(out, |out| self.accumulate(a, axis, dtype, Some(out)));
+            return through_native(out, |out| {
+                self.accumulate(a, axis, dtype, Some(ArrayMut::alias(out)))
+            });
         }
         if !a.dtype().is_native() {
-            return self.accumulate(&a.to_native()?, axis, dtype, out);
+            return self.accumulate(&a.to_native()?, axis, dtype, out.map(ArrayMut::alias));
         }
         if self == Ufunc::Add && matches!(a.dtype(), DType::Timedelta(_) | DType::VString(_)) {
-            return crate::reduce::cumsum(a, Some(axis), dtype, out);
+            return crate::reduce::cumsum(a, Some(axis), dtype, out.map(ArrayMut::alias));
         }
         let out_dtype = out.map(Array::dtype);
         crate::element::numbers_only("accumulate", [Some(a.dtype()), dtype, out_dtype])?;
@@ -2074,12 +2096,19 @@ impl Ufunc {
 
     /// Outer application of a binary ufunc (`numpy.<ufunc>.outer`), producing shape
     /// `a.shape() ++ b.shape()`.
-    pub fn outer(self, a: &Arg, b: &Arg, out: Option<&Array>) -> Result<Array> {
-        self.outer_inputs(Input::from(*a), Input::from(*b), out)
+    pub fn outer(self, a: &Arg, b: &Arg, out: Option<ArrayMut<'_>>) -> Result<Array> {
+        let out = out.map(ArrayMut::get);
+        self.outer_inputs(Input::from(*a), Input::from(*b), out.map(ArrayMut::alias))
     }
 
     /// Outer application of a binary ufunc on [`Input`] operands.
-    pub fn outer_inputs(self, a: Input<'_>, b: Input<'_>, out: Option<&Array>) -> Result<Array> {
+    pub fn outer_inputs(
+        self,
+        a: Input<'_>,
+        b: Input<'_>,
+        out: Option<ArrayMut<'_>>,
+    ) -> Result<Array> {
+        let out = out.map(ArrayMut::get);
         if self.inputs() != 2 {
             return Err(Error::InvalidValue);
         }
@@ -2088,7 +2117,13 @@ impl Ufunc {
             x.as_ref().map_or(a, Input::Array),
             y.as_ref().map_or(b, Input::Array),
         );
-        let done = call_inputs(self, &[a_arg, b_arg], out, None, Casting::SameKind)?;
+        let done = call_inputs(
+            self,
+            &[a_arg, b_arg],
+            out.map(ArrayMut::alias),
+            None,
+            Casting::SameKind,
+        )?;
         if done.failed && self == Ufunc::Power {
             return Err(negative_power());
         }
@@ -2097,17 +2132,19 @@ impl Ufunc {
 
     /// Unbuffered in-place ufunc application along axis 0 at `indices` (`numpy.<ufunc>.at`),
     /// supporting duplicate indices.
-    pub fn at(self, a: &Array, indices: &Array, b: Option<&Arg>) -> Result<()> {
-        self.at_input(a, indices, b.copied().map(Input::from))
+    pub fn at(self, a: ArrayMut<'_>, indices: &Array, b: Option<&Arg>) -> Result<()> {
+        let a = a.get();
+        self.at_input(ArrayMut::alias(a), indices, b.copied().map(Input::from))
     }
 
     /// [`Ufunc::at`] with an [`Input`] operand; `indices` may be a boolean mask.
-    pub fn at_input(self, a: &Array, indices: &Array, b: Option<Input<'_>>) -> Result<()> {
+    pub fn at_input(self, a: ArrayMut<'_>, indices: &Array, b: Option<Input<'_>>) -> Result<()> {
+        let a = a.get();
         let item = match indices.dtype() {
             DType::Bool => IndexItem::BoolMask(indices.clone()),
             _ => IndexItem::IntArray(indices.clone()),
         };
-        self.at_index(a, &[item], b)
+        self.at_index(ArrayMut::alias(a), &[item], b)
     }
 
     /// Unbuffered in-place application to `a[key]` (`numpy.<ufunc>.at`): an element selected
@@ -2118,26 +2155,27 @@ impl Ufunc {
     /// use numers::index::IndexItem;
     /// use numers::ufunc::{Input, Ufunc};
     ///
-    /// let a = Array::from_vec(vec![0i64; 4], &[2, 2])?;
+    /// let mut a = Array::from_vec(vec![0i64; 4], &[2, 2])?;
     /// let columns = Array::from_vec(vec![0i64, 0, 1], &[3])?;
     /// let key = [IndexItem::Int(1), IndexItem::IntArray(columns)];
-    /// Ufunc::Add.at_index(&a, &key, Some(Input::Int(5)))?;
+    /// Ufunc::Add.at_index(a.writer()?, &key, Some(Input::Int(5)))?;
     /// assert_eq!(a.to_vec::<i64>(), Some(vec![0, 0, 10, 5]));
     /// # Ok::<(), numers::Error>(())
     /// ```
-    pub fn at_index(self, a: &Array, key: &[IndexItem], b: Option<Input<'_>>) -> Result<()> {
+    pub fn at_index(self, a: ArrayMut<'_>, key: &[IndexItem], b: Option<Input<'_>>) -> Result<()> {
+        let a = a.get();
         if !a.is_writeable() {
             return Err(Error::ReadOnly);
         }
         if !a.dtype().is_native() {
             let native = a.to_native()?;
-            self.at_index(&native, key, b)?;
-            return assign(a, &native);
+            self.at_index(ArrayMut::alias(&native), key, b)?;
+            return assign(ArrayMut::alias(a), &native);
         }
         if let Some(Input::Array(x)) = b
             && !x.dtype().is_native()
         {
-            return self.at_index(a, key, Some(Input::Array(&x.to_native()?)));
+            return self.at_index(ArrayMut::alias(a), key, Some(Input::Array(&x.to_native()?)));
         }
         match (self.inputs(), b.is_some()) {
             (1, true) => {
@@ -2189,7 +2227,7 @@ impl Ufunc {
             used.dedup();
             let work = Array::zeros(dtype, &[used.len()], Order::C)?;
             for (i, &at) in used.iter().enumerate() {
-                work.set_scalar(&[i], a.item_flat(at)?)?;
+                work.write_scalar(&[i], a.item_flat(at)?)?;
             }
             let at = |s: &usize| used.binary_search(s).expect("taken from slots");
             (work, slots.iter().map(at).collect())
@@ -2217,7 +2255,7 @@ impl Ufunc {
                     if done.failed && self == Ufunc::Power {
                         return Err(negative_power());
                     }
-                    work.set_scalar(&[slot], done.array.get_scalar(&[])?.cast_unsafe(dtype)?)?;
+                    work.write_scalar(&[slot], done.array.get_scalar(&[])?.cast_unsafe(dtype)?)?;
                 }
             }
         }
@@ -2225,12 +2263,15 @@ impl Ufunc {
             return Ok(());
         }
         if whole {
-            return assign(a, &work.reshape(a.shape()).ok_or(Error::InvalidValue)?);
+            return assign(
+                ArrayMut::alias(a),
+                &work.reshape(a.shape()).ok_or(Error::InvalidValue)?,
+            );
         }
         let mut at = Dims::filled(a.ndim(), 0)?;
         for (i, &slot) in used.iter().enumerate() {
             unravel(slot, a.shape(), &mut at);
-            a.set_scalar(&at, work.get_scalar(&[i])?)?;
+            a.write_scalar(&at, work.get_scalar(&[i])?)?;
         }
         Ok(())
     }
@@ -2285,7 +2326,7 @@ fn store(r: Array, out: Option<&Array>) -> Result<Array> {
     let Some(out) = out else {
         return Ok(r);
     };
-    assign(out, &r)?;
+    assign(ArrayMut::alias(out), &r)?;
     Ok(out.clone())
 }
 
@@ -2376,7 +2417,7 @@ impl ScalarJob for LaneJob<'_> {
         };
         let flags = AtomicU8::new(0);
         src.zip_lanes_into::<T, T, ()>(
-            dst,
+            ArrayMut::alias(dst),
             axis,
             src.shape()[axis],
             || (),
@@ -2446,7 +2487,7 @@ fn segments<T: Item + crate::kernels::element::Reduce>(
     op: impl Fn(T, T) -> T + Copy + Sync,
 ) -> Result<()> {
     src.zip_lanes_into::<T, T, ()>(
-        dst,
+        ArrayMut::alias(dst),
         axis,
         src.shape()[axis],
         || (),
@@ -2478,7 +2519,7 @@ impl ScalarJob for AtJob<'_> {
         if !self.b.is_empty() && self.b.strides().iter().all(|&s| s == 0) {
             let one = self.b.view(0, &[1], &[0])?;
             let b = one.values::<T>()?[0];
-            self.work.for_each_row_mut::<T>(0, |_, work| {
+            self.work.update_rows::<T>(0, |_, work| {
                 for &at in self.slots {
                     let (y, fl) = f(work[at], b);
                     work[at] = y;
@@ -2495,7 +2536,7 @@ impl ScalarJob for AtJob<'_> {
                 &owned
             }
         };
-        self.work.for_each_row_mut::<T>(0, |_, work| {
+        self.work.update_rows::<T>(0, |_, work| {
             for (&at, &b) in self.slots.iter().zip(b) {
                 let (y, fl) = f(work[at], b);
                 work[at] = y;
@@ -2853,7 +2894,7 @@ impl Array {
             return Ok(out);
         }
         let out = Array::alloc_k_order(dtype, self.shape(), &[self])?;
-        assign(&out, self)?;
+        assign(ArrayMut::alias(&out), self)?;
         Ok(out)
     }
 
@@ -2871,8 +2912,9 @@ impl Array {
         &self,
         low: Option<Input<'_>>,
         high: Option<Input<'_>>,
-        out: Option<&Array>,
+        out: Option<ArrayMut<'_>>,
     ) -> Result<Array> {
+        let out = out.map(ArrayMut::get);
         clip_impl(self, low, high, out)
     }
 }
@@ -2921,9 +2963,14 @@ fn where_select_impl(cond: &Array, x: Input<'_>, y: Input<'_>) -> Result<Array> 
 
     macro_rules! go {
         ($t:ty) => {
-            cond_bool.map_ternary_into::<RawBool, $t, $t, $t>(&x_arr, &y_arr, &out, |c, a, b| {
-                if bool::from(c) { a } else { b }
-            })
+            cond_bool.map_ternary_into::<RawBool, $t, $t, $t>(
+                &x_arr,
+                &y_arr,
+                ArrayMut::alias(&out),
+                |c, a, b| {
+                    if bool::from(c) { a } else { b }
+                },
+            )
         };
     }
     match dtype {
@@ -2960,7 +3007,7 @@ fn clip_impl(
     if let Some(o) = out.filter(|o| !o.dtype().is_native()) {
         let native = o.to_native()?;
         clip_impl(a, low, high, Some(&native))?;
-        assign(o, &native)?;
+        assign(ArrayMut::alias(o), &native)?;
         return Ok(o.clone());
     }
     // Times have no clipping loop of their own: the bounds are `maximum` and `minimum`.
@@ -2990,7 +3037,7 @@ fn clip_impl(
                         to: o.dtype(),
                     });
                 }
-                assign(o, &res)?;
+                assign(ArrayMut::alias(o), &res)?;
                 return Ok(o.clone());
             }
             Ok(res)
@@ -2999,7 +3046,7 @@ fn clip_impl(
             let done = call_inputs(
                 Ufunc::Maximum,
                 &[Input::Array(a), lo],
-                out,
+                out.map(ArrayMut::alias),
                 None,
                 Casting::SameKind,
             )?;
@@ -3009,7 +3056,7 @@ fn clip_impl(
             let done = call_inputs(
                 Ufunc::Minimum,
                 &[Input::Array(a), hi],
-                out,
+                out.map(ArrayMut::alias),
                 None,
                 Casting::SameKind,
             )?;
@@ -3064,14 +3111,14 @@ fn clip_impl(
                         {
                             // Scalar limits on contiguous data: one vectorized pass.
                             let flat = target.reshape(&[target.len()]).expect("contiguous");
-                            flat.for_each_row_mut::<$t>(0, |_, d| {
+                            flat.update_rows::<$t>(0, |_, d| {
                                 crate::kernels::extreme::clip(src, d, l, h)
                             })
                         } else {
                             a_arr.map_ternary_into::<$t, $t, $t, $t>(
                                 &lo_arr,
                                 &hi_arr,
-                                &target,
+                                ArrayMut::alias(&target),
                                 Element::clip,
                             )
                         }
@@ -3094,7 +3141,7 @@ fn clip_impl(
                             &w(&hi_arr)?,
                             Element::clip,
                         )?;
-                        assign(&target, &r)?;
+                        assign(ArrayMut::alias(&target), &r)?;
                     }
                     DType::F32 => go_real!(f32)?,
                     DType::F64 => go_real!(f64)?,
@@ -3102,14 +3149,14 @@ fn clip_impl(
                         .map_ternary_into::<Complex<f32>, Complex<f32>, Complex<f32>, Complex<f32>>(
                             &lo_arr,
                             &hi_arr,
-                            &target,
+                            ArrayMut::alias(&target),
                             |x, l, h| c_extreme(c_extreme(x, l, true, false), h, false, false),
                         )?,
                     DType::C128 => a_arr
                         .map_ternary_into::<Complex<f64>, Complex<f64>, Complex<f64>, Complex<f64>>(
                             &lo_arr,
                             &hi_arr,
-                            &target,
+                            ArrayMut::alias(&target),
                             |x, l, h| c_extreme(c_extreme(x, l, true, false), h, false, false),
                         )?,
                     d @ crate::dtype::not_numeric!() => {
@@ -3123,7 +3170,7 @@ fn clip_impl(
             if let Some(o) = out
                 && o.dtype() != dtype
             {
-                assign(o, &target)?;
+                assign(ArrayMut::alias(o), &target)?;
                 return Ok(o.clone());
             }
             Ok(target)
@@ -3145,7 +3192,8 @@ fn materialize_input(inp: Input<'_>, dtype: DType) -> Result<Array> {
 }
 
 /// Copies `src` into `dst` of the same shape, casting each element (`casting="unsafe"`).
-pub fn assign(dst: &Array, src: &Array) -> Result<()> {
+pub fn assign(dst: ArrayMut<'_>, src: &Array) -> Result<()> {
+    let dst = dst.get();
     if dst.shape() != src.shape() {
         return Err(Error::ShapeMismatch);
     }
@@ -3324,7 +3372,7 @@ fn cast_map<I: Parts, O: Parts>(
         None
     };
     let Some((narrowing, name)) = check else {
-        return src.map_unary_into(dst, f);
+        return src.map_unary_into(ArrayMut::alias(dst), f);
     };
     // A float result that is finite and normal lost nothing, which spares the look at the values.
     let tiny = match narrowing {
@@ -3369,20 +3417,22 @@ pub(crate) fn alloc_k_order(dtype: DType, shape: &[usize], strides: &[&[isize]])
 }
 
 /// `op(*args)`, into `out` if given, as NumPy's ufunc call.
-pub fn call(op: Ufunc, args: &[Arg], out: Option<&Array>) -> Result<Done> {
-    call_with(op, args, out, None, Casting::SameKind)
+pub fn call(op: Ufunc, args: &[Arg], out: Option<ArrayMut<'_>>) -> Result<Done> {
+    let out = out.map(ArrayMut::get);
+    call_with(op, args, out.map(ArrayMut::alias), None, Casting::SameKind)
 }
 
 /// `op(*args)`, into optional `out`, masked by optional boolean `where_mask`, with `casting`.
 pub fn call_with(
     op: Ufunc,
     args: &[Arg],
-    out: Option<&Array>,
+    out: Option<ArrayMut<'_>>,
     where_mask: Option<&Array>,
     casting: Casting,
 ) -> Result<Done> {
+    let out = out.map(ArrayMut::get);
     let inputs: Vec<Input<'_>> = args.iter().map(Input::from).collect();
-    call_inputs(op, &inputs, out, where_mask, casting)
+    call_inputs(op, &inputs, out.map(ArrayMut::alias), where_mask, casting)
 }
 
 /// `run` on a native copy of `out`, written back to `out` in its byte order.
@@ -3395,7 +3445,7 @@ pub(crate) fn through_native(
     }
     let native = out.to_native()?;
     run(&native)?;
-    assign(out, &native)?;
+    assign(ArrayMut::alias(out), &native)?;
     Ok(out.clone())
 }
 
@@ -3427,12 +3477,12 @@ fn call_converted(
         .map(|(a, h)| h.as_ref().map_or(*a, Input::Array))
         .collect();
     let Some(out) = out.filter(|o| !o.dtype().is_native()) else {
-        return call_inputs(op, &args, out, where_mask, casting);
+        return call_inputs(op, &args, out.map(ArrayMut::alias), where_mask, casting);
     };
     // A copy of `out`, so that what `where_mask` leaves alone stays.
     let into = out.to_native()?;
-    let mut done = call_inputs(op, &args, Some(&into), where_mask, casting)?;
-    assign(out, &into)?;
+    let mut done = call_inputs(op, &args, Some(ArrayMut::alias(&into)), where_mask, casting)?;
+    assign(ArrayMut::alias(out), &into)?;
     done.array = out.clone();
     Ok(done)
 }
@@ -3441,10 +3491,11 @@ fn call_converted(
 pub fn call_inputs(
     op: Ufunc,
     args: &[Input],
-    out: Option<&Array>,
+    out: Option<ArrayMut<'_>>,
     where_mask: Option<&Array>,
     casting: Casting,
 ) -> Result<Done> {
+    let out = out.map(ArrayMut::get);
     if args.len() != op.inputs() {
         return Err(Error::InvalidValue);
     }
@@ -3549,7 +3600,7 @@ pub fn call_inputs(
             let done = call_inputs(op, args, None, where_mask, casting)?;
             reporting_casts(op.text(), || match &mask_owned {
                 Some(m) => assign_masked(o, &done.array, m),
-                None => assign(o, &done.array),
+                None => assign(ArrayMut::alias(o), &done.array),
             })?;
             return Ok(Done {
                 array: o.clone(),
@@ -3649,7 +3700,7 @@ fn compare_signed_unsigned(
     call_inputs(
         Ufunc::LogicalOr,
         &[Input::Array(&exact), Input::Scalar(Scalar::Bool(false))],
-        out,
+        out.map(ArrayMut::alias),
         where_mask,
         casting,
     )
@@ -3660,7 +3711,7 @@ fn compare_signed_unsigned(
 fn store_masked(dst: &Array, src: &Array, mask: Option<&Array>) -> Result<()> {
     let src = src.broadcast_to(dst.shape())?;
     let Some(mask) = mask else {
-        return assign(dst, &src);
+        return assign(ArrayMut::alias(dst), &src);
     };
     if !dst.is_writeable() {
         return Err(Error::ReadOnly);
@@ -3676,9 +3727,14 @@ fn assign_masked(dst: &Array, src: &Array, mask: &Array) -> Result<()> {
     };
     macro_rules! go {
         ($t:ty) => {
-            dst.map_ternary_into::<$t, $t, RawBool, $t>(&casted, mask, dst, |old, new, m| {
-                if bool::from(m) { new } else { old }
-            })
+            dst.map_ternary_into::<$t, $t, RawBool, $t>(
+                &casted,
+                mask,
+                ArrayMut::alias(dst),
+                |old, new, m| {
+                    if bool::from(m) { new } else { old }
+                },
+            )
         };
     }
     match dst.dtype() {
@@ -3738,7 +3794,7 @@ fn into_out(r: Array, out: Option<&Array>) -> Result<Array> {
         return Ok(r);
     };
     check_single_out(o, r.shape(), r.dtype())?;
-    assign(o, &r)?;
+    assign(ArrayMut::alias(o), &r)?;
     Ok(o.clone())
 }
 
@@ -3810,7 +3866,7 @@ fn f16_via_f32(
     }
     reporting_casts(name, || match where_mask {
         Some(m) => assign_masked(o, &fit, &m.broadcast_to(o.shape())?.astype(DType::Bool)?),
-        None => assign(o, &fit),
+        None => assign(ArrayMut::alias(o), &fit),
     })?;
     Ok(Done {
         array: o.clone(),
@@ -3832,7 +3888,8 @@ fn check_single_out(out: &Array, shape: &[usize], result_dtype: DType) -> Result
 }
 
 /// `numpy.ldexp(x1, x2)`: `x1 * 2**x2`, into `out` if given.
-pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
+pub fn ldexp(args: &[Arg], out: Option<ArrayMut<'_>>) -> Result<Array> {
+    let out = out.map(ArrayMut::get);
     if args.len() != 2 {
         return Err(Error::InvalidValue);
     }
@@ -3916,7 +3973,7 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
             };
         if !direct {
             let tmp = ldexp(args, None)?;
-            assign(out, &tmp)?;
+            assign(ArrayMut::alias(out), &tmp)?;
             return Ok(out.clone());
         }
     }
@@ -3940,7 +3997,7 @@ pub fn ldexp(args: &[Arg], out: Option<&Array>) -> Result<Array> {
     let track = fp_tracking_enabled();
     macro_rules! run_ldexp {
         ($flt:ty, $exp:ty, $conv:expr) => {
-            a_arr.map_binary_into::<$flt, $exp, $flt>(b_arr, &target, |x, e| {
+            a_arr.map_binary_into::<$flt, $exp, $flt>(b_arr, ArrayMut::alias(&target), |x, e| {
                 let y = <$flt as Float>::ldexp(x, $conv(e));
                 if track && x.is_finite() {
                     if y.is_infinite() {
@@ -4103,8 +4160,8 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
     if let Some((o1, o2)) = out
         && !failed
     {
-        assign(o1, &q)?;
-        assign(o2, &r)?;
+        assign(ArrayMut::alias(o1), &q)?;
+        assign(ArrayMut::alias(o2), &r)?;
         return Ok((o1.clone(), o2.clone(), false));
     }
     Ok((q, r, failed))
@@ -4138,10 +4195,11 @@ pub fn call_dtype(
     op: Ufunc,
     args: &[Input],
     dtype: DType,
-    out: Option<&Array>,
+    out: Option<ArrayMut<'_>>,
     where_mask: Option<&Array>,
     casting: Casting,
 ) -> Result<Done> {
+    let out = out.map(ArrayMut::get);
     if crate::element::is_foreign(args, Some(dtype)) {
         return crate::element::ufunc(op, args, Some(dtype), out, where_mask, casting);
     }
@@ -4180,7 +4238,7 @@ pub fn call_dtype(
             weak => weak,
         });
     }
-    call_inputs(op, &inputs, out, where_mask, casting)
+    call_inputs(op, &inputs, out.map(ArrayMut::alias), where_mask, casting)
 }
 
 /// The loop dtype that compares an integer operand of dtype `run` exactly with a Python int `v`
@@ -4273,7 +4331,7 @@ impl MixedUfunc {
     ///
     /// let a = Array::from_vec(vec![7i64, -7], &[2])?;
     /// let args = [Arg::Array(&a), Arg::Int(3)];
-    /// let r = MixedUfunc::Divmod.call(&args, None, &[None, None], None, Casting::SameKind)?;
+    /// let r = MixedUfunc::Divmod.call(&args, None, vec![None, None], None, Casting::SameKind)?;
     /// assert_eq!(r[0].to_vec::<i64>(), Some(vec![2, -3]));
     /// assert_eq!(r[1].to_vec::<i64>(), Some(vec![1, 2]));
     /// # Ok::<(), numers::Error>(())
@@ -4282,10 +4340,12 @@ impl MixedUfunc {
         self,
         args: &[Arg],
         dtype: Option<DType>,
-        out: &[Option<&Array>],
+        out: Vec<Option<ArrayMut<'_>>>,
         where_mask: Option<&Array>,
         casting: Casting,
     ) -> Result<Vec<Array>> {
+        let out: Vec<Option<&Array>> = out.into_iter().map(|o| o.map(ArrayMut::get)).collect();
+        let out = &out[..];
         if args.len() != self.inputs() || out.len() != self.outputs() {
             return Err(Error::InvalidValue);
         }
@@ -4298,10 +4358,11 @@ impl MixedUfunc {
                 .map(|o| o.map(Array::to_native).transpose())
                 .collect::<Result<Vec<_>>>()?;
             let native: Vec<Option<&Array>> = held.iter().map(Option::as_ref).collect();
-            let mut made = self.call(args, dtype, &native, where_mask, casting)?;
+            let into = native.iter().map(|o| o.map(ArrayMut::alias)).collect();
+            let mut made = self.call(args, dtype, into, where_mask, casting)?;
             for ((o, n), m) in out.iter().zip(&held).zip(&mut made) {
                 if let (Some(o), Some(n)) = (o, n) {
-                    assign(o, n)?;
+                    assign(ArrayMut::alias(o), n)?;
                     *m = (*o).clone();
                 }
             }
@@ -4431,7 +4492,9 @@ impl MixedUfunc {
         self.call(
             &args,
             None,
-            &vec![None; self.outputs()],
+            std::iter::repeat_with(|| None)
+                .take(self.outputs())
+                .collect(),
             None,
             Casting::SameKind,
         )
@@ -4448,15 +4511,32 @@ pub enum Gufunc {
 }
 
 /// The optional arguments of [`Gufunc::call`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct GufuncOptions<'a> {
-    pub out: Option<&'a Array>,
+    pub out: Option<ArrayMut<'a>>,
     pub dtype: Option<DType>,
     pub casting: Casting,
     /// The axes of the vectors and matrices in `a`, in `b` and, if given, in the result.
     pub axes: Option<&'a [Vec<isize>]>,
     /// Keeps the summed axis of `vecdot` with length 1.
     pub keepdims: bool,
+}
+
+impl<'a> GufuncOptions<'a> {
+    pub(crate) fn out(&self) -> Option<&'a Array> {
+        self.out.as_ref().map(ArrayMut::peek)
+    }
+
+    /// A copy, for the library to call itself with.
+    pub(crate) fn dup(&self) -> Self {
+        GufuncOptions {
+            out: self.out().map(ArrayMut::alias),
+            dtype: self.dtype,
+            casting: self.casting,
+            axes: self.axes,
+            keepdims: self.keepdims,
+        }
+    }
 }
 
 impl Default for GufuncOptions<'_> {
@@ -4526,8 +4606,8 @@ impl Gufunc {
     /// use numers::{Array, DType, Order};
     ///
     /// let a = Array::from_vec(vec![1i64, 2, 3, 4], &[2, 2])?;
-    /// let out = Array::zeros(DType::F64, &[2, 2], Order::C)?;
-    /// let opts = GufuncOptions { out: Some(&out), ..Default::default() };
+    /// let mut out = Array::zeros(DType::F64, &[2, 2], Order::C)?;
+    /// let opts = GufuncOptions { out: Some(out.writer()?), ..Default::default() };
     /// Gufunc::Matmul.call(&a, &a, opts)?;
     /// assert_eq!(out.to_vec::<f64>(), Some(vec![7.0, 10.0, 15.0, 22.0]));
     /// let columns = [vec![0], vec![0]];
@@ -4537,14 +4617,14 @@ impl Gufunc {
     /// ```
     pub fn call(self, a: &Array, b: &Array, opts: GufuncOptions<'_>) -> Result<Array> {
         use crate::linalg;
-        if let Some(out) = opts.out.filter(|o| !o.dtype().is_native()) {
+        if let Some(out) = opts.out().filter(|o| !o.dtype().is_native()) {
             return through_native(out, |out| {
-                let out = Some(out);
-                self.call(a, b, GufuncOptions { out, ..opts })
+                let out = Some(ArrayMut::alias(out));
+                self.call(a, b, GufuncOptions { out, ..opts.dup() })
             });
         }
         let (name, signature) = (self.name(), self.signature());
-        let others = [opts.dtype, opts.out.map(Array::dtype)];
+        let others = [opts.dtype, opts.out().map(Array::dtype)];
         for d in [a.dtype(), b.dtype()] {
             d.number(name)?;
         }
@@ -4621,7 +4701,7 @@ impl Gufunc {
             strides.push(0);
             r = r.view(0, &shape, &strides)?;
         }
-        let Some(out) = opts.out else {
+        let Some(out) = opts.out() else {
             return match axes[2] {
                 Some(ax) => r.moveaxis(&back(ax.len()), ax),
                 None => Ok(r),
@@ -4651,7 +4731,7 @@ impl Gufunc {
             )));
         }
         let r = r.broadcast_to(target.shape())?;
-        reporting_casts("cast", || assign(&target, &r))?;
+        reporting_casts("cast", || assign(ArrayMut::alias(&target), &r))?;
         Ok(out.clone())
     }
 }
@@ -4734,8 +4814,8 @@ fn two_out_unary(
             && !shares(a, o2);
         if !direct {
             let (r1, r2) = two_out_unary(a, None, is_frexp)?;
-            assign(o1, &r1)?;
-            assign(o2, &r2)?;
+            assign(ArrayMut::alias(o1), &r1)?;
+            assign(ArrayMut::alias(o2), &r2)?;
             return Ok((o1.clone(), o2.clone()));
         }
     }
@@ -4897,20 +4977,35 @@ mod tests {
             Some(vec![11, 22, 33, 14, 25, 36])
         );
 
-        call(Ufunc::Add, &[Arg::Array(&a), Arg::Int(1)], Some(&a)).unwrap();
+        call(
+            Ufunc::Add,
+            &[Arg::Array(&a), Arg::Int(1)],
+            Some(ArrayMut::alias(&a)),
+        )
+        .unwrap();
         assert_eq!(a.to_vec::<i32>(), Some(vec![2, 3, 4, 5, 6, 7]));
 
         let f = Array::zeros(DType::F64, &[2, 3], Order::C).unwrap();
-        call(Ufunc::Multiply, &[Arg::Array(&a), Arg::Int(2)], Some(&f)).unwrap();
+        call(
+            Ufunc::Multiply,
+            &[Arg::Array(&a), Arg::Int(2)],
+            Some(ArrayMut::alias(&f)),
+        )
+        .unwrap();
         assert_eq!(
             f.to_vec::<f64>(),
             Some(vec![4.0, 6.0, 8.0, 10.0, 12.0, 14.0])
         );
-        assert!(call(Ufunc::Sqrt, &[Arg::Array(&a)], Some(&a)).is_err());
+        assert!(call(Ufunc::Sqrt, &[Arg::Array(&a)], Some(ArrayMut::alias(&a))).is_err());
 
         let v = arr(vec![1.0f64, 2.0, 3.0], &[3]);
         let r = v.slice(0, 2, -1, 3).unwrap();
-        call(Ufunc::Add, &[Arg::Array(&v), Arg::Float(0.0)], Some(&r)).unwrap();
+        call(
+            Ufunc::Add,
+            &[Arg::Array(&v), Arg::Float(0.0)],
+            Some(ArrayMut::alias(&r)),
+        )
+        .unwrap();
         assert_eq!(v.to_vec::<f64>(), Some(vec![3.0, 2.0, 1.0]));
     }
 
@@ -5129,7 +5224,7 @@ mod tests {
         let a = arr(vec![1.0_f64, 2.0, 3.0], &[3]);
         let b = arr(vec![2.0_f64, 0.0, 4.0], &[3]);
         let mask = arr(vec![RawBool(1), RawBool(0), RawBool(1)], &[3]);
-        let out = arr(vec![99.0_f64, 99.0, 99.0], &[3]);
+        let mut out = arr(vec![99.0_f64, 99.0, 99.0], &[3]);
 
         // Raise on divide-by-zero when unmasked, but NOT when masked out!
         let raise_div = ErrState {
@@ -5145,7 +5240,7 @@ mod tests {
             call_with(
                 Ufunc::Divide,
                 &[Arg::Array(&a), Arg::Array(&b)],
-                Some(&out),
+                Some(out.writer().unwrap()),
                 Some(&mask),
                 Casting::SameKind,
             )
@@ -5178,12 +5273,12 @@ mod tests {
         );
 
         // Explicit Casting::Unsafe vs Casting::Safe
-        let out_i32 = Array::zeros(DType::I32, &[3], Order::C).unwrap();
+        let mut out_i32 = Array::zeros(DType::I32, &[3], Order::C).unwrap();
         assert!(
             call_with(
                 Ufunc::Divide,
                 &[Arg::Array(&a), Arg::Float(2.0)],
-                Some(&out_i32),
+                Some(out_i32.writer().unwrap()),
                 None,
                 Casting::Safe
             )
@@ -5192,7 +5287,7 @@ mod tests {
         call_with(
             Ufunc::Divide,
             &[Arg::Array(&a), Arg::Float(2.0)],
-            Some(&out_i32),
+            Some(out_i32.writer().unwrap()),
             None,
             Casting::Unsafe,
         )
@@ -5216,11 +5311,11 @@ mod tests {
         );
 
         // at with duplicate indices!
-        let target = arr(vec![10i32, 20, 30], &[3]);
+        let mut target = arr(vec![10i32, 20, 30], &[3]);
         let idx = arr(vec![0i64, 0, -1, 0], &[4]);
         let vals = arr(vec![1i32, 2, 5, 3], &[4]);
         Ufunc::Add
-            .at(&target, &idx, Some(&Arg::Array(&vals)))
+            .at(target.writer().unwrap(), &idx, Some(&Arg::Array(&vals)))
             .unwrap();
         assert_eq!(target.to_vec::<i32>(), Some(vec![16, 20, 35]));
 

@@ -13,6 +13,7 @@ use numers::{Array, BitOrder, Casting, DType, IndexMode, PadMode, manip, math_fn
 use crate::array::{PyArray, result};
 use crate::convert::{check_len, sized, to_array, to_array_kept};
 use crate::error::{cast_error, check_imaginary, guard, guard_casts};
+use crate::ffi::shared_mut;
 use crate::methods::{common_arrays, index_mode};
 use crate::scalar::{coerce, is_number};
 
@@ -257,7 +258,7 @@ pub fn place(
 ) -> PyResult<()> {
     let a = target(arr_);
     let (m, v) = (arr(mask)?, to_array(vals, Some(a.dtype()))?.0);
-    guard(py, "place", || manip::place(&a, &m, &v))
+    guard(py, "place", || manip::place(shared_mut(&a), &m, &v))
 }
 
 #[pyfunction]
@@ -282,7 +283,7 @@ pub fn putmask(
             m.dtype().repr_text()
         )));
     }
-    guard(py, "putmask", || manip::putmask(&x, &m, &v))
+    guard(py, "putmask", || manip::putmask(shared_mut(&x), &m, &v))
 }
 
 /// Elements chosen from a list of arrays by a list of conditions.
@@ -344,11 +345,11 @@ pub fn put_along_axis(
         }
         return guard(py, "put_along_axis", || {
             let v = v.broadcast_to(i.shape())?;
-            manip::put(&a, &i, &v, IndexMode::Raise)
+            manip::put(shared_mut(&a), &i, &v, IndexMode::Raise)
         });
     };
     guard(py, "put_along_axis", || {
-        manip::put_along_axis(&a, &i, &v, axis)
+        manip::put_along_axis(shared_mut(&a), &i, &v, axis)
     })
 }
 
@@ -456,11 +457,13 @@ pub fn fill_diagonal(
     if x.dtype().is_numeric() && is_number(val)? {
         let s = coerce(val, x.dtype())?;
         return guard(py, "fill_diagonal", || {
-            manip::fill_diagonal_scalar(&x, s, wrap)
+            manip::fill_diagonal_scalar(shared_mut(&x), s, wrap)
         });
     }
     let v = to_array(val, Some(x.dtype()))?.0;
-    guard(py, "fill_diagonal", || manip::fill_diagonal(&x, &v, wrap))
+    guard(py, "fill_diagonal", || {
+        manip::fill_diagonal(shared_mut(&x), &v, wrap)
+    })
 }
 
 /// Copies values from one array into another, with broadcasting.
@@ -498,7 +501,7 @@ pub fn copyto(
         check_imaginary(py, s.dtype(), d.dtype())?;
     }
     guard_casts(py, "copyto", d.len(), || {
-        manip::copyto(&d, &s, rule, w.as_ref())
+        manip::copyto(shared_mut(&d), &s, rule, w.as_ref())
     })
 }
 

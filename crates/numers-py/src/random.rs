@@ -12,6 +12,7 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyFloat, PyString, PyTuple, PyType};
 
+use numers::ArrayMut;
 use numers::random::{
     BitGenerator, IntParam, LAM_MAX, Mt19937, MvNormMethod, Param, Pcg64Dxsm, Philox, RandomState,
     Sfc64,
@@ -22,6 +23,7 @@ use crate::array::{PyArray, result};
 use crate::convert::{check_len, shape_of, to_array, to_array_kept};
 use crate::dtype::to_dtype;
 use crate::error::{guard, repr, to_py};
+use crate::ffi::shared_mut;
 use crate::scalar::builtin;
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -1054,12 +1056,12 @@ impl PyGenerator {
         dtype: Option<&Obj<'_>>,
         out: Option<Bound<'_, PyArray>>,
         new: fn(&mut Generator, &[usize], DType) -> numers::Result<Array>,
-        into: fn(&mut Generator, &Array) -> numers::Result<()>,
+        into: fn(&mut Generator, ArrayMut<'_>) -> numers::Result<()>,
     ) -> PyResult<Py<PyAny>> {
         let dt = dtype.map(to_dtype).transpose()?.unwrap_or(DType::F64);
         if let Some(o) = out {
             let a = out_array(&o, size, dt)?;
-            self.run(py, op, |g| into(g, &a))?;
+            self.run(py, op, |g| into(g, shared_mut(&a)))?;
             return Ok(o.into_any().unbind());
         }
         self.draw(py, op, size, move |g, s| new(g, s.unwrap_or(&[]), dt))
@@ -1279,7 +1281,7 @@ impl PyGenerator {
     #[pyo3(signature = (x, axis=0))]
     fn shuffle(&self, py: Python<'_>, x: &Obj<'_>, axis: isize) -> PyResult<()> {
         if let Some(a) = in_place(x)? {
-            return self.run(py, "shuffle", |g| g.shuffle(&a, axis));
+            return self.run(py, "shuffle", |g| g.shuffle(shared_mut(&a), axis));
         }
         if axis != 0 {
             return Err(PyNotImplementedError::new_err(
@@ -1302,7 +1304,9 @@ impl PyGenerator {
     ) -> PyResult<Py<PyAny>> {
         let a = to_array_kept(x, None)?.0;
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
-        let r = self.run(py, "permuted", |g| g.permuted(&a, axis, o.as_ref()))?;
+        let r = self.run(py, "permuted", |g| {
+            g.permuted(&a, axis, o.as_ref().map(shared_mut))
+        })?;
         result(py, r, out)
     }
 
@@ -1324,7 +1328,9 @@ impl PyGenerator {
         let dt = dtype.map(to_dtype).transpose()?.unwrap_or(DType::F64);
         if let Some(o) = out {
             let a = out_array(&o, size, dt)?;
-            self.run(py, "standard_gamma", |g| g.standard_gamma_into(k.p(), &a))?;
+            self.run(py, "standard_gamma", |g| {
+                g.standard_gamma_into(k.p(), shared_mut(&a))
+            })?;
             return Ok(o.into_any().unbind());
         }
         self.draw(py, "standard_gamma", size, move |g, s| match dt {

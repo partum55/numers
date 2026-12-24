@@ -15,6 +15,7 @@ use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::{check_len, native, parse_order, sized, to_array};
 use crate::dtype::to_dtype;
 use crate::error::{check_imaginary, deprecated, guard, guard_sized, guard_view};
+use crate::ffi::shared_mut;
 use crate::scalar::{Operand, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -41,7 +42,7 @@ pub fn into_out(py: Python<'_>, r: Array, out: Option<Bound<'_, PyArray>>) -> Py
     if let Some(o) = &out {
         let dst = o.borrow().inner.clone();
         no_numbers_in_text(r.dtype(), o)?;
-        guard(py, "out", || numers::ufunc::assign(&dst, &r))?;
+        guard(py, "out", || numers::ufunc::assign(shared_mut(&dst), &r))?;
     }
     result(py, r, out)
 }
@@ -101,7 +102,7 @@ fn reduce(
         keepdims,
         ddof,
         dtype: dtype_opt(dtype)?,
-        out: o.as_ref(),
+        out: o.as_ref().map(shared_mut),
         initial,
         where_: mask.as_ref(),
     };
@@ -153,7 +154,7 @@ pub fn write_out(
         )));
     };
     guard(py, op, || {
-        numers::reporting_casts("cast", || numers::ufunc::assign(&dst, &r))
+        numers::reporting_casts("cast", || numers::ufunc::assign(shared_mut(&dst), &r))
     })
 }
 
@@ -495,7 +496,7 @@ macro_rules! moment {
                     keepdims,
                     ddof,
                     dtype: dtype_opt(dtype)?,
-                    out: o.as_ref(),
+                    out: o.as_ref().map(shared_mut),
                     where_: mask.as_ref(),
                     ..Default::default()
                 };
@@ -546,7 +547,7 @@ macro_rules! arg_extreme {
                 }
                 let opts = ReduceOptions {
                     keepdims,
-                    out: o.as_ref(),
+                    out: o.as_ref().map(shared_mut),
                     ..Default::default()
                 };
                 let ndim = a.ndim();
@@ -566,7 +567,7 @@ macro_rules! arg_extreme {
                         };
                         let opts = ReduceOptions {
                             keepdims: false,
-                            out: one.as_ref(),
+                            out: one.as_ref().map(shared_mut),
                             ..opts
                         };
                         let r = numers::reduce::reduce_with(
@@ -629,7 +630,7 @@ macro_rules! cumulative {
                     check_imaginary(slf.py(), a.dtype(), d)?;
                 }
                 let r = guard(slf.py(), $op, || {
-                    numers::reporting_casts($op, || $f(&a, axis, dtype, o.as_ref()))
+                    numers::reporting_casts($op, || $f(&a, axis, dtype, o.as_ref().map(shared_mut)))
                 })?;
                 result(slf.py(), r, out)
             }
@@ -693,8 +694,8 @@ impl PyArray {
         let a = ordered(inner(slf), order)?;
         let (kind, descending) = sort_args(kind, order, stable, descending)?;
         guard_sized(slf.py(), "sort", a.len(), || match descending {
-            true => numers::sort::sort_descending_in_place(&a, axis, kind),
-            false => a.sort_in_place(axis, kind),
+            true => numers::sort::sort_descending_in_place(shared_mut(&a), axis, kind),
+            false => shared_mut(&a).sort_in_place(axis, kind),
         })
     }
 
@@ -732,7 +733,7 @@ impl PyArray {
     ) -> PyResult<()> {
         let (a, kth) = (ordered(inner(slf), order)?, kth_of(kth, kind)?);
         guard_sized(slf.py(), "partition", a.len(), || {
-            a.partition_in_place(&kth, axis)
+            shared_mut(&a).partition_in_place(&kth, axis)
         })
     }
 
@@ -812,7 +813,7 @@ impl PyArray {
             a.clip(
                 lo.as_ref().map(|l| l.input(None)),
                 hi.as_ref().map(|h| h.input(None)),
-                o.as_ref(),
+                o.as_ref().map(shared_mut),
             )
         })?;
         match r {
@@ -1010,7 +1011,7 @@ impl PyArray {
         let vals = to_array(values, Some(a.dtype()))?.0;
         let mode = index_mode(mode)?;
         guard_sized(slf.py(), "put", a.len(), || {
-            numers::manip::put(&a, &idx, &vals, mode)
+            numers::manip::put(shared_mut(&a), &idx, &vals, mode)
         })
     }
 
@@ -1111,7 +1112,7 @@ impl PyArray {
         let key = [numers::index::IndexItem::Ellipsis];
         let values = crate::convert::assigned(py, &a, &key, val, dtype)?;
         guard(py, "setfield", || {
-            numers::structured::setfield(&a, &values, dtype, offset)
+            numers::structured::setfield(shared_mut(&a), &values, dtype, offset)
         })?;
         slf.borrow().write_back(py)
     }
@@ -1129,7 +1130,9 @@ impl PyArray {
                 "array to be byte-swapped is read-only",
             ));
         }
-        guard(py, "byteswap", || numers::manip::byteswap_in_place(&a))?;
+        guard(py, "byteswap", || {
+            numers::manip::byteswap_in_place(shared_mut(&a))
+        })?;
         Ok(slf.clone().into_any().unbind())
     }
 
@@ -1208,7 +1211,7 @@ impl PyArray {
         let r = to_array(r, None)?.0;
         let a = inner(slf);
         guard(slf.py(), "matmul", || {
-            numers::reporting_casts("matmul", || numers::ufunc::assign(&a, &r))
+            numers::reporting_casts("matmul", || numers::ufunc::assign(shared_mut(&a), &r))
         })
     }
 

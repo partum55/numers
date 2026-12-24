@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 
 use crate::Array;
+use crate::array::ArrayMut;
 use crate::create::{
     Space, cast_checked_array, cast_into_array, copy_same_dtype, empty_like, fill_scalar_in_place,
     intp_from_isize, linspace_arrays, vec_from_scalars,
@@ -234,7 +235,7 @@ pub(crate) fn mask_assign(dst: &Array, m: &Array, value: &Array) -> Result<bool>
     let flat = reshape(dst, &[dst.len()], Order::C, Some(false))?;
     with_item!(dst.dtype(), T => {
         let v = value.as_slice::<T>().ok_or(Error::ShapeMismatch)?;
-        flat.for_each_row_mut::<T>(0, |_, d| match v {
+        flat.update_rows::<T>(0, |_, d| match v {
             [one] => mask::fill(d, mb, block, *one),
             _ => mask::place(d, mb, block, v),
         })?;
@@ -260,7 +261,13 @@ fn detach_if_shares(dst: &Array, src: &Array) -> Result<Array> {
 
 /// Copies and casts `src` into `dst`, broadcasting `src` and optionally masking via `where_`
 /// (`numpy.copyto`). Guards against memory overlap and checks `casting`.
-pub fn copyto(dst: &Array, src: &Array, casting: Casting, where_: Option<&Array>) -> Result<()> {
+pub fn copyto(
+    dst: ArrayMut<'_>,
+    src: &Array,
+    casting: Casting,
+    where_: Option<&Array>,
+) -> Result<()> {
+    let dst = dst.get();
     check_writable(dst)?;
     if src.dtype() != dst.dtype() && !can_cast(src.dtype(), dst.dtype(), casting) {
         return Err(Error::CastError {
@@ -305,7 +312,7 @@ pub fn copyto(dst: &Array, src: &Array, casting: Casting, where_: Option<&Array>
         safe_mask.map_ternary_into::<RawBool, T, T, T>(
             &safe_src,
             dst,
-            dst,
+            ArrayMut::alias(dst),
             |m, s, d| if bool::from(m) { s } else { d },
         )
     })
@@ -313,13 +320,14 @@ pub fn copyto(dst: &Array, src: &Array, casting: Casting, where_: Option<&Array>
 
 /// Convenience wrapper for [`copyto`] with a [`Scalar`] source.
 pub fn copyto_scalar(
-    dst: &Array,
+    dst: ArrayMut<'_>,
     src: Scalar,
     casting: Casting,
     where_: Option<&Array>,
 ) -> Result<()> {
+    let dst = dst.get();
     let arr = Array::from_scalar(src)?;
-    copyto(dst, &arr, casting, where_)
+    copyto(ArrayMut::alias(dst), &arr, casting, where_)
 }
 
 fn satisfies_copy_order(a: &Array, order: CopyOrder) -> bool {
@@ -986,7 +994,8 @@ pub fn byteswap(a: &Array) -> Result<Array> {
 }
 
 /// [`byteswap`] in place.
-pub fn byteswap_in_place(a: &Array) -> Result<()> {
+pub fn byteswap_in_place(a: ArrayMut<'_>) -> Result<()> {
+    let a = a.get();
     check_writable(a)?;
     copy_same_dtype(a, &byteswap(a)?)
 }
@@ -1110,7 +1119,8 @@ pub fn trim_zeros(a: &Array, axes: &[usize], front: bool, back: bool) -> Result<
 
 /// Fills the main diagonal of `a` (`ndim >= 2`) cyclically with values from `val`
 /// (`numpy.fill_diagonal`).
-pub fn fill_diagonal(a: &Array, val: &Array, wrap: bool) -> Result<()> {
+pub fn fill_diagonal(a: ArrayMut<'_>, val: &Array, wrap: bool) -> Result<()> {
+    let a = a.get();
     let shape = a.shape();
     let ndim = shape.len();
     if ndim < 2 {
@@ -1153,7 +1163,7 @@ pub fn fill_diagonal(a: &Array, val: &Array, wrap: bool) -> Result<()> {
         while r < rows {
             let count = (rows - r).min(cols);
             for i in 0..count {
-                a.set_scalar(&[r + i, i], vals[k % vals.len()])?;
+                a.write_scalar(&[r + i, i], vals[k % vals.len()])?;
                 k += 1;
             }
             if !wrap {
@@ -1168,15 +1178,16 @@ pub fn fill_diagonal(a: &Array, val: &Array, wrap: bool) -> Result<()> {
     let mut coord = vec![0usize; ndim];
     for i in 0..count {
         coord.fill(i);
-        a.set_scalar(&coord, vals[i % vals.len()])?;
+        a.write_scalar(&coord, vals[i % vals.len()])?;
     }
     Ok(())
 }
 
 /// Convenience wrapper for [`fill_diagonal`] with a [`Scalar`] value.
-pub fn fill_diagonal_scalar(a: &Array, val: Scalar, wrap: bool) -> Result<()> {
+pub fn fill_diagonal_scalar(a: ArrayMut<'_>, val: Scalar, wrap: bool) -> Result<()> {
+    let a = a.get();
     let arr = Array::from_scalar(val)?;
-    fill_diagonal(a, &arr, wrap)
+    fill_diagonal(ArrayMut::alias(a), &arr, wrap)
 }
 
 /// Indices of non-zero elements, one row per non-zero coordinate (`numpy.argwhere`).
@@ -1417,7 +1428,7 @@ pub fn select_with(conds: &[Array], choices: &[Array], default: &Array) -> Resul
     // so that the first condition that holds wins.
     let out = b_default.try_copy(Order::C)?;
     for (cond, choice) in b_conds.iter().zip(&b_choices).rev() {
-        copyto(&out, choice, Casting::No, Some(cond))?;
+        copyto(ArrayMut::alias(&out), choice, Casting::No, Some(cond))?;
     }
     Ok(out)
 }
@@ -1467,7 +1478,8 @@ fn values_for(a: &Array, vals: &Array) -> Result<Vec<Scalar>> {
 
 /// Replaces specified flat elements of `a` with `vals` cyclically (`numpy.put`). Without values
 /// nothing changes.
-pub fn put(a: &Array, ind: &Array, vals: &Array, mode: IndexMode) -> Result<()> {
+pub fn put(a: ArrayMut<'_>, ind: &Array, vals: &Array, mode: IndexMode) -> Result<()> {
+    let a = a.get();
     check_writable(a)?;
     let flat_ind = read_indices_i64(ind)?;
     // Numbers into a C-contiguous array: the values cast once into a C-contiguous array, then
@@ -1520,19 +1532,21 @@ pub fn put(a: &Array, ind: &Array, vals: &Array, mode: IndexMode) -> Result<()> 
     let mut coord = vec![0usize; a.ndim()];
     for (k, &pos) in resolved.iter().enumerate() {
         flat_to_coord(pos, a.shape(), &mut coord);
-        a.set_scalar(&coord, v[k % v.len()])?;
+        a.write_scalar(&coord, v[k % v.len()])?;
     }
     Ok(())
 }
 
 /// Convenience wrapper for [`put`] with a [`Scalar`] value.
-pub fn put_scalar(a: &Array, ind: &Array, val: Scalar, mode: IndexMode) -> Result<()> {
+pub fn put_scalar(a: ArrayMut<'_>, ind: &Array, val: Scalar, mode: IndexMode) -> Result<()> {
+    let a = a.get();
     let arr = Array::from_scalar(val)?;
-    put(a, ind, &arr, mode)
+    put(ArrayMut::alias(a), ind, &arr, mode)
 }
 
 /// Changes elements of `a` based on conditional `mask` and `vals` (`numpy.place`).
-pub fn place(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
+pub fn place(a: ArrayMut<'_>, mask: &Array, vals: &Array) -> Result<()> {
+    let a = a.get();
     check_writable(a)?;
     if mask.len() != a.len() {
         return Err(Error::value("place: mask and data must be the same size"));
@@ -1562,7 +1576,7 @@ pub fn place(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
         with_item!(a.dtype(), T => {
             let vs = v.as_slice::<T>().expect("C order");
             if let [one] = vs {
-                flat.for_each_row_mut::<T>(0, |_, d| mask::fill(d, mb, 1, *one))?;
+                flat.update_rows::<T>(0, |_, d| mask::fill(d, mb, 1, *one))?;
                 return Ok(());
             }
             let src: Cow<[T]> = if vs.len() >= count {
@@ -1570,7 +1584,7 @@ pub fn place(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
             } else {
                 Cow::Owned(vs.iter().cycle().take(count).copied().collect())
             };
-            flat.for_each_row_mut::<T>(0, |_, d| mask::place(d, mb, 1, &src))?;
+            flat.update_rows::<T>(0, |_, d| mask::place(d, mb, 1, &src))?;
         });
         return Ok(());
     }
@@ -1586,7 +1600,7 @@ pub fn place(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
                 err = Some(Error::value("Cannot insert from an empty array!"));
                 return;
             }
-            if let Err(e) = a.set_scalar(coord, v[k % v.len()]) {
+            if let Err(e) = a.write_scalar(coord, v[k % v.len()]) {
                 err = Some(e);
             }
             k += 1;
@@ -1600,7 +1614,8 @@ pub fn place(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
 
 /// Changes elements of `a` based on `mask` and `vals`, indexing `vals` by flat position
 /// (`numpy.putmask`).
-pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
+pub fn putmask(a: ArrayMut<'_>, mask: &Array, vals: &Array) -> Result<()> {
+    let a = a.get();
     check_writable(a)?;
     let b_mask = if mask.ndim() == 0 {
         mask.broadcast_to(a.shape())?
@@ -1633,7 +1648,7 @@ pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
         let flat = reshape(a, &[a.len()], Order::C, Some(false))?;
         with_item!(a.dtype(), T => {
             let vs = v.as_slice::<T>().expect("C order");
-            flat.for_each_row_mut::<T>(0, |_, d| mask::blend(d, mb, vs))?;
+            flat.update_rows::<T>(0, |_, d| mask::blend(d, mb, vs))?;
         });
         return Ok(());
     }
@@ -1648,7 +1663,7 @@ pub fn putmask(a: &Array, mask: &Array, vals: &Array) -> Result<()> {
             return;
         }
         if s.to_bool()
-            && let Err(e) = a.set_scalar(coord, v[k % v.len()])
+            && let Err(e) = a.write_scalar(coord, v[k % v.len()])
         {
             err = Some(e);
         }
@@ -1737,7 +1752,8 @@ fn along_coords(b_idx: &Array, ax: usize, sh: &[usize], shape: &[usize]) -> Resu
 }
 
 /// Puts values into `a` along `axis` at 1-D slices specified by `idx` (`numpy.put_along_axis`).
-pub fn put_along_axis(a: &Array, idx: &Array, vals: &Array, axis: isize) -> Result<()> {
+pub fn put_along_axis(a: ArrayMut<'_>, idx: &Array, vals: &Array, axis: isize) -> Result<()> {
+    let a = a.get();
     check_writable(a)?;
     check_along_axis(idx)?;
     let ndim = a.ndim();
@@ -1922,7 +1938,7 @@ pub fn packbits(a: &Array, axis: Option<isize>, order: BitOrder) -> Result<Array
         packed_rows.push(packed);
     })?;
     let mut row_idx = 0usize;
-    out.for_each_row_mut::<u8>(ax as isize, |_, row| {
+    out.update_rows::<u8>(ax as isize, |_, row| {
         row.copy_from_slice(&packed_rows[row_idx]);
         row_idx += 1;
     })?;
@@ -1983,7 +1999,7 @@ pub fn unpackbits(
         unpacked_rows.push(unpacked);
     })?;
     let mut row_idx = 0usize;
-    out.for_each_row_mut::<u8>(ax as isize, |_, row| {
+    out.update_rows::<u8>(ax as isize, |_, row| {
         row.copy_from_slice(&unpacked_rows[row_idx]);
         row_idx += 1;
     })?;
@@ -2028,7 +2044,7 @@ mod tests {
         let dst = Array::zeros(DType::F64, &[2, 3], Order::C).unwrap();
         let src = Array::from_vec(vec![1i32, 2, 3], &[3]).unwrap();
         let mask = Array::from_vec(vec![RawBool(1), RawBool(0), RawBool(1)], &[3]).unwrap();
-        copyto(&dst, &src, Casting::SameKind, Some(&mask)).unwrap();
+        copyto(ArrayMut::alias(&dst), &src, Casting::SameKind, Some(&mask)).unwrap();
         assert_eq!(
             dst.to_vec::<f64>().unwrap(),
             vec![1.0, 0.0, 3.0, 1.0, 0.0, 3.0]
@@ -2036,14 +2052,14 @@ mod tests {
 
         // Casting check rejects unsafe complex -> real under SameKind, allows under Unsafe.
         let c = Array::from_vec(vec![Complex::new(5.0f64, 2.0)], &[]).unwrap();
-        assert!(copyto(&dst, &c, Casting::SameKind, None).is_err());
-        copyto(&dst, &c, Casting::Unsafe, None).unwrap();
+        assert!(copyto(ArrayMut::alias(&dst), &c, Casting::SameKind, None).is_err());
+        copyto(ArrayMut::alias(&dst), &c, Casting::Unsafe, None).unwrap();
         assert_eq!(dst.to_vec::<f64>().unwrap(), vec![5.0; 6]);
 
         // Overlap safety: copy reversed slice onto forward array.
         let seq = Array::from_vec(vec![1.0f64, 2.0, 3.0, 4.0], &[4]).unwrap();
         let rev = seq.slice(0, 3, -1, 4).unwrap();
-        copyto(&seq, &rev, Casting::No, None).unwrap();
+        copyto(ArrayMut::alias(&seq), &rev, Casting::No, None).unwrap();
         assert_eq!(seq.to_vec::<f64>().unwrap(), vec![4.0, 3.0, 2.0, 1.0]);
 
         // Read-only and broadcast internal overlap rejected.
@@ -2051,11 +2067,19 @@ mod tests {
             .unwrap()
             .broadcast_to(&[2, 2])
             .unwrap();
-        assert!(copyto_scalar(&bcast, Scalar::F64(2.0), Casting::Safe, None).is_err());
+        assert!(
+            copyto_scalar(
+                ArrayMut::alias(&bcast),
+                Scalar::F64(2.0),
+                Casting::Safe,
+                None
+            )
+            .is_err()
+        );
         let mut ro = seq.clone();
         ro.set_read_only();
         assert_eq!(
-            copyto_scalar(&ro, Scalar::F64(0.0), Casting::Safe, None).unwrap_err(),
+            copyto_scalar(ArrayMut::alias(&ro), Scalar::F64(0.0), Casting::Safe, None).unwrap_err(),
             Error::ReadOnly
         );
     }
@@ -2174,14 +2198,14 @@ mod tests {
         let mask =
             Array::from_vec(vec![RawBool(1), RawBool(0), RawBool(1), RawBool(0)], &[4]).unwrap();
         let rev_vals = arr.slice(0, 3, -1, 4).unwrap();
-        place(&arr, &mask, &rev_vals).unwrap();
+        place(ArrayMut::alias(&arr), &mask, &rev_vals).unwrap();
         assert_eq!(arr.to_vec::<f64>().unwrap(), vec![4.0, 2.0, 3.0, 4.0]);
 
-        putmask(&arr, &mask, &f64_arr(vec![8.0, 9.0], &[2])).unwrap();
+        putmask(ArrayMut::alias(&arr), &mask, &f64_arr(vec![8.0, 9.0], &[2])).unwrap();
         assert_eq!(arr.to_vec::<f64>().unwrap(), vec![8.0, 2.0, 8.0, 4.0]);
 
         put(
-            &arr,
+            ArrayMut::alias(&arr),
             &Array::from_vec(vec![-1i64, 1], &[2]).unwrap(),
             &f64_arr(vec![5.0], &[1]),
             IndexMode::Raise,
@@ -2193,12 +2217,12 @@ mod tests {
         let ix_arr = Array::from_vec(vec![1i64, 0], &[2, 1]).unwrap();
         let tk = take_along_axis(&m, &ix_arr, Some(1)).unwrap();
         assert_eq!(tk.to_vec::<f64>().unwrap(), vec![1.0, 2.0]);
-        put_along_axis(&m, &ix_arr, &f64_arr(vec![-1.0], &[1]), 1).unwrap();
+        put_along_axis(ArrayMut::alias(&m), &ix_arr, &f64_arr(vec![-1.0], &[1]), 1).unwrap();
         assert_eq!(m.to_vec::<f64>().unwrap(), vec![0.0, -1.0, -1.0, 3.0]);
 
         let diag_m = Array::zeros(DType::I32, &[3, 3], Order::C).unwrap();
         fill_diagonal(
-            &diag_m,
+            ArrayMut::alias(&diag_m),
             &Array::from_vec(vec![7i32, 8], &[2]).unwrap(),
             false,
         )
@@ -2245,10 +2269,10 @@ mod tests {
 
         // 64D copyto with broadcasting & where mask
         let s64 = [1usize; MAX_NDIM];
-        let dst64 = Array::zeros(DType::C128, &s64, Order::C).unwrap();
+        let mut dst64 = Array::zeros(DType::C128, &s64, Order::C).unwrap();
         let src64 = Array::from_scalar(Scalar::C64(Complex::new(2.0, -3.0))).unwrap();
         let m64 = Array::from_vec(vec![RawBool(1)], &s64).unwrap();
-        copyto(&dst64, &src64, Casting::Safe, Some(&m64)).unwrap();
+        copyto(dst64.writer().unwrap(), &src64, Casting::Safe, Some(&m64)).unwrap();
         assert_eq!(
             dst64.get_scalar(&[0; 64]).unwrap(),
             Scalar::C128(Complex::new(2.0, -3.0))

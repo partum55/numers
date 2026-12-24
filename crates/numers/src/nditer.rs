@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use crate::array::Array;
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, Operand, can_cast, result_type};
 use crate::error::{Error, Result};
 use crate::layout::{CopyOrder, MAX_NDIM, Order};
@@ -232,7 +233,8 @@ struct BufferedOp {
 ///
 /// let a = Array::from_vec(vec![1_i64, 2, 3, 4], &[2, 2])?.t();
 /// let op = OpSpec { array: Some(a), flags: flag::READONLY, dtype: None, axes: None };
-/// let mut it = NdIter::new(vec![op], &IterOptions::default())?;
+/// // SAFETY: no slice of the operands is taken.
+/// let mut it = unsafe { NdIter::new(vec![op], &IterOptions::default()) }?;
 /// let mut seen = Vec::new();
 /// loop {
 ///     seen.push(it.value(0)?.get_scalar(&[])?.to_f64().unwrap());
@@ -728,7 +730,13 @@ fn memory_order(axes: &[Axis]) -> Vec<usize> {
 
 impl NdIter {
     /// An iterator over `specs`, which stands at its first element.
-    pub fn new(specs: Vec<OpSpec>, options: &IterOptions) -> Result<Self> {
+    ///
+    /// # Safety
+    /// The iterator writes into its operands and buffers as it moves and closes, and hands out
+    /// arrays over that memory. As long as it is used: no reference into it may be alive (from
+    /// [`Array::as_slice`] or anything else that borrows elements), and no other thread may read
+    /// or write the elements it writes.
+    pub unsafe fn new(specs: Vec<OpSpec>, options: &IterOptions) -> Result<Self> {
         let flags = options.flags;
         if specs.is_empty() {
             return Err(Error::value("Must provide at least one operand"));
@@ -962,7 +970,7 @@ impl NdIter {
             Some(a) if d.force_copy || d.cast && (copies || !d.write && a.ndim() == 0) => {
                 op.array = self.new_array(dtype, map, Some(a.shape()))?;
                 if d.read {
-                    copyto(&op.array, &a, Casting::Unsafe, None)?;
+                    copyto(ArrayMut::alias(&op.array), &a, Casting::Unsafe, None)?;
                 }
                 if d.write {
                     op.writeback = Some(a);
@@ -1296,7 +1304,7 @@ impl NdIter {
         }
         for (k, op) in self.ops.iter().enumerate().filter(|(_, op)| op.read) {
             for (from, to, _) in self.transfers(k)? {
-                copyto(&to, &from, Casting::Unsafe, None)
+                copyto(ArrayMut::alias(&to), &from, Casting::Unsafe, None)
                     .map_err(|e| cast_failure(e, op.array.dtype(), op.dtype))?;
             }
         }
@@ -1318,7 +1326,7 @@ impl NdIter {
                     _ => None,
                 };
                 let mask = mask.map(|m| m.reshape(from.shape()).unwrap_or(m));
-                copyto(&to, &from, Casting::Unsafe, mask.as_ref())
+                copyto(ArrayMut::alias(&to), &from, Casting::Unsafe, mask.as_ref())
                     .map_err(|e| cast_failure(e, op.dtype, op.array.dtype()))?;
             }
         }
@@ -1830,7 +1838,7 @@ impl NdIter {
         }
         for op in &mut self.ops {
             if let Some(to) = op.writeback.take() {
-                copyto(&to, &op.array, Casting::Unsafe, None)?;
+                copyto(ArrayMut::alias(&to), &op.array, Casting::Unsafe, None)?;
             }
         }
         Ok(())
@@ -1961,7 +1969,8 @@ fn mark_overlaps(drafts: &mut [Draft]) {
 ///
 /// let a = Array::from_vec(vec![1_i64, 2, 3, 4], &[2, 2])?;
 /// let specs = vec![OpSpec::new(Some(a))];
-/// let mut its = nested(specs, &[vec![0], vec![1]], &IterOptions::default())?;
+/// // SAFETY: no slice of the operands is taken.
+/// let mut its = unsafe { nested(specs, &[vec![0], vec![1]], &IterOptions::default()) }?;
 /// let mut seen = Vec::new();
 /// while its.next(0)? {
 ///     while its.next(1)? {
@@ -2062,7 +2071,14 @@ impl Nested {
 
 /// `numpy.nested_iters`: iterators for nested loops, outermost first, each over the axes of the
 /// operands in one of `axes`.
-pub fn nested(specs: Vec<OpSpec>, axes: &[Vec<isize>], options: &IterOptions) -> Result<Nested> {
+///
+/// # Safety
+/// As for [`NdIter::new`].
+pub unsafe fn nested(
+    specs: Vec<OpSpec>,
+    axes: &[Vec<isize>],
+    options: &IterOptions,
+) -> Result<Nested> {
     if axes.len() < 2 {
         return Err(Error::value(
             "axes must have at least 2 entries for nested iteration",
@@ -2122,7 +2138,8 @@ pub fn nested(specs: Vec<OpSpec>, axes: &[Vec<isize>], options: &IterOptions) ->
         if level == 0 && outer.iter().all(|s| s.flags & ALLOCATE != 0) {
             opts.shape = Some(vec![-1; own.len()]);
         }
-        let mut it = NdIter::new(specs, &opts)?;
+        // SAFETY: the caller's promise for `nested` covers each of its levels.
+        let mut it = unsafe { NdIter::new(specs, &opts) }?;
         opts.shape = None;
         if level == 0 {
             for (k, spec) in outer.iter_mut().enumerate() {
@@ -2184,14 +2201,16 @@ mod tests {
         let a = arange(&[2, 3, 4]);
         let back = a.slice(1, 2, -1, 3).unwrap().permute(&[2, 0, 1]).unwrap();
         let mut it =
-            NdIter::new(vec![op(Some(back.clone()), READONLY, None)], &options(0)).unwrap();
+            unsafe { NdIter::new(vec![op(Some(back.clone()), READONLY, None)], &options(0)) }
+                .unwrap();
         assert_eq!((it.ndim(), it.shape()), (1, vec![24]));
         let flat: Vec<f64> = collect(&mut it).concat();
         assert_eq!(flat, (0..24).map(f64::from).collect::<Vec<_>>());
 
         // The multi-index and the C index still count from the operand's first element.
         let flags = options(MULTI_INDEX | C_INDEX);
-        let mut it = NdIter::new(vec![op(Some(back.clone()), READONLY, None)], &flags).unwrap();
+        let mut it =
+            unsafe { NdIter::new(vec![op(Some(back.clone()), READONLY, None)], &flags) }.unwrap();
         loop {
             let at = it.multi_index().unwrap();
             assert_eq!(
@@ -2222,7 +2241,8 @@ mod tests {
             base.slice(1, 5, -2, 3).unwrap().t(),
         ];
         for a in &views {
-            let mut plain = NdIter::new(vec![op(Some(a.clone()), READONLY, None)], &options(0));
+            let mut plain =
+                unsafe { NdIter::new(vec![op(Some(a.clone()), READONLY, None)], &options(0)) };
             let want = collect(plain.as_mut().unwrap()).concat();
             for buffersize in [0, 1, 2, 7, 16, 1000] {
                 for extra in [0, EXTERNAL_LOOP, EXTERNAL_LOOP | GROW_INNER, RANGED] {
@@ -2232,7 +2252,7 @@ mod tests {
                     };
                     for dtype in [DType::I64, DType::F64] {
                         let spec = op(Some(a.clone()), READONLY, Some(dtype));
-                        let mut it = NdIter::new(vec![spec], &opts).unwrap();
+                        let mut it = unsafe { NdIter::new(vec![spec], &opts) }.unwrap();
                         assert_eq!(collect(&mut it).concat(), want);
                         if extra == RANGED {
                             it.set_range(7, 20).unwrap();
@@ -2247,11 +2267,10 @@ mod tests {
                     ..options(BUFFERED | EXTERNAL_LOOP)
                 };
                 let spec = op(Some(target.clone()), READWRITE, Some(DType::F32));
-                let mut it = NdIter::new(vec![spec], &opts).unwrap();
+                let mut it = unsafe { NdIter::new(vec![spec], &opts) }.unwrap();
                 loop {
                     let v = it.value(0).unwrap();
-                    v.for_each_strided_mut::<f32>(|x| *x = 2.0 * *x + 1.0)
-                        .unwrap();
+                    v.update_each::<f32>(|x| *x = 2.0 * *x + 1.0).unwrap();
                     if !it.advance().unwrap() {
                         break;
                     }
@@ -2292,7 +2311,7 @@ mod tests {
                         ..options(BUFFERED | REDUCE_OK | extra)
                     };
                     let input = op(Some(a.clone()), READONLY, Some(DType::F64));
-                    let mut it = NdIter::new(vec![input, out], &opts).unwrap();
+                    let mut it = unsafe { NdIter::new(vec![input, out], &opts) }.unwrap();
                     loop {
                         let (x, y) = (it.value(0).unwrap(), it.value(1).unwrap());
                         let n = x.len();
@@ -2304,7 +2323,7 @@ mod tests {
                             let (x, y) = (at(&x, i), at(&y, i));
                             let get = |v: &Array| v.get_scalar(&[]).unwrap().to_f64().unwrap();
                             let sum = get(&x) + get(&y);
-                            y.set_scalar(&[], Scalar::F64(sum)).unwrap();
+                            y.write_scalar(&[], Scalar::F64(sum)).unwrap();
                         }
                         if !it.advance().unwrap() {
                             break;
@@ -2337,7 +2356,7 @@ mod tests {
             op(Some(b.clone()), READONLY, None),
             op(None, WRITEONLY | ALLOCATE, None),
         ];
-        let it = NdIter::new(specs, &options(0)).unwrap();
+        let it = unsafe { NdIter::new(specs, &options(0)) }.unwrap();
         let out = it.operand(2);
         assert_eq!(out.shape(), [3, 2]);
         assert!(out.is_f_contiguous());
@@ -2349,8 +2368,8 @@ mod tests {
             ..options(0)
         };
         let spec = op(Some(b.clone()), READWRITE | UPDATEIFCOPY, Some(DType::I32));
-        let mut it = NdIter::new(vec![spec], &opts).unwrap();
-        it.operand(0).set_scalar(&[0], Scalar::I32(9)).unwrap();
+        let mut it = unsafe { NdIter::new(vec![spec], &opts) }.unwrap();
+        it.operand(0).write_scalar(&[0], Scalar::I32(9)).unwrap();
         assert!(it.has_writeback());
         assert_eq!(b.to_vec::<f32>().unwrap(), [0.5, 1.5]);
         it.close().unwrap();
@@ -2358,7 +2377,7 @@ mod tests {
 
         let x = arange(&[2, 3, 2]);
         let spec = vec![op(Some(x), READONLY, None)];
-        let mut its = nested(spec, &[vec![1], vec![2, 0]], &options(0)).unwrap();
+        let mut its = unsafe { nested(spec, &[vec![1], vec![2, 0]], &options(0)) }.unwrap();
         its.advance(0).unwrap();
         let inner = its.level_mut(1).unwrap();
         assert_eq!(collect(inner).concat(), [2.0, 3.0, 8.0, 9.0]);
@@ -2374,7 +2393,7 @@ mod tests {
     fn default_op_flags_and_a_buffered_remove_multi_index() {
         let specs = vec![OpSpec::new(Some(arange(&[2, 3]))), OpSpec::new(None)];
         let flags = options(BUFFERED | DELAY_BUFALLOC | MULTI_INDEX);
-        let mut it = NdIter::new(specs, &flags).unwrap();
+        let mut it = unsafe { NdIter::new(specs, &flags) }.unwrap();
         assert!(!it.is_writeable(0) && it.is_writeable(1));
         it.reset().unwrap();
         it.remove_multi_index().unwrap();
@@ -2401,7 +2420,7 @@ mod tests {
                     };
                     let out = op(Some(sum.clone()), READWRITE, None);
                     let specs = vec![op(Some(a.clone()), READONLY, None), out];
-                    let mut it = NdIter::new(specs, &opts).unwrap();
+                    let mut it = unsafe { NdIter::new(specs, &opts) }.unwrap();
                     it.set_range(start, end).unwrap();
                     loop {
                         let (x, y) = (it.value(0).unwrap(), it.value(1).unwrap());
@@ -2411,7 +2430,7 @@ mod tests {
                             let y = y.view(i * step(&y), &[], &[]).unwrap();
                             let get = |v: &Array| v.get_scalar(&[]).unwrap().to_f64().unwrap();
                             let total = (get(&x) + get(&y)) as i64;
-                            y.set_scalar(&[], Scalar::I64(total)).unwrap();
+                            y.write_scalar(&[], Scalar::I64(total)).unwrap();
                         }
                         if !it.advance().unwrap() {
                             break;

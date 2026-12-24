@@ -13,8 +13,12 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyMemoryView, PyTuple};
 
+use numers::index::IndexItem;
+use numers::ma::{MaskedArray, Operand};
 use numers::memmap::NewNpy;
-use numers::{Array, DType, MapMode, Order, Storage};
+use numers::nditer::{IterOptions, Nested, OpSpec};
+use numers::ufunc::Ufunc;
+use numers::{Array, ArrayMut, DType, MapMode, NdIter, Order, Storage};
 
 use crate::array::PyArray;
 use crate::convert::sized;
@@ -353,6 +357,62 @@ unsafe extern "C" fn destroy<T: Managed>(capsule: *mut ffi::PyObject) {
             delete::<T>(ffi::PyCapsule_GetPointer(capsule, T::NAME.as_ptr()).cast());
         }
     }
+}
+
+// numers keeps writes away from memory that safe Rust code shares. Python shares its arrays with
+// NumPy and other objects as a matter of course, so these pass NumPy's behaviour on: a write
+// reaches every view. The kernels copy a source that overlaps their destination, nothing here
+// keeps a slice of elements while another call writes, and two Python threads that write one
+// array race, as they do in NumPy.
+
+/// Write access to an array of Python's.
+pub fn shared_mut(a: &Array) -> ArrayMut<'_> {
+    // SAFETY: see above.
+    unsafe { a.writer_shared() }
+}
+
+pub fn nditer(specs: Vec<OpSpec>, options: &IterOptions) -> numers::Result<NdIter> {
+    // SAFETY: see above.
+    unsafe { NdIter::new(specs, options) }
+}
+
+pub fn nested_iters(
+    specs: Vec<OpSpec>,
+    axes: &[Vec<isize>],
+    options: &IterOptions,
+) -> numers::Result<Nested> {
+    // SAFETY: see above.
+    unsafe { numers::nditer::nested(specs, axes, options) }
+}
+
+pub fn masked_inplace(x: &mut MaskedArray, op: Ufunc, b: Operand<'_>) -> numers::Result<()> {
+    // SAFETY: see above.
+    unsafe { x.apply_inplace_shared(op, b) }
+}
+
+/// `x[key] = value`, where `masked_key` says that `key` came from a masked array.
+pub fn masked_set(
+    x: &mut MaskedArray,
+    key: &[IndexItem],
+    value: Option<&MaskedArray>,
+    masked_key: bool,
+) -> numers::Result<()> {
+    // SAFETY: see above.
+    unsafe {
+        match value {
+            Some(v) if masked_key => x.set_by_masked_key_shared(key, v),
+            _ => x.set_shared(key, value),
+        }
+    }
+}
+
+pub fn masked_putmask(
+    x: &mut MaskedArray,
+    cond: &MaskedArray,
+    values: &MaskedArray,
+) -> numers::Result<()> {
+    // SAFETY: see above.
+    unsafe { x.putmask_shared(cond, values) }
 }
 
 /// How many references `obj` has.

@@ -237,9 +237,11 @@ fn accumulate_outer_at() {
     assert_eq!(o.shape(), &[2, 1, 3]);
     assert_eq!(i64s(&o), vec![1, 2, 3, 2, 4, 6]);
 
-    let t = Array::zeros(DType::I64, &[4], numers::Order::C).unwrap();
+    let mut t = Array::zeros(DType::I64, &[4], numers::Order::C).unwrap();
     let idx = arr(vec![0i64, 0, 2, 0], &[4]);
-    Ufunc::Add.at(&t, &idx, Some(&Arg::Int(5))).unwrap();
+    Ufunc::Add
+        .at(t.writer().unwrap(), &idx, Some(&Arg::Int(5)))
+        .unwrap();
     assert_eq!(i64s(&t), vec![15, 0, 5, 0]);
 }
 
@@ -305,12 +307,12 @@ fn errors() {
     assert!(call(Ufunc::BitwiseAnd, &[Arg::Array(&a), Arg::Array(&a)], None).is_err());
 
     // float result into an int32 `out` is not same_kind
-    let out = Array::zeros(DType::I32, &[3], numers::Order::C).unwrap();
+    let mut out = Array::zeros(DType::I32, &[3], numers::Order::C).unwrap();
     assert!(
         call_with(
             Ufunc::Add,
             &[Arg::Array(&a), Arg::Array(&a)],
-            Some(&out),
+            Some(out.writer().unwrap()),
             None,
             Casting::SameKind
         )
@@ -320,7 +322,12 @@ fn errors() {
     let mut ro = Array::zeros(DType::F64, &[3], numers::Order::C).unwrap();
     ro.set_read_only();
     assert_eq!(
-        call(Ufunc::Add, &[Arg::Array(&a), Arg::Array(&a)], Some(&ro)).unwrap_err(),
+        call(
+            Ufunc::Add,
+            &[Arg::Array(&a), Arg::Array(&a)],
+            Some(ro.writer().unwrap())
+        )
+        .unwrap_err(),
         Error::ReadOnly
     );
 }

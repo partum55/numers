@@ -326,7 +326,7 @@ impl PyNdIter {
             }
         }
         options.shape = itershape.map(axis_list).transpose()?;
-        let it = guard(py, "nditer", move || NdIter::new(specs, &options))?;
+        let it = guard(py, "nditer", move || crate::ffi::nditer(specs, &options))?;
         let ops = operands(py, &it, &objects)?;
         let levels = Py::new(py, Levels(it.into()))?;
         Ok(PyNdIter {
@@ -604,7 +604,7 @@ pub fn nested_iters<'py>(
         options,
     } = parse(op, flags, op_flags, op_dtypes, order, casting, buffersize)?;
     let all = guard(py, "nested_iters", move || {
-        nditer::nested(specs, &axes, &options)
+        crate::ffi::nested_iters(specs, &axes, &options)
     })?;
     let ops = operands(py, all.level(0).map_err(|e| err(py, e))?, &objects)?;
     let depth = all.depth();

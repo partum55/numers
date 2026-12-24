@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::array::Array;
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, Item};
 use crate::error::{Error, Result};
 use crate::layout::{Order, contiguous_strides, resolve_axis};
@@ -240,8 +241,9 @@ pub fn format_float_scientific(x: Scalar, o: &FloatSci) -> Result<String> {
 }
 
 /// `numpy.fix`: rounds toward zero, into `out` if given.
-pub fn fix(x: &Array, out: Option<&Array>) -> Result<Array> {
-    Ok(call(Ufunc::Trunc, &[Arg::Array(x)], out)?.array)
+pub fn fix(x: &Array, out: Option<ArrayMut<'_>>) -> Result<Array> {
+    let out = out.map(ArrayMut::get);
+    Ok(call(Ufunc::Trunc, &[Arg::Array(x)], out.map(ArrayMut::alias))?.array)
 }
 
 /// `numpy.isfortran`: Fortran-contiguous and not also C-contiguous.
@@ -352,7 +354,7 @@ pub fn apply_along_axis(
         let size = out.itemsize();
         let strides = contiguous_strides(r_shape, size, Order::C)?;
         let dst = out.view((i * r.len() * size) as isize, r_shape, &strides)?;
-        copyto(&dst, &r, Casting::Unsafe, None)?;
+        copyto(ArrayMut::alias(&dst), &r, Casting::Unsafe, None)?;
         for k in (0..index.len()).rev() {
             index[k] += 1;
             if index[k] < outer[k] {

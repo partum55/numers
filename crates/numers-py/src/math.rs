@@ -12,6 +12,7 @@ use numers::{Array, DType};
 use crate::array::{PyArray, result};
 use crate::convert::{sized, to_array, to_array_kept};
 use crate::error::{capture, deprecated, guard, signal};
+use crate::ffi::shared_mut;
 use crate::methods::{dtype_opt, write_out};
 use crate::scalar::infer;
 
@@ -228,7 +229,7 @@ pub fn nan_to_num(
     let a = kept(x)?;
     if !copy {
         guard(py, "nan_to_num", || {
-            math_fn::nan_to_num_in_place(&a, nan, posinf, neginf)
+            math_fn::nan_to_num_in_place(shared_mut(&a), nan, posinf, neginf)
         })?;
         return Ok(x.clone().unbind());
     }

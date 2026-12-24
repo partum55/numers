@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 
 use crate::array::Array;
+use crate::array::ArrayMut;
 use crate::datetime::NAT;
 use crate::dtype::{DType, INTP, Item, promote_types};
 use crate::err_state::{FpFlags, report};
@@ -542,7 +543,7 @@ pub fn sort(a: &Array, axis: Option<isize>, kind: SortKind) -> Result<Array> {
             (a.try_copy_with(CopyOrder::K)?, resolved)
         }
     };
-    sort_in_place(&src, ax as isize, kind)?;
+    sort_in_place(ArrayMut::alias(&src), ax as isize, kind)?;
     Ok(src)
 }
 
@@ -552,15 +553,16 @@ fn sorted_native(a: &Array, sort: impl FnOnce(&Array) -> Result<()>) -> Result<(
 }
 
 /// Sorts `a` in place along `axis`.
-pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
+pub fn sort_in_place(a: ArrayMut<'_>, axis: isize, kind: SortKind) -> Result<()> {
+    let a = a.get();
     if !a.dtype().is_native() {
-        return sorted_native(a, |a| sort_in_place(a, axis, kind));
+        return sorted_native(a, |a| sort_in_place(ArrayMut::alias(a), axis, kind));
     }
     if !a.dtype().is_numeric() {
         return crate::element::sort_in_place(a, axis, kind, false);
     }
     with_numeric!(a.dtype(), T => {
-        a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, false))
+        a.update_rows::<T>(axis, |_, row| sort_slice(row, kind, false))
     })
 }
 
@@ -570,21 +572,24 @@ pub fn sort_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
 /// use numers::Array;
 /// use numers::sort::{SortKind, sort_descending_in_place};
 ///
-/// let a = Array::from_vec(vec![1.0, f64::NAN, 3.0], &[3])?;
-/// sort_descending_in_place(&a, -1, SortKind::Quicksort)?;
+/// let mut a = Array::from_vec(vec![1.0, f64::NAN, 3.0], &[3])?;
+/// sort_descending_in_place(a.writer()?, -1, SortKind::Quicksort)?;
 /// let v = a.to_vec::<f64>().unwrap();
 /// assert!(v[..2] == [3.0, 1.0] && v[2].is_nan());
 /// # Ok::<(), numers::Error>(())
 /// ```
-pub fn sort_descending_in_place(a: &Array, axis: isize, kind: SortKind) -> Result<()> {
+pub fn sort_descending_in_place(a: ArrayMut<'_>, axis: isize, kind: SortKind) -> Result<()> {
+    let a = a.get();
     if !a.dtype().is_native() {
-        return sorted_native(a, |a| sort_descending_in_place(a, axis, kind));
+        return sorted_native(a, |a| {
+            sort_descending_in_place(ArrayMut::alias(a), axis, kind)
+        });
     }
     if !a.dtype().is_numeric() {
         return crate::element::sort_in_place(a, axis, kind, true);
     }
     with_numeric!(a.dtype(), T => {
-        a.for_each_row_mut::<T>(axis, |_, row| sort_slice(row, kind, true))
+        a.update_rows::<T>(axis, |_, row| sort_slice(row, kind, true))
     })
 }
 
@@ -685,14 +690,15 @@ pub fn partition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array>
             (a.try_copy_with(CopyOrder::K)?, resolved)
         }
     };
-    partition_in_place(&src, kth, ax as isize)?;
+    partition_in_place(ArrayMut::alias(&src), kth, ax as isize)?;
     Ok(src)
 }
 
 /// Partitions `a` in place at `kth` along `axis`.
-pub fn partition_in_place(a: &Array, kth: &[isize], axis: isize) -> Result<()> {
+pub fn partition_in_place(a: ArrayMut<'_>, kth: &[isize], axis: isize) -> Result<()> {
+    let a = a.get();
     if !a.dtype().is_native() {
-        return sorted_native(a, |a| partition_in_place(a, kth, axis));
+        return sorted_native(a, |a| partition_in_place(ArrayMut::alias(a), kth, axis));
     }
     let ax = resolve_axis(axis, a.ndim())?;
     let positions = resolve_kth(kth, a.shape()[ax], a.is_empty())?;
@@ -701,7 +707,7 @@ pub fn partition_in_place(a: &Array, kth: &[isize], axis: isize) -> Result<()> {
         return crate::element::sort_in_place(a, axis, SortKind::Stable, false);
     }
     with_numeric!(a.dtype(), T => {
-        a.for_each_row_mut::<T>(axis, |_, row| partition_slice(row, &positions))
+        a.update_rows::<T>(axis, |_, row| partition_slice(row, &positions))
     })
 }
 
@@ -946,7 +952,7 @@ pub fn median_with(
             let nan = Complex::new(f64::NAN, f64::NAN);
             let mut vals = Vec::with_capacity(count);
             src.astype(DType::C128)?
-                .for_each_row_mut::<Complex<f64>>(ax, |_, row| {
+                .update_rows::<Complex<f64>>(ax, |_, row| {
                     let mut work: Vec<_> = row.iter().copied().filter(|z| !z.is_nan()).collect();
                     all_nan |= work.is_empty();
                     vals.push(
@@ -1657,8 +1663,8 @@ impl Array {
     }
 
     /// Sorts `self` in place along `axis`.
-    pub fn sort_in_place(&self, axis: isize, kind: SortKind) -> Result<()> {
-        sort_in_place(self, axis, kind)
+    pub fn sort_in_place(&mut self, axis: isize, kind: SortKind) -> Result<()> {
+        self.writer()?.sort_in_place(axis, kind)
     }
 
     /// Returns indices that sort `self` along `axis`.
@@ -1672,8 +1678,8 @@ impl Array {
     }
 
     /// Partitions `self` in place at `kth` along `axis`.
-    pub fn partition_in_place(&self, kth: &[isize], axis: isize) -> Result<()> {
-        partition_in_place(self, kth, axis)
+    pub fn partition_in_place(&mut self, kth: &[isize], axis: isize) -> Result<()> {
+        self.writer()?.partition_in_place(kth, axis)
     }
 
     /// Returns indices that partition `self` at `kth` along `axis`.
@@ -1889,7 +1895,7 @@ mod tests {
         let mut ro = arr(vec![3i32, 1, 2], &[3]);
         ro.set_read_only();
         assert_eq!(
-            sort_in_place(&ro, 0, SortKind::Quicksort).unwrap_err(),
+            sort_in_place(ro.writer().unwrap(), 0, SortKind::Quicksort).unwrap_err(),
             Error::ReadOnly
         );
 
@@ -1909,8 +1915,8 @@ mod tests {
         assert!(pv[..2].iter().all(|&x| x <= 3));
         assert!(pv[3..].iter().all(|&x| x >= 3));
 
-        let ip = arr(vec![5i32, 1, 4, 2, 3], &[5]);
-        partition_in_place(&ip, &[1, 3], 0).unwrap();
+        let mut ip = arr(vec![5i32, 1, 4, 2, 3], &[5]);
+        partition_in_place(ip.writer().unwrap(), &[1, 3], 0).unwrap();
         let ipv = ip.to_vec::<i32>().unwrap();
         assert_eq!(ipv[1], 2);
         assert_eq!(ipv[3], 4);

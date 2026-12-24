@@ -611,7 +611,7 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
             let sa = c_slice::<$t>(&a_c)?;
             let sb = c_slice::<$t>(&b_c)?;
             let acc = crate::kernels::reduce::dot(sa, sb);
-            out.set_scalar(&[], ScalarItemExt::from_item(acc))?;
+            out.write_scalar(&[], ScalarItemExt::from_item(acc))?;
         }};
     }
     reporting_arithmetic("dot", || {
@@ -635,7 +635,7 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
                     let lhs = if conjugate_a { x.conj() } else { x };
                     acc += lhs * y;
                 }
-                out.set_scalar(&[], Scalar::C64(acc))?;
+                out.write_scalar(&[], Scalar::C64(acc))?;
             }
             DType::C128 => {
                 let sa = c_slice::<Complex<f64>>(&a_c)?;
@@ -645,7 +645,7 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
                     let lhs = if conjugate_a { x.conj() } else { x };
                     acc += lhs * y;
                 }
-                out.set_scalar(&[], Scalar::C128(acc))?;
+                out.write_scalar(&[], Scalar::C128(acc))?;
             }
             DType::F16 | crate::dtype::not_numeric!() => unreachable!(),
         }
@@ -1072,7 +1072,7 @@ pub fn kron(a: &Array, b: &Array) -> Result<Array> {
                 coord[d] = r2 % out_shape[d];
                 r2 /= out_shape[d];
             }
-            out.set_scalar(&coord, val)?;
+            out.write_scalar(&coord, val)?;
         }
         return Ok(out);
     }
@@ -2237,7 +2237,7 @@ fn identity_stack(dtype: DType, batch: &[usize], m: usize) -> Result<Array> {
         for i in 0..m {
             coord[batch.len()] = i;
             coord[batch.len() + 1] = i;
-            out.set_scalar(&coord, one)?;
+            out.write_scalar(&coord, one)?;
         }
     }
     let _ = total_elems;

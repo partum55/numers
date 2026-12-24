@@ -104,7 +104,7 @@ pub fn parse_token(token: &str, dtype: DType) -> Option<Scalar> {
 fn from_scalars(values: &[Scalar], dtype: DType, shape: &[usize]) -> Result<Array> {
     let a = Array::zeros(dtype, &[values.len()], Order::C)?;
     for (i, &v) in values.iter().enumerate() {
-        a.set_scalar(&[i], v)?;
+        a.write_scalar(&[i], v)?;
     }
     a.reshape(shape).ok_or(Error::ShapeMismatch)
 }

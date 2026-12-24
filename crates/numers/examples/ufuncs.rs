@@ -29,8 +29,8 @@ fn main() -> numers::Result<()> {
     assert_eq!(half.dtype(), DType::F64);
 
     // `out=`: write the result into an array you already have.
-    let out = Array::zeros(DType::F64, &[2, 3], Order::C)?;
-    call(Ufunc::Sqrt, &[Arg::Array(&a)], Some(&out))?;
+    let mut out = Array::zeros(DType::F64, &[2, 3], Order::C)?;
+    call(Ufunc::Sqrt, &[Arg::Array(&a)], Some(out.writer().unwrap()))?;
     assert_eq!(out.get_scalar(&[1, 0])?, Scalar::F64(2.0));
 
     // Reductions. `axes: None` reduces everything, `Some(&[0])` collapses the rows.

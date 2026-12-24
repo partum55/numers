@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::array::Array;
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, Item, can_cast, promote_types};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
@@ -774,9 +775,9 @@ pub fn join(arrays: &[&Array], mode: JoinMode) -> Result<Array> {
 ///
 /// let (a, b) = (Array::from_vec(vec![1u64 << 63], &[1])?, Array::from_vec(vec![1i8], &[1])?);
 /// let mode = JoinMode::Concatenate(Some(0));
-/// let out = Array::zeros(DType::U64, &[2], Order::C)?;
-/// join_with(&[&a, &b], mode, None, Some(&out), Casting::SameKind).unwrap_err();
-/// join_with(&[&a, &b], mode, None, Some(&out), Casting::Unsafe)?;
+/// let mut out = Array::zeros(DType::U64, &[2], Order::C)?;
+/// join_with(&[&a, &b], mode, None, Some(out.writer()?), Casting::SameKind).unwrap_err();
+/// join_with(&[&a, &b], mode, None, Some(out.writer()?), Casting::Unsafe)?;
 /// assert_eq!(out.to_vec::<u64>(), Some(vec![1 << 63, 1]));
 /// # Ok::<(), numers::Error>(())
 /// ```
@@ -784,9 +785,10 @@ pub fn join_with(
     arrays: &[&Array],
     mode: JoinMode,
     dtype: Option<DType>,
-    out: Option<&Array>,
+    out: Option<ArrayMut<'_>>,
     casting: Casting,
 ) -> Result<Array> {
+    let out = out.map(ArrayMut::get);
     if arrays.is_empty() {
         return Err(Error::Empty);
     }

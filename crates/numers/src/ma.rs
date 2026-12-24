@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, can_cast};
 use crate::element::Element;
 use crate::err_state::{ErrAction, ErrState, with_errstate};
@@ -290,7 +291,11 @@ fn record_of(dtype: DType, f: &dyn Fn(DType) -> Result<Array>) -> Result<Array> 
     };
     let out = Array::zeros(dtype, &[], Order::C)?;
     for field in layout.fields() {
-        structured::set_field(&out, &field.name, &record_of(field.dtype, f)?)?;
+        structured::set_field(
+            ArrayMut::alias(&out),
+            &field.name,
+            &record_of(field.dtype, f)?,
+        )?;
     }
     Ok(out)
 }
@@ -333,7 +338,11 @@ pub fn record_fill_value(fill: &RecordFill, dtype: DType) -> Result<Array> {
                     RecordFill::Each(v) => &v[i % v.len()],
                     one => one,
                 };
-                structured::set_field(&out, &f.name, &record_fill_value(one, f.dtype)?)?;
+                structured::set_field(
+                    ArrayMut::alias(&out),
+                    &f.name,
+                    &record_fill_value(one, f.dtype)?,
+                )?;
             }
             Ok(out)
         }
@@ -448,14 +457,14 @@ impl AsInput for Array {
 /// Copies `src` into `dst` where `mask`, if it can: NumPy gives up quietly when it cannot.
 fn put_back(dst: &Array, src: Input<'_>, mask: &Array) {
     if let Ok(src) = input_array(src) {
-        let _ = copyto(dst, &src, Casting::Unsafe, Some(mask));
+        let _ = copyto(ArrayMut::alias(dst), &src, Casting::Unsafe, Some(mask));
     }
 }
 
 /// Copies `fill` into `a` where `mask`, field by field for records.
 fn fill_masked(a: &Array, mask: &Array, fill: &Array) -> Result<()> {
     let Some(layout) = a.dtype().fields() else {
-        return copyto(a, fill, Casting::Unsafe, Some(mask));
+        return copyto(ArrayMut::alias(a), fill, Casting::Unsafe, Some(mask));
     };
     let fill = fill.astype(a.dtype())?;
     for f in layout.fields() {
@@ -466,7 +475,7 @@ fn fill_masked(a: &Array, mask: &Array, fill: &Array) -> Result<()> {
         );
         fill_masked(&part, &m, &v)?;
         if !part.shares_storage(a) {
-            structured::set_field(a, &f.name, &part)?;
+            structured::set_field(ArrayMut::alias(a), &f.name, &part)?;
         }
     }
     Ok(())
@@ -602,7 +611,7 @@ impl MaskedArray {
             keepdims,
             ..Default::default()
         };
-        reduce_with(&kept, Reduction::Sum, axes, opts)
+        reduce_with(&kept, Reduction::Sum, axes, opts.dup())
     }
 
     /// The masked ufunc `op` of one operand: masked where the operand is, and where `op` is out
@@ -660,7 +669,7 @@ impl MaskedArray {
             }
             if result.ndim() > 0 {
                 let zero = Array::from_scalar(Scalar::Bool(false))?;
-                copyto(&result, &zero, Casting::Unsafe, Some(&m))?;
+                copyto(ArrayMut::alias(&result), &zero, Casting::Unsafe, Some(&m))?;
                 let da = input_array(a.data)?;
                 if can_cast(da.dtype(), result.dtype(), Casting::Safe) {
                     put_back(&result, a.data, &m);
@@ -700,7 +709,12 @@ impl MaskedArray {
         };
         if result.ndim() > 0 && any(&invalid)? {
             let fill = default_fill_value(result.dtype())?.to_array(result.dtype())?;
-            copyto(&result, &fill, Casting::Unsafe, Some(&invalid))?;
+            copyto(
+                ArrayMut::alias(&result),
+                &fill,
+                Casting::Unsafe,
+                Some(&invalid),
+            )?;
         }
         MaskedArray::new(result, mask)
     }
@@ -710,6 +724,11 @@ impl MaskedArray {
     /// cast `same_kind`; `power` then masks results that are not finite and puts the fill
     /// value there.
     pub fn apply_inplace(&mut self, op: Ufunc, b: Operand<'_>) -> Result<()> {
+        self.check_owned()?;
+        self.apply_inplace_unchecked(op, b)
+    }
+
+    pub(crate) fn apply_inplace_unchecked(&mut self, op: Ufunc, b: Operand<'_>) -> Result<()> {
         let mut m = mask_or(self.mask.as_ref(), b.mask)?;
         if divides(op) {
             let dom = safe_divide_domain(Input::Array(&self.data), b.data)?;
@@ -739,7 +758,7 @@ impl MaskedArray {
             call_inputs(
                 op,
                 &args,
-                Some(&self.data),
+                Some(ArrayMut::alias(&self.data)),
                 free.as_ref(),
                 Casting::SameKind,
             )
@@ -754,7 +773,12 @@ impl MaskedArray {
             let invalid = not(&uf(Ufunc::Isfinite, &[(&self.data).into()])?)?;
             if any(&invalid)? {
                 let fill = self.fill_value()?.to_array(self.data.dtype())?;
-                copyto(&self.data, &fill, Casting::Unsafe, Some(&invalid))?;
+                copyto(
+                    ArrayMut::alias(&self.data),
+                    &fill,
+                    Casting::Unsafe,
+                    Some(&invalid),
+                )?;
                 m = Some(match m {
                     Some(m) => or(&m, &invalid)?,
                     None => invalid,
@@ -762,7 +786,7 @@ impl MaskedArray {
             }
         }
         match (&self.mask, m) {
-            (Some(old), Some(m)) => copyto(old, &m, Casting::Unsafe, None),
+            (Some(old), Some(m)) => copyto(ArrayMut::alias(old), &m, Casting::Unsafe, None),
             (None, m) => {
                 self.mask = m;
                 Ok(())
@@ -845,7 +869,7 @@ impl MaskedArray {
         let opts = ReduceOptions {
             out: None,
             where_: None,
-            ..opts
+            ..opts.dup()
         };
         let Some(mask) = &self.mask else {
             if matches!(what, Argmax | Argmin) {
@@ -853,7 +877,7 @@ impl MaskedArray {
                     &self.data, what, axes, opts,
                 )?));
             }
-            let r = quiet(|| reduce_with(&self.data, what, axes, opts))?;
+            let r = quiet(|| reduce_with(&self.data, what, axes, opts.dup()))?;
             return Ok(self.with_mask(r, None));
         };
         let dtype = self.data.dtype();
@@ -871,14 +895,14 @@ impl MaskedArray {
                         axes,
                         ReduceOptions {
                             where_: Some(&keep),
-                            ..opts
+                            ..opts.dup()
                         },
                     )
                 })?;
                 let any_gone = any(&gone)?;
                 if any_gone {
                     let zero = Array::from_scalar(Scalar::Bool(false))?;
-                    copyto(&r, &zero, Casting::Unsafe, Some(&gone))?;
+                    copyto(ArrayMut::alias(&r), &zero, Casting::Unsafe, Some(&gone))?;
                 }
                 // NumPy's `var` drops a mask with nothing masked; `std`, its square root, does not.
                 let gone = (what != Var || any_gone).then_some(gone);
@@ -893,13 +917,18 @@ impl MaskedArray {
             Min | Fmin | Argmin => self.filled_with(&extreme_fill_value(dtype, true)?)?,
         };
         if matches!(what, Argmax | Argmin) {
-            return Ok(MaskedArray::from_data(arg_reduce(&data, what, axes, opts)?));
+            return Ok(MaskedArray::from_data(arg_reduce(
+                &data,
+                what,
+                axes,
+                opts.dup(),
+            )?));
         }
-        let r = quiet(|| reduce_with(&data, what, axes, opts))?;
+        let r = quiet(|| reduce_with(&data, what, axes, opts.dup()))?;
         let gone = self.all_masked(axes, opts.keepdims)?;
         if matches!(what, Max | Min) && any(&gone)? {
             let fill = default_fill_value(r.dtype())?.to_array(r.dtype())?;
-            copyto(&r, &fill, Casting::Unsafe, Some(&gone))?;
+            copyto(ArrayMut::alias(&r), &fill, Casting::Unsafe, Some(&gone))?;
         }
         Ok(self.with_mask(r, Some(gone)))
     }
@@ -910,7 +939,7 @@ impl MaskedArray {
             keepdims,
             ..Default::default()
         };
-        reduce_with(&self.mask_array()?, Reduction::All, axes, opts)
+        reduce_with(&self.mask_array()?, Reduction::All, axes, opts.dup())
     }
 
     /// `cumsum` (`multiply` false) or `cumprod` along `axis`, the flat array when `None`, over
@@ -949,18 +978,27 @@ impl MaskedArray {
     /// `self[key] = value`, or masks `self[key]` when `value` is `None` (`numpy.ma.masked`).
     /// The elements take the mask of `value`; a hard mask keeps masked elements as they are.
     pub fn set(&mut self, key: &[IndexItem], value: Option<&MaskedArray>) -> Result<()> {
+        self.check_owned()?;
+        self.set_unchecked(key, value)
+    }
+
+    pub(crate) fn set_unchecked(
+        &mut self,
+        key: &[IndexItem],
+        value: Option<&MaskedArray>,
+    ) -> Result<()> {
         let Some(value) = value else {
             let mask = self.own_mask()?;
-            return mask.set(key, IndexValue::Scalar(Scalar::Bool(true)));
+            return mask.assign_key(key, IndexValue::Scalar(Scalar::Bool(true)));
         };
         if self.mask.is_none() && !value.is_masked()? {
-            return self.data.set(key, IndexValue::Array(&value.data));
+            return self.data.assign_key(key, IndexValue::Array(&value.data));
         }
         let mask = self.own_mask()?;
         let vmask = value.mask_array()?;
         if !self.hard_mask {
-            self.data.set(key, IndexValue::Array(&value.data))?;
-            return mask.set(key, IndexValue::Array(&vmask));
+            self.data.assign_key(key, IndexValue::Array(&value.data))?;
+            return mask.assign_key(key, IndexValue::Array(&vmask));
         }
         let (now, _) = self.get(key)?;
         let held = now.mask_array()?;
@@ -968,7 +1006,7 @@ impl MaskedArray {
         let target = now.data.try_copy(Order::C)?;
         let free = not(&held)?;
         copyto(
-            &target,
+            ArrayMut::alias(&target),
             &value
                 .data
                 .broadcast_to(&shape)
@@ -976,18 +1014,36 @@ impl MaskedArray {
             Casting::Unsafe,
             Some(&free),
         )?;
-        self.data.set(key, IndexValue::Array(&target))?;
+        self.data.assign_key(key, IndexValue::Array(&target))?;
         let merged = or(&held, &vmask.broadcast_to(&shape)?)?;
-        mask.set(key, IndexValue::Array(&merged))
+        mask.assign_key(key, IndexValue::Array(&merged))
     }
 
     /// `self[key] = value` where `key` was a masked array and `value` a plain one: with a soft
     /// mask NumPy sets only the data, so masked elements stay masked.
     pub fn set_by_masked_key(&mut self, key: &[IndexItem], value: &MaskedArray) -> Result<()> {
+        self.check_owned()?;
+        self.set_by_masked_key_unchecked(key, value)
+    }
+
+    pub(crate) fn set_by_masked_key_unchecked(
+        &mut self,
+        key: &[IndexItem],
+        value: &MaskedArray,
+    ) -> Result<()> {
         if self.mask.is_some() && !self.hard_mask {
-            return self.data.set(key, IndexValue::Array(&value.data));
+            return self.data.assign_key(key, IndexValue::Array(&value.data));
         }
-        self.set(key, Some(value))
+        self.set_unchecked(key, Some(value))
+    }
+
+    /// [`Error::Shared`] unless the data and the mask are this array's alone.
+    fn check_owned(&mut self) -> Result<()> {
+        self.data.writer()?;
+        if let Some(mask) = &mut self.mask {
+            mask.writer()?;
+        }
+        Ok(())
     }
 
     /// The mask, made a writable array of its own first if it is `None`.
@@ -1095,7 +1151,7 @@ impl MaskedArray {
                     keepdims: true,
                     ..Default::default()
                 };
-                let hit = reduce_with(m, Reduction::Any, Some(&[axis as isize]), keep)?;
+                let hit = reduce_with(m, Reduction::Any, Some(&[axis as isize]), keep.dup())?;
                 hit.broadcast_to(m.shape())?.try_copy(Order::C)
             };
             am = spread(&am, am.ndim() - 1)?;
@@ -1121,7 +1177,7 @@ impl MaskedArray {
             None => self.fill_value()?,
         };
         copyto(
-            &out.data,
+            ArrayMut::alias(&out.data),
             &fill.to_array(self.data.dtype())?,
             Casting::Unsafe,
             Some(&invalid),
@@ -1143,7 +1199,7 @@ impl MaskedArray {
             ..Default::default()
         };
         let Some(w) = weights else {
-            let avg = self.reduce(Reduction::Mean, axes, opts)?;
+            let avg = self.reduce(Reduction::Mean, axes, opts.dup())?;
             let n = self.count(axes, keepdims)?.astype(avg.data.dtype())?;
             return Ok((
                 MaskedArray::new(avg.data, avg.mask)?,
@@ -1185,14 +1241,14 @@ impl MaskedArray {
         let (x, wm) = (part(&self.data)?, part(&w.data)?);
         let opts = ReduceOptions {
             dtype: Some(dtype),
-            ..opts
+            ..opts.dup()
         };
         let xw = uf(
             Ufunc::Multiply,
             &[(&x.astype(dtype)?).into(), (&wm.astype(dtype)?).into()],
         )?;
-        let num = reduce_with(&xw, Reduction::Sum, axes, opts)?;
-        let den = reduce_with(&wm, Reduction::Sum, axes, opts)?;
+        let num = reduce_with(&xw, Reduction::Sum, axes, opts.dup())?;
+        let den = reduce_with(&wm, Reduction::Sum, axes, opts.dup())?;
         let avg = MaskedArray::binary(
             Ufunc::Divide,
             Input::Array(&num).into(),
@@ -1317,10 +1373,16 @@ impl MaskedArray {
         };
         let mut m = mask.clone();
         if matches!(axis, None | Some(0) | Some(-2)) {
-            m = or(&m, &reduce_with(mask, Reduction::Any, Some(&[1]), keep)?)?;
+            m = or(
+                &m,
+                &reduce_with(mask, Reduction::Any, Some(&[1]), keep.dup())?,
+            )?;
         }
         if matches!(axis, None | Some(1) | Some(-1)) {
-            m = or(&m, &reduce_with(mask, Reduction::Any, Some(&[0]), keep)?)?;
+            m = or(
+                &m,
+                &reduce_with(mask, Reduction::Any, Some(&[0]), keep.dup())?,
+            )?;
         }
         Ok(self.with_mask(self.data.clone(), Some(m)))
     }
@@ -1392,7 +1454,7 @@ pub fn cov(
         keepdims: true,
         ..Default::default()
     };
-    let mean = x.reduce(Reduction::Mean, Some(&[axis]), opts)?.data;
+    let mean = x.reduce(Reduction::Mean, Some(&[axis]), opts.dup())?.data;
     let diff = uf(Ufunc::Subtract, &[(&x.data).into(), (&mean).into()])?;
     let centered = x
         .with_mask(diff, x.mask.clone())
@@ -1442,7 +1504,7 @@ fn arg_reduce(
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
     if axes.is_some() || data.ndim() <= 1 {
-        return quiet(|| reduce_with(data, what, axes, opts));
+        return quiet(|| reduce_with(data, what, axes, opts.dup()));
     }
     let flat = data.ravel(Order::C)?;
     let r = quiet(|| {
@@ -1452,7 +1514,7 @@ fn arg_reduce(
             None,
             ReduceOptions {
                 keepdims: false,
-                ..opts
+                ..opts.dup()
             },
         )
     })?;
@@ -1681,7 +1743,7 @@ pub fn unique(a: &MaskedArray) -> Result<(MaskedArray, Array, Array)> {
     let rank = crate::reduce::cumsum(&new, Some(0), None, None)?;
     let rank = uf(Ufunc::Subtract, &[(&rank).into(), Input::Int(1)])?;
     let inverse = Array::zeros(DType::I64, a.shape(), Order::C)?;
-    inverse.set(
+    inverse.assign_key(
         &[IndexItem::IntArray(order.clone())],
         IndexValue::Array(&rank),
     )?;
@@ -2074,10 +2136,11 @@ pub fn allclose(
 /// there. `None` if nothing is masked.
 pub fn wrap_ufunc(
     op: Option<Ufunc>,
-    result: Option<&Array>,
+    result: Option<ArrayMut<'_>>,
     ops: &[Input<'_>],
     masks: &[Array],
 ) -> Result<Option<Array>> {
+    let result = result.map(ArrayMut::get);
     let mut mask: Option<Array> = None;
     for m in masks {
         mask = mask_or(mask.as_ref(), Some(m))?;
@@ -2087,7 +2150,12 @@ pub fn wrap_ufunc(
         && any(&outside)?
     {
         let value = Array::from_scalar(Scalar::F64(value))?;
-        copyto(result, &value, Casting::Unsafe, Some(&outside))?;
+        copyto(
+            ArrayMut::alias(result),
+            &value,
+            Casting::Unsafe,
+            Some(&outside),
+        )?;
         mask = mask_or(mask.as_ref(), Some(&outside))?;
     }
     match mask {
@@ -2211,6 +2279,15 @@ impl MaskedArray {
     /// `self[cond] = values` as `numpy.ma.putmask`: `values` repeats, its mask goes along, and
     /// a hard mask keeps masked elements as they are.
     pub fn putmask(&mut self, cond: &MaskedArray, values: &MaskedArray) -> Result<()> {
+        self.check_owned()?;
+        self.putmask_unchecked(cond, values)
+    }
+
+    pub(crate) fn putmask_unchecked(
+        &mut self,
+        cond: &MaskedArray,
+        values: &MaskedArray,
+    ) -> Result<()> {
         let mut cond = cond
             .filled_scalar(Scalar::Bool(false))?
             .astype(DType::Bool)?;
@@ -2219,12 +2296,12 @@ impl MaskedArray {
         {
             cond = uf(Ufunc::LogicalAnd, &[(&cond).into(), (&not(m)?).into()])?;
         }
-        manip::putmask(&self.data, &cond, &values.data)?;
+        manip::putmask(ArrayMut::alias(&self.data), &cond, &values.data)?;
         if self.mask.is_none() && values.mask.is_none() {
             return Ok(());
         }
         let mask = self.own_mask()?;
-        manip::putmask(&mask, &cond, &values.mask_array()?)
+        manip::putmask(ArrayMut::alias(&mask), &cond, &values.mask_array()?)
     }
 
     /// `numpy.ma.take`: the elements at `indices`, masked where they or the indices are.
@@ -2282,8 +2359,8 @@ impl MaskedArray {
             ..Default::default()
         };
         let hidden = or(&self.mask_array()?, nan)?;
-        let some = reduce_with(nan, Reduction::Any, axes, opts)?;
-        let all = reduce_with(&hidden, Reduction::All, axes, opts)?;
+        let some = reduce_with(nan, Reduction::Any, axes, opts.dup())?;
+        let all = reduce_with(&hidden, Reduction::All, axes, opts.dup())?;
         uf(Ufunc::LogicalAnd, &[(&some).into(), (&all).into()])
     }
 
@@ -2308,23 +2385,25 @@ impl MaskedArray {
             NanOp::Ptp => return Err(Error::InvalidValue),
         };
         let Some(nan) = self.loose_nans()? else {
-            return Ok((self.reduce(kind, axes, opts)?, false));
+            return Ok((self.reduce(kind, axes, opts.dup())?, false));
         };
         if matches!(what, NanOp::Sum | NanOp::Prod) {
             let neutral = f64::from(u8::from(what == NanOp::Prod));
-            let r = self.replaced(&nan, neutral)?.reduce(kind, axes, opts)?;
+            let r = self
+                .replaced(&nan, neutral)?
+                .reduce(kind, axes, opts.dup())?;
             return Ok((r, false));
         }
         let hidden = or(&self.mask_array()?, &nan)?;
-        let mut r = self
-            .with_mask(self.data.clone(), Some(hidden))
-            .reduce(kind, axes, opts)?;
+        let mut r =
+            self.with_mask(self.data.clone(), Some(hidden))
+                .reduce(kind, axes, opts.dup())?;
         let only = self.only_nans(&nan, axes, opts.keepdims)?;
         if !any(&only)? {
             return Ok((r, false));
         }
         let v = Array::from_scalar(Scalar::F64(f64::NAN))?;
-        copyto(&r.data, &v, Casting::Unsafe, Some(&only))?;
+        copyto(ArrayMut::alias(&r.data), &v, Casting::Unsafe, Some(&only))?;
         if let Some(m) = &r.mask {
             let m = uf(Ufunc::LogicalAnd, &[m.into(), (&not(&only)?).into()])?;
             r.mask = Some(m);
@@ -2347,7 +2426,7 @@ impl MaskedArray {
             ..Default::default()
         };
         let Some(nan) = self.loose_nans()? else {
-            return Ok(self.reduce(kind, axes, opts)?.data);
+            return Ok(self.reduce(kind, axes, opts.dup())?.data);
         };
         if any(&self.only_nans(&nan, axes, keepdims)?)? {
             return Err(Error::Value("All-NaN slice encountered".into()));
@@ -2357,7 +2436,10 @@ impl MaskedArray {
         } else {
             f64::INFINITY
         };
-        Ok(self.replaced(&nan, worst)?.reduce(kind, axes, opts)?.data)
+        Ok(self
+            .replaced(&nan, worst)?
+            .reduce(kind, axes, opts.dup())?
+            .data)
     }
 
     /// `numpy.nancumsum` or `nancumprod` of a masked array: NaNs as 0 or 1, the mask kept.
@@ -2384,7 +2466,7 @@ impl MaskedArray {
                 keepdims,
                 ..Default::default()
             };
-            let avg = self.reduce(Reduction::Mean, axes, opts)?;
+            let avg = self.reduce(Reduction::Mean, axes, opts.dup())?;
             let each = self.data.len() as f64 / avg.data.len().max(1) as f64;
             let sum = Array::full(
                 avg.data.dtype(),
@@ -2755,13 +2837,32 @@ mod tests {
     fn records() -> MaskedArray {
         // Fields a: i8 and b: f8, of two records; b of the first and a of the second are masked.
         let d = DType::parse("i8,f8").unwrap();
-        let data = Array::zeros(d, &[2], Order::C).unwrap();
-        structured::set_field(&data, "f0", &Array::from_vec(vec![1i64, 2], &[2]).unwrap()).unwrap();
-        structured::set_field(&data, "f1", &Array::from_vec(vec![0.5, 1.5], &[2]).unwrap())
-            .unwrap();
-        let mask = Array::zeros(mask_dtype(d).unwrap(), &[2], Order::C).unwrap();
-        structured::set_field(&mask, "f0", &bools(vec![false, true], &[2])).unwrap();
-        structured::set_field(&mask, "f1", &bools(vec![true, false], &[2])).unwrap();
+        let mut data = Array::zeros(d, &[2], Order::C).unwrap();
+        structured::set_field(
+            data.writer().unwrap(),
+            "f0",
+            &Array::from_vec(vec![1i64, 2], &[2]).unwrap(),
+        )
+        .unwrap();
+        structured::set_field(
+            data.writer().unwrap(),
+            "f1",
+            &Array::from_vec(vec![0.5, 1.5], &[2]).unwrap(),
+        )
+        .unwrap();
+        let mut mask = Array::zeros(mask_dtype(d).unwrap(), &[2], Order::C).unwrap();
+        structured::set_field(
+            mask.writer().unwrap(),
+            "f0",
+            &bools(vec![false, true], &[2]),
+        )
+        .unwrap();
+        structured::set_field(
+            mask.writer().unwrap(),
+            "f1",
+            &bools(vec![true, false], &[2]),
+        )
+        .unwrap();
         MaskedArray::new(data, Some(mask)).unwrap()
     }
 
@@ -2858,7 +2959,7 @@ mod tests {
                 ddof,
                 ..Default::default()
             };
-            x.reduce(Reduction::Var, None, opts).unwrap()
+            x.reduce(Reduction::Var, None, opts.dup()).unwrap()
         };
         assert_eq!(var(1.0).data.get_scalar(&[]).unwrap(), Scalar::F64(0.5));
         assert_eq!(mask(&var(2.0)), [true]);

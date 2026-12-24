@@ -15,6 +15,7 @@ use numers::{Array, DType};
 use crate::array::{PyArray, result};
 use crate::convert::to_array_kept;
 use crate::dtype::to_dtype;
+use crate::ffi::shared_mut;
 use crate::random::{
     F, I, PyBitGenerator, PyMt19937, Size, arr, bit_generator_of, bound, in_place, int_like,
     legacy_state, lock, restore, rng_name, sample, shuffle_items, state_dict, weights,
@@ -316,7 +317,7 @@ impl PyRandomState {
     /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.shuffle.html
     fn shuffle(&self, py: Python<'_>, x: &Obj<'_>) -> PyResult<()> {
         if let Some(a) = in_place(x)? {
-            return self.run(py, "shuffle", |r| r.shuffle(&a));
+            return self.run(py, "shuffle", |r| r.shuffle(shared_mut(&a)));
         }
         shuffle_items(x, |n| self.run(py, "shuffle", |r| r.permutation_range(n)))
     }

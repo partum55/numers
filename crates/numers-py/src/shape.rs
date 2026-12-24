@@ -17,6 +17,7 @@ use crate::dtype::shaped_dtype;
 use crate::error::{
     broadcast_error, cast_error, check_imaginary, deprecated, guard, guard_view, run,
 };
+use crate::ffi::shared_mut;
 use crate::methods::dtype_opt;
 use crate::scalar::Operand;
 
@@ -178,7 +179,7 @@ pub fn _join(
     }
     let joined = run(py, "concatenate", || {
         numers::reporting_casts("cast", || {
-            numers::shape::join_with(&refs, mode, dtype, o.as_ref(), rule)
+            numers::shape::join_with(&refs, mode, dtype, o.as_ref().map(shared_mut), rule)
         })
     })?;
     let r = joined.map_err(|e| {

@@ -119,11 +119,13 @@ fn negative_stride_views_through_get_and_set() {
     let view = arr(c
         .get(&[sl(None, None, None), sl(None, None, Some(-1))])
         .unwrap());
-    view.set(
-        &[IndexItem::Int(1), sl(Some(1), Some(3), None)],
-        IndexValue::Scalar(Scalar::F64(-1.0)),
-    )
-    .unwrap();
+    // SAFETY: a single thread, and no element is borrowed during the write.
+    unsafe { view.writer_shared() }
+        .set(
+            &[IndexItem::Int(1), sl(Some(1), Some(3), None)],
+            IndexValue::Scalar(Scalar::F64(-1.0)),
+        )
+        .unwrap();
     assert_eq!(
         v::<f64>(&c),
         vec![
@@ -313,7 +315,15 @@ fn join_into_out_casts_each_input_once() {
     let a = arange(6, &[6]);
     let (head, tail) = (a.slice(0, 0, 1, 3).unwrap(), a.slice(0, 3, 1, 3).unwrap());
     let mode = JoinMode::Concatenate(Some(0));
-    join_with(&[&tail, &head], mode, None, Some(&a), Casting::No).unwrap();
+    join_with(
+        &[&tail, &head],
+        mode,
+        None,
+        // SAFETY: a single thread, and no element is borrowed during the write.
+        Some(unsafe { a.writer_shared() }),
+        Casting::No,
+    )
+    .unwrap();
     assert_eq!(v::<i64>(&a), [3, 4, 5, 0, 1, 2]);
     let stacked = join_with(
         &[&head, &tail],
@@ -323,8 +333,17 @@ fn join_into_out_casts_each_input_once() {
         Casting::SameKind,
     );
     assert_eq!(v::<f32>(&stacked.unwrap()), [3.0, 0.0, 4.0, 1.0, 5.0, 2.0]);
-    let small = arange(5, &[5]);
-    assert!(join_with(&[&head, &tail], mode, None, Some(&small), Casting::No).is_err());
+    let mut small = arange(5, &[5]);
+    assert!(
+        join_with(
+            &[&head, &tail],
+            mode,
+            None,
+            Some(small.writer().unwrap()),
+            Casting::No
+        )
+        .is_err()
+    );
     assert_eq!(
         join_with(&[&head], mode, Some(DType::I8), None, Casting::Safe).unwrap_err(),
         Error::CastError {
@@ -344,7 +363,8 @@ fn byteswap_and_shared_memory() {
 
     let a = arange(12, &[3, 4]);
     let (evens, odds) = (a.slice(1, 0, 2, 2).unwrap(), a.slice(1, 1, 2, 2).unwrap());
-    byteswap_in_place(&odds).unwrap();
+    // SAFETY: a single thread, and no element is borrowed during the write.
+    byteswap_in_place(unsafe { odds.writer_shared() }).unwrap();
     assert_eq!(v::<i64>(&a)[..2], [0, 1i64.swap_bytes()]);
     assert!(evens.may_share_memory(&odds) && !evens.shares_memory(&odds));
     assert!(evens.t().shares_memory(&a.slice(0, 1, 1, 1).unwrap()));

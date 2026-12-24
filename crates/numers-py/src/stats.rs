@@ -15,6 +15,7 @@ use numers::sort::{QuantileMethod, QuantileOptions};
 use crate::array::{PyArray, axes_of, reduction_axes, result};
 use crate::convert::to_array;
 use crate::error::{capture, check_imaginary, guard, signal};
+use crate::ffi::shared_mut;
 use crate::methods::{dtype_opt, into_out, no_numbers_in_text, write_out};
 use crate::scalar::infer;
 
@@ -62,7 +63,7 @@ pub fn _nan(
         keepdims,
         ddof,
         dtype: dtype_opt(dtype)?,
-        out: o.as_ref(),
+        out: o.as_ref().map(shared_mut),
         initial,
         where_: mask.as_ref(),
     };
@@ -118,7 +119,7 @@ pub fn _var_about(
         keepdims,
         ddof,
         dtype: dtype_opt(dtype)?,
-        out: o.as_ref(),
+        out: o.as_ref().map(shared_mut),
         initial: None,
         where_: mask.as_ref(),
     };
@@ -181,7 +182,13 @@ pub fn _nancum(
     let r = guard(py, "accumulate", || {
         numers::reporting_casts("accumulate", || match (dtype, &o) {
             (None, None) => numers::reduce::nan_cumulate(&x, axis, multiply),
-            _ => numers::reduce::nan_cumulate_with(&x, axis, multiply, dtype, o.as_ref()),
+            _ => numers::reduce::nan_cumulate_with(
+                &x,
+                axis,
+                multiply,
+                dtype,
+                o.as_ref().map(shared_mut),
+            ),
         })
     })?;
     result(py, r, out)
@@ -218,7 +225,14 @@ pub fn _cumulative(
     }
     let r = guard(py, "accumulate", || {
         numers::reporting_casts("accumulate", || {
-            numers::reduce::cumulative(&a, axis, multiply, include_initial, dtype, o.as_ref())
+            numers::reduce::cumulative(
+                &a,
+                axis,
+                multiply,
+                include_initial,
+                dtype,
+                o.as_ref().map(shared_mut),
+            )
         })
     })?;
     result(py, r, out)

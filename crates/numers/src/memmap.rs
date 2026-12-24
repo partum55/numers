@@ -99,7 +99,8 @@ fn check_offset(dtype: DType, offset: u64) -> Result<()> {
 ///
 /// # Safety
 /// While the array or a view of it lives, nothing may shrink the file, and other processes may not
-/// write what this one reads, as for any shared memory.
+/// write what this one reads, as for any shared memory. Nor may another mapping of the same bytes in
+/// this process write them while elements are borrowed: each array counts only its own views.
 pub unsafe fn map_file(
     file: &File,
     dtype: DType,
@@ -262,15 +263,15 @@ mod tests {
         assert_eq!(file.metadata().unwrap().len(), 32);
         assert!(a.storage().is_mapped());
         let row = a.slice(0, 1, 1, 1).unwrap();
-        row.set_scalar(&[0, 2], Scalar::I32(7)).unwrap();
+        row.write_scalar(&[0, 2], Scalar::I32(7)).unwrap();
         a.storage().flush().unwrap();
 
         let c = map(MapMode::CopyOnWrite, 8, Some(&[6])).unwrap();
         assert_eq!(c.get_scalar(&[5]).unwrap(), Scalar::I32(7));
-        c.set_scalar(&[0], Scalar::I32(-1)).unwrap();
+        c.write_scalar(&[0], Scalar::I32(-1)).unwrap();
         let r = map(MapMode::Read, 0, None).unwrap();
         assert_eq!(r.to_vec::<i32>().unwrap(), [0, 0, 0, 0, 0, 0, 0, 7]);
-        assert_eq!(r.set_scalar(&[0], Scalar::I32(1)), Err(Error::ReadOnly));
+        assert_eq!(r.write_scalar(&[0], Scalar::I32(1)), Err(Error::ReadOnly));
         // No array on a read-only map may claim to be writeable.
         let s = r.storage().clone();
         assert_eq!(
@@ -293,7 +294,7 @@ mod tests {
         assert!(check_extent(DType::I32, 2, &[2]).is_err());
         let new = NewNpy::new(None, vec![2, 3], true, None).unwrap();
         // SAFETY: as above.
-        let (a, offset) = unsafe { create_npy(&mut file, &new) }.unwrap();
+        let (mut a, offset) = unsafe { create_npy(&mut file, &new) }.unwrap();
         assert!(a.is_f_contiguous() && offset == 128);
         a.set_scalar(&[1, 2], Scalar::F64(2.5)).unwrap();
         file.rewind().unwrap();

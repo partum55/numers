@@ -11,6 +11,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 numers 2.0.0 closes a soundness hole in the Rust library, which changes how Rust code writes into arrays; the
 Python package keeps its API. It adds `numers-pyo3` for extension modules of your own, `float128`, `memmap`,
 `nditer`, `matrix` and much of what was left of NumPy's API, and fixes many differences from NumPy.
+On the README's benchmark, numers runs at 1.14x NumPy's speed on average (geometric mean of 3,389 timings, commit
+`addc96e`), and 1.1.0 at 1.10x on the same machine; the
+[README](https://github.com/partum55/numers/blob/main/README.md#benchmarks) has the details.
 
 ### Breaking (Rust library)
 

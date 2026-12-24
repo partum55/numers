@@ -360,6 +360,11 @@ trait RealLoopReport: Element + Sized {
     fn quiet(_op: Ufunc, _out: Self) -> bool {
         false
     }
+    /// Whether `out = op(a, b)` cannot carry a floating-point flag, as [`Self::quiet`], where that
+    /// takes a look at the inputs too: a product or quotient that is zero because an operand is.
+    fn settled(op: Ufunc, _a: Self, _b: Self, out: Self) -> bool {
+        Self::quiet(op, out)
+    }
     fn check_unary_fp(_op: Ufunc, _a: Self, _out: Self) -> u8 {
         0
     }
@@ -394,6 +399,16 @@ impl RealLoopReport for f32 {
         let normal = (bits & inf != 0) & (bits & inf != inf);
         normal | ((bits << 1 == 0) & !zero_may_underflow(op))
     }
+    #[inline(always)]
+    fn settled(op: Ufunc, a: Self, b: Self, out: Self) -> bool {
+        let zero = |x: Self| x.to_bits() << 1 == 0;
+        let exact = match op {
+            Ufunc::Multiply => zero(a) | zero(b),
+            Ufunc::Divide | Ufunc::TrueDivide => zero(a),
+            _ => false,
+        };
+        Self::quiet(op, out) | (zero(out) & exact)
+    }
     #[inline]
     fn check_unary_fp(op: Ufunc, a: Self, out: Self) -> u8 {
         check_unary_fp_real(op, a, out)
@@ -413,6 +428,16 @@ impl RealLoopReport for f64 {
         let (bits, inf) = (out.to_bits(), Self::INFINITY.to_bits());
         let normal = (bits & inf != 0) & (bits & inf != inf);
         normal | ((bits << 1 == 0) & !zero_may_underflow(op))
+    }
+    #[inline(always)]
+    fn settled(op: Ufunc, a: Self, b: Self, out: Self) -> bool {
+        let zero = |x: Self| x.to_bits() << 1 == 0;
+        let exact = match op {
+            Ufunc::Multiply => zero(a) | zero(b),
+            Ufunc::Divide | Ufunc::TrueDivide => zero(a),
+            _ => false,
+        };
+        Self::quiet(op, out) | (zero(out) & exact)
     }
     #[inline]
     fn check_unary_fp(op: Ufunc, a: Self, out: Self) -> u8 {
@@ -527,15 +552,15 @@ macro_rules! ufuncs {
     };
     // Through the C library, some 10 ns an element: threads from fewer elements.
     (@loop $op:ident two_fp_slow $f:expr) => {
-        |c| two_fp_grain::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::SLOW_GRAIN)
+        |c| two_fp_grain::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::SLOW_GRAIN)
     };
     (@loop $op:ident two_fp $f:expr) => {
-        |c| two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+        |c| two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
     };
     (@loop $op:ident two_num_fp $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 two::<T, _>(c, $f)
             }
@@ -553,7 +578,7 @@ macro_rules! ufuncs {
     (@loop $op:ident division $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_div_flag, $f)
             }
@@ -562,7 +587,7 @@ macro_rules! ufuncs {
     (@loop $op:ident fmod $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_fmod_flag, $f)
             }
@@ -571,7 +596,7 @@ macro_rules! ufuncs {
     (@loop $op:ident power $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp_block::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), crate::kernels::avx512::power_block::<T>(), crate::kernels::avx512::power_shortcut::<T>, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp_block::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), crate::kernels::avx512::power_block::<T>(), crate::kernels::avx512::power_shortcut::<T>, #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_power_flag, $f)
             }
@@ -579,7 +604,7 @@ macro_rules! ufuncs {
     };
     // A kernel of two inputs, with threads from fewer elements.
     (@loop $op:ident pair_slow $f:expr) => {
-        |c| two_fp_block::<T, _>(c, #[inline(always)] |a, b| (($f).0)(a, b), ($f).1, |_| false, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+        |c| two_fp_block::<T, _>(c, #[inline(always)] |a, b| (($f).0)(a, b), ($f).1, |_| false, #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
     };
     (@has $flag:ident) => { false };
     (@has float float $($rest:ident)*) => { true };
@@ -1104,7 +1129,9 @@ where
                     one_fp::<Complex<T>, Complex<T>>(
                         c,
                         $f,
-                        |_| false,
+                        // Only an infinity or a NaN carries a flag.
+                        #[inline(always)]
+                        |o: Complex<T>| o.re.isfinite() & o.im.isfinite(),
                         |a, o| check_unary_fp_complex(Ufunc::$op_kind, a, o),
                     )
                 },
@@ -1119,7 +1146,9 @@ where
                     two_fp::<Complex<T>, Complex<T>>(
                         c,
                         $f,
-                        |_| false,
+                        #[inline(always)]
+                        |o: Complex<T>| o.re.isfinite() & o.im.isfinite(),
+                        |_, _, _| false,
                         |a, b, o| check_binary_fp_complex(Ufunc::$op_kind, a, b, o),
                     )
                 },
@@ -2733,6 +2762,13 @@ pub(crate) fn to_float(d: DType) -> Option<DType> {
 }
 
 pub(crate) fn common_inputs(op: Ufunc, args: &[Input]) -> Option<DType> {
+    if let [Input::Array(a), rest @ ..] = args
+        && rest
+            .iter()
+            .all(|b| matches!(b, Input::Array(b) if b.dtype() == a.dtype()))
+    {
+        return (rank(a.dtype()) != u8::MAX).then_some(a.dtype());
+    }
     let mut typed = [DType::Bool; 4];
     let mut n_typed = 0usize;
     for a in args {
@@ -3518,6 +3554,30 @@ pub fn call_inputs(
         return f16_via_f32(op, args, out, where_mask, casting, result);
     }
     let (f, _) = op.find(run).ok_or(Error::InvalidValue)?;
+    // Arrays of one shape into a new one, the most usual call, have nothing to broadcast.
+    if out.is_none()
+        && where_mask.is_none()
+        && let Some(arrays) = alike(args)
+    {
+        let arrays = &arrays[..args.len()];
+        let track_fp = op.reports() && fp_tracking_enabled();
+        let (array, ok, fp_bits) = crate::kernels::ufunc_loops::run_loop_fresh(
+            f,
+            run,
+            result,
+            &[
+                Operand::Array(arrays[0]),
+                Operand::Array(arrays[args.len() - 1]),
+            ][..args.len()],
+            arrays[0].shape(),
+            arrays,
+            track_fp,
+        )?;
+        if fp_bits != 0 {
+            report(FpFlags::from_bits(fp_bits), op.label())?;
+        }
+        return Ok(Done { array, failed: !ok });
+    }
     crate::element::numbers_only("out=", [out.map(Array::dtype)])?;
 
     if let Some(m) = where_mask
@@ -3663,6 +3723,15 @@ pub fn call_inputs(
         array: target,
         failed: !ok,
     })
+}
+
+/// The one or two `args` of a ufunc, if they are arrays of the same shape. One counts twice.
+fn alike<'a>(args: &[Input<'a>]) -> Option<[&'a Array; 2]> {
+    match *args {
+        [Input::Array(a)] => Some([a, a]),
+        [Input::Array(a), Input::Array(b)] if a.shape() == b.shape() => Some([a, b]),
+        _ => None,
+    }
 }
 
 /// Compares int64 with uint64 exactly, as NumPy's own loop for the two does: a negative number is
@@ -4122,8 +4191,7 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
     macro_rules! run_divmod {
         ($t:ty, $is_flt:expr) => {
             binary2_into::<$t, $t, $t, $t>(&a, &b, &q, &r, |x, y| {
-                let qv = <$t as Number>::floor_divide(x, y);
-                let rv = <$t as Number>::remainder(x, y);
+                let (qv, rv) = <$t as Number>::divmod(x, y);
                 if !$is_flt && <$t as Number>::division_fails(x, y) {
                     failed.store(true, Ordering::Relaxed);
                     let fl = int_div_flag(x, y, qv);

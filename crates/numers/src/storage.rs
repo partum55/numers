@@ -25,6 +25,35 @@ pub const ALIGN: usize = 64;
 #[cfg(all(unix, not(miri)))]
 const CALLOC: usize = 1 << 16;
 
+/// Asks Linux for huge pages under a fresh allocation of `len` bytes at `ptr`, as NumPy does from
+/// 4 MiB: the first write to each page of 4 KiB costs a trip to the kernel, which for a simple
+/// loop over new memory is more than the loop itself. Only a hint: a system without huge pages,
+/// or told not to use them, ignores it.
+pub(crate) fn advise_huge(ptr: *mut u8, len: usize) {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        const FROM: usize = 1 << 22;
+        const PAGE: usize = 1 << 12;
+        const MADV_HUGEPAGE: std::ffi::c_int = 14;
+        // SAFETY: the signature of madvise in Linux's C libraries, where size_t is usize.
+        unsafe extern "C" {
+            fn madvise(
+                addr: *mut std::ffi::c_void,
+                len: usize,
+                advice: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        if len >= FROM {
+            let skip = ptr.addr().wrapping_neg() % PAGE;
+            // SAFETY: the range lies in the allocation of `len` bytes at `ptr`, and the advice
+            // changes neither its contents nor what may be done with it. An error is no matter.
+            unsafe { madvise(ptr.wrapping_add(skip).cast(), len - skip, MADV_HUGEPAGE) };
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    let _ = (ptr, len);
+}
+
 fn layout(len: usize) -> Result<Layout> {
     Layout::from_size_align(len, ALIGN).map_err(|_| out_of_memory(len))
 }
@@ -115,8 +144,10 @@ impl Storage {
         let layout = layout(len)?;
         // SAFETY: the size is not 0; the caller writes the bytes before reading them.
         let ptr = unsafe { alloc::alloc(layout) };
+        let ptr = NonNull::new(ptr).ok_or_else(|| out_of_memory(len))?;
+        advise_huge(ptr.as_ptr(), len);
         Ok(Storage {
-            ptr: NonNull::new(ptr).ok_or_else(|| out_of_memory(len))?,
+            ptr,
             len,
             owner: Owner::Own,
             exports: AtomicUsize::new(0),
@@ -136,6 +167,7 @@ impl Storage {
         // SAFETY: plain call; the result is checked for null and freed with `free` in `drop`.
         let base = unsafe { calloc(size, 1) }.cast::<u8>();
         let base = NonNull::new(base).ok_or_else(|| out_of_memory(len))?;
+        advise_huge(base.as_ptr(), size);
         let skip = base.as_ptr().align_offset(ALIGN);
         assert!(
             skip < ALIGN,

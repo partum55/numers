@@ -1,11 +1,13 @@
-//! Hybrid inline/heap shapes, strides, and layout helpers (stack inline up to 8D, heap up to 64D).
+//! Hybrid inline/heap shapes, strides, and layout helpers (stack inline up to 4D, heap up to 64D).
 
 use std::ops::{Deref, DerefMut};
 
 use crate::error::{Error, Result};
 
-/// Dimensions up to this count live inline on the stack without heap allocation.
-pub const INLINE_NDIM: usize = 8;
+/// Dimensions up to this count live inline on the stack without heap allocation. Arrays are moved
+/// around by value, several times in each call: with four, an [`Array`](crate::Array) is 128 bytes,
+/// which are copied in place rather than by `memcpy`.
+pub const INLINE_NDIM: usize = 4;
 
 /// Maximum supported array rank, matching NumPy's `NPY_MAXDIMS`.
 pub const MAX_NDIM: usize = 64;
@@ -93,7 +95,23 @@ impl<T: Copy + Default> SmallAxis<T> {
         }
     }
 
+    /// Adds an axis.
+    pub(crate) fn push(&mut self, value: T) -> Result<()> {
+        match self {
+            SmallAxis::Inline { len, data } if (*len as usize) < INLINE_NDIM => {
+                data[*len as usize] = value;
+                *len += 1;
+            }
+            _ => {
+                let more = [self.as_slice(), &[value]].concat();
+                *self = Self::try_from_slice(&more)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The values, one for each axis.
+    #[inline]
     pub fn as_slice(&self) -> &[T] {
         match self {
             SmallAxis::Inline { len, data } => &data[..*len as usize],
@@ -159,6 +177,14 @@ impl Layout {
             shape: Dims::try_from_slice(shape)?,
             strides: Strides::try_from_slice(strides)?,
         })
+    }
+
+    /// [`Layout::new`] of what is already in place.
+    pub(crate) fn of(shape: Dims, strides: Strides) -> Result<Self> {
+        if shape.len() != strides.len() {
+            return Err(Error::ShapeMismatch);
+        }
+        Ok(Layout { shape, strides })
     }
 
     /// The layout without gaps of `shape` in row- or column-major `order`.
@@ -446,12 +472,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inline_up_to_8d_heap_up_to_64d() {
-        let d8 = Dims::try_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
-        assert!(d8.is_inline());
-        let d9 = Dims::try_from_slice(&[2; 9]).unwrap();
-        assert!(!d9.is_inline());
-        assert_eq!(d9.len(), 9);
+    fn inline_up_to_4d_heap_up_to_64d() {
+        let mut d = Dims::try_from_slice(&[1, 2, 3]).unwrap();
+        d.push(4).unwrap();
+        assert!(d.is_inline());
+        d.push(5).unwrap();
+        assert!(!d.is_inline());
+        assert_eq!(*d, [1, 2, 3, 4, 5]);
+        let mut full = Dims::try_from_slice(&[1; MAX_NDIM]).unwrap();
+        assert_eq!(full.push(1).unwrap_err(), Error::TooManyDims(65));
         let d64 = Dims::try_from_slice(&[1; MAX_NDIM]).unwrap();
         assert_eq!(d64.len(), 64);
         assert_eq!(

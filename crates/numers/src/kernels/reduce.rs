@@ -179,6 +179,30 @@ fn short_rows_dot<T: super::element::Element>(rows: &[T], v: &[T], k: usize, out
     }
 }
 
+/// Adds the elements from `from` on of the rows of `k` in `s`, weighted by `w`, to `acc`: four
+/// rows at a time, which reads and writes `acc` a quarter as often and adds in the same order.
+#[inline(always)]
+fn add_rows<T: super::element::Element>(acc: &mut [T], s: &[T], w: &[T], k: usize, from: usize) {
+    let n = acc.len();
+    let row = |i: usize| &s[i * k + from..][..n];
+    let whole = w.len() / 4 * 4;
+    for i in (0..whole).step_by(4) {
+        let (r0, r1, r2, r3) = (row(i), row(i + 1), row(i + 2), row(i + 3));
+        for (j, a) in acc.iter_mut().enumerate() {
+            *a = a
+                .add(w[i].multiply(r0[j]))
+                .add(w[i + 1].multiply(r1[j]))
+                .add(w[i + 2].multiply(r2[j]))
+                .add(w[i + 3].multiply(r3[j]));
+        }
+    }
+    for i in whole..w.len() {
+        for (a, &x) in acc.iter_mut().zip(row(i)) {
+            *a = a.add(w[i].multiply(x));
+        }
+    }
+}
+
 /// `v @ s` for `s` the `m` rows of `k` elements of a C-ordered matrix: the rows weighted by `v`
 /// and added up. Each piece of rows is added up on its own and the pieces in order, so the
 /// result does not depend on the number of threads.
@@ -193,15 +217,11 @@ pub(crate) fn weighted_rows<T: super::element::Element + Send + Sync>(
     if k >= 2 * BLOCK {
         let mut out = vec![T::default(); k];
         super::par::chunks(&mut out, 1, BLOCK, true, |first, part| {
-            let (from, width) = (first, part.len());
+            let from = first;
             super::walk::simd(
                 #[inline(always)]
                 || {
-                    for (row, &w) in s.chunks_exact(k).zip(v) {
-                        for (a, &x) in part.iter_mut().zip(&row[from..from + width]) {
-                            *a = a.add(w.multiply(x));
-                        }
-                    }
+                    add_rows(part, s, v, k, from);
                 },
             )
         });
@@ -217,14 +237,7 @@ pub(crate) fn weighted_rows<T: super::element::Element + Send + Sync>(
                     #[inline(always)]
                     || {
                         let mut acc = vec![T::default(); k];
-                        for (row, &w) in s[rows.start * k..rows.end * k]
-                            .chunks_exact(k)
-                            .zip(&v[rows])
-                        {
-                            for (a, &x) in acc.iter_mut().zip(row) {
-                                *a = a.add(w.multiply(x));
-                            }
-                        }
+                        add_rows(&mut acc, &s[rows.start * k..rows.end * k], &v[rows], k, 0);
                         acc
                     },
                 )

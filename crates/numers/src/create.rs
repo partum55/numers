@@ -287,25 +287,8 @@ macro_rules! with_item {
     };
 }
 
-/// A row-major copy of row-major `a`, built in a `Vec`: the new memory is written once, where
-/// zeroed storage would be written twice. `None` for other layouts and opaque dtypes.
-pub(crate) fn copy_c_contiguous(a: &Array) -> Option<Array> {
-    if !a.is_c_contiguous() {
-        return None;
-    }
-    let copy = || -> Result<Array> {
-        with_item!(a.dtype(), T => {
-            let data = a.as_slice::<T>().ok_or(Error::InvalidValue)?;
-            crate::memory::fits::<T>(data.len())?;
-            let data = data.to_vec();
-            Array::from_vec(data, a.shape())
-        })
-    };
-    copy().ok()
-}
-
-/// A row-major array of `shape` holding `value` everywhere, built in a `Vec` for the same
-/// reason as [`copy_c_contiguous`]. `None` for opaque dtypes.
+/// A row-major array of `shape` holding `value` everywhere, built in a `Vec`: the new memory is
+/// written once, where zeroed storage would be written twice. `None` for opaque dtypes.
 pub(crate) fn full_c(dtype: DType, shape: &[usize], value: Scalar) -> Option<Array> {
     let n = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
     if n.checked_mul(dtype.size())? > isize::MAX as usize {

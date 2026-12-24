@@ -44,6 +44,14 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Fixed
 
+- Threads no longer write an output whose elements share memory (`as_strided(writeable=True)`): it is written in
+  order, as NumPy writes it.
+- Unaligned foreign memory (a field of a packed NumPy record) is imported as a read-only copy, so a write raises
+  instead of being lost.
+- `__array_interface__` with `data` as a buffer (`bytes`, as Pillow's images give it) or `None`, with `offset`.
+- Linear algebra on several Python threads at once no longer starts rayon's global pool beside numers' own, and keeps
+  its floating point warnings.
+- Running out of memory in a copy between overlapping arrays is a `MemoryError`, not a panic.
 - Subarray dtypes in `array`, `asarray`, `astype`, `promote_types`, `frombuffer`, `fromfile`, `fromiter` and
   `zeros_like` and its kin; `numers::structured::parse_subarray` and `into_subarray` in Rust.
 - `array(dtype="c")` splits text into characters, `array(x, "M8[s]")` takes a numers float or bool scalar,

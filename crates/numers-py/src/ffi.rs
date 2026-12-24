@@ -2,7 +2,7 @@
 //! DLPack both ways. Every export counts itself on the storage it pins.
 
 use std::any::Any;
-use std::ffi::{CString, c_int, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyBufferError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList, PyMemoryView};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyMemoryView, PyTuple};
 
 use numers::memmap::NewNpy;
 use numers::{Array, DType, MapMode, Order, Storage};
@@ -167,51 +167,31 @@ impl PyArray {
                 "DLPack only supports strides which are a multiple of itemsize.",
             ));
         }
-        if versioned {
-            return export_versioned(slf.py(), array, code, bits as u8, copy == Some(true));
-        }
-        let mut dl = Box::new(DlPack {
-            managed: DLManagedTensor {
-                dl_tensor: DLTensor {
-                    data: array.as_ptr().cast(),
-                    device: DLDevice {
-                        device_type: KDL_CPU,
-                        device_id: 0,
-                    },
-                    ndim: array.ndim() as i32,
-                    dtype: DLDataType {
-                        code,
-                        bits: bits as u8,
-                        lanes: 1,
-                    },
-                    shape: ptr::null_mut(),
-                    strides: ptr::null_mut(),
-                    byte_offset: 0,
-                },
+        let (py, bits) = (slf.py(), bits as u8);
+        if !versioned {
+            return export(py, array, code, bits, |dl_tensor| DLManagedTensor {
+                dl_tensor,
                 manager_ctx: ptr::null_mut(),
-                deleter: Some(dl_delete),
-            },
-            shape: array.shape().iter().map(|&n| n as i64).collect(),
-            strides: array.strides().iter().map(|&s| (s / item) as i64).collect(),
-            array,
-        });
-        dl.managed.dl_tensor.shape = dl.shape.as_mut_ptr();
-        dl.managed.dl_tensor.strides = dl.strides.as_mut_ptr();
-        dl.array.storage().retain_export();
-        let raw = Box::into_raw(dl);
-        // SAFETY: `raw` is a live box; the capsule owns it until a consumer renames the capsule
-        // and takes it, or the capsule's destructor deletes it.
-        unsafe {
-            (*raw).managed.manager_ctx = raw.cast();
-            let tensor = NonNull::new_unchecked(ptr::addr_of_mut!((*raw).managed).cast::<c_void>());
-            PyCapsule::new_with_pointer_and_destructor(
-                slf.py(),
-                tensor,
-                c"dltensor",
-                Some(dl_capsule_destructor),
-            )
-            .inspect_err(|_| dl_delete(ptr::addr_of_mut!((*raw).managed)))
+                deleter: Some(delete::<DLManagedTensor>),
+            });
         }
+        let mut flags = if array.is_writeable() {
+            0
+        } else {
+            DLPACK_FLAG_READ_ONLY
+        };
+        if copy == Some(true) {
+            flags |= DLPACK_FLAG_IS_COPIED;
+        }
+        export(py, array, code, bits, |dl_tensor| {
+            DLManagedTensorVersioned {
+                version: DLPackVersion { major: 1, minor: 0 },
+                manager_ctx: ptr::null_mut(),
+                deleter: Some(delete::<DLManagedTensorVersioned>),
+                flags,
+                dl_tensor,
+            }
+        })
     }
 
     fn __dlpack_device__(&self) -> (i32, i32) {
@@ -259,32 +239,6 @@ struct DLManagedTensor {
     deleter: Option<unsafe extern "C" fn(*mut DLManagedTensor)>,
 }
 
-/// A DLPack export: the tensor that consumers see, and what its pointers point into.
-struct DlPack {
-    managed: DLManagedTensor,
-    shape: Vec<i64>,
-    strides: Vec<i64>,
-    array: Array,
-}
-
-unsafe extern "C" fn dl_delete(managed: *mut DLManagedTensor) {
-    // SAFETY: `manager_ctx` is the `DlPack` box that __dlpack__ made; DLPack calls the deleter
-    // once.
-    let dl = unsafe { Box::from_raw((*managed).manager_ctx.cast::<DlPack>()) };
-    dl.array.storage().release();
-}
-
-unsafe extern "C" fn dl_capsule_destructor(capsule: *mut ffi::PyObject) {
-    // SAFETY: CPython calls this with our capsule. A consumer that took the tensor renamed the
-    // capsule to "used_dltensor" and calls the deleter itself; otherwise it is still ours.
-    unsafe {
-        if ffi::PyCapsule_IsValid(capsule, c"dltensor".as_ptr()) == 1 {
-            let managed = ffi::PyCapsule_GetPointer(capsule, c"dltensor".as_ptr());
-            dl_delete(managed.cast());
-        }
-    }
-}
-
 #[repr(C)]
 struct DLPackVersion {
     major: u32,
@@ -303,88 +257,100 @@ struct DLManagedTensorVersioned {
 const DLPACK_FLAG_READ_ONLY: u64 = 1;
 const DLPACK_FLAG_IS_COPIED: u64 = 2;
 
-/// A DLPack 1.x export: unlike the legacy one, it can say that the tensor is read-only.
-struct DlPackV {
-    managed: DLManagedTensorVersioned,
+/// Either version of DLPack's managed tensor.
+trait Managed: 'static {
+    /// The name of the capsule, until a consumer takes the tensor.
+    const NAME: &'static CStr;
+    fn tensor(&mut self) -> &mut DLTensor;
+    fn context(&mut self) -> &mut *mut c_void;
+}
+
+impl Managed for DLManagedTensor {
+    const NAME: &'static CStr = c"dltensor";
+    fn tensor(&mut self) -> &mut DLTensor {
+        &mut self.dl_tensor
+    }
+    fn context(&mut self) -> &mut *mut c_void {
+        &mut self.manager_ctx
+    }
+}
+
+impl Managed for DLManagedTensorVersioned {
+    const NAME: &'static CStr = c"dltensor_versioned";
+    fn tensor(&mut self) -> &mut DLTensor {
+        &mut self.dl_tensor
+    }
+    fn context(&mut self) -> &mut *mut c_void {
+        &mut self.manager_ctx
+    }
+}
+
+/// A DLPack export: the tensor that consumers see, and what its pointers point into.
+struct Export<T> {
+    managed: T,
     shape: Vec<i64>,
     strides: Vec<i64>,
     array: Array,
 }
 
-fn export_versioned(
-    py: Python<'_>,
+/// A capsule with the tensor of `array`, which `wrap` puts in its managed form.
+fn export<'py, T: Managed>(
+    py: Python<'py>,
     array: Array,
     code: u8,
     bits: u8,
-    copied: bool,
-) -> PyResult<Bound<'_, PyCapsule>> {
+    wrap: impl FnOnce(DLTensor) -> T,
+) -> PyResult<Bound<'py, PyCapsule>> {
     let item = array.itemsize() as isize;
-    let mut flags = if array.is_writeable() {
-        0
-    } else {
-        DLPACK_FLAG_READ_ONLY
-    };
-    if copied {
-        flags |= DLPACK_FLAG_IS_COPIED;
-    }
-    let mut dl = Box::new(DlPackV {
-        managed: DLManagedTensorVersioned {
-            version: DLPackVersion { major: 1, minor: 0 },
-            manager_ctx: ptr::null_mut(),
-            deleter: Some(dlv_delete),
-            flags,
-            dl_tensor: DLTensor {
-                data: array.as_ptr().cast(),
-                device: DLDevice {
-                    device_type: KDL_CPU,
-                    device_id: 0,
-                },
-                ndim: array.ndim() as i32,
-                dtype: DLDataType {
-                    code,
-                    bits,
-                    lanes: 1,
-                },
-                shape: ptr::null_mut(),
-                strides: ptr::null_mut(),
-                byte_offset: 0,
-            },
+    let managed = wrap(DLTensor {
+        data: array.as_ptr().cast(),
+        device: DLDevice {
+            device_type: KDL_CPU,
+            device_id: 0,
         },
+        ndim: array.ndim() as i32,
+        dtype: DLDataType {
+            code,
+            bits,
+            lanes: 1,
+        },
+        shape: ptr::null_mut(),
+        strides: ptr::null_mut(),
+        byte_offset: 0,
+    });
+    let mut dl = Box::new(Export {
+        managed,
         shape: array.shape().iter().map(|&n| n as i64).collect(),
         strides: array.strides().iter().map(|&s| (s / item) as i64).collect(),
         array,
     });
-    dl.managed.dl_tensor.shape = dl.shape.as_mut_ptr();
-    dl.managed.dl_tensor.strides = dl.strides.as_mut_ptr();
+    dl.managed.tensor().shape = dl.shape.as_mut_ptr();
+    dl.managed.tensor().strides = dl.strides.as_mut_ptr();
     dl.array.storage().retain_export();
     let raw = Box::into_raw(dl);
-    // SAFETY: as in `__dlpack__`: `raw` is a live box that the capsule owns until a consumer
-    // takes it (renaming the capsule) or the capsule's destructor deletes it.
+    // SAFETY: `raw` is a live box; the capsule owns it until a consumer renames the capsule
+    // and takes it, or the capsule's destructor deletes it.
     unsafe {
-        (*raw).managed.manager_ctx = raw.cast();
+        *(*raw).managed.context() = raw.cast();
         let tensor = NonNull::new_unchecked(ptr::addr_of_mut!((*raw).managed).cast::<c_void>());
-        PyCapsule::new_with_pointer_and_destructor(
-            py,
-            tensor,
-            c"dltensor_versioned",
-            Some(dlv_capsule_destructor),
-        )
-        .inspect_err(|_| dlv_delete(ptr::addr_of_mut!((*raw).managed)))
+        PyCapsule::new_with_pointer_and_destructor(py, tensor, T::NAME, Some(destroy::<T>))
+            .inspect_err(|_| delete::<T>(ptr::addr_of_mut!((*raw).managed)))
     }
 }
 
-unsafe extern "C" fn dlv_delete(managed: *mut DLManagedTensorVersioned) {
-    // SAFETY: `manager_ctx` is the `DlPackV` box that export_versioned made; called once.
-    let dl = unsafe { Box::from_raw((*managed).manager_ctx.cast::<DlPackV>()) };
+unsafe extern "C" fn delete<T: Managed>(managed: *mut T) {
+    // SAFETY: the context is the `Export<T>` box that `export` made; DLPack calls the deleter
+    // once.
+    let dl = unsafe { Box::from_raw((*(*managed).context()).cast::<Export<T>>()) };
     dl.array.storage().release();
 }
 
-unsafe extern "C" fn dlv_capsule_destructor(capsule: *mut ffi::PyObject) {
-    // SAFETY: CPython calls this with our capsule; a consumer that took the tensor renamed it.
+unsafe extern "C" fn destroy<T: Managed>(capsule: *mut ffi::PyObject) {
+    // SAFETY: CPython calls this with our capsule. A consumer that took the tensor renamed the
+    // capsule and calls the deleter itself; otherwise it is still ours.
     unsafe {
-        if ffi::PyCapsule_IsValid(capsule, c"dltensor_versioned".as_ptr()) == 1 {
-            let managed = ffi::PyCapsule_GetPointer(capsule, c"dltensor_versioned".as_ptr());
-            dlv_delete(managed.cast());
+        if ffi::PyCapsule_IsValid(capsule, T::NAME.as_ptr()) == 1 {
+            delete::<T>(ffi::PyCapsule_GetPointer(capsule, T::NAME.as_ptr()).cast());
         }
     }
 }
@@ -633,12 +599,67 @@ pub fn from_interface(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
             .map_err(|e| crate::error::to_py(obj.py(), e, "array"))?
             .to_vec(),
     };
-    let (addr, readonly): (usize, bool) = get("data")?.extract()?;
-    // `offset` applies only when `data` is `None` or a buffer, which numers does not take: an
-    // address in `data` already points at element 0.
-    let ptr = ptr::with_exposed_provenance_mut::<u8>(addr);
-    let owner = Box::new(obj.clone().unbind());
-    on_memory(obj.py(), ptr, dtype, &shape, &strides, !readonly, owner).map(Some)
+    let data = iface.get_item("data")?.filter(|d| !d.is_none());
+    if let Some(pair) = data.as_ref().filter(|d| d.is_instance_of::<PyTuple>()) {
+        let (addr, readonly): (usize, bool) = pair.extract()?;
+        // An address already points at element 0: `offset` is for buffers.
+        let ptr = ptr::with_exposed_provenance_mut::<u8>(addr);
+        let owner = Box::new(obj.clone().unbind());
+        return on_memory(obj.py(), ptr, dtype, &shape, &strides, !readonly, owner).map(Some);
+    }
+    // A buffer, the object's own where there is no `data`: element 0 is `offset` bytes into it.
+    let source = data.unwrap_or_else(|| obj.clone());
+    let view = match PyMemoryView::from(&source) {
+        // As NumPy: a `data` that says `None` and is no buffer is a type error, none at all is not.
+        Err(_) if iface.get_item("data")?.is_none() => {
+            return Err(PyValueError::new_err(
+                "__array_interface__ has no 'data' and its object is no buffer",
+            ));
+        }
+        view => view?,
+    };
+    let bytes = view.call_method1("cast", ("B",))?;
+    let bytes = from_buffer(&bytes)?
+        .ok_or_else(|| PyTypeError::new_err("__array_interface__ 'data' is not a buffer"))?;
+    let offset: isize = match iface.get_item("offset")? {
+        Some(o) => o.extract()?,
+        None => 0,
+    };
+    if strides.len() != shape.len() || !within(bytes.len(), offset, dtype.size(), &shape, &strides)
+    {
+        return Err(PyValueError::new_err(
+            "__array_interface__ describes more than its buffer holds",
+        ));
+    }
+    let ptr = bytes.as_ptr().wrapping_offset(offset);
+    let writeable = bytes.is_writeable();
+    let owner = Box::new(bytes);
+    on_memory(obj.py(), ptr, dtype, &shape, &strides, writeable, owner).map(Some)
+}
+
+/// Whether elements of `size` bytes, the first one `offset` bytes into a buffer of `len`, all
+/// lie inside it.
+fn within(len: usize, offset: isize, size: usize, shape: &[usize], strides: &[isize]) -> bool {
+    if shape.contains(&0) {
+        return true;
+    }
+    let ends = shape
+        .iter()
+        .zip(strides)
+        .try_fold((0isize, 0isize), |(lo, hi), (&n, &s)| {
+            let end = isize::try_from(n - 1).ok()?.checked_mul(s)?;
+            Some(match end < 0 {
+                true => (lo.checked_add(end)?, hi),
+                false => (lo, hi.checked_add(end)?),
+            })
+        });
+    ends.is_some_and(|(lo, hi)| {
+        let first = offset.checked_add(lo);
+        let past = offset
+            .checked_add(hi)
+            .and_then(|h| h.checked_add_unsigned(size));
+        first.is_some_and(|f| f >= 0) && past.is_some_and(|p| p as usize <= len)
+    })
 }
 
 /// An array on foreign memory: `ptr` is element 0, `owner` keeps the memory alive.
@@ -682,7 +703,8 @@ fn on_memory(
     {
         return Array::new(storage, offset, dtype, shape, strides, writeable).map_err(err);
     }
-    // Unaligned items: see them as bytes and copy them to aligned memory.
+    // Unaligned items: see them as bytes and copy them to aligned memory. The copy is read-only:
+    // a write to it would never reach the source.
     let bytes_shape: Vec<usize> = shape.iter().copied().chain([dtype.size()]).collect();
     let bytes_strides: Vec<isize> = strides.iter().copied().chain([1]).collect();
     let bytes = Array::new(
@@ -697,9 +719,8 @@ fn on_memory(
     .try_copy(Order::C)
     .map_err(err)?;
     let strides = numers::contiguous_strides(shape, dtype.size(), Order::C).map_err(err)?;
-    bytes
-        .view_with_dtype(dtype, 0, shape, &strides)
-        .map_err(err)
+    let storage = bytes.storage().clone();
+    Array::new(storage, bytes.offset(), dtype, shape, &strides, false).map_err(err)
 }
 
 /// Whether `obj` gives a writable PEP 3118 buffer.

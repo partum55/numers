@@ -100,7 +100,8 @@ and `expm1` of complex infinities is not NaN throughout.
 - **Subarray dtypes** (`dtype(('i4', (2, 3)))`) exist as dtype objects and fields, and `zeros`, `ones`, `empty` and
   `full` take their axes; `array`, `asarray`, `astype` and the other functions raise `NotImplementedError` for them.
 - **Arrays are always aligned:** a view or buffer whose elements would not be aligned for its dtype raises
-  `ValueError`; copy the bytes first.
+  `ValueError`; copy the bytes first. Memory of another library that is not aligned (a field of a packed NumPy record)
+  comes in as a read-only copy: NumPy would give a writable view.
 - **Scalars** have no `getfield`, `setfield`, `dump`, `dumps`, `__array_struct__`, `__array_wrap__` or `__setstate__`. Their `__array_interface__["data"]` is a `memoryview`, not a `(pointer, readonly)` tuple. `round` of booleans keeps bool; NumPy gives float16.
 - **`dtype(..., metadata=)` lives on the Python dtype object only.** It survives `dtype(d)`, pickling, copying, `promote_types(d, d)`, `result_type(d)` and `iinfo(d).dtype`. Arrays do not keep it: `zeros(3, dtype=d).dtype.metadata` is `None` (NumPy keeps it on the array, its views, copies and some results), and so `asarray(a, dtype=d)` is `a` itself when only the metadata differs. `copy=` is accepted and has no effect.
 - **Known gaps:** Python-int scalar arithmetic does not warn on overflow beyond what the core reports. `arange` takes no complex endpoints.

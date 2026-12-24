@@ -1,8 +1,9 @@
 //! Threads for long loops. The results are those of one thread, to the bit.
 
+use std::cell::Cell;
 use std::hint::black_box;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 use crate::err_state::FpFlags;
 
@@ -104,6 +105,17 @@ pub(crate) fn errors_of<R>(f: impl FnOnce() -> R) -> (R, FpFlags) {
     (out, flags)
 }
 
+/// Runs a job on a pool thread and returns the errors it raised. Those the thread already held
+/// belong to a [`faer`] call under way, which collects them later: they stay.
+#[inline]
+fn errors_apart<R>(f: impl FnOnce() -> R) -> (R, u32) {
+    let before = take_errors();
+    let out = f();
+    let errors = take_errors();
+    raise(before);
+    (out, errors)
+}
+
 /// Lets a value cross threads that the compiler cannot see are safe to cross.
 pub(crate) struct Shared<T>(pub(crate) T);
 // SAFETY: see the callers.
@@ -135,9 +147,8 @@ pub(crate) unsafe fn pieces(n: usize, grain: usize, run: impl Fn(usize, usize)) 
         for i in 0..count {
             let (run, errors) = (&run, &errors);
             s.spawn(move |_| {
-                take_errors();
-                (run.get())(n * i / count, n * (i + 1) / count);
-                errors.fetch_or(take_errors(), Ordering::Relaxed);
+                let job = || (run.get())(n * i / count, n * (i + 1) / count);
+                errors.fetch_or(errors_apart(job).1, Ordering::Relaxed);
             });
         }
     });
@@ -164,9 +175,9 @@ pub(crate) fn map_pieces<R: Send>(
         for (i, slot) in out.iter_mut().enumerate() {
             let (f, errors) = (&f, &errors);
             s.spawn(move |_| {
-                take_errors();
-                *slot = Some(f(n * i / count, n * (i + 1) / count));
-                errors.fetch_or(take_errors(), Ordering::Relaxed);
+                let (r, raised) = errors_apart(|| f(n * i / count, n * (i + 1) / count));
+                *slot = Some(r);
+                errors.fetch_or(raised, Ordering::Relaxed);
             });
         }
     });
@@ -201,9 +212,7 @@ pub(crate) fn chunks<T: Send>(
             rest = tail;
             let (f, errors) = (&f, &errors);
             s.spawn(move |_| {
-                take_errors();
-                f(from, part);
-                errors.fetch_or(take_errors(), Ordering::Relaxed);
+                errors.fetch_or(errors_apart(|| f(from, part)).1, Ordering::Relaxed);
             });
         }
     });
@@ -234,9 +243,7 @@ pub(crate) fn parts<T: Send>(data: &mut [T], sizes: &[usize], f: impl Fn(usize, 
             rest = tail;
             let (f, errors) = (&f, &errors);
             s.spawn(move |_| {
-                take_errors();
-                f(i, part);
-                errors.fetch_or(take_errors(), Ordering::Relaxed);
+                errors.fetch_or(errors_apart(|| f(i, part)).1, Ordering::Relaxed);
             });
         }
     });
@@ -263,9 +270,9 @@ pub(crate) fn each<T: Send, R: Send>(items: Vec<T>, f: impl Fn(usize, T) -> R + 
         for ((i, x), slot) in items.into_iter().enumerate().zip(&mut out) {
             let (f, errors) = (&f, &errors);
             s.spawn(move |_| {
-                take_errors();
-                *slot = Some(f(i, x));
-                errors.fetch_or(take_errors(), Ordering::Relaxed);
+                let (r, raised) = errors_apart(|| f(i, x));
+                *slot = Some(r);
+                errors.fetch_or(raised, Ordering::Relaxed);
             });
         }
     });
@@ -289,14 +296,22 @@ pub(crate) fn faer<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
 }
 
 fn faer_on<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
-    let Some(pool) = threads.then(pool).flatten() else {
+    let Some(pool) = pool() else {
         // Not faer's own default: that would start rayon's global pool.
         faer::set_global_parallelism(faer::Par::Seq);
         return f();
     };
-    if pool.current_thread_index().is_some() {
-        return f(); // inside an outer call, which collects the errors
+    if pool.current_thread_index().is_some() || IN_FAER.get() {
+        return f(); // inside an outer call, which has set faer up and collects the errors
     }
+    let _inside = Inside::new();
+    if !threads {
+        // Shared: every holder sets the same value.
+        let _one = FAER.read().unwrap_or_else(PoisonError::into_inner);
+        faer::set_global_parallelism(faer::Par::Seq);
+        return f();
+    }
+    let _alone = FAER.write().unwrap_or_else(PoisonError::into_inner);
     faer::set_global_parallelism(faer::Par::rayon(pool.current_num_threads()));
     let mine = take_errors();
     let r = pool.install(move || {
@@ -311,6 +326,30 @@ fn faer_on<R: Send>(threads: bool, f: impl FnOnce() -> R + Send) -> R {
     let (r, errors) = r;
     raise(mine | errors | others);
     r
+}
+
+/// faer's parallelism is one setting for the whole process. A call holds this from setting it
+/// until it is done: shared by calls on one thread, alone by a call on the pool.
+static FAER: RwLock<()> = RwLock::new(());
+
+thread_local! {
+    /// Whether this thread holds [`FAER`], which it must not take twice.
+    static IN_FAER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct Inside;
+
+impl Inside {
+    fn new() -> Self {
+        IN_FAER.set(true);
+        Inside
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        IN_FAER.set(false);
+    }
 }
 
 #[cfg(test)]
@@ -344,5 +383,21 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         assert_eq!(errors & 0x04, 0x04);
         let _ = errors;
+    }
+
+    /// A job on a pool thread must not clear the bits a `faer` call left on it.
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn a_job_keeps_the_errors_of_its_thread() {
+        let over = if cfg!(target_arch = "aarch64") {
+            0x04
+        } else {
+            0x08
+        };
+        super::take_errors();
+        super::raise(over);
+        let ((), raised) = super::errors_apart(|| ());
+        assert_eq!(raised, 0);
+        assert_eq!(super::take_errors() & over, over);
     }
 }

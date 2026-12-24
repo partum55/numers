@@ -1354,8 +1354,8 @@ impl Array {
                 }
                 // SAFETY: `lane < out.len() / out_len`, so `io`/`oo` and every `i < in_len`/
                 // `i < out_len` step from them address elements of `src`/`dst`, whose dtypes
-                // were checked. `dst` has no internal overlap, so the lanes of different calls
-                // are disjoint; `src` was detached if it could overlap `dst`, so it is only read.
+                // were checked. Calls run on several threads only when the elements of `dst`
+                // are distinct, so their lanes are disjoint; `src` was detached if it could overlap `dst`, so it is only read.
                 unsafe {
                     let input: &[I] = if in_len == 0 {
                         &[]
@@ -1390,7 +1390,15 @@ impl Array {
         // The threads cannot report a failure to make their buffers.
         crate::memory::fits::<I>(if in_step == 1 { 0 } else { in_len })?;
         crate::memory::fits::<O>(if out_step == 1 { 0 } else { out_len })?;
-        let grain = ((1usize << 15) / lane_work.max(1)).max(1);
+        let apart = crate::layout::elements_distinct(
+            1,
+            dst.shape().iter().copied().zip(so.iter().copied()),
+        );
+        // Lanes that share elements are written one after another, on this thread.
+        let grain = match apart {
+            true => ((1usize << 15) / lane_work.max(1)).max(1),
+            false => out.len() / out_len,
+        };
         // SAFETY: `run` only reads shared data and writes disjoint lanes (see above); `init` and
         // `f` are `Sync`, and `I`/`O` are `Send + Sync`.
         unsafe { crate::kernels::par::pieces(out.len() / out_len, grain, run) };

@@ -408,35 +408,37 @@ pub fn axis_order(ndim: usize, strides: &[&[isize]]) -> Result<Dims> {
         return Err(Error::TooManyDims(ndim));
     }
     let mut order = Dims::filled(ndim, 0)?;
-    for (i, axis) in order.iter_mut().enumerate() {
-        *axis = ndim - 1 - i;
-    }
-    for i in 1..ndim {
-        let axis = order[i];
-        let mut pos = i;
-        for j in (0..i).rev() {
-            let inner = order[j];
-            let mut swap = None;
-            for s in strides {
-                let (x, y) = (s[axis].unsigned_abs(), s[inner].unsigned_abs());
-                if x != 0 && y != 0 {
-                    if y <= x {
-                        swap = Some(false);
-                    } else if swap.is_none() {
-                        swap = Some(true);
-                    }
-                }
-            }
-            match swap {
-                Some(true) => pos = j,
-                Some(false) => break,
-                None => {}
-            }
-        }
-        order[pos..=i].rotate_right(1);
-    }
-    order.reverse();
+    order.copy_from_slice(&crate::kernels::walk::axis_order(ndim, strides)[..ndim]);
     Ok(order)
+}
+
+/// Whether no two elements of `size` bytes at these `(length, stride)` axes share a byte, so that
+/// threads may write them; strides and `size` may also count in elements, with a `size` of 1.
+///
+/// Errs towards `false`: a layout with interleaved axes can be distinct and still be turned down.
+pub(crate) fn elements_distinct(
+    size: usize,
+    axes: impl IntoIterator<Item = (usize, isize)>,
+) -> bool {
+    let mut used = [(0, 0); MAX_NDIM];
+    let mut n = 0;
+    for (len, stride) in axes {
+        if len == 0 {
+            return true;
+        }
+        if len > 1 {
+            used[n] = (stride.unsigned_abs(), len - 1);
+            n += 1;
+        }
+    }
+    used[..n].sort_unstable();
+    // Bytes, after the first, that the axes of shorter strides reach from one element.
+    let mut reach = size.saturating_sub(1);
+    used[..n].iter().all(|&(stride, steps)| {
+        let apart = stride > reach;
+        reach = reach.saturating_add(stride.saturating_mul(steps));
+        apart
+    })
 }
 
 #[cfg(test)]
@@ -500,5 +502,20 @@ mod tests {
             broadcast_many(&[&[2, 3], &[2, 4]]).unwrap_err(),
             Error::ShapeMismatch
         );
+    }
+
+    #[test]
+    fn shared_elements_are_noticed() {
+        let distinct = |axes: &[(usize, isize)]| elements_distinct(1, axes.iter().copied());
+        assert!(distinct(&[(3, 4), (4, 1)]));
+        assert!(distinct(&[(4, 1), (3, -4)]));
+        assert!(distinct(&[(1, 0), (5, 2)]));
+        assert!(distinct(&[(0, 0), (5, 0)]));
+        assert!(!distinct(&[(5, 0)]));
+        assert!(!distinct(&[(3, 1), (2, 1)]));
+        assert!(!distinct(&[(3, 3), (4, 1)]));
+        // Elements of 8 bytes, 4 bytes apart.
+        assert!(!elements_distinct(8, [(2, 4)]));
+        assert!(elements_distinct(8, [(2, 8)]));
     }
 }

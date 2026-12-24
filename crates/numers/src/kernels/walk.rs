@@ -61,7 +61,7 @@ pub(crate) const GRAIN: usize = 1 << 16;
 pub(crate) const SLOW_GRAIN: usize = 1 << 14;
 
 /// [`walk`], with pieces of large arrays on several threads, unless the first array, which is
-/// written, has the same element in several places.
+/// written, has elements that share memory.
 ///
 /// # Safety
 /// `run` may be called from several threads at once, for different elements.
@@ -76,7 +76,7 @@ pub(crate) unsafe fn walk_par<const N: usize>(
 }
 
 /// [`walk`], splitting large arrays across threads unless any of the first `outs` arrays has
-/// repeated elements.
+/// elements that share memory. Strides count elements.
 ///
 /// # Safety
 /// `run` may be called from several threads at once, for different elements.
@@ -107,7 +107,11 @@ pub(crate) unsafe fn walk_par_grain<const N: usize>(
         return;
     };
     let n = plan.len();
-    if (0..=plan.inner).any(|axis| plan.dims[axis] > 1 && plan.steps[axis][..outs].contains(&0)) {
+    let shared = |k: usize| {
+        let axes = (0..=plan.inner).map(|axis| (plan.dims[axis], plan.steps[axis][k]));
+        !crate::layout::elements_distinct(1, axes)
+    };
+    if (0..outs).any(shared) {
         return plan.range(0, n, run);
     }
     // SAFETY: as the caller promises.

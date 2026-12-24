@@ -380,7 +380,7 @@ pub(crate) fn copy_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
     }
     let owned;
     let safe_src = if dst.may_overlap(src) {
-        owned = src.copy(crate::Order::C);
+        owned = src.try_copy(crate::Order::C)?;
         &owned
     } else {
         src
@@ -421,7 +421,7 @@ pub(crate) fn roll_into(src: &crate::Array, dst: &crate::Array, shifts: &[isize]
     crate::vstring::adopt(dst, src);
     let owned;
     let safe_src = if dst.may_overlap(src) {
-        owned = src.copy(crate::Order::C);
+        owned = src.try_copy(crate::Order::C)?;
         &owned
     } else {
         src
@@ -522,7 +522,7 @@ pub(crate) fn repeat_into(
     crate::vstring::adopt(dst, src);
     let owned;
     let safe_src = if dst.may_overlap(src) {
-        owned = src.copy(crate::Order::C);
+        owned = src.try_copy(crate::Order::C)?;
         &owned
     } else {
         src
@@ -572,7 +572,7 @@ pub(crate) fn tile_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
     crate::vstring::adopt(dst, src);
     let owned;
     let safe_src = if dst.may_overlap(src) {
-        owned = src.copy(crate::Order::C);
+        owned = src.try_copy(crate::Order::C)?;
         &owned
     } else {
         src

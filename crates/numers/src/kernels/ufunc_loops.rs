@@ -546,6 +546,7 @@ pub(crate) fn one_fp_split<A: Item, O: Item>(
     needs_full: impl Fn(A) -> bool + Sync,
     quiet: impl Fn(O) -> bool + Sync + Copy,
     fp: impl Fn(A, O) -> u8 + Sync + Copy,
+    grain: usize,
 ) -> (bool, u8) {
     c.check::<A, O>();
     if c.mask.is_some() {
@@ -562,8 +563,11 @@ pub(crate) fn one_fp_split<A: Item, O: Item>(
             full,
             needs_full,
             #[inline(always)]
+            // By value and without a branch: a flag the compiler cannot see apart from the output
+            // pointer keeps the loop from being vectorized.
             move |o| !track | quiet(o),
             fp,
+            grain,
         )
     };
     (true, if track { flags } else { 0 })

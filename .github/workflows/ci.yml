@@ -45,6 +45,11 @@ jobs:
       - name: Format and lints
         if: runner.os == 'Linux'
         run: cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p numers --all-targets --features faer -- -D warnings
+      - name: Build without the default features
+        if: runner.os == 'Linux'
+        run: cargo check -p numers --no-default-features
+        env:
+          RUSTFLAGS: -D warnings
       - name: Tests
         run: cargo test -p numers --release --features faer --no-fail-fast
       - name: Tests of the loops for older processors

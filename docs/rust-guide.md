@@ -25,6 +25,14 @@ cargo run -p numers --example arrays
 
 The API reference with every function is on [docs.rs](https://docs.rs/numers).
 
+Three cargo features, all on by default, can be turned off for a smaller and faster build:
+`io` (`.npy` and `.npz` files and memory maps; text and raw binary files stay), `ma` (masked
+arrays) and `random`. To keep only one of them:
+
+```bash
+cargo add numers --no-default-features --features random
+```
+
 ## The core model
 
 ### One array type

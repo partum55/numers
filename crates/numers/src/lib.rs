@@ -8,6 +8,9 @@
 //! assert_eq!(a.get_scalar(&[1, 2])?, Scalar::F64(6.0));
 //! # Ok::<(), numers::Error>(())
 //! ```
+//!
+//! Three cargo features, all on by default, can be turned off to build faster: `io` (`.npy`, `.npz`
+//! and memory maps), `ma` (masked arrays) and `random`.
 
 pub mod array;
 pub mod byteorder;
@@ -18,15 +21,19 @@ pub mod element;
 pub mod err_state;
 pub mod error;
 pub mod index;
+#[cfg(feature = "io")]
 pub mod io;
 pub mod io_binary;
+#[cfg(feature = "io")]
 pub mod io_npz;
 pub mod io_text;
 pub mod layout;
 pub mod limits;
+#[cfg(feature = "ma")]
 pub mod ma;
 pub mod manip;
 pub mod math_fn;
+#[cfg(feature = "io")]
 pub mod memmap;
 pub mod memory;
 pub mod misc;
@@ -59,9 +66,13 @@ pub mod float128;
 pub mod half;
 pub mod linalg;
 pub mod quad;
+#[cfg(feature = "random")]
 pub mod random;
+#[cfg(feature = "random")]
 mod random_bitgen;
+#[cfg(feature = "random")]
 mod random_legacy;
+#[cfg(feature = "random")]
 mod random_mt19937;
 pub mod string_ops;
 pub mod ufunc;
@@ -85,6 +96,7 @@ pub use error::{Error, Result};
 #[cfg(feature = "faer")]
 pub use faer_views::FaerItem;
 pub use half::f16;
+#[cfg(feature = "io")]
 pub use io::{NpyError, read_npy, write_npy};
 pub use kernels::complex::Complex;
 pub use kernels::element::RawBool;
@@ -95,6 +107,7 @@ pub use layout::{
     normalize_axes, resolve_axis,
 };
 pub use limits::{FloatInfo, IntInfo};
+#[cfg(feature = "io")]
 pub use memmap::MapMode;
 pub use nditer::NdIter;
 pub use print::{
@@ -102,6 +115,7 @@ pub use print::{
     get_printoptions, set_printoptions, with_printoptions,
 };
 pub use quad::f128;
+#[cfg(feature = "random")]
 pub use random::{Generator, MvNormMethod, Pcg64, RandomState, SeedSequence};
 pub use scalar::Scalar;
 pub use signals::{

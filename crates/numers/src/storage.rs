@@ -48,6 +48,7 @@ enum Owner {
     /// Someone else's memory, kept alive by whatever is in the box: a NumPy array, a `Vec`.
     Foreign(#[allow(dead_code)] Box<dyn Any + Send + Sync>),
     /// A memory-mapped file.
+    #[cfg_attr(not(feature = "io"), allow(dead_code))] // only `memmap` makes one
     Mapped(MmapRaw, MapAccess),
 }
 
@@ -182,6 +183,7 @@ impl Storage {
     ///
     /// # Safety
     /// `access` must be how `map` was made, and nothing may shrink the file while the storage lives.
+    #[cfg_attr(not(feature = "io"), allow(dead_code))]
     pub(crate) unsafe fn mapped(map: MmapRaw, access: MapAccess) -> Self {
         Storage {
             ptr: NonNull::new(map.as_mut_ptr()).expect("a map is never null"),

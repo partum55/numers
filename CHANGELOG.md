@@ -36,6 +36,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - For Rust libraries on numers: `numers::threads::install` runs a closure on numers' thread pool; the `faer` feature
   views a 2-d array as a faer matrix with no copy (`Array::as_faer`, `ArrayMut::into_faer_mut`); `+`, `-`, `*`, `/`
   and unary `-` work on `&Array`, and panic on mismatched shapes as `ndarray` does.
+- Cargo features `io` (`.npy`, `.npz`, memory maps), `ma` and `random`, all on by default: turning them off makes a
+  smaller and faster build.
 - `numers.typing` (`NDArray`, `ArrayLike`, `DTypeLike`, `NBitBase`); `ndarray`, `dtype` and the number classes take
   parameters in annotations, and the stubs say so to type checkers.
 - `numers.random`: the bit generators `PCG64DXSM`, `Philox` and `SFC64`, bit for bit NumPy's, and the modules

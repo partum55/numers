@@ -7,11 +7,13 @@ use crate::element::Element;
 use crate::error::{Error, Result};
 use crate::index::{IndexItem, IndexValue};
 use crate::layout::{CopyOrder, Layout, Order, Strides, checked_count, contiguous_strides};
+#[cfg(feature = "ma")]
 use crate::ma::{MaskedArray, Operand};
 use crate::overlap;
 use crate::scalar::Scalar;
 use crate::sort::SortKind;
 use crate::storage::Storage;
+#[cfg(feature = "ma")]
 use crate::ufunc::Ufunc;
 
 /// An n-dimensional strided array of [`DType`] elements on a shared [`Storage`].
@@ -99,6 +101,7 @@ impl<'a> ArrayMut<'a> {
     }
 }
 
+#[cfg(feature = "ma")]
 /// The writes of [`MaskedArray`] that views share; here because `ma` has no unsafe code.
 impl MaskedArray {
     /// [`MaskedArray::set`] on data or a mask that views, clones or exports may use too.

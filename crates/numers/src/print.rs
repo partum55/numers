@@ -288,6 +288,7 @@ fn shown_native(a: &Array, shown: &[Vec<usize>]) -> Result<Array> {
 
 /// The words of `word(index)` in brackets, in an array of `shape`, laid out and cut short as
 /// [`array2string`] does.
+#[cfg(feature = "ma")]
 pub(crate) fn layout_words(
     shape: &[usize],
     o: &PrintOptions,

@@ -2,7 +2,7 @@
 
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError, TryLockError};
 
 use crate::err_state::FpFlags;
 
@@ -529,8 +529,18 @@ pub(crate) fn faer<R: Send>(threads: bool, f: impl FnOnce(faer::Par) -> R + Send
         return f(faer::Par::Seq);
     };
     let par = faer::Par::rayon(pool.current_num_threads());
-    // One call at a time: the threads of two would take each other's errors.
-    let _alone = FAER.lock().unwrap_or_else(PoisonError::into_inner);
+    // One call at a time: the threads of two would take each other's errors. A rayon worker does
+    // not wait for its turn: while it waits for numers' pool it runs other jobs of its own, and one
+    // of those may come here while the same thread holds the lock.
+    let _alone = if rayon::current_thread_index().is_some() {
+        match FAER.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return f(faer::Par::Seq),
+        }
+    } else {
+        FAER.lock().unwrap_or_else(PoisonError::into_inner)
+    };
     let mine = take_errors();
     // Code run by `install` may have left errors on the threads, which are not this call's.
     // ponytail: such code running during this call still adds to its errors.
@@ -583,6 +593,23 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         assert_eq!(errors & 0x04, 0x04);
         let _ = errors;
+    }
+
+    /// A rayon worker that waits for numers' pool runs other jobs of its own pool meanwhile; one
+    /// of those calling `faer` too must not wait for the lock that its own thread holds.
+    #[test]
+    fn faer_from_the_workers_of_another_pool_does_not_deadlock() {
+        use rayon::prelude::*;
+        let other = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let nap = || std::thread::sleep(std::time::Duration::from_millis(1));
+        other.install(|| {
+            (0..64)
+                .into_par_iter()
+                .for_each(|_| super::faer(true, |_| nap()));
+        });
     }
 
     /// Waiting for the pool from one of these threads could deadlock.

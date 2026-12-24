@@ -72,6 +72,7 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Fixed
 
+- Large matrix products and decompositions called from the tasks of a program's own rayon pool could deadlock.
 - Linear algebra no longer sets faer's parallelism, one setting of the whole process: a Rust program that uses faer
   too keeps its own.
 - `linalg.solve`, `inv` and `matrix_power` refused badly scaled matrices, such as `diag(1, 1e-17)`, as singular,

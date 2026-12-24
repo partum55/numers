@@ -220,13 +220,12 @@ trait Sortable: Item {
     }
 }
 
-/// Lengths that the vectorized quicksort takes: below, there is nothing to vectorize, and above, the
-/// radix sort has threads and touches the memory fewer times. A partition, which goes over a part
-/// of the elements only, takes the longer ones too.
-const QUICK: std::ops::Range<usize> = 9..1 << 17;
+/// The least length that the vectorized quicksort takes: below, there is nothing to vectorize.
+const QUICK: usize = 9;
 
-/// [`QUICK`] for a sort of integers, which the radix sort takes sooner: few of their bits differ.
-const QUICK_INTS: std::ops::Range<usize> = 9..1 << 11;
+/// Lengths of integers that the radix sort takes sooner: few of their bits differ, and all fits in
+/// the cache.
+const RADIX_INTS: std::ops::Range<usize> = 1 << 11..1 << 15;
 
 /// The radix sorts of a type, by an unsigned key that orders as `numpy_cmp` and one that orders
 /// as `numpy_cmp_desc`.
@@ -359,14 +358,14 @@ macro_rules! impl_sortable_ord {
 impl_sortable_ord!(i8 => u8, u8 => u8, i16 => u16, u16 => u16, i32 => u32, u32 => u32, u64 => u64,
 i64 => u64 {
     fn quick_sort(row: &mut [Self], _stable: bool) -> bool {
-        let quick = QUICK_INTS.contains(&row.len()) && quick::available();
+        let quick = row.len() >= QUICK && !RADIX_INTS.contains(&row.len()) && quick::available();
         if quick {
             quick::sort(row);
         }
         quick
     }
     fn quick_select(row: &mut [Self], positions: &[usize]) -> bool {
-        let quick = row.len() >= QUICK.start && quick::available();
+        let quick = row.len() >= QUICK && quick::available();
         if quick {
             quick::select(row, positions);
         }
@@ -424,10 +423,10 @@ impl Sortable for f64 {
     }
     radix_float!(u64, key_f64, key_f64_desc);
     fn quick_sort(row: &mut [Self], stable: bool) -> bool {
-        QUICK.contains(&row.len()) && quick::available() && quick::sort_floats(row, stable)
+        row.len() >= QUICK && quick::available() && quick::sort_floats(row, stable)
     }
     fn quick_select(row: &mut [Self], positions: &[usize]) -> bool {
-        row.len() >= QUICK.start && quick::available() && quick::select_floats(row, positions)
+        row.len() >= QUICK && quick::available() && quick::select_floats(row, positions)
     }
     fn sides(row: &[Self], middle: Self) -> Vec<usize> {
         quick::sides(row, middle)

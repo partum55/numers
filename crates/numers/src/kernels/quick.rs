@@ -38,15 +38,51 @@ pub(crate) fn available() -> bool {
     false
 }
 
+/// Keys for each thread, at least.
+const GRAIN: usize = 1 << 15;
+
 /// Sorts `v`: integers, or floats without NaNs and `-0.0`. Only where [`available`].
 pub(crate) fn sort<K: Key>(v: &mut [K]) {
     assert!(available());
     #[cfg(target_arch = "x86_64")]
     {
         let v = bits(v);
-        let deepest = depth(v.len());
-        // SAFETY: the processor has AVX-512, checked above.
-        unsafe { x86::sort::<K>(v, deepest) }
+        let sort = |v: &mut [i64]| {
+            let deepest = depth(v.len());
+            // SAFETY: the processor has AVX-512, checked above.
+            unsafe { x86::sort::<K>(v, deepest) }
+        };
+        let threads = super::par::count_for(v.len(), GRAIN);
+        if threads < 2 {
+            return sort(v);
+        }
+        // Split here into parts small enough that they fill the threads evenly. Those that hold
+        // one key only have no more to do.
+        let most = v.len() / (2 * threads);
+        let mut parts = vec![(v.len(), false)];
+        for _ in 0..threads.ilog2() + 2 {
+            let mut from = 0;
+            let mut next = Vec::with_capacity(2 * parts.len());
+            for &(len, done) in &parts {
+                let part = &mut v[from..from + len];
+                from += len;
+                if done || len <= most {
+                    next.push((len, done));
+                    continue;
+                }
+                // SAFETY: as above; the part is longer than what one network sorts, as `GRAIN` is.
+                let (at, done) = unsafe { x86::halves::<K>(part) };
+                next.extend([(at, done), (len - at, false)]);
+            }
+            parts = next;
+        }
+        parts.retain(|p| p.0 > 0);
+        let sizes: Vec<usize> = parts.iter().map(|p| p.0).collect();
+        super::par::parts(v, &sizes, |i, part| {
+            if !parts[i].1 {
+                sort(part);
+            }
+        });
     }
 }
 
@@ -157,7 +193,9 @@ pub(crate) fn sides<K: Key + PartialOrd>(row: &[K], middle: K) -> Vec<usize> {
     }
     let room = out.spare_capacity_mut();
     for (i, &x) in row.iter().enumerate().skip(from) {
-        let next = &mut at[usize::from(!(x < middle)) + usize::from(!(x <= middle))];
+        // NaN, for which both are false, is of the last kind.
+        let (less, at_most) = (x < middle, x <= middle);
+        let next = &mut at[2 - usize::from(less) - usize::from(at_most)];
         room[*next].write(i);
         *next += 1;
     }
@@ -548,8 +586,8 @@ mod x86 {
         // All that is not written yet, for which there is just the room between `front` and `back`.
         let rest = to - from;
         aside[2 * WIDTH..][..rest].copy_from_slice(&v[from..to]);
-        let mut whole = aside[..2 * WIDTH + rest].chunks_exact(LANES);
-        for x in &mut whole {
+        let (whole, last) = aside[..2 * WIDTH + rest].as_chunks::<LANES>();
+        for x in whole {
             // SAFETY: `x` has a register of keys, and the lanes that are not masked are the keys
             // for each end.
             unsafe {
@@ -561,7 +599,7 @@ mod x86 {
                 back -= LANES - count;
             }
         }
-        for &x in whole.remainder() {
+        for &x in last {
             if below(_mm512_set1_epi64(x)) != 0 {
                 v[front] = x;
                 front += 1;
@@ -580,7 +618,7 @@ mod x86 {
     /// # Safety
     /// As for [`split`].
     #[target_feature(enable = "avx512f,popcnt,bmi2")]
-    unsafe fn halves<K: Key>(v: &mut [i64]) -> (usize, bool) {
+    pub(super) unsafe fn halves<K: Key>(v: &mut [i64]) -> (usize, bool) {
         // SAFETY: the caller's promises.
         unsafe {
             let middle = pivot::<K>(v);
@@ -667,7 +705,7 @@ mod tests {
                 let want: Vec<usize> = (0..n)
                     .filter(|&i| v[i] < middle)
                     .chain((0..n).filter(|&i| v[i] == middle))
-                    .chain((0..n).filter(|&i| !(v[i] <= middle)))
+                    .chain((0..n).filter(|&i| v[i] > middle || v[i].is_nan()))
                     .collect();
                 assert_eq!(sides(&v, middle), want, "{n} {middle}");
                 let ints: Vec<i64> = v.iter().map(|&x| x as i64).collect();

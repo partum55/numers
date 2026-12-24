@@ -196,9 +196,9 @@ fn add_rows<T: super::element::Element>(acc: &mut [T], s: &[T], w: &[T], k: usiz
                 .add(w[i + 3].multiply(r3[j]));
         }
     }
-    for i in whole..w.len() {
+    for (i, &w) in w.iter().enumerate().skip(whole) {
         for (a, &x) in acc.iter_mut().zip(row(i)) {
-            *a = a.add(w[i].multiply(x));
+            *a = a.add(w.multiply(x));
         }
     }
 }

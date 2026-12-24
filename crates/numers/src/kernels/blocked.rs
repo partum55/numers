@@ -402,18 +402,10 @@ fn four<'a>(cols: &[&'a [f64]], rows: std::ops::Range<usize>) -> [&'a [f64]; 4] 
 /// `y += cols @ w` for the elements `from..` of the columns and of `y`.
 fn add_columns(cols: &[&[f64]], w: &[f64], y: &mut [f64], from: usize) {
     let n = y.len();
-    let mut fours = cols.chunks_exact(4).zip(w.chunks_exact(4));
-    for (c, w) in &mut fours {
+    for (c, &w) in cols.as_chunks::<4>().0.iter().zip(w.as_chunks::<4>().0) {
         let c = four(c, from..n).map(<[f64]>::as_ptr);
         // SAFETY: each address is that of `n - from` elements; `y` is borrowed apart from them.
-        unsafe {
-            columns::add(
-                c,
-                [w[0], w[1], w[2], w[3]],
-                y[from..].as_mut_ptr(),
-                n - from,
-            )
-        };
+        unsafe { columns::add(c, w, y[from..].as_mut_ptr(), n - from) };
     }
     let rest = cols.len() / 4 * 4;
     for (c, &w) in cols[rest..].iter().zip(&w[rest..]) {

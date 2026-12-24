@@ -163,13 +163,12 @@ pub(crate) fn run_loop_fresh(
     Ok((target, ok, flags))
 }
 
+/// The address of an input and the step between its elements.
+type Input = (*const u8, [isize; 1]);
+
 /// Where the inputs begin and how far apart their elements are, for the usual call, which needs no
 /// plan: arrays of `run` in C order with the `shape` of the result (`n` elements), and scalars.
-fn flat_inputs(
-    run: DType,
-    ops: &[Operand<'_>],
-    shape: &[usize],
-) -> Option<(usize, [(*const u8, [isize; 1]); 2])> {
+fn flat_inputs(run: DType, ops: &[Operand<'_>], shape: &[usize]) -> Option<(usize, [Input; 2])> {
     let input = |op: &Operand<'_>| match *op {
         Operand::Slot(s) => Some((s.as_ptr().cast::<u8>(), [0])),
         Operand::Array(a) => {

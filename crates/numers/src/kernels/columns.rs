@@ -61,6 +61,7 @@ mod portable {
 
     // SAFETY: the promises of the function above of this name, here and below.
     #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // the loop over the lanes is the one to vectorize
     pub(super) unsafe fn both(
         c: Four,
         ahead: usize,
@@ -120,8 +121,8 @@ mod portable {
         unsafe {
             for i in (0..whole).step_by(LANES) {
                 for k in 0..4 {
-                    for l in 0..LANES {
-                        acc[k][l] += *c[k].add(i + l) * *v.add(i + l);
+                    for (l, sum) in acc[k].iter_mut().enumerate() {
+                        *sum += *c[k].add(i + l) * *v.add(i + l);
                     }
                 }
             }

@@ -247,6 +247,8 @@ pub fn lines<const N: usize>(
 
 /// The vector instructions the loops are compiled for. Every level gives the same results, only
 /// faster: the compiler never fuses `a * b + c` by itself, only `mul_add` does.
+/// x86-64 only: elsewhere the loops are compiled once, for the target.
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Level {
     Generic,
@@ -258,6 +260,7 @@ pub(crate) enum Level {
 
 /// The best level the processor has, or a lower one that `NUMERS_CPU` (`generic`, `avx2`) asks
 /// for, to test the others.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn level() -> Level {
     static LEVEL: std::sync::OnceLock<Level> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
@@ -266,7 +269,6 @@ pub(crate) fn level() -> Level {
             Ok("avx2") => Level::Avx2,
             _ => Level::Avx512,
         };
-        #[cfg(target_arch = "x86_64")]
         {
             use std::arch::is_x86_feature_detected as has;
             let avx2 = has!("avx2") && has!("fma");
@@ -281,12 +283,7 @@ pub(crate) fn level() -> Level {
                 (_, true) => Level::Avx2,
                 _ => Level::Generic,
             };
-            return best.min(cap);
-        }
-        #[allow(unreachable_code)]
-        {
-            let _ = cap;
-            Level::Generic
+            best.min(cap)
         }
     })
 }

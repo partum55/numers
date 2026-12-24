@@ -11,7 +11,7 @@ use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyBufferError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList, PyMemoryView, PyTuple};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyMemoryView, PySlice, PyTuple};
 
 use numers::index::IndexItem;
 use numers::ma::{MaskedArray, Operand};
@@ -413,6 +413,17 @@ pub fn masked_putmask(
 ) -> numers::Result<()> {
     // SAFETY: see above.
     unsafe { x.putmask_shared(cond, values) }
+}
+
+/// The start, stop and step of a slice, a missing one as the end that it stands for: `isize::MAX`
+/// or `isize::MIN` where that is the last one.
+pub fn slice_parts(s: &Bound<'_, PySlice>) -> PyResult<[isize; 3]> {
+    let (mut start, mut stop, mut step) = (0, 0, 0);
+    // SAFETY: `s` is a slice, and the three places are valid.
+    match unsafe { ffi::PySlice_Unpack(s.as_ptr(), &mut start, &mut stop, &mut step) } {
+        0 => Ok([start, stop, step]),
+        _ => Err(PyErr::fetch(s.py())),
+    }
 }
 
 /// How many references `obj` has.

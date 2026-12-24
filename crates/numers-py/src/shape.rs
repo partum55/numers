@@ -6,7 +6,7 @@ use pyo3::exceptions::{
     PyIndexError, PyOverflowError, PyRecursionError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyInt, PyList, PyTuple};
+use pyo3::types::{PyDict, PyInt, PyList, PyTuple, PyType};
 
 use numers::shape::{Block, JoinMode};
 use numers::{Array, Casting, Error};
@@ -15,7 +15,7 @@ use crate::array::{PyArray, axes_of, result};
 use crate::convert::{check_len, sized, to_array, to_array_kept};
 use crate::dtype::shaped_dtype;
 use crate::error::{
-    broadcast_error, cast_error, check_imaginary, deprecated, guard, guard_view, run,
+    broadcast_error, cast_error, check_imaginary, deprecated, guard, guard_view, run_sized,
 };
 use crate::ffi::shared_mut;
 use crate::methods::dtype_opt;
@@ -42,6 +42,9 @@ fn plain_view(parent: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
 
 fn arrays(seq: &Obj<'_>) -> PyResult<Vec<Array>> {
     check_len(seq)?;
+    if let Ok(t) = seq.cast::<PyTuple>() {
+        return t.iter().map(|x| to_array(&x, None).map(|a| a.0)).collect();
+    }
     seq.try_iter()?
         .map(|x| to_array(&x?, None).map(|a| a.0))
         .collect()
@@ -102,6 +105,48 @@ fn join_mismatch(shapes: &[Vec<usize>], axis: Option<usize>) -> PyErr {
     PyValueError::new_err("the arrays cannot be joined")
 }
 
+/// Whether an instance of `kind` is among the arguments of a call, positional then by name, from
+/// `first` up to `last`, or, if it `joins`, in a list or tuple there. Nearly always there is none.
+#[pyfunction]
+pub fn _holds(
+    kind: &Bound<'_, PyType>,
+    args: &Bound<'_, PyTuple>,
+    kwargs: &Bound<'_, PyDict>,
+    first: usize,
+    last: usize,
+    joins: bool,
+) -> PyResult<bool> {
+    let is = |a: &Obj<'_>| {
+        // Not one of its subclasses, as `kind` is.
+        if a.is_exact_instance_of::<PyArray>() {
+            return Ok(false);
+        }
+        a.is_instance(kind)
+    };
+    let named = kwargs.iter().map(|(_, a)| a);
+    for a in args.iter().chain(named).take(last).skip(first) {
+        let any = if !joins {
+            is(&a)?
+        } else if let Ok(t) = a.cast_exact::<PyTuple>() {
+            t.iter()
+                .map(|a| is(&a))
+                .find(|r| !matches!(r, Ok(false)))
+                .unwrap_or(Ok(false))?
+        } else if let Ok(l) = a.cast_exact::<PyList>() {
+            l.iter()
+                .map(|a| is(&a))
+                .find(|r| !matches!(r, Ok(false)))
+                .unwrap_or(Ok(false))?
+        } else {
+            is(&a)?
+        };
+        if any {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `concatenate`/`stack`/`vstack`/`hstack`/`dstack`/`column_stack` of a sequence of arrays.
 #[pyfunction]
 #[pyo3(signature = (seq, mode, axis=None, out=None, dtype=None, casting="same_kind"))]
@@ -114,7 +159,8 @@ pub fn _join(
     dtype: Option<&Obj<'_>>,
     casting: &str,
 ) -> PyResult<Py<PyAny>> {
-    if !seq.hasattr("__getitem__")? {
+    let usual = seq.is_instance_of::<PyTuple>() || seq.is_instance_of::<PyList>();
+    if !usual && !seq.hasattr("__getitem__")? {
         return Err(PyTypeError::new_err(match mode {
             "concatenate" => "The first input argument needs to be a sequence",
             _ => "arrays to stack must be passed as a \"sequence\" type such as list or tuple.",
@@ -177,7 +223,8 @@ pub fn _join(
     {
         check_imaginary(py, a.dtype(), to)?;
     }
-    let joined = run(py, "concatenate", || {
+    let work = all.iter().map(Array::len).sum();
+    let joined = run_sized(py, "concatenate", work, || {
         numers::reporting_casts("cast", || {
             numers::shape::join_with(&refs, mode, dtype, o.as_ref().map(shared_mut), rule)
         })
@@ -553,7 +600,7 @@ pub fn tile(a: &Obj<'_>, reps: &Obj<'_>) -> PyResult<Py<PyAny>> {
 pub fn _atleast(a: &Obj<'_>, n: usize) -> PyResult<Py<PyAny>> {
     let p = arr(a)?;
     let x = p.borrow().inner.clone();
-    let r = guard(a.py(), "atleast_nd", || match n {
+    let r = guard_view(a.py(), "atleast_nd", || match n {
         1 => numers::shape::atleast_1d(&x),
         2 => numers::shape::atleast_2d(&x),
         _ => numers::shape::atleast_3d(&x),

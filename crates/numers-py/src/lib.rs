@@ -73,6 +73,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(options::_set_printoptions, m)?)?;
     m.add_function(wrap_pyfunction!(options::_array2string, m)?)?;
     m.add_function(wrap_pyfunction!(shape::_join, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::_holds, m)?)?;
     m.add_function(wrap_pyfunction!(shape::_split, m)?)?;
     m.add_function(wrap_pyfunction!(shape::unstack, m)?)?;
     m.add_function(wrap_pyfunction!(shape::expand_dims, m)?)?;

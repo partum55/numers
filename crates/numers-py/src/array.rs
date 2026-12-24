@@ -42,8 +42,8 @@ use numers::{Array, Casting, CopyOrder, DType, Element, Order, Scalar};
 use crate::convert::{index_key, parse_order, sized, tolist};
 use crate::dtype::{PyDType, shaped_dtype, to_dtype};
 use crate::error::{
-    check_cast, check_imaginary, check_scalar_cast, complex_warning, deprecated, guard,
-    guard_casts, guard_sized, guard_view,
+    RELEASE_GIL, check_cast, check_imaginary, check_scalar_cast, complex_warning, deprecated,
+    guard, guard_casts, guard_sized, guard_view,
 };
 use crate::ffi::shared_mut;
 use crate::memmap::Memmap;
@@ -346,6 +346,13 @@ pub fn ufunc_with(
     casting: Casting,
     dtype: Option<DType>,
 ) -> PyResult<Option<Py<PyAny>>> {
+    if out.is_none()
+        && where_.is_none()
+        && dtype.is_none()
+        && let Some(r) = usual_call(py, op, args, casting)?
+    {
+        return Ok(Some(r));
+    }
     let mut ops = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
         // `Operand::of` converts to native order, so what forbids that is checked first.
@@ -577,6 +584,68 @@ pub fn ufunc_with(
     result(py, done?.array, out).map(Some)
 }
 
+/// [`ufunc_with`] for the most usual calls, on a few numbers in arrays, or in one array and a Python
+/// `float` or `int` that its dtype holds: straight from the operands, with nothing kept for calls
+/// that need more. `None` for any other call.
+pub(crate) fn usual_call(
+    py: Python<'_>,
+    op: Ufunc,
+    args: &[&Bound<'_, PyAny>],
+    casting: Casting,
+) -> PyResult<Option<Py<PyAny>>> {
+    fn array<'a>(a: &'a Bound<'_, PyAny>) -> Option<PyRef<'a, PyArray>> {
+        let a = a.cast_exact::<PyArray>().ok()?.try_borrow().ok()?;
+        (a.inner.dtype().is_numeric() && a.inner.dtype().is_native()).then_some(a)
+    }
+    let (a, b) = match args {
+        [a] => (array(a), None),
+        [a, b] => (array(a), array(b)),
+        _ => return Ok(None),
+    };
+    let input = |i: usize, array: &'_ Option<PyRef<'_, PyArray>>| match array {
+        Some(_) => None,
+        None if args[i].is_exact_instance_of::<PyFloat>() => {
+            args[i].extract().ok().map(Input::Float)
+        }
+        None if args[i].is_exact_instance_of::<PyInt>() => args[i].extract().ok().map(Input::Int),
+        None => None,
+    };
+    let numbers = [
+        input(0, &a),
+        if args.len() == 2 { input(1, &b) } else { None },
+    ];
+    let (first, second) = (
+        a.as_ref().map(|a| Input::Array(&a.inner)).or(numbers[0]),
+        b.as_ref().map(|b| Input::Array(&b.inner)).or(numbers[1]),
+    );
+    let inputs = match (first, second) {
+        (Some(x), Some(y)) if a.is_some() || b.is_some() => [x, y],
+        (Some(x), None) if args.len() == 1 && a.is_some() => [x, x],
+        _ => return Ok(None),
+    };
+    let inputs = &inputs[..args.len()];
+    let work = elements([&a, &b].into_iter().flatten().map(|a| &a.inner));
+    let Some((run, _)) = op.types_inputs(inputs).filter(|_| work < RELEASE_GIL) else {
+        return Ok(None);
+    };
+    // What the general call checks: numbers that `run` cannot hold, and negative powers.
+    let held = |n: &Option<Input<'_>>| match *n {
+        Some(Input::Int(v)) => !run.is_integer() || run.holds_int(v.into()),
+        _ => true,
+    };
+    let narrow = matches!(run, DType::F16 | DType::F32 | DType::C64);
+    if narrow && numbers.iter().any(Option::is_some)
+        || !numbers.iter().all(held)
+        || op == Ufunc::Power && run.is_integer()
+    {
+        return Ok(None);
+    }
+    let done = guard_sized(py, ufunc_name(op), work, || {
+        numers::ufunc::call_inputs(op, inputs, None, None, casting)
+    })?;
+    result(py, done.array, None).map(Some)
+}
+
 /// About how many elements arrays broadcast together have, never fewer than they do.
 fn elements<'a>(arrays: impl Iterator<Item = &'a Array>) -> usize {
     let mut shape: Option<&[usize]> = None;
@@ -597,7 +666,11 @@ fn indexed(a: &Array, key: &[IndexItem]) -> usize {
             _ => None,
         })
         .max()
-        .map_or(0, |n| n.saturating_mul(a.len()))
+        .map_or(0, |n| {
+            // An index replaces an axis, at least the shortest.
+            let shortest = a.shape().iter().copied().min().unwrap_or(1).max(1);
+            n.saturating_mul(a.len() / shortest)
+        })
 }
 
 /// The result dtype of `op` run in `dtype` (comparisons give `bool` whatever the loop).
@@ -867,7 +940,8 @@ pub fn _matmul(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>
             )));
         }
     }
-    let r = guard(py, "matmul", || {
+    let columns = y.shape().get(1..).map_or(1, |s| s.iter().product());
+    let r = guard_sized(py, "matmul", x.len().saturating_mul(columns), || {
         numers::linalg::matmul(&x, &y).or_else(|e| match e {
             // The ufunc's error names the dimensions that differ.
             numers::Error::ShapeMismatch => Gufunc::Matmul.call(&x, &y, Default::default()),
@@ -1528,8 +1602,23 @@ impl PyArray {
             };
             return Ok(Py::new(py, copy)?.into_any());
         }
-        let key = index_key(key)?;
-        match guard_sized(py, "getitem", indexed(&a, &key), || a.get(&key))? {
+        let (one, several);
+        let key: &[IndexItem] = match key.cast::<PyTuple>() {
+            Ok(_) => {
+                several = index_key(key)?;
+                &several
+            }
+            Err(_) => {
+                one = [crate::convert::index_item(key)?];
+                &one
+            }
+        };
+        let arrays = |k: &IndexItem| matches!(k, IndexItem::BoolMask(_) | IndexItem::IntArray(_));
+        let got = match key.iter().any(arrays) {
+            true => guard_sized(py, "getitem", indexed(&a, key), || a.get(key))?,
+            false => guard_view(py, "getitem", || a.get(key))?,
+        };
+        match got {
             IndexOutput::Scalar(s) => scalar::to_py(py, s),
             IndexOutput::Element(e) => scalar::element_to_py(py, e, Some(slf)),
             IndexOutput::Array(r) => Ok(Self::wrap_view(slf, r)?.into_any()),
@@ -1903,11 +1992,19 @@ impl PyArray {
     #[pyo3(signature = (order="C"))]
     fn tobytes<'py>(&self, py: Python<'py>, order: &str) -> PyResult<Bound<'py, PyBytes>> {
         let order = memory_order(&self.inner, parse_order(Some(order))?);
-        let c = guard_sized(py, "tobytes", self.inner.len(), || {
-            self.inner.try_copy(order)
-        })?;
+        let in_order = match order {
+            Order::C => self.inner.is_c_contiguous(),
+            Order::F => self.inner.is_f_contiguous(),
+        };
+        // The bytes as they are, copied once; the elements of `StringDType` are no bytes.
+        let c = match in_order && !self.inner.dtype().is_vstring() {
+            true => self.inner.clone(),
+            false => guard_sized(py, "tobytes", self.inner.len(), || {
+                self.inner.try_copy(order)
+            })?,
+        };
         let n = c.nbytes();
-        let bytes = guard(py, "tobytes", || {
+        let bytes = guard_view(py, "tobytes", || {
             c.view_with_dtype(DType::U8, 0, &[n], &[1])
         })?;
         Ok(PyBytes::new(

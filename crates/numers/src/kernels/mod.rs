@@ -1,5 +1,6 @@
 //! Private low-level numeric kernels.
 
+pub(crate) mod avx512;
 pub(crate) mod bits;
 pub(crate) mod complex;
 pub(crate) mod create;

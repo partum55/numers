@@ -6,10 +6,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
-### Licenses
+## [2.0.0] - 2026-12-24
 
-- The notices of the code that numers takes from NumPy, fdlibm and musl, and the licenses of the Rust libraries in
-  the wheels, ship with the wheels and the crate. Both declare `MIT AND BSD-3-Clause`.
+numers 2.0.0 closes a soundness hole in the Rust library, which changes how Rust code writes into arrays; the
+Python package keeps its API. It adds `numers-pyo3` for extension modules of your own, `float128`, `memmap`,
+`nditer`, `matrix` and much of what was left of NumPy's API, and fixes many differences from NumPy.
 
 ### Breaking (Rust library)
 
@@ -24,7 +25,6 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
     `unsafe { a.writer_shared() }` writes through views as NumPy does;
   - the writes of `MaskedArray` refuse shared data too, and have `unsafe` `*_shared` forms;
   - `NdIter::new` and `nditer::nested` are `unsafe`.
-
 - `dtype::Item` is sealed: an implementation outside the crate could make safe code read out of bounds.
 
   The Python package behaves as before.
@@ -66,6 +66,13 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `numers.dtypes.StringDType` (`dtype('T')`), strings of any length, with `na_object=` and `coerce=`: casts,
   comparisons, `+`, `*`, sorting, `numers.strings`, pickling (`numers::VString` in Rust). `.npy`, structured fields
   and `savetxt`, `eye`, `pad`, `genfromtxt` do not take it.
+- `numers.memmap`, arrays on memory-mapped files (modes `r`, `r+`, `w+` and `c`), `numers.load(..., mmap_mode=)` and
+  `numers.lib._format_impl.open_memmap`. Slices and views stay memory-mapped.
+- `numers.nditer` and `numers.nested_iters`, with buffering, external loops, reductions and allocated operands.
+- `numers.matrix`, `numers.asmatrix`, `numers.bmat`, `numers.matlib` and `r_['r', ...]`, `r_['c', ...]` and matrix
+  strings in `r_` and `c_`, deprecated as in NumPy (`PendingDeprecationWarning`). Operators, methods, indexing,
+  ufuncs and the functions for which NumPy does (`concatenate`, `dot`, `linalg.inv`, `median`, ...) keep a matrix a
+  matrix.
 
 ### Changed
 
@@ -73,6 +80,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   element type and closure they run.
 - The `AttributeError` for `object_`, `f2py`, `core`, `get_include` and `test` says why numers leaves them out.
 - Arrays pickle in native byte order, as NumPy's do.
+- `numers.ma.MaskedArray` is a subclass of `numers.Array` (as in NumPy), and `ma.masked_array` is the class itself.
+  `numers.sum(a)`, `sort`, `zeros_like`, `flip`, `tile` and the like keep or use the mask of `a`.
+- `a[0, ...]` is an array without axes that shares memory with `a`, where it was a scalar.
+- `numers.asarray` of an array subclass (`matrix`, `recarray`) returns a plain `Array` on the same memory, as
+  NumPy does; `numers.asanyarray` keeps the subclass. `array`, `copy`, `ascontiguousarray`, `require` with `'E'`,
+  `asarray_chkfinite`, `ravel`, `diagonal`, `trace` and `apply_over_axes` give plain results for a matrix.
 
 ### Fixed
 
@@ -150,13 +163,6 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   the stack; wide float formats raise NumPy's `RuntimeError` instead of panicking; iterating an array reads one item
   at a time, so a view of any size can be iterated. In Rust, `Error::Memory`,
   `Error::Recursion`, `numers::memory` and the `try_` forms of `Array::copy`, `flatten` and `element_bytes`.
-
-### Changed
-- `numers.ma.MaskedArray` is a subclass of `numers.Array` (as in NumPy), and `ma.masked_array` is the class itself.
-  `numers.sum(a)`, `sort`, `zeros_like`, `flip`, `tile` and the like keep or use the mask of `a`.
-- `a[0, ...]` is an array without axes that shares memory with `a`, where it was a scalar.
-
-### Fixed
 - A read-only masked array can no longer be written to; `clip` of a 0-d masked array works and keeps the dtype of the
   data; `@=` works; `numers.copy` returns a plain array unless `subok`; `byteswap` keeps the mask; `asanyarray` checks
   `device`; `ma.apply_along_axis` and `ma.apply_over_axes` raise `AxisError` for an axis that is not there.
@@ -168,24 +174,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `numers.save` of a masked array raises instead of dropping the mask. A ufunc called with an object that has its own
   `__array_ufunc__` leaves the call to it.
 - `a.dtype` is one object for each dtype, so `a.dtype is b.dtype` holds as in NumPy.
-- `numers.memmap`, arrays on memory-mapped files (modes `r`, `r+`, `w+` and `c`), `numers.load(..., mmap_mode=)` and
-  `numers.lib._format_impl.open_memmap`. Slices and views stay memory-mapped.
-- `numers.nditer` and `numers.nested_iters`, with buffering, external loops, reductions and allocated operands.
 - `numers.asanyarray` keeps a `memmap`; `asarray`, `array`, `ascontiguousarray`, `broadcast_to` and the like give a
   plain `Array` of it, and `resize` refuses it, as NumPy does.
-- `numers.matrix`, `numers.asmatrix`, `numers.bmat`, `numers.matlib` and `r_['r', ...]`, `r_['c', ...]` and matrix
-  strings in `r_` and `c_`, deprecated as in NumPy (`PendingDeprecationWarning`). Operators, methods, indexing,
-  ufuncs and the functions for which NumPy does (`concatenate`, `dot`, `linalg.inv`, `median`, ...) keep a matrix a
-  matrix.
-
-### Changed
-
-- `numers.asarray` of an array subclass (`matrix`, `recarray`) returns a plain `Array` on the same memory, as
-  NumPy does; `numers.asanyarray` keeps the subclass. `array`, `copy`, `ascontiguousarray`, `require` with `'E'`,
-  `asarray_chkfinite`, `ravel`, `diagonal`, `trace` and `apply_over_axes` give plain results for a matrix.
-
-### Fixed
-
 - Warnings and the floating-point error state follow NumPy: `errstate`, `seterr` and `seterrcall` (also `log`, and
   one state per thread or asyncio task), `RuntimeWarning` from casts, matrix products, integer scalar overflow and
   timedelta division, `ComplexWarning` where an imaginary part is dropped, the warnings of the NaN reductions and of
@@ -208,6 +198,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   `subtract.reduce` of datetimes is a `TypeError`; `count_nonzero(axis=)` of strings; an empty `take` from an empty
   axis; too many index dimensions raise `IndexError`; `argmax`/`argmin` with `keepdims=True` and `out=` over the
   flattened array.
+
+### Licenses
+
+- The notices of the code that numers takes from NumPy, fdlibm and musl, and the licenses of the Rust libraries in
+  the wheels, ship with the wheels and the crate. Both declare `MIT AND BSD-3-Clause`.
 
 ## [1.1.0] - 2026-12-21
 
@@ -622,7 +617,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/partum55/numers/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/partum55/numers/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/partum55/numers/compare/v1.0.0-rc.4...v1.0.0
 [1.0.0-rc.4]: https://github.com/partum55/numers/compare/v1.0.0-rc.3...v1.0.0-rc.4

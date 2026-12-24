@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "numers"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "faer",
  "memmap2",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "numers-py"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "numers",
  "numers-pyo3",
@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "numers-pyo3"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "numers",
  "pyo3",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "numers-pyo3-test"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "numers",
  "numers-pyo3",

@@ -448,6 +448,9 @@ fn matmul_faer<E: faer::traits::ComplexField + Copy + Send + Sync>(
         });
         return out;
     }
+    // One product keeps the arithmetic units of a core busy; those of a stack are often small
+    // and gain from the second thread.
+    let _cores = par::OnCores::only();
     let (sa, sb) = starts[0];
     let a = faer_view(&a[sa..sa + m * k], m, k, ta);
     let b = faer_view(&b[sb..sb + k * n], k, n, tb);

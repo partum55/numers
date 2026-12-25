@@ -127,6 +127,8 @@ array model, errors, floating-point error state and threads, and maps NumPy name
 
 Large arrays are split between threads, one per logical processor: from 128K elements for most functions, sooner
 for slow ones (32K for ufuncs that call the C library, 64K for sorting). `NUMERS_NUM_THREADS=1` turns that off.
+Matrix products, decompositions and `a[indices]` take one thread per physical core, unless `NUMERS_NUM_THREADS` says
+how many.
 
 ## Benchmarks
 

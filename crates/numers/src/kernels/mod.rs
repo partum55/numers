@@ -5,6 +5,7 @@ pub(crate) mod bits;
 pub(crate) mod blocked;
 pub(crate) mod columns;
 pub(crate) mod complex;
+mod cores;
 pub(crate) mod create;
 pub(crate) mod decomp;
 pub(crate) mod element;

@@ -27,6 +27,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   an element holds whatever its memory held before, until it is written. Text and records are still zeros.
 - With several threads, matrix decompositions of 192x192 and larger may differ from before in the last digits, as
   they already did from one machine to another.
+- On processors whose cores run two threads each, a matrix product, a decomposition and `a[indices]` take one thread
+  per core instead of two, which slowed each other down. `NUMERS_NUM_THREADS` still sets the number for everything.
 - `argpartition` puts the elements on each side of `kth` in another order than before.
 - `numers::layout::INLINE_NDIM` is 4 instead of 8: arrays of up to 4 dimensions keep their shape without an
   allocation, and an `Array` takes 128 bytes instead of 256.

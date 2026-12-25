@@ -15,7 +15,8 @@ use faer::traits::ComplexField;
 use faer::traits::math_utils::{one, zero};
 use faer::{Accum, Conj, Mat, MatMut, MatRef, Par, Side};
 
-use super::{columns, par};
+use super::columns;
+use super::par::{self, OnCores};
 
 /// Columns that are factored at once.
 const BLOCK: usize = 48;
@@ -28,6 +29,7 @@ pub(crate) const FROM: usize = 192;
 
 /// Whether a matrix of `n` columns should be decomposed here: it is large and there are threads.
 pub(crate) fn pays_off(n: usize) -> bool {
+    let _cores = OnCores::only();
     n >= FROM && par::count_for(2, 1) > 1
 }
 
@@ -118,6 +120,7 @@ fn move_rows<T: ComplexField>(mut a: MatMut<'_, T>, moves: &Moves, held: &mut Ve
 /// `L` and `U` of a square matrix with partial pivoting, in place. Row `i` of `L @ U` is row
 /// `forward[i]` of the matrix.
 pub(crate) fn lu<T: ComplexField>(mut a: MatMut<'_, T>, forward: &mut [usize]) {
+    let _cores = OnCores::only();
     let n = a.nrows();
     let mut steps: Vec<Moves> = Vec::with_capacity(n.div_ceil(BLOCK));
     steps.push(lu_block(a.as_mut().subcols_mut(0, BLOCK.min(n))));
@@ -171,6 +174,7 @@ pub(crate) fn lu<T: ComplexField>(mut a: MatMut<'_, T>, forward: &mut [usize]) {
 
 /// Replaces `b` by the solution of `A @ x = b`, where [`lu`] made `lu` and `forward` of `A`.
 pub(crate) fn lu_solve<T: ComplexField>(lu: MatRef<'_, T>, forward: &[usize], b: MatMut<'_, T>) {
+    let _cores = OnCores::only();
     par::each(blocks_of(b, WIDTH), |_, (_, mut part)| {
         let mut held = Vec::with_capacity(forward.len());
         for j in 0..part.ncols() {
@@ -188,6 +192,7 @@ pub(crate) fn lu_solve<T: ComplexField>(lu: MatRef<'_, T>, forward: &[usize], b:
 
 /// The inverse of the matrix whose [`lu`] this is; its row `i` became row `backward[i]`.
 pub(crate) fn lu_inverse<T: ComplexField>(lu: MatRef<'_, T>, backward: &[usize]) -> Mat<T> {
+    let _cores = OnCores::only();
     let n = lu.nrows();
     // `inverse(L)` for the columns of the identity in their own order: above its diagonal it is
     // zero, so that column `j` starts at row `j`. The columns then go where the pivots put them.
@@ -215,6 +220,7 @@ pub(crate) fn lu_inverse<T: ComplexField>(lu: MatRef<'_, T>, backward: &[usize])
 /// The lower factor of the Hermitian matrix whose lower triangle is that of `a`, in place; what is
 /// above the diagonal has no meaning afterwards. False if the matrix is not positive definite.
 pub(crate) fn cholesky<T: ComplexField>(mut a: MatMut<'_, T>) -> bool {
+    let _cores = OnCores::only();
     let n = a.nrows();
     let block = |mut a: MatMut<'_, T>| -> bool {
         let k = a.ncols();
@@ -268,6 +274,7 @@ pub(crate) fn cholesky<T: ComplexField>(mut a: MatMut<'_, T>) -> bool {
 /// `a = Q @ R` in place, as [`qr_np::factor::qr_in_place`] leaves it, with `coefficients` of
 /// [`BLOCK`] rows. None where a block of columns has not full rank.
 pub(crate) fn qr<T: ComplexField>(mut a: MatMut<'_, T>) -> Option<Mat<T>> {
+    let _cores = OnCores::only();
     let (m, n) = (a.nrows(), a.ncols());
     let size = m.min(n);
     let block = |a: MatMut<'_, T>| -> (Mat<T>, bool) {
@@ -335,6 +342,7 @@ pub(crate) fn qr_q<T: ComplexField>(
     coefficients: MatRef<'_, T>,
     cols: usize,
 ) -> Mat<T> {
+    let _cores = OnCores::only();
     let m = factors.nrows();
     let mut q = Mat::<T>::zeros(m, cols);
     // Whole blocks of reflections, so that those which start below a column leave it alone.
@@ -529,6 +537,7 @@ fn lower_times(a: &[&[f64]], v: &[f64], y: &mut [f64], from: usize, to: usize) {
 /// for each column; here only every [`REDUCED`] columns, by a matrix product, and the products with
 /// a vector in between only read it.
 pub(crate) fn tridiagonal(a: &mut Mat<f64>, taus: &mut Vec<f64>) -> (Vec<f64>, Vec<f64>) {
+    let _cores = OnCores::only();
     let n = a.nrows();
     let (mut diagonal, mut below) = (Vec::with_capacity(n), Vec::with_capacity(n));
     taus.clear();
@@ -739,6 +748,7 @@ pub(crate) fn symmetric_eigen(
     mut a: Mat<f64>,
     vectors: bool,
 ) -> Option<(Vec<f64>, Option<Mat<f64>>)> {
+    let _cores = OnCores::only();
     let n = a.nrows();
     let mut taus = Vec::new();
     let (diagonal, below) = tridiagonal(&mut a, &mut taus);

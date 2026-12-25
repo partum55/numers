@@ -64,6 +64,8 @@ fn pick_into(src: &Array, axis: usize, at: &[i64], out: &Array) -> bool {
     };
     let grain = GRAIN.div_ceil(tile.div_ceil(es));
     if outer == 1 {
+        // Elements from all over the array fill the cache that the threads of a core share.
+        let _cores = (tile == es).then(par::OnCores::only);
         return par::map_pieces(at.len(), grain, |from, to| run(0, from, to))
             .into_iter()
             .all(|ok| ok);

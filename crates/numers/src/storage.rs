@@ -71,6 +71,9 @@ pub struct Storage {
 enum Owner {
     /// Allocated here with `Layout::from_size_align(len, ALIGN)`, unless `len` is 0.
     Own,
+    /// As `Own`, by the system's allocator whatever the program's own is.
+    #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    System,
     /// Allocated here by `calloc`, which starts at this address, `ALIGN` bytes more than `len`.
     #[cfg(all(unix, not(miri)))]
     Calloc(NonNull<u8>),
@@ -153,6 +156,50 @@ impl Storage {
             exports: AtomicUsize::new(0),
             heap: OnceLock::new(),
         })
+    }
+
+    /// `len` bytes of whatever the memory held before, which reading is free to find: what
+    /// `numpy.empty` gives. Zeros where that cannot be had.
+    ///
+    /// To Rust, new memory has no contents at all, and reading it is undefined behavior. So its
+    /// address goes through a block of assembly that may, for all the compiler knows, have
+    /// written every byte. Two things make that true of the machine as well:
+    ///
+    /// - The memory is the system allocator's, not that of a program's own `#[global_allocator]`.
+    /// - A page that an allocator has offered back to the kernel (`MADV_FREE`) may turn into zeros
+    ///   between two reads, until it is written. The allocators of glibc and Windows never hand
+    ///   out such pages; under others, a byte of every page is written first.
+    pub(crate) fn unzeroed(len: usize) -> Result<Self> {
+        #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+        if len > 0 {
+            use std::alloc::GlobalAlloc;
+
+            let layout = layout(len)?;
+            // SAFETY: the size is not 0.
+            let ptr = unsafe { alloc::System.alloc(layout) };
+            let ptr = NonNull::new(ptr).ok_or_else(|| out_of_memory(len))?;
+            advise_huge(ptr.as_ptr(), len);
+            if !cfg!(any(all(target_os = "linux", target_env = "gnu"), windows)) {
+                const PAGE: usize = 1 << 12;
+                for at in (0..len).step_by(PAGE).chain([len - 1]) {
+                    // SAFETY: `at` is below `len`. The write is volatile, as nothing here reads it.
+                    unsafe { ptr.add(at).write_volatile(0) };
+                }
+            }
+            // SAFETY: the block does nothing, and may say that it wrote the `len` bytes at `ptr`,
+            // which are ours: their values are those the memory holds, and stay so (see above).
+            unsafe {
+                std::arch::asm!("/* {} */", in(reg) ptr.as_ptr(), options(nostack, preserves_flags));
+            }
+            return Ok(Storage {
+                ptr,
+                len,
+                owner: Owner::System,
+                exports: AtomicUsize::new(0),
+                heap: OnceLock::new(),
+            });
+        }
+        Self::try_zeroed(len)
     }
 
     /// Large zeroed storage from `calloc`, which hands out fresh pages that the system has already
@@ -304,6 +351,14 @@ impl Drop for Storage {
             // SAFETY: allocated in `zeroed` or `uninit` with this layout.
             unsafe { alloc::dealloc(self.ptr.as_ptr(), layout) };
         }
+        #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+        if matches!(self.owner, Owner::System) {
+            use std::alloc::GlobalAlloc;
+
+            let layout = Layout::from_size_align(self.len, ALIGN).expect("checked on allocation");
+            // SAFETY: allocated in `unzeroed` by this allocator with this layout.
+            unsafe { alloc::System.dealloc(self.ptr.as_ptr(), layout) };
+        }
         #[cfg(all(unix, not(miri)))]
         if let Owner::Calloc(base) = self.owner {
             unsafe extern "C" {
@@ -319,6 +374,8 @@ impl fmt::Debug for Storage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let owner = match self.owner {
             Owner::Own => "own",
+            #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+            Owner::System => "own",
             #[cfg(all(unix, not(miri)))]
             Owner::Calloc(_) => "own",
             Owner::Foreign(_) => "foreign",

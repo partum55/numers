@@ -23,6 +23,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
     `divmod`, `//`, `%` and `fmod` of floats;
   - `numers.random`: every distribution that draws floats, `integers`, `binomial`, and all of the legacy
     `RandomState`. The numbers drawn for a seed are the same.
+- `empty`, `empty_like` and Rust's `Array::empty` no longer fill numbers, dates and raw bytes with zeros: as in NumPy,
+  an element holds whatever its memory held before, until it is written. Text and records are still zeros.
 - With several threads, matrix decompositions of 192x192 and larger may differ from before in the last digits, as
   they already did from one machine to another.
 - `argpartition` puts the elements on each side of `kth` in another order than before.

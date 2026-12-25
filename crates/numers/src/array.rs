@@ -149,6 +149,16 @@ impl MaskedArray {
     }
 }
 
+/// What new memory holds.
+#[derive(Clone, Copy)]
+enum Fill {
+    Zeros,
+    /// Whatever was there, which may be read.
+    Any,
+    /// Nothing: every element of a number has to be written before it is read.
+    Uninit,
+}
+
 impl Array {
     /// Write access to the elements, if this array alone uses its memory.
     ///
@@ -226,7 +236,7 @@ impl Array {
 
     /// Zero-initialized array of `dtype` and `shape` laid out in `order`.
     pub fn zeros(dtype: DType, shape: &[usize], order: Order) -> Result<Self> {
-        Self::alloc(dtype, shape, order, false)
+        Self::alloc(dtype, shape, order, Fill::Zeros)
     }
 
     /// [`Array::zeros`] whose elements hold nothing yet, for a result about to be written in full:
@@ -235,21 +245,21 @@ impl Array {
     /// # Safety
     /// Every element must be written before any is read or the array is shared.
     pub(crate) unsafe fn uninit(dtype: DType, shape: &[usize], order: Order) -> Result<Self> {
-        Self::alloc(dtype, shape, order, true)
+        Self::alloc(dtype, shape, order, Fill::Uninit)
     }
 
-    fn alloc(dtype: DType, shape: &[usize], order: Order, uninit: bool) -> Result<Self> {
+    fn alloc(dtype: DType, shape: &[usize], order: Order, fill: Fill) -> Result<Self> {
         let dtype = dtype.allocated();
         let layout = Layout::contiguous(shape, dtype.size(), order)?;
         // As `check_bounds`, which every view of the result goes through.
         crate::memory::addressable(shape, dtype.size())?;
         let bytes = layout.len() * dtype.size();
-        let storage = if uninit && dtype.is_numeric() {
+        let storage = match fill {
             // SAFETY: only for `uninit` and `alloc_k_order_uninit`, whose callers write every
             // element first.
-            unsafe { Storage::uninit(bytes) }
-        } else {
-            Storage::try_zeroed(bytes)
+            Fill::Uninit if dtype.is_numeric() => unsafe { Storage::uninit(bytes) },
+            Fill::Any if dtype.takes_any_bytes() => Storage::unzeroed(bytes),
+            _ => Storage::try_zeroed(bytes),
         };
         let storage = Arc::new(storage.map_err(|_| {
             Error::Memory(format!(
@@ -268,9 +278,18 @@ impl Array {
         })
     }
 
-    /// Uninitialized-semantics allocation (backed by zeroed OS pages for memory safety).
+    /// Array of `dtype` and `shape` with whatever its memory held before, to be written over: any
+    /// numbers, dates and bytes. Text and records are zeros, as in [`Array::zeros`].
+    ///
+    /// As with `numpy.empty`, what an element holds before it is written may be a piece of what
+    /// this process has freed.
     pub fn empty(dtype: DType, shape: &[usize], order: Order) -> Result<Self> {
-        Self::zeros(dtype, shape, order)
+        Self::alloc(dtype, shape, order, Fill::Any)
+    }
+
+    /// [`Array::empty`] in the memory order of [`Array::alloc_k_order`].
+    pub(crate) fn empty_k_order(dtype: DType, shape: &[usize], inputs: &[&Array]) -> Result<Self> {
+        Self::alloc_k(dtype, shape, inputs, Fill::Any)
     }
 
     /// One-initialized array of `dtype` and `shape` laid out in `order`.
@@ -618,7 +637,7 @@ impl Array {
     /// Allocates a new array of `dtype` and `shape`, laid out in NumPy's `"K"` memory order
     /// derived from `inputs`, falling back to C order when there are no compatible inputs.
     pub fn alloc_k_order(dtype: DType, shape: &[usize], inputs: &[&Array]) -> Result<Self> {
-        Self::alloc_k(dtype, shape, inputs, false)
+        Self::alloc_k(dtype, shape, inputs, Fill::Zeros)
     }
 
     /// [`Array::alloc_k_order`] whose elements hold nothing yet, for a result about to be
@@ -631,13 +650,13 @@ impl Array {
         shape: &[usize],
         inputs: &[&Array],
     ) -> Result<Self> {
-        Self::alloc_k(dtype, shape, inputs, true)
+        Self::alloc_k(dtype, shape, inputs, Fill::Uninit)
     }
 
-    fn alloc_k(dtype: DType, shape: &[usize], inputs: &[&Array], uninit: bool) -> Result<Self> {
+    fn alloc_k(dtype: DType, shape: &[usize], inputs: &[&Array], fill: Fill) -> Result<Self> {
         let ndim = shape.len();
         if ndim <= 1 || shape.contains(&0) {
-            return Self::alloc(dtype, shape, Order::C, uninit);
+            return Self::alloc(dtype, shape, Order::C, fill);
         }
         let mut strides = Vec::with_capacity(inputs.len());
         for inp in inputs {
@@ -652,7 +671,7 @@ impl Array {
             }
         }
         if strides.is_empty() {
-            return Self::alloc(dtype, shape, Order::C, uninit);
+            return Self::alloc(dtype, shape, Order::C, fill);
         }
         let stride_refs: Vec<&[isize]> = strides.iter().map(|s| s.as_slice()).collect();
         let order = crate::layout::axis_order(ndim, &stride_refs)?;
@@ -662,7 +681,7 @@ impl Array {
             laid[i] = shape[ax];
             back[ax] = i;
         }
-        Self::alloc(dtype, &laid, Order::C, uninit)?.permute(&back)
+        Self::alloc(dtype, &laid, Order::C, fill)?.permute(&back)
     }
 
     /// Contiguous read-only slice when `T` matches `dtype` and the array is C-contiguous.

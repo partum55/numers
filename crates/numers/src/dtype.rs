@@ -430,6 +430,16 @@ impl DType {
         !matches!(self, not_numeric!())
     }
 
+    /// Whether every pattern of bytes is an element: not of text, whose code points have a range,
+    /// nor of dtypes that hold others or point to their data.
+    pub(crate) const fn takes_any_bytes(self) -> bool {
+        match self {
+            DType::Swapped(d) => d.takes_any_bytes(),
+            DType::F128 | DType::Opaque { .. } | DType::Bytes(_) => true,
+            d => d.is_numeric() || d.is_time(),
+        }
+    }
+
     /// `Datetime` or `Timedelta`.
     pub const fn is_time(self) -> bool {
         matches!(self, DType::Datetime(_) | DType::Timedelta(_))

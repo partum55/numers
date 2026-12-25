@@ -6225,13 +6225,12 @@ impl Generator {
             let drawn = self.rng.of_uniforms(out_shape.iter().product(), |u| {
                 let above = u >= 0.5;
                 let log = (if above { 2.0 - u - u } else { u + u }).ln();
-                (u > 0.0).then(|| {
-                    if above {
-                        loc - scale * log
-                    } else {
-                        loc + scale * log
-                    }
-                })
+                let x = if above {
+                    loc - scale * log
+                } else {
+                    loc + scale * log
+                };
+                (u > 0.0).then_some(x)
             });
             return Array::from_vec(drawn, &out_shape);
         }

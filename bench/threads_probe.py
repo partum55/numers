@@ -50,13 +50,16 @@ def cpu():
 
 n, p = os.cpu_count(), cores()
 print(f"CPU {cpu()}: {p} cores, {n} logical")
-counts = sorted({p, n})
+counts = ["default", "logical", "cores"]
 rows = {c: [] for c in counts}
 for _ in range(3):
     for c in counts:
-        env = dict(os.environ, NUMERS_NUM_THREADS=str(c))
+        env = {k: v for k, v in os.environ.items() if k != "NUMERS_NUM_THREADS"}
+        if c != "default":
+            env["NUMERS_NUM_THREADS"] = str(n if c == "logical" else p)
         rows[c].append(json.loads(subprocess.run([sys.executable, "-c", WORK], env=env, capture_output=True, text=True, check=True).stdout))
 best = {c: {k: min(r[k] for r in rs) for k in rs[0]} for c, rs in rows.items()}
-print("ms".ljust(14), *(f"{c:>9}" for c in counts), f"  logical/cores {n}/{p}")
-for k in best[p]:
-    print(k.ljust(14), *(f"{best[c][k] * 1e3:9.3f}" for c in counts), f"   {best[n][k] / best[p][k]:5.2f}")
+print("ms".ljust(14), *(f"{c:>9}" for c in counts), "  default/logical default/cores")
+for k in best["cores"]:
+    d = best["default"][k]
+    print(k.ljust(14), *(f"{best[c][k] * 1e3:9.3f}" for c in counts), f"   {d / best['logical'][k]:5.2f} {d / best['cores'][k]:5.2f}")

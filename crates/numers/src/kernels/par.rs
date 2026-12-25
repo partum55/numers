@@ -486,12 +486,16 @@ mod team {
     fn work(team: &'static Team, me: usize) {
         IN_TEAM.set(true);
         let mut seen = 0;
+        let mut awake = AWAKE;
         loop {
-            let generation = wait(team, me, seen);
+            let generation = wait(team, me, seen, awake);
             seen = generation;
             if me + 1 >= team.limit.load(Acquire) {
+                // Asleep at once: awake, it would take time from the thread on its core.
+                awake = Duration::ZERO;
                 continue;
             }
+            awake = AWAKE;
             let count = team.count.load(Acquire);
             let job = team.job.load(Acquire);
             while let Some(i) = take(team, generation, count, me + 1) {
@@ -505,8 +509,8 @@ mod team {
         }
     }
 
-    /// Waits for a job other than `seen`: awake for [`AWAKE`], then asleep.
-    fn wait(team: &Team, me: usize, seen: u64) -> u64 {
+    /// Waits for a job other than `seen`: awake for the time `awake`, then asleep.
+    fn wait(team: &Team, me: usize, seen: u64, awake: Duration) -> u64 {
         let ready = || {
             let g = team.generation.load(Acquire);
             (g != seen && g.is_multiple_of(2)).then_some(g)
@@ -519,7 +523,7 @@ mod team {
                 }
                 std::hint::spin_loop();
             }
-            if start.elapsed() > AWAKE {
+            if start.elapsed() > awake {
                 break;
             }
         }

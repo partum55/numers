@@ -628,6 +628,7 @@ pub fn i0(a: &Array) -> Result<Array> {
     }
 }
 
+#[inline(always)]
 fn unwrap_lane<T: Float>(row: &mut [T], discont: f64, period: f64) {
     if row.len() <= 1 {
         return;
@@ -642,13 +643,14 @@ fn unwrap_lane<T: Float>(row: &mut [T], discont: f64, period: f64) {
     for slot in row.iter_mut().skip(1) {
         let cur = *slot;
         let dd = cur.subtract(prev);
-        let mut ddmod = dd.subtract(low).remainder(per).add(low);
-        if ddmod == low && dd > zero {
-            ddmod = half;
-        }
+        // The usual step is no jump, and needs no remainder.
         let corr = if dd.absolute() < disc {
             zero
         } else {
+            let mut ddmod = dd.subtract(low).remainder(per).add(low);
+            if ddmod == low && dd > zero {
+                ddmod = half;
+            }
             ddmod.subtract(dd)
         };
         acc = acc.add(corr);
@@ -671,10 +673,16 @@ pub fn unwrap(p: &Array, discont: Option<f64>, axis: isize, period: f64) -> Resu
     let out = cast_checked_array(p, dt)?.try_copy_with(CopyOrder::K)?;
     match dt {
         DType::F32 => out.update_rows::<f32>(ax as isize, |_, row| {
-            unwrap_lane(row, disc, period);
+            crate::kernels::walk::simd(
+                #[inline(always)]
+                || unwrap_lane(row, disc, period),
+            );
         })?,
         DType::F64 => out.update_rows::<f64>(ax as isize, |_, row| {
-            unwrap_lane(row, disc, period);
+            crate::kernels::walk::simd(
+                #[inline(always)]
+                || unwrap_lane(row, disc, period),
+            );
         })?,
         _ => unreachable!(),
     }
@@ -2660,65 +2668,28 @@ pub fn lexsort(keys: &[Array], axis: isize) -> Result<Array> {
     }
     let ax = resolve_axis(axis, shape.len())?;
     let n_keys = keys.len();
-    let lane_len = shape[ax];
     if shape.contains(&0) {
         return Array::zeros(INTP, shape, Order::C);
     }
-
-    // Collect lanes of RankKeys per key array along `ax`.
-    let mut key_lanes: Vec<Vec<Vec<RankKey>>> = Vec::with_capacity(n_keys);
-    for key in keys {
-        let mut lanes = Vec::new();
-        let norm = cast_checked_array(key, key.dtype())?;
-        // Use per-lane extraction via slice/for_each_scalar on moved-axis view.
-        let mut perm: Vec<usize> = (0..shape.len()).filter(|&d| d != ax).collect();
-        perm.push(ax);
-        let moved = norm.permute(&perm)?;
-        let total_lanes = moved.len() / lane_len;
-        crate::memory::fits::<[RankKey; 2]>(moved.len())?;
-        let mut flat = Vec::with_capacity(moved.len());
-        moved.for_each_scalar(|_, s| flat.push(RankKey::from_scalar(s).0))?;
-        for l in 0..total_lanes {
-            lanes.push(flat[l * lane_len..(l + 1) * lane_len].to_vec());
-        }
-        key_lanes.push(lanes);
+    let ax = ax as isize;
+    let sorts = |k: &Array| crate::sort::argsort(k, Some(ax), crate::sort::SortKind::Stable);
+    // The last key alone, which decides where no two of its elements are equal.
+    let along = |a: &Array, order: &Array| match a.ndim() {
+        1 => crate::index::take(a, order, Some(0)),
+        _ => crate::manip::take_along_axis(a, order, Some(ax)),
+    };
+    let last = &keys[n_keys - 1];
+    let order = sorts(last)?;
+    if n_keys == 1 || !crate::sort::has_ties(&along(last, &order)?, ax)? {
+        return Ok(order);
     }
-
-    let n_lanes = key_lanes[0].len();
-    let mut out_lanes: Vec<Vec<isize>> = Vec::with_capacity(n_lanes);
-    #[allow(clippy::needless_range_loop)]
-    for lane in 0..n_lanes {
-        let mut order: Vec<usize> = (0..lane_len).collect();
-        order.sort_by(|&a, &b| {
-            for k in (0..n_keys).rev() {
-                let ord = key_lanes[k][lane][a].cmp(&key_lanes[k][lane][b]);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            a.cmp(&b)
-        });
-        out_lanes.push(order.into_iter().map(|i| i as isize).collect());
+    // By each key in turn, as NumPy: a stable sort keeps the order by the keys before.
+    let mut order = sorts(first)?;
+    for key in &keys[1..] {
+        let by = sorts(&along(key, &order)?)?;
+        order = along(&order, &by)?;
     }
-
-    let out = Array::zeros(INTP, shape, Order::C)?;
-    let mut lane_idx = 0usize;
-    if INTP == DType::I64 {
-        out.update_rows::<i64>(ax as isize, |_, row| {
-            for (dst, &src) in row.iter_mut().zip(&out_lanes[lane_idx]) {
-                *dst = src as i64;
-            }
-            lane_idx += 1;
-        })?;
-    } else {
-        out.update_rows::<i32>(ax as isize, |_, row| {
-            for (dst, &src) in row.iter_mut().zip(&out_lanes[lane_idx]) {
-                *dst = src as i32;
-            }
-            lane_idx += 1;
-        })?;
-    }
-    Ok(out)
+    Ok(order)
 }
 
 /// Elementwise membership test `element in test_elements` (`numpy.isin`).

@@ -1023,6 +1023,21 @@ pub fn _asarray<'py>(
     subok: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = obj.py();
+    // An array that is wanted as it is.
+    if dtype.is_none()
+        && copy != Some(true)
+        && let Ok(a) = obj.cast_exact::<PyArray>()
+        && ndmin <= a.borrow().inner.ndim()
+        && ndmax == MAX_NDIM as isize
+        && match order {
+            None => true,
+            Some("C") => a.borrow().inner.is_c_contiguous(),
+            Some("F") => a.borrow().inner.is_f_contiguous(),
+            Some(_) => false,
+        }
+    {
+        return Ok(obj.clone());
+    }
     // NumPy's legacy `c`: a text is a sequence of its characters, each a `S1`.
     let (obj, dtype) = match dtype {
         Some(d) if d.cast::<PyString>().is_ok_and(|d| d == "c") => (
@@ -1137,6 +1152,9 @@ pub fn tolist<'py>(py: Python<'py>, a: &Array) -> PyResult<Bound<'py, PyAny>> {
     let outer = a.shape().split_last().map_or(&[][..], |(_, outer)| outer);
     fits_elements(py, outer)?;
     fits_elements(py, &[a.len()])?;
+    if let Some(list) = plain_lists(py, a)? {
+        return Ok(list);
+    }
     let mut flat = Vec::with_capacity(a.len());
     let mut err = None;
     if a.dtype().is_numeric() {
@@ -1174,6 +1192,63 @@ pub fn tolist<'py>(py: Python<'py>, a: &Array) -> PyResult<Bound<'py, PyAny>> {
     nest(py, a.shape(), &flat)
 }
 
+/// The nested lists of the usual numbers, made straight from the elements; `None` for others and
+/// for one element without axes.
+fn plain_lists<'py>(py: Python<'py>, a: &Array) -> PyResult<Option<Bound<'py, PyAny>>> {
+    fn lists<'py, T: Copy, P: IntoPyObject<'py>>(
+        py: Python<'py>,
+        shape: &[usize],
+        items: &[T],
+        number: impl Fn(T) -> P + Copy,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let list = match shape {
+            [] | [_] => PyList::new(py, items.iter().map(|&x| number(x)))?,
+            [n, rest @ ..] => {
+                let step = items.len() / (*n).max(1);
+                let rows = (0..*n)
+                    .map(|i| lists(py, rest, &items[i * step..(i + 1) * step], number))
+                    .collect::<PyResult<Vec<_>>>()?;
+                PyList::new(py, rows)?
+            }
+        };
+        Ok(list.into_any())
+    }
+    if a.ndim() == 0 {
+        return Ok(None);
+    }
+    let copy;
+    let a = match a.is_c_contiguous() {
+        true => a,
+        false if a.dtype().is_numeric() => {
+            copy = guard_sized(py, "tolist", a.len(), || a.try_copy(Order::C))?;
+            &copy
+        }
+        false => return Ok(None),
+    };
+    macro_rules! of {
+        ($t:ty, $number:expr) => {
+            match a.as_slice::<$t>() {
+                Some(items) => lists(py, a.shape(), items, $number).map(Some),
+                None => Ok(None),
+            }
+        };
+    }
+    match a.dtype() {
+        DType::Bool => of!(numers::RawBool, bool::from),
+        DType::I8 => of!(i8, |x| x),
+        DType::U8 => of!(u8, |x| x),
+        DType::I16 => of!(i16, |x| x),
+        DType::U16 => of!(u16, |x| x),
+        DType::I32 => of!(i32, |x| x),
+        DType::U32 => of!(u32, |x| x),
+        DType::I64 => of!(i64, |x| x),
+        DType::U64 => of!(u64, |x| x),
+        DType::F32 => of!(f32, f64::from),
+        DType::F64 => of!(f64, |x| x),
+        _ => Ok(None),
+    }
+}
+
 /// An index key (`a[1, ::2, None, ..., mask]`) as core index items.
 pub fn index_key(key: &Bound<'_, PyAny>) -> PyResult<Vec<IndexItem>> {
     match key.cast::<PyTuple>() {
@@ -1183,7 +1258,6 @@ pub fn index_key(key: &Bound<'_, PyAny>) -> PyResult<Vec<IndexItem>> {
 }
 
 pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
-    let py = k.py();
     if k.is_none() {
         return Ok(IndexItem::NewAxis);
     }
@@ -1191,12 +1265,19 @@ pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
         return Ok(IndexItem::Ellipsis);
     }
     if let Ok(s) = k.cast::<PySlice>() {
-        let part = |name| -> PyResult<Option<isize>> { s.getattr(name)?.extract() };
-        return Ok(IndexItem::Slice {
-            start: part(pyo3::intern!(py, "start"))?,
-            stop: part(pyo3::intern!(py, "stop"))?,
-            step: part(pyo3::intern!(py, "step"))?,
-        });
+        let [start, stop, step] = crate::ffi::slice_parts(s)?.map(Some);
+        return Ok(IndexItem::Slice { start, stop, step });
+    }
+    // An array before a number: `__index__` of one is an exception, which costs more than the rest.
+    if let Ok(a) = k.cast_exact::<PyArray>() {
+        let a = &a.borrow().inner;
+        if a.ndim() > 0 {
+            match a.dtype() {
+                DType::Bool => return Ok(IndexItem::BoolMask(a.clone())),
+                d if d.is_integer() => return Ok(IndexItem::IntArray(a.clone())),
+                _ => {}
+            }
+        }
     }
     let integral = !k.is_instance_of::<PyFloat>()
         && !k.is_instance_of::<PyComplex>()
@@ -1216,7 +1297,9 @@ pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
         DType::Bool => Ok(IndexItem::BoolMask(a)),
         d if d.is_integer() => Ok(IndexItem::IntArray(a)),
         _ if a.is_empty() && !is_scalar(k)? => {
-            Ok(IndexItem::IntArray(guard(py, "index", || a.astype(INTP))?))
+            Ok(IndexItem::IntArray(guard(k.py(), "index", || {
+                a.astype(INTP)
+            })?))
         }
         _ => Err(invalid()),
     }

@@ -8,7 +8,7 @@ use crate::dtype::{Casting, DType, Item, can_cast, promote_types};
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::{Cast, RawBool};
-use crate::kernels::shape::{copy_into, repeat_into, roll_into, tile_into};
+use crate::kernels::shape::{join_into, joined, repeated, rolled, tiled};
 use crate::layout::{
     Dims, MAX_NDIM, Order, Strides, axis_order, broadcast_many, checked_count, contiguous_strides,
     normalize_axes, resolve_axis,
@@ -222,6 +222,9 @@ impl Array {
     pub fn ravel(&self, order: Order) -> Result<Array> {
         let total = self.len();
         let es = self.dtype().size();
+        if total > 0 && order == Order::C && self.is_c_contiguous() {
+            return self.view(0, &[total], &[es as isize]);
+        }
         let is_view = view_reshape_strides(self.shape(), self.strides(), es, &[total], order)
             .is_some_and(|s| total < 2 || s[0] == es as isize);
         reshape(self, &[total], order, (!is_view).then_some(true))
@@ -411,7 +414,7 @@ impl Array {
             Some(raw) => normalize_axes(raw, ndim)?,
         };
         let shape = self.shape();
-        let mut strides = self.strides().to_vec();
+        let mut strides = crate::layout::Strides::try_from_slice(self.strides())?;
         let mut delta = 0isize;
         let empty = self.is_empty();
         for &ax in ax_list.iter() {
@@ -472,8 +475,7 @@ impl Array {
                     return Err(Error::InvalidValue);
                 }
                 let flat = self.ravel(Order::C)?;
-                let out_flat = Array::zeros(self.dtype(), flat.shape(), Order::C)?;
-                roll_into(&flat, &out_flat, &[shift[0]])?;
+                let out_flat = rolled(&flat, &[shift[0]])?;
                 reshape(&out_flat, self.shape(), Order::C, None)
             }
             Some(ax_list) => {
@@ -488,9 +490,7 @@ impl Array {
                     let n = self.shape()[ax].max(1) as isize;
                     total_shifts[ax] = (total_shifts[ax] + sh.rem_euclid(n)) % n;
                 }
-                let out = Array::zeros(self.dtype(), self.shape(), Order::C)?;
-                roll_into(self, &out, &total_shifts[..self.ndim()])?;
-                Ok(out)
+                rolled(self, &total_shifts[..self.ndim()])
             }
         }
     }
@@ -529,9 +529,7 @@ impl Array {
         };
         let mut out_shape = shape.to_vec();
         out_shape[ax] = new_len;
-        let out = Array::zeros(src.dtype(), &out_shape, Order::C)?;
-        repeat_into(&src, &out, ax, repeats)?;
-        Ok(out)
+        repeated(&src, &out_shape, ax, repeats)
     }
 
     /// Tiles `self` according to `reps`.
@@ -554,9 +552,7 @@ impl Array {
                 .checked_mul(r)
                 .ok_or(Error::InvalidValue)?;
         }
-        let out = Array::zeros(self.dtype(), &out_shape, Order::C)?;
-        tile_into(self, &out)?;
-        Ok(out)
+        tiled(self, &out_shape)
     }
 }
 
@@ -795,6 +791,14 @@ pub fn join_with(
     if dtype.is_some() && out.is_some() {
         return Err(Error::InvalidValue);
     }
+    // Numbers of one dtype in rows, one row after another: nothing to work out.
+    if dtype.is_none()
+        && out.is_none()
+        && matches!(mode, JoinMode::Hstack | JoinMode::Concatenate(Some(0 | -1)))
+        && let Some(row) = crate::kernels::shape::lined_up(arrays)?
+    {
+        return Ok(row);
+    }
     let target = match dtype.or(out.map(Array::dtype)) {
         // `dtype=str` asks for text as wide as the widest of the arrays needs.
         Some(d @ (DType::Str(0) | DType::Bytes(0))) => {
@@ -951,18 +955,10 @@ pub fn join_with(
         }
         Some(o) if !o.is_writeable() => return Err(Error::ReadOnly),
         Some(o) => o.clone(),
-        None => Array::zeros(common, &out_shape, Order::C)?,
+        None => return joined(&shaped, common, &out_shape, axis),
     };
     if !out_shape.contains(&0) {
-        let mut offset = 0usize;
-        for a in &shaped {
-            let len = a.shape()[axis];
-            if len > 0 {
-                let dst_slice = out.slice(axis, offset, 1, len)?;
-                copy_into(a, &dst_slice)?;
-                offset += len;
-            }
-        }
+        join_into(&shaped, &out, axis)?;
     }
     Ok(out)
 }

@@ -93,6 +93,7 @@ pub fn _like(
         None => None,
     };
     let r = guard(py, kind, || match (kind, fill) {
+        ("empty", _) => create::empty_like(&x, dtype, order, shape.as_deref()),
         ("ones", _) => create::ones_like(&x, dtype, order, shape.as_deref()),
         ("full", Some(v)) => create::full_like(&x, v, dtype, order, shape.as_deref()),
         _ => create::zeros_like(&x, dtype, order, shape.as_deref()),

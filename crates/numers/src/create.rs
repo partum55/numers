@@ -287,25 +287,8 @@ macro_rules! with_item {
     };
 }
 
-/// A row-major copy of row-major `a`, built in a `Vec`: the new memory is written once, where
-/// zeroed storage would be written twice. `None` for other layouts and opaque dtypes.
-pub(crate) fn copy_c_contiguous(a: &Array) -> Option<Array> {
-    if !a.is_c_contiguous() {
-        return None;
-    }
-    let copy = || -> Result<Array> {
-        with_item!(a.dtype(), T => {
-            let data = a.as_slice::<T>().ok_or(Error::InvalidValue)?;
-            crate::memory::fits::<T>(data.len())?;
-            let data = data.to_vec();
-            Array::from_vec(data, a.shape())
-        })
-    };
-    copy().ok()
-}
-
-/// A row-major array of `shape` holding `value` everywhere, built in a `Vec` for the same
-/// reason as [`copy_c_contiguous`]. `None` for opaque dtypes.
+/// A row-major array of `shape` holding `value` everywhere, built in a `Vec`: the new memory is
+/// written once, where zeroed storage would be written twice. `None` for opaque dtypes.
 pub(crate) fn full_c(dtype: DType, shape: &[usize], value: Scalar) -> Option<Array> {
     let n = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
     if n.checked_mul(dtype.size())? > isize::MAX as usize {
@@ -576,34 +559,16 @@ pub fn from_scalar_checked(value: Scalar, dtype: DType) -> Result<Array> {
     Array::from_scalar(value.cast_checked(dtype)?)
 }
 
-/// Allocates an uninitialized-semantics (zeroed) array matching `a`'s shape/dtype/layout unless
-/// overridden (`dtype`, `order`, `shape`). Supports [`DType::Opaque`].
+/// Allocates an array matching `a`'s shape, dtype and layout unless overridden (`dtype`, `order`,
+/// `shape`), with whatever its memory held before (see [`Array::empty`]).
 pub fn empty_like(
     a: &Array,
     dtype: Option<DType>,
     order: CopyOrder,
     shape: Option<&[usize]>,
 ) -> Result<Array> {
-    let dt = dtype.unwrap_or(a.dtype());
-    let target_shape = shape.unwrap_or(a.shape());
-    match order {
-        CopyOrder::C => Array::empty(dt, target_shape, Order::C),
-        CopyOrder::F => Array::empty(dt, target_shape, Order::F),
-        CopyOrder::A => {
-            if target_shape.len() == a.ndim() && a.is_f_contiguous() && !a.is_c_contiguous() {
-                Array::empty(dt, target_shape, Order::F)
-            } else {
-                Array::empty(dt, target_shape, Order::C)
-            }
-        }
-        CopyOrder::K => {
-            if target_shape.len() == a.ndim() {
-                Array::alloc_k_order(dt, target_shape, &[a])
-            } else {
-                Array::empty(dt, target_shape, Order::C)
-            }
-        }
-    }
+    let (make, k_order) = (Array::empty, Array::empty_k_order);
+    made_like(a, dtype, order, shape, make, k_order)
 }
 
 /// Allocates a zero-filled array matching `a` unless overridden. Supports [`DType::Opaque`].
@@ -613,7 +578,31 @@ pub fn zeros_like(
     order: CopyOrder,
     shape: Option<&[usize]>,
 ) -> Result<Array> {
-    empty_like(a, dtype, order, shape)
+    let (make, k_order) = (Array::zeros, Array::alloc_k_order);
+    made_like(a, dtype, order, shape, make, k_order)
+}
+
+/// What `make`, or `k_order` for the memory order of `a`, gives for the dtype and shape of `a`
+/// unless overridden.
+fn made_like(
+    a: &Array,
+    dtype: Option<DType>,
+    order: CopyOrder,
+    shape: Option<&[usize]>,
+    make: fn(DType, &[usize], Order) -> Result<Array>,
+    k_order: fn(DType, &[usize], &[&Array]) -> Result<Array>,
+) -> Result<Array> {
+    let dtype = dtype.unwrap_or(a.dtype());
+    let shape = shape.unwrap_or(a.shape());
+    let same = shape.len() == a.ndim();
+    match order {
+        CopyOrder::K if same => k_order(dtype, shape, &[a]),
+        CopyOrder::F => make(dtype, shape, Order::F),
+        CopyOrder::A if same && a.is_f_contiguous() && !a.is_c_contiguous() => {
+            make(dtype, shape, Order::F)
+        }
+        _ => make(dtype, shape, Order::C),
+    }
 }
 
 /// Allocates a one-filled array matching `a` unless overridden.

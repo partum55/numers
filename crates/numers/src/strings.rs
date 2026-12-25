@@ -457,6 +457,21 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
         return refuse();
     }
     let shape = broadcast_many(&[a.shape(), b.shape()])?;
+    if op == Ufunc::Add
+        && a.shape() == b.shape()
+        && let (DType::Str(n), DType::Str(m)) = (kind, b.dtype())
+        && n.checked_add(m).is_some_and(|n| n <= i32::MAX as u32 / 4)
+    {
+        use crate::string_ops::{Rows, put, written};
+        if let (Some(p), Some(q)) = (Rows::of(a)?, Rows::of(b)?) {
+            return written(&shape, a.len(), (n + m) as usize, |out| {
+                for ((p, q), o) in p.iter().zip(q.iter()).zip(out) {
+                    put(o, p);
+                    put(&mut o[p.len()..], q);
+                }
+            });
+        }
+    }
     let (x, y) = (a.broadcast_to(&shape)?, b.broadcast_to(&shape)?);
     let pairs = x
         .try_element_bytes()?

@@ -6,7 +6,8 @@
 //! then combined pairwise in a fixed order. Threads take whole runs of lanes, which are combined
 //! lane by lane in order, so the result does not depend on the number of threads; it can differ
 //! from a plain loop only in which of `0.0` and `-0.0`, or of several NaNs, comes out. The
-//! positions (`argmax`, ...) are exact: the extreme is folded first and then looked for.
+//! positions (`argmax`, ...) are exact: the extreme of a block is folded first and then looked
+//! for.
 
 use crate::kernels::element::Reduce;
 use crate::kernels::{par, walk};
@@ -152,30 +153,74 @@ fn find<T: Reduce>(v: &[T], m: T) -> Option<usize> {
     }
 }
 
-/// The position of the first largest (`largest`) or smallest element of `v` (not empty), NaN
-/// counting as the most extreme: `numpy.argmax` and `numpy.argmin`. The extreme is folded first
-/// and then looked for, two passes that vectorize, where one pass keeping positions does not.
-pub(crate) fn arg<T: Reduce>(v: &[T], largest: bool) -> usize {
-    let m = if largest {
-        fold(v, T::maximum)
-    } else {
-        fold(v, T::minimum)
-    };
-    // Long arrays are searched a window at a time, each window shared among threads; the first
-    // window that holds the extreme ends the search.
-    let window = 4 * GRAIN;
-    for (k, w) in v.chunks(window).enumerate() {
-        let hits = par::map_pieces(w.len(), GRAIN, |from, to| {
-            walk::simd(
-                #[inline(always)]
-                || find(&w[from..to], m).map(|i| from + i),
-            )
-        });
-        if let Some(i) = hits.into_iter().flatten().next() {
-            return k * window + i;
+/// Elements whose extreme is folded before it is compared with the best one so far.
+const BLOCK: usize = 512;
+
+/// The extreme element of `v` (not empty) and its first position. Only the extremes of whole
+/// blocks are compared for their place, and only the block that wins is searched: one pass that
+/// vectorizes, where one that keeps the position of every element does not.
+#[inline(always)]
+fn arg_one<T: Reduce>(v: &[T], largest: bool) -> (T, usize) {
+    /// Enough registers of the widest vectors to have a result ready in each cycle.
+    const WIDE: usize = 64;
+    #[inline(always)]
+    fn block<T: Copy>(b: &[T; BLOCK], op: impl Fn(T, T) -> T + Copy) -> T {
+        let (rows, _) = b.as_chunks::<WIDE>();
+        let mut acc = rows[0];
+        for row in &rows[1..] {
+            for j in 0..WIDE {
+                acc[j] = op(acc[j], row[j]);
+            }
+        }
+        let mut few = [acc[0]; LANES];
+        for (j, x) in few.iter_mut().enumerate() {
+            *x = op(op(acc[j], acc[j + 16]), op(acc[j + 32], acc[j + 48]));
+        }
+        combine(few, op)
+    }
+    let (blocks, rest) = v.as_chunks::<BLOCK>();
+    let (mut best, mut at) = (v[0], 0);
+    for (i, b) in blocks.iter().enumerate() {
+        let m = if largest {
+            block(b, T::maximum)
+        } else {
+            block(b, T::minimum)
+        };
+        if beats(m, best, largest) {
+            (best, at) = (m, i * BLOCK);
         }
     }
-    unreachable!("the extreme is an element")
+    if !rest.is_empty() {
+        let m = if largest {
+            fold_one(rest, T::maximum)
+        } else {
+            fold_one(rest, T::minimum)
+        };
+        if beats(m, best, largest) {
+            (best, at) = (m, v.len() - rest.len());
+        }
+    }
+    let place = find(&v[at..], best).expect("the extreme is an element");
+    (best, at + place)
+}
+
+/// The position of the first largest (`largest`) or smallest element of `v` (not empty), NaN
+/// counting as the most extreme: `numpy.argmax` and `numpy.argmin`.
+pub(crate) fn arg<T: Reduce>(v: &[T], largest: bool) -> usize {
+    let one = |from: usize, to: usize| {
+        let (x, at) = walk::simd(
+            #[inline(always)]
+            || arg_one(&v[from..to], largest),
+        );
+        (x, from + at)
+    };
+    if v.len() < 2 * GRAIN {
+        return one(0, v.len()).1;
+    }
+    let parts = par::map_pieces(v.len(), GRAIN, one);
+    let first = parts[0];
+    let better = |a: (T, usize), b: (T, usize)| if beats(b.0, a.0, largest) { b } else { a };
+    parts.into_iter().fold(first, better).1
 }
 
 /// [`arg`] of each of the `at.len()` rows of `v`, in C order and not empty: an `argmax` or
@@ -188,12 +233,7 @@ pub(crate) fn arg_each<T: Reduce>(v: &[T], at: &mut [usize], largest: bool) {
             || {
                 let mut part = Vec::with_capacity(to - from);
                 for row in v[from * len..to * len].chunks_exact(len) {
-                    let m = if largest {
-                        fold_one(row, T::maximum)
-                    } else {
-                        fold_one(row, T::minimum)
-                    };
-                    part.push(find(row, m).expect("the extreme is an element"));
+                    part.push(arg_one(row, largest).1);
                 }
                 part
             },
@@ -265,6 +305,21 @@ mod tests {
         let ints: Vec<i32> = (0..100).map(|i| (i * 7) % 13).collect();
         assert_eq!(fold(&ints, i32::maximum), 12);
         assert_eq!(arg(&ints, true), 11);
+        // The first of equals wins, whichever block, piece or rest it is in.
+        for n in [1, 40, 511, 512, 513, 5000, 300_000] {
+            for first in [0, n / 3, n - 1] {
+                let mut v = vec![1.0; n];
+                for i in (first..n).step_by(97) {
+                    v[i] = 7.0;
+                }
+                assert_eq!(arg(&v, true), first);
+                v.iter_mut().for_each(|x| *x = -*x);
+                assert_eq!(arg(&v, false), first);
+                v[first] = f64::NAN;
+                assert_eq!(arg(&v, true), first);
+                assert_eq!(arg(&v, false), first);
+            }
+        }
         let rows: Vec<f64> = (0..300).map(|i| ((i * 37) % 101) as f64).collect();
         let (mut each, mut at) = ([0.0; 3], [0usize; 3]);
         fold_each(&rows, &mut each, <f64 as Element>::maximum);

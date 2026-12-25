@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::kernels::bits;
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
-use crate::kernels::gather::{Coords, gather, scatter};
+use crate::kernels::gather::{Coords, gathered, scatter};
 use crate::kernels::manip::{
     BitOrder, IndexMode, PadMode, pad_coord, ravel_multi_index_raw, resolve_index,
     unravel_index_raw,
@@ -750,7 +750,13 @@ fn take_axis_indices(src: &Array, indices: &[usize], axis: usize, order: Order) 
 /// Appends `values` to the end of `a` along `axis` (or flattened if `None`, `numpy.append`).
 pub fn append(a: &Array, values: &Array, axis: Option<isize>) -> Result<Array> {
     match axis {
-        None => concat_axis(&[&ravel_c(a)?, &ravel_c(values)?], 0),
+        None => {
+            let rows = [&ravel_c(a)?, &ravel_c(values)?];
+            if a.dtype() == values.dtype() && a.dtype().is_numeric() {
+                return crate::shape::concatenate(&rows, Some(0));
+            }
+            concat_axis(&rows, 0)
+        }
         Some(ax) => {
             let axis = resolve_axis(ax, a.ndim())?;
             concat_axis(&[a, values], axis)
@@ -1481,7 +1487,10 @@ fn values_for(a: &Array, vals: &Array) -> Result<Vec<Scalar>> {
 pub fn put(a: ArrayMut<'_>, ind: &Array, vals: &Array, mode: IndexMode) -> Result<()> {
     let a = a.get();
     check_writable(a)?;
-    let flat_ind = read_indices_i64(ind)?;
+    let flat_ind = match ind.as_slice::<i64>() {
+        Some(at) if !ind.shares_storage(a) => Cow::Borrowed(at),
+        _ => Cow::Owned(read_indices_i64(ind)?),
+    };
     // Numbers into a C-contiguous array: the values cast once into a C-contiguous array, then
     // copied by bytes.
     let fast = a.dtype().is_numeric() && a.is_c_contiguous();
@@ -1507,9 +1516,14 @@ pub fn put(a: ArrayMut<'_>, ind: &Array, vals: &Array, mode: IndexMode) -> Resul
     if total == 0 {
         return Err(Error::index("cannot replace elements of an empty array"));
     }
-    let resolved: Vec<usize> = flat_ind
+    let last = total as i64 - 1;
+    let usual = flat_ind
         .iter()
-        .map(|&raw| {
+        .fold(true, |ok, &raw| ok & (raw >= 0) & (raw <= last));
+    let resolved: Vec<usize> = if usual {
+        flat_ind.iter().map(|&at| at as usize).collect()
+    } else {
+        let resolve = |&raw: &i64| {
             let adj = if mode == IndexMode::Raise && raw < 0 {
                 raw + total as i64
             } else {
@@ -1520,8 +1534,9 @@ pub fn put(a: ArrayMut<'_>, ind: &Array, vals: &Array, mode: IndexMode) -> Resul
                 axis: 0,
                 len: total,
             })
-        })
-        .collect::<Result<_>>()?;
+        };
+        flat_ind.iter().map(resolve).collect::<Result<_>>()?
+    };
     if !a.dtype().is_numeric() {
         return put_cyclic(a, &resolved, vals, |k, _| k);
     }
@@ -1722,9 +1737,7 @@ pub fn take_along_axis(a: &Array, idx: &Array, axis: Option<isize>) -> Result<Ar
     idx_bshape[ax] = ih[ax];
     let b_idx = idx.broadcast_to(&idx_bshape)?;
     let coords = along_coords(&b_idx, ax, sh, &out_shape)?;
-    let out = Array::zeros(src.dtype(), &out_shape, Order::C)?;
-    gather(&src, &coords, &out, &out_shape, 0)?;
-    Ok(out)
+    gathered(&src, &coords, &out_shape, &out_shape, 0)
 }
 
 /// The coordinates in an array of shape `sh` that `*_along_axis` visits, in C order over `shape`:
@@ -1812,11 +1825,12 @@ pub fn ravel_multi_index_with(
     }
     let shapes: Vec<&[usize]> = multi.iter().map(Array::shape).collect();
     let out_shape = broadcast_many(&shapes)?;
-    let coords: Vec<Vec<i64>> = multi
-        .iter()
-        .map(|m| read_indices_i64(&m.broadcast_to(&out_shape)?))
-        .collect::<Result<_>>()?;
-    let slices: Vec<&[i64]> = coords.iter().map(Vec::as_slice).collect();
+    let read = |m| match Array::as_slice::<i64>(m) {
+        Some(at) if *m.shape() == *out_shape => Ok(Cow::Borrowed(at)),
+        _ => read_indices_i64(&m.broadcast_to(&out_shape)?).map(Cow::Owned),
+    };
+    let coords: Vec<Cow<[i64]>> = multi.iter().map(read).collect::<Result<_>>()?;
+    let slices: Vec<&[i64]> = coords.iter().map(|c| &**c).collect();
     let total: usize = out_shape.iter().product();
     let mut out = vec![0i64; total];
     let size = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
@@ -1836,7 +1850,10 @@ pub fn ravel_multi_index_with(
 
 /// Converts a flat index array into a tuple of coordinate arrays (`numpy.unravel_index`).
 pub fn unravel_index(idx: &Array, dims: &[usize], fortran: bool) -> Result<Vec<Array>> {
-    let flat = read_indices_i64(idx)?;
+    let flat = match idx.as_slice::<i64>() {
+        Some(at) => Cow::Borrowed(at),
+        None => Cow::Owned(read_indices_i64(idx)?),
+    };
     let size = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
     let size = size.filter(|&n| n <= isize::MAX as usize).ok_or_else(|| {
         Error::value("dimensions are too large; arrays and shapes with a total size greater than 'intp' are not supported.")

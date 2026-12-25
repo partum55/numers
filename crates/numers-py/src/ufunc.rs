@@ -14,7 +14,7 @@ use numers::reduce::ReduceOptions;
 use numers::ufunc::{Arg, Gufunc, GufuncOptions, Input, MixedUfunc, Ufunc};
 use numers::{Array, Casting, DType, Error, Scalar};
 
-use crate::array::{_matmul, PyArray, casting_name, no_loop, result, ufunc_with};
+use crate::array::{_matmul, PyArray, casting_name, no_loop, result, ufunc_with, usual_call};
 use crate::convert::{check_len, foreign, index_key, parse_order, sized, to_array};
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::{check_imaginary, deprecated, guard, run, shape_text, to_py};
@@ -1188,6 +1188,17 @@ impl PyUfunc {
         dtype: Option<Obj<'py>>,
         kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        if let (Kind::Plain(op), OutArg::Missing, None, None, None) =
+            (self.0, &out, &r#where, &dtype, kwargs)
+            && args.len() == op.inputs()
+            && casting == "same_kind"
+        {
+            let operands = [args.get_item(0)?, args.get_item(args.len() - 1)?];
+            let refs = [&operands[0], &operands[1]];
+            if let Some(r) = usual_call(py, op, &refs[..args.len()], Casting::SameKind)? {
+                return Ok(r);
+            }
+        }
         // An `out` given by the caller is returned as it is.
         let given = args.len() > self.nin() || out.given().is_some_and(|o| !o.is_none());
         let wrap = args.iter().find_map(|a| wrapper(&a)).filter(|_| !given);

@@ -6,6 +6,39 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- Many functions that were slower than NumPy's are faster, on one thread and on several:
+  - matrix products, `inv`, `solve`, `det`, `cholesky`, `qr`, `eigh` and `eigvalsh` from about 200x200 on share their
+    work between the threads better; `matmul` of two vectors uses threads;
+  - `cumsum` and `cumprod`, operations of arrays of different dtypes (a mask times floats, integers plus floats),
+    `sum(axis=1)` and `trace`;
+  - every call on small arrays does less besides its work: ufuncs, slices, `ravel`, `reshape`, `take`, `a[idx]`,
+    `concatenate`, `tolist`, `tobytes`, reductions of a whole array;
+  - copies of transposed arrays and of columns, and so `ascontiguousarray`, `asfortranarray`, `column_stack`,
+    `dstack` and `c_`; `add.at`;
+  - `sort`, `partition` and `argpartition` of `float64` and `int64` with AVX-512, also on threads, `unique`, `argmax`,
+    `argmin`, `lexsort`, `bincount`, `ravel_multi_index`, `unravel_index`;
+  - arithmetic, comparisons, sums and unit casts of dates, `datetime_as_string`, `busday_offset`, `numers.strings`,
+    `divmod`, `//`, `%` and `fmod` of floats;
+  - `numers.random`: every distribution that draws floats, `integers`, `binomial`, and all of the legacy
+    `RandomState`. The numbers drawn for a seed are the same.
+- `empty`, `empty_like` and Rust's `Array::empty` no longer fill numbers, dates and raw bytes with zeros: as in NumPy,
+  an element holds whatever its memory held before, until it is written. Text and records are still zeros.
+- With several threads, matrix decompositions of 192x192 and larger may differ from before in the last digits, as
+  they already did from one machine to another.
+- On processors whose cores run two threads each, a matrix product, a decomposition and `a[indices]` take one thread
+  per core instead of two, which slowed each other down. `NUMERS_NUM_THREADS` still sets the number for everything.
+- `argpartition` puts the elements on each side of `kth` in another order than before.
+- `numers::layout::INLINE_NDIM` is 4 instead of 8: arrays of up to 4 dimensions keep their shape without an
+  allocation, and an `Array` takes 128 bytes instead of 256.
+
+### Fixed
+
+- `trace` warns about an overflow and rounds as NumPy's does.
+- A slice with bounds that do not fit in 64 bits is clipped, as in NumPy, instead of an `OverflowError`.
+- `squeeze` of an array without axes of length 1 gives the array itself, as in NumPy.
+
 ## [2.0.0] - 2026-12-24
 
 numers 2.0.0 closes a soundness hole in the Rust library, which changes how Rust code writes into arrays; the

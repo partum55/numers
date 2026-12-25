@@ -25,6 +25,35 @@ pub const ALIGN: usize = 64;
 #[cfg(all(unix, not(miri)))]
 const CALLOC: usize = 1 << 16;
 
+/// Asks Linux for huge pages under a fresh allocation of `len` bytes at `ptr`, as NumPy does from
+/// 4 MiB: the first write to each page of 4 KiB costs a trip to the kernel, which for a simple
+/// loop over new memory is more than the loop itself. Only a hint: a system without huge pages,
+/// or told not to use them, ignores it.
+pub(crate) fn advise_huge(ptr: *mut u8, len: usize) {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        const FROM: usize = 1 << 22;
+        const PAGE: usize = 1 << 12;
+        const MADV_HUGEPAGE: std::ffi::c_int = 14;
+        // SAFETY: the signature of madvise in Linux's C libraries, where size_t is usize.
+        unsafe extern "C" {
+            fn madvise(
+                addr: *mut std::ffi::c_void,
+                len: usize,
+                advice: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        if len >= FROM {
+            let skip = ptr.addr().wrapping_neg() % PAGE;
+            // SAFETY: the range lies in the allocation of `len` bytes at `ptr`, and the advice
+            // changes neither its contents nor what may be done with it. An error is no matter.
+            unsafe { madvise(ptr.wrapping_add(skip).cast(), len - skip, MADV_HUGEPAGE) };
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    let _ = (ptr, len);
+}
+
 fn layout(len: usize) -> Result<Layout> {
     Layout::from_size_align(len, ALIGN).map_err(|_| out_of_memory(len))
 }
@@ -42,6 +71,9 @@ pub struct Storage {
 enum Owner {
     /// Allocated here with `Layout::from_size_align(len, ALIGN)`, unless `len` is 0.
     Own,
+    /// As `Own`, by the system's allocator whatever the program's own is.
+    #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    System,
     /// Allocated here by `calloc`, which starts at this address, `ALIGN` bytes more than `len`.
     #[cfg(all(unix, not(miri)))]
     Calloc(NonNull<u8>),
@@ -115,13 +147,59 @@ impl Storage {
         let layout = layout(len)?;
         // SAFETY: the size is not 0; the caller writes the bytes before reading them.
         let ptr = unsafe { alloc::alloc(layout) };
+        let ptr = NonNull::new(ptr).ok_or_else(|| out_of_memory(len))?;
+        advise_huge(ptr.as_ptr(), len);
         Ok(Storage {
-            ptr: NonNull::new(ptr).ok_or_else(|| out_of_memory(len))?,
+            ptr,
             len,
             owner: Owner::Own,
             exports: AtomicUsize::new(0),
             heap: OnceLock::new(),
         })
+    }
+
+    /// `len` bytes of whatever the memory held before, which reading is free to find: what
+    /// `numpy.empty` gives. Zeros where that cannot be had.
+    ///
+    /// To Rust, new memory has no contents at all, and reading it is undefined behavior. So its
+    /// address goes through a block of assembly that may, for all the compiler knows, have
+    /// written every byte. Two things make that true of the machine as well:
+    ///
+    /// - The memory is the system allocator's, not that of a program's own `#[global_allocator]`.
+    /// - A page that an allocator has offered back to the kernel (`MADV_FREE`) may turn into zeros
+    ///   between two reads, until it is written. The allocators of glibc and Windows never hand
+    ///   out such pages; under others, a byte of every page is written first.
+    pub(crate) fn unzeroed(len: usize) -> Result<Self> {
+        #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+        if len > 0 {
+            use std::alloc::GlobalAlloc;
+
+            let layout = layout(len)?;
+            // SAFETY: the size is not 0.
+            let ptr = unsafe { alloc::System.alloc(layout) };
+            let ptr = NonNull::new(ptr).ok_or_else(|| out_of_memory(len))?;
+            advise_huge(ptr.as_ptr(), len);
+            if !cfg!(any(all(target_os = "linux", target_env = "gnu"), windows)) {
+                const PAGE: usize = 1 << 12;
+                for at in (0..len).step_by(PAGE).chain([len - 1]) {
+                    // SAFETY: `at` is below `len`. The write is volatile, as nothing here reads it.
+                    unsafe { ptr.add(at).write_volatile(0) };
+                }
+            }
+            // SAFETY: the block does nothing, and may say that it wrote the `len` bytes at `ptr`,
+            // which are ours: their values are those the memory holds, and stay so (see above).
+            unsafe {
+                std::arch::asm!("/* {} */", in(reg) ptr.as_ptr(), options(nostack, preserves_flags));
+            }
+            return Ok(Storage {
+                ptr,
+                len,
+                owner: Owner::System,
+                exports: AtomicUsize::new(0),
+                heap: OnceLock::new(),
+            });
+        }
+        Self::try_zeroed(len)
     }
 
     /// Large zeroed storage from `calloc`, which hands out fresh pages that the system has already
@@ -136,6 +214,7 @@ impl Storage {
         // SAFETY: plain call; the result is checked for null and freed with `free` in `drop`.
         let base = unsafe { calloc(size, 1) }.cast::<u8>();
         let base = NonNull::new(base).ok_or_else(|| out_of_memory(len))?;
+        advise_huge(base.as_ptr(), size);
         let skip = base.as_ptr().align_offset(ALIGN);
         assert!(
             skip < ALIGN,
@@ -272,6 +351,14 @@ impl Drop for Storage {
             // SAFETY: allocated in `zeroed` or `uninit` with this layout.
             unsafe { alloc::dealloc(self.ptr.as_ptr(), layout) };
         }
+        #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+        if matches!(self.owner, Owner::System) {
+            use std::alloc::GlobalAlloc;
+
+            let layout = Layout::from_size_align(self.len, ALIGN).expect("checked on allocation");
+            // SAFETY: allocated in `unzeroed` by this allocator with this layout.
+            unsafe { alloc::System.dealloc(self.ptr.as_ptr(), layout) };
+        }
         #[cfg(all(unix, not(miri)))]
         if let Owner::Calloc(base) = self.owner {
             unsafe extern "C" {
@@ -287,6 +374,8 @@ impl fmt::Debug for Storage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let owner = match self.owner {
             Owner::Own => "own",
+            #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+            Owner::System => "own",
             #[cfg(all(unix, not(miri)))]
             Owner::Calloc(_) => "own",
             Owner::Foreign(_) => "foreign",

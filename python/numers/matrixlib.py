@@ -371,15 +371,14 @@ _JOINS = "block column_stack concat concatenate hstack vstack"
 _ALONG = "average median nanargmax nanargmin nanmax nanmean nanmedian nanmin nanprod nanstd nansum nanvar"
 
 
-def _keeping(function, made=_same, of=slice(None), joins=False):
-    """``function``, its result made by ``made`` when an argument among ``of`` is a matrix (or, if it ``joins``, a
-    sequence with one in it)."""
+def _keeping(function, made=_same, first=0, last=sys.maxsize, joins=False):
+    """``function``, its result made by ``made`` when an argument from ``first`` up to ``last`` is a matrix (or, if
+    it ``joins``, a sequence with one in it)."""
     @functools.wraps(function)
     def keeping(*args, **kwargs):
         out = function(*args, **kwargs)
-        for a in (*args, *kwargs.values())[of]:
-            if isinstance(a, matrix) or joins and type(a) in (tuple, list) and any(isinstance(x, matrix) for x in a):
-                return out if kwargs.get("subok") is False else made(out, args, kwargs)
+        if _n._holds(matrix, args, kwargs, first, last, joins) and kwargs.get("subok") is not False:
+            return made(out, args, kwargs)
         return out
 
     return keeping
@@ -394,8 +393,8 @@ def _keep_matrices(numers):
     table += [(numers, "trapezoid", {"made": _along(3, -1)})]
     table += [(linear, name, {}) for name in ("cholesky", "inv", "matmul", "matrix_power", "pinv")]
     table += [(linear, "multi_dot", {"joins": True}),
-              (linear, "solve", {"of": slice(1, 2)}),  # as ``b``
-              (linear, "lstsq", {"made": _fields(0, 1), "of": slice(1, 2)}),
+              (linear, "solve", {"first": 1, "last": 2}),  # as ``b``
+              (linear, "lstsq", {"made": _fields(0, 1), "first": 1, "last": 2}),
               (linear, "qr", {"made": _fields(0, 1)}),
               (linear, "svd", {"made": _fields(0, 2)}),
               (linear, "eig", {"made": _fields(1)}),

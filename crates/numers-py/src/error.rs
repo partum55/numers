@@ -54,7 +54,7 @@ pub fn run<T: Send>(
 }
 
 /// Calls on fewer elements keep the GIL: to release it and take it back costs more than they do.
-const RELEASE_GIL: usize = 4096;
+pub const RELEASE_GIL: usize = 4096;
 
 /// Calls on fewer elements do not look whether all errors are ignored: it would cost more than
 /// finding them does.

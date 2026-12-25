@@ -12,6 +12,7 @@ use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
 use crate::kernels::complex::{Complex, cmp_complex};
 use crate::kernels::element::RawBool;
+use crate::kernels::quick;
 use crate::kernels::radix;
 use crate::layout::{CopyOrder, Order, normalize_axes, resolve_axis};
 use crate::scalar::Scalar;
@@ -183,6 +184,34 @@ trait Sortable: Item {
     fn radix_argsort<O: radix::Index>(_row: &[Self], _desc: bool, _out: &mut [O]) -> bool {
         false
     }
+    /// Sorts `row` as `numpy_cmp`, stably when `stable`, with the vectorized quicksort. False, with
+    /// `row` as it was, where another sort is better or it cannot run.
+    fn quick_sort(_row: &mut [Self], _stable: bool) -> bool {
+        false
+    }
+    /// Puts the elements of `row` at the ascending `positions` where a sort does, and all others
+    /// on their side of them, as [`Sortable::quick_sort`].
+    fn quick_select(_row: &mut [Self], _positions: &[usize]) -> bool {
+        false
+    }
+    /// The positions of the elements of `row` before `middle` in the order of `numpy_cmp`, then of
+    /// those equal to it and of those after it, each in order.
+    fn sides(row: &[Self], middle: Self) -> Vec<usize> {
+        // By the bits of -1, 0 and 1: before at 3, equal at 0, after at 1.
+        let side = |x: Self| Self::numpy_cmp(x, middle) as i8 as usize & 3;
+        let mut counts = [0usize; 4];
+        for &x in row {
+            counts[side(x)] += 1;
+        }
+        let mut at = [counts[3], counts[3] + counts[0], 0, 0];
+        let mut out = vec![0; row.len()];
+        for (i, &x) in row.iter().enumerate() {
+            let next = &mut at[side(x)];
+            out[*next] = i;
+            *next += 1;
+        }
+        out
+    }
     /// The radix key of `self` as a `u64`, ordering as `numpy_cmp`; `None` for a type without
     /// one.
     #[inline]
@@ -190,6 +219,13 @@ trait Sortable: Item {
         None
     }
 }
+
+/// The least length that the vectorized quicksort takes: below, there is nothing to vectorize.
+const QUICK: usize = 9;
+
+/// Lengths of integers that the radix sort takes sooner: few of their bits differ, and all fits in
+/// the cache.
+const RADIX_INTS: std::ops::Range<usize> = 1 << 11..1 << 15;
 
 /// The radix sorts of a type, by an unsigned key that orders as `numpy_cmp` and one that orders
 /// as `numpy_cmp_desc`.
@@ -301,8 +337,9 @@ impl Sortable for RawBool {
 }
 
 macro_rules! impl_sortable_ord {
-    ($($t:ty => $u:ty),*) => {$(
+    ($($t:ty => $u:ty $({$($more:item)*})?),*) => {$(
         impl Sortable for $t {
+            $($($more)*)?
             #[inline]
             fn numpy_cmp(a: Self, b: Self) -> Ordering {
                 a.cmp(&b)
@@ -318,7 +355,26 @@ macro_rules! impl_sortable_ord {
         }
     )*};
 }
-impl_sortable_ord!(i8 => u8, u8 => u8, i16 => u16, u16 => u16, i32 => u32, u32 => u32, i64 => u64, u64 => u64);
+impl_sortable_ord!(i8 => u8, u8 => u8, i16 => u16, u16 => u16, i32 => u32, u32 => u32, u64 => u64,
+i64 => u64 {
+    fn quick_sort(row: &mut [Self], _stable: bool) -> bool {
+        let quick = row.len() >= QUICK && !RADIX_INTS.contains(&row.len()) && quick::available();
+        if quick {
+            quick::sort(row);
+        }
+        quick
+    }
+    fn quick_select(row: &mut [Self], positions: &[usize]) -> bool {
+        let quick = row.len() >= QUICK && quick::available();
+        if quick {
+            quick::select(row, positions);
+        }
+        quick
+    }
+    fn sides(row: &[Self], middle: Self) -> Vec<usize> {
+        quick::sides(row, middle)
+    }
+});
 
 impl Sortable for crate::half::f16 {
     #[inline]
@@ -366,6 +422,15 @@ impl Sortable for f64 {
         self
     }
     radix_float!(u64, key_f64, key_f64_desc);
+    fn quick_sort(row: &mut [Self], stable: bool) -> bool {
+        row.len() >= QUICK && quick::available() && quick::sort_floats(row, stable)
+    }
+    fn quick_select(row: &mut [Self], positions: &[usize]) -> bool {
+        row.len() >= QUICK && quick::available() && quick::select_floats(row, positions)
+    }
+    fn sides(row: &[Self], middle: Self) -> Vec<usize> {
+        quick::sides(row, middle)
+    }
 }
 
 impl Sortable for Complex<f32> {
@@ -495,6 +560,9 @@ fn resolve_kth(kth: &[isize], len: usize, empty: bool) -> Result<Vec<usize>> {
 
 fn sort_slice<T: Sortable>(row: &mut [T], kind: SortKind, desc: bool) {
     let stable = matches!(kind, SortKind::Mergesort | SortKind::Stable);
+    if !desc && T::quick_sort(row, stable) {
+        return;
+    }
     if T::radix_sort(row, desc, stable) {
         return;
     }
@@ -514,6 +582,9 @@ fn partition_slice<T: Sortable>(row: &mut [T], positions: &[usize]) {
         row.sort_unstable_by(|&a, &b| T::numpy_cmp(a, b));
         return;
     }
+    if T::quick_select(row, positions) {
+        return;
+    }
     let mut from = 0usize;
     for &p in positions {
         if p >= from && from < row.len() {
@@ -521,6 +592,18 @@ fn partition_slice<T: Sortable>(row: &mut [T], positions: &[usize]) {
             from = p + 1;
         }
     }
+}
+
+/// The positions of the elements of `row` in the order of a partition at `k`: those less than the
+/// `k`th of a sort, those equal to it and the others, each in order. `None` where it is a NaN.
+fn arg_partition<T: Sortable>(row: &[T], k: usize) -> Option<Vec<usize>> {
+    let mut sorted = row.to_vec();
+    partition_slice(&mut sorted, &[k]);
+    let middle = sorted[k];
+    if middle.is_nan_val() {
+        return None;
+    }
+    Some(T::sides(row, middle))
 }
 
 /// `select_nth_unstable` at each of the ascending `positions`, each on what follows the last.
@@ -685,6 +768,17 @@ fn argsort_rows<T: Sortable, O: radix::Index + Item>(
     })
 }
 
+/// Whether two neighbours along `axis` of `sorted`, which is, are equal.
+pub(crate) fn has_ties(sorted: &Array, axis: isize) -> Result<bool> {
+    let mut found = false;
+    with_numeric!(sorted.dtype(), T => {
+        sorted.for_each_row::<T>(axis, |_, row| {
+            found = found || row.windows(2).any(|w| T::numpy_cmp(w[0], w[1]).is_eq());
+        })
+    })?;
+    Ok(found)
+}
+
 /// Partitions `a` at `kth` along `axis`, returning a new array.
 pub fn partition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array> {
     let (src, ax) = match axis {
@@ -725,6 +819,20 @@ pub fn argpartition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Arr
     if src.is_empty() {
         return Array::zeros(INTP, src.shape(), Order::C);
     }
+    if INTP == DType::I64
+        && src.ndim() == 1
+        && let [k] = positions[..]
+        && src.len() > 16
+    {
+        let order = with_numeric!(src.dtype(), T => {
+            src.as_slice::<T>().and_then(|row| arg_partition(row, k))
+        });
+        if let Some(order) = order {
+            // In the memory of `order`, which is what `collect` does here.
+            let order: Vec<i64> = order.into_iter().map(|i| i as i64).collect();
+            return Array::from_vec(order, src.shape());
+        }
+    }
     let mut out = Array::zeros(INTP, src.shape(), Order::C)?;
     let out_es = out.element_strides();
     let ax_stride = out_es[ax] as usize;
@@ -740,9 +848,13 @@ pub fn argpartition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Arr
         let (mut narrow, mut wide): (Vec<u64>, Vec<u128>) = (Vec::new(), Vec::new());
         src.for_each_row::<T>(ax as isize, |idx, row| {
             let base: usize = idx.iter().zip(&outer_strides).map(|(&c, &s)| c * s).sum();
-            // A type with a radix key: the key and the position in one integer, which orders as
-            // the comparison below with its tie-break (so the result is the same), and compares
-            // in one instruction.
+            if let [k] = positions[..]
+                && row.len() > 16
+                && let Some(order) = arg_partition(row, k)
+            {
+                rows_out.push((base, order));
+                return;
+            }
             // A type with a radix key: the key and the position in one integer, which orders as
             // the comparison below with its tie-break (so the result is the same) and compares in
             // one or two instructions: a u64 for keys of up to 32 bits, else a u128.
@@ -1563,19 +1675,32 @@ pub fn unique_with(a: &Array, opts: UniqueOptions) -> Result<UniqueResult> {
                 }
             }
             data = order.iter().map(|&i| data[i]).collect();
-        } else if !T::radix_sort(&mut data, false, true) {
+        } else if !T::quick_sort(&mut data, true) && !T::radix_sort(&mut data, false, true) {
             data.sort_by(|&va, &vb| T::numpy_cmp(va, vb));
         }
 
+        // With equal_nan every NaN (complex: either part) collapses into one entry.
+        let same = |prev: T, x: T| match prev.is_nan_val() && x.is_nan_val() {
+            true => opts.equal_nan,
+            false => T::numpy_cmp(prev, x) == Ordering::Equal,
+        };
+        if !(return_index || return_inverse || return_counts) {
+            data.dedup_by(|x, prev| same(*prev, *x));
+            let n = data.len();
+            return Ok(UniqueResult {
+                values: Array::from_vec(data, &[n])?,
+                indices: None,
+                inverse: None,
+                counts: None,
+            });
+        }
         let mut values_v: Vec<T> = Vec::new();
         let mut last: Option<T> = None;
         for (at, val) in data.into_iter().enumerate() {
             let idx = order.get(at).copied().unwrap_or(0);
             let is_new = match last {
                 None => true,
-                // With equal_nan every NaN (complex: either part) collapses into one entry.
-                Some(prev) if prev.is_nan_val() && val.is_nan_val() => !opts.equal_nan,
-                Some(prev) => T::numpy_cmp(prev, val) != Ordering::Equal,
+                Some(prev) => !same(prev, val),
             };
             if is_new {
                 last = Some(val);

@@ -7,10 +7,11 @@ use faer::linalg::lu::partial_pivoting as plu;
 use faer::linalg::qr::no_pivoting as qr_np;
 use faer::linalg::{evd, householder, matmul, svd};
 use faer::perm::PermRef;
-use faer::traits::math_utils::{one, zero};
+use faer::traits::math_utils::one;
 use faer::traits::{ComplexField, Conjugate};
 use faer::{Accum, Conj, Mat, MatMut, MatRef, Par, Side, c64};
 
+use super::blocked;
 use crate::error::{Error, Result};
 
 fn scratch(req: StackReq) -> MemBuffer {
@@ -42,11 +43,22 @@ pub(crate) struct Lu<T> {
 }
 
 impl<T: ComplexField> Lu<T> {
-    pub fn new(a: MatRef<'_, T>, par: Par) -> Self {
+    pub fn new(a: Mat<T>, par: Par) -> Self {
         let n = a.nrows();
-        let mut factors = a.to_owned();
+        let mut factors = a;
         let mut forward = vec![0usize; n];
         let mut backward = vec![0usize; n];
+        if blocked::pays_off(n) {
+            blocked::lu(factors.as_mut(), &mut forward);
+            for (i, &row) in forward.iter().enumerate() {
+                backward[row] = i;
+            }
+            return Lu {
+                factors,
+                forward,
+                backward,
+            };
+        }
         let req = plu::factor::lu_in_place_scratch::<usize, T>(n, n, par, Default::default());
         plu::factor::lu_in_place(
             factors.as_mut(),
@@ -70,6 +82,9 @@ impl<T: ComplexField> Lu<T> {
     /// Replaces `b` by the solution of `A @ x = b`.
     pub fn solve(&self, b: MatMut<'_, T>, par: Par) {
         let lu = self.factors.as_ref();
+        if blocked::pays_off(lu.nrows()) {
+            return blocked::lu_solve(lu, &self.forward, b);
+        }
         let req = plu::solve::solve_in_place_scratch::<usize, T>(lu.nrows(), b.ncols(), par);
         plu::solve::solve_in_place_with_conj(
             lu,
@@ -85,6 +100,9 @@ impl<T: ComplexField> Lu<T> {
     pub fn inverse(&self, par: Par) -> Mat<T> {
         let lu = self.factors.as_ref();
         let n = lu.nrows();
+        if blocked::pays_off(n) {
+            return blocked::lu_inverse(lu, &self.backward);
+        }
         let mut out = Mat::<T>::zeros(n, n);
         let req = plu::inverse::inverse_scratch::<usize, T>(n, par);
         plu::inverse::inverse(
@@ -107,20 +125,22 @@ pub(crate) fn cholesky<T: ComplexField>(a: MatRef<'_, T>, side: Side, par: Par) 
         Side::Lower => l.copy_from_triangular_lower(a),
         Side::Upper => l.copy_from_triangular_lower(a.adjoint()),
     }
-    let req = llt::factor::cholesky_in_place_scratch::<T>(n, par, Default::default());
-    llt::factor::cholesky_in_place(
-        l.as_mut(),
-        Default::default(),
-        par,
-        MemStack::new(&mut scratch(req)),
-        Default::default(),
-    )
-    .map_err(|_| Error::NotPositiveDefinite)?;
-    for j in 1..n {
-        for i in 0..j {
-            l[(i, j)] = zero::<T>();
+    if blocked::pays_off(n) {
+        if !blocked::cholesky(l.as_mut()) {
+            return Err(Error::NotPositiveDefinite);
         }
+    } else {
+        let req = llt::factor::cholesky_in_place_scratch::<T>(n, par, Default::default());
+        llt::factor::cholesky_in_place(
+            l.as_mut(),
+            Default::default(),
+            par,
+            MemStack::new(&mut scratch(req)),
+            Default::default(),
+        )
+        .map_err(|_| Error::NotPositiveDefinite)?;
     }
+    blocked::clear(l.as_mut(), Side::Upper);
     Ok(l)
 }
 
@@ -128,13 +148,25 @@ pub(crate) fn cholesky<T: ComplexField>(a: MatRef<'_, T>, side: Side, par: Par) 
 pub(crate) struct Qr<T> {
     factors: Mat<T>,
     coefficients: Mat<T>,
+    /// Whether [`blocked::qr`] made them.
+    blocked: bool,
 }
 
 impl<T: ComplexField> Qr<T> {
-    pub fn new(a: MatRef<'_, T>, par: Par) -> Self {
+    pub fn new(a: Mat<T>, par: Par) -> Self {
         let (m, n) = (a.nrows(), a.ncols());
+        if blocked::pays_off(m.min(n)) {
+            let mut factors = a.clone();
+            if let Some(coefficients) = blocked::qr(factors.as_mut()) {
+                return Qr {
+                    factors,
+                    coefficients,
+                    blocked: true,
+                };
+            }
+        }
         let block = qr_np::factor::recommended_block_size::<T>(m, n);
-        let mut factors = a.to_owned();
+        let mut factors = a;
         let mut coefficients = Mat::<T>::zeros(block, m.min(n));
         let req = qr_np::factor::qr_in_place_scratch::<T>(m, n, block, par, Default::default());
         qr_np::factor::qr_in_place(
@@ -147,12 +179,16 @@ impl<T: ComplexField> Qr<T> {
         Qr {
             factors,
             coefficients,
+            blocked: false,
         }
     }
 
     /// The first `cols` columns of `Q`.
     pub fn q(&self, cols: usize, par: Par) -> Mat<T> {
         let m = self.factors.nrows();
+        if self.blocked {
+            return blocked::qr_q(self.factors.as_ref(), self.coefficients.as_ref(), cols);
+        }
         let mut q = Mat::<T>::identity(m, cols);
         let req = householder::apply_block_householder_sequence_on_the_left_in_place_scratch::<T>(
             m,
@@ -170,13 +206,15 @@ impl<T: ComplexField> Qr<T> {
         q
     }
 
-    /// Element `(i, j)` of `R`.
-    pub fn r(&self, i: usize, j: usize) -> T {
-        if i <= j && i < self.factors.nrows() {
-            self.factors[(i, j)].clone()
-        } else {
-            zero::<T>()
-        }
+    /// The first `rows` rows of `R`.
+    pub fn r(&self, rows: usize) -> Mat<T> {
+        let mut r = Mat::<T>::zeros(rows, self.factors.ncols());
+        let held = rows.min(self.factors.nrows());
+        r.as_mut()
+            .subrows_mut(0, held)
+            .copy_from(self.factors.as_ref().subrows(0, held));
+        blocked::clear(r.as_mut(), Side::Lower);
+        r
     }
 }
 

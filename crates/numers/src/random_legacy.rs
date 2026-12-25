@@ -11,10 +11,10 @@ use std::f64::consts::PI;
 
 use crate::array::ArrayMut;
 use crate::random::{
-    BitGenerator, Cons, Generator, IntParam, Mt19937, Param, SeedSequence, any_of, check_counts,
-    check_mean_cov, check_pvals, check_triangle, int_param_shape, kahan_sum, loggam, named,
-    param_shape, resolve_all, resolve_f64_param, resolve_i128_param, resolve_sample_shape, urns,
-    value_error,
+    BitGenerator, Cons, Generator, IntParam, Mt19937, Param, ResolvedF64, SeedSequence, any_of,
+    check_counts, check_mean_cov, check_pvals, check_triangle, int_param_shape, kahan_sum, loggam,
+    named, param_shape, resolve_all, resolve_f64_param, resolve_i128_param, resolve_sample_shape,
+    urns, value_error,
 };
 use crate::{Array, DType, Error, Item, Result};
 
@@ -400,8 +400,14 @@ impl RandomState {
         let shape = resolve_sample_shape(&params.each_ref().map(param_shape), size)?;
         let vals = resolve_all(params, &shape)?;
         let n: usize = shape.iter().product();
-        let one = |i| kernel(self, vals.each_ref().map(|v| v.get(i)));
-        Array::from_vec((0..n).map(one).collect::<Vec<T>>(), &shape)
+        let drawn: Vec<T> = match ResolvedF64::same(vals.each_ref()) {
+            Some(same) => (0..n).map(|_| kernel(self, same)).collect(),
+            None => {
+                let one = |i| kernel(self, vals.each_ref().map(|v| v.get(i)));
+                (0..n).map(one).collect()
+            }
+        };
+        Array::from_vec(drawn, &shape)
     }
 
     /// `random_sample(size)`, also `random` and `rand`: uniform in `[0.0, 1.0)`.
@@ -531,6 +537,9 @@ impl RandomState {
     ) -> Result<Array> {
         if any_of([low, high], |[l, h]| !(h - l).is_finite())? {
             return Err(Error::Overflow);
+        }
+        if !any_of([low, high], |[l, h]| h < l)? {
+            return self.generator.uniform(low, high, size); // which takes no others
         }
         let params = [(low, "low", Cons::Any), (high, "high", Cons::Any)];
         self.draw(size, params, |s, [l, h]| l + (h - l) * s.double())
@@ -867,6 +876,10 @@ impl RandomState {
         let ps = resolve_f64_param(p, &shape, |_| true)?;
         let ns = resolve_i128_param(n, &shape, |v| v >= 0).map_err(named("n < 0"))?;
         let len: usize = shape.iter().product();
+        let log_q = |p: f64| (1.0 - p).ln();
+        if let Some(v) = self.generator.same_binomials(len, &ns, &ps, log_q) {
+            return Array::from_vec(v, &shape);
+        }
         let one = |i| self.legacy_binomial(ns.get(i) as i64, ps.get(i));
         Array::from_vec((0..len).map(one).collect::<Vec<_>>(), &shape)
     }

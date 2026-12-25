@@ -851,10 +851,16 @@ impl PyArray {
     fn ravel(slf: &Bound<'_, Self>, order: &str) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
         let order = layout_order(&a, order)?;
-        view(
-            slf,
-            guard_sized(slf.py(), "ravel", a.len(), || a.ravel(order))?,
-        )
+        // A view, for which nothing is computed.
+        let flat = match order {
+            Order::C => a.is_c_contiguous(),
+            Order::F => a.is_f_contiguous(),
+        };
+        let r = match flat {
+            true => guard_view(slf.py(), "ravel", || a.ravel(order))?,
+            false => guard_sized(slf.py(), "ravel", a.len(), || a.ravel(order))?,
+        };
+        view(slf, r)
     }
 
     /// A 1-D copy of the array.
@@ -874,6 +880,10 @@ impl PyArray {
     #[pyo3(signature = (axis=None))]
     fn squeeze(slf: &Bound<'_, Self>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
         let (a, axes) = (inner(slf), axes_of(axis)?);
+        // As NumPy, an array with nothing to squeeze is its own result.
+        if axes.is_none() && !a.shape().contains(&1) {
+            return Ok(slf.clone().into_any().unbind());
+        }
         view(
             slf,
             guard_view(slf.py(), "squeeze", || a.squeeze(axes.as_deref()))?,
@@ -939,7 +949,10 @@ impl PyArray {
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
         let (a, b) = (values(slf)?, to_array(b, None)?.0);
-        let r = guard(slf.py(), "dot", || numers::linalg::dot(&a, &b))?;
+        let work = a
+            .len()
+            .saturating_mul(b.len().min(a.shape().last().copied().unwrap_or(1)));
+        let r = guard_sized(slf.py(), "dot", work, || numers::linalg::dot(&a, &b))?;
         into_out(slf.py(), r, out)
     }
 
@@ -1010,7 +1023,7 @@ impl PyArray {
         let (a, idx) = (inner(slf), index_array(indices)?);
         let vals = to_array(values, Some(a.dtype()))?.0;
         let mode = index_mode(mode)?;
-        guard_sized(slf.py(), "put", a.len(), || {
+        guard_sized(slf.py(), "put", idx.len(), || {
             numers::manip::put(shared_mut(&a), &idx, &vals, mode)
         })
     }
@@ -1036,7 +1049,9 @@ impl PyArray {
                     .map_err(|_| PyValueError::new_err("repeats may not contain negative values."))
             })
             .collect::<PyResult<Vec<_>>>()?;
-        let r = guard(slf.py(), "repeat", || a.repeat(&reps, axis))?;
+        let most = reps.iter().copied().max().unwrap_or(0);
+        let work = a.len().saturating_mul(most).max(a.len());
+        let r = guard_sized(slf.py(), "repeat", work, || a.repeat(&reps, axis))?;
         result(slf.py(), r, None)
     }
 

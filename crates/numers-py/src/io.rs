@@ -21,7 +21,7 @@ use numers::{Array, DType, Element, Error, Order, Scalar, io_binary, io_npz};
 use crate::array::PyArray;
 use crate::convert::{like_call, other_like, sized, to_array, to_array_kept};
 use crate::dtype::{array_dtype, to_dtype};
-use crate::error::guard;
+use crate::error::{guard, guard_view};
 use crate::scalar::{coerce, element_of, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -590,7 +590,7 @@ pub fn frombuffer(
             "buffer is smaller than requested size",
         ));
     }
-    let inner = guard(py, "frombuffer", || {
+    let inner = guard_view(py, "frombuffer", || {
         raw.view_with_dtype(DType::U8, 0, &[nbytes], &[1])?
             .view_with_dtype(d, offset as isize, &[n * per], &[d.size() as isize])
     })?;

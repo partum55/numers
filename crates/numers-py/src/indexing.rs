@@ -12,7 +12,7 @@ use numers::{Array, BitOrder, Casting, DType, IndexMode, PadMode, manip, math_fn
 
 use crate::array::{PyArray, result};
 use crate::convert::{check_len, sized, to_array, to_array_kept};
-use crate::error::{cast_error, check_imaginary, guard, guard_casts};
+use crate::error::{cast_error, check_imaginary, guard, guard_casts, guard_sized};
 use crate::ffi::shared_mut;
 use crate::methods::{common_arrays, index_mode};
 use crate::scalar::{coerce, is_number};
@@ -393,7 +393,8 @@ pub fn ravel_multi_index(
                 .collect::<PyResult<_>>()?
         }
     };
-    let r = guard(py, "ravel_multi_index", || {
+    let work = m.iter().map(Array::len).max().unwrap_or(0);
+    let r = guard_sized(py, "ravel_multi_index", work, || {
         manip::ravel_multi_index_with(&m, &dims, &modes, order == "F")
     })?;
     result(py, r, None)
@@ -415,7 +416,7 @@ pub fn unravel_index(
         .extract::<usize>()
         .map(|n| vec![n])
         .or_else(|_| sized(shape))?;
-    let parts = guard(py, "unravel_index", || {
+    let parts = guard_sized(py, "unravel_index", i.len(), || {
         manip::unravel_index(&i, &dims, order == "F")
     })?;
     let items = parts

@@ -280,8 +280,10 @@ Integer division by zero and integer overflow in ufuncs give NumPy's results and
 
 - **Inside numers.** Long loops (elementwise math from about 128K elements, large matrix
   products) run on a pool of threads. Results are the same as on one thread, to the bit. The
-  pool has one thread per logical processor; set `NUMERS_NUM_THREADS` to change that, or to `1`
-  to turn it off. The variable is read once, at the first parallel call.
+  pool has one thread per logical processor. A matrix product, a decomposition and `a[indices]`
+  use one per physical core, because two threads of one core slow each other down there. Set
+  `NUMERS_NUM_THREADS` to have that many threads for everything, or to `1` for none. The
+  variable is read once, at the first parallel call.
 - **Your threads.** `Array` is `Send + Sync`, so you can send arrays to other threads and read
   them from several threads at once. Safe writes need an array that no one else holds (see
   [Writing](#writing)). To write parts of one array from several threads, make views that do not

@@ -750,7 +750,13 @@ fn take_axis_indices(src: &Array, indices: &[usize], axis: usize, order: Order) 
 /// Appends `values` to the end of `a` along `axis` (or flattened if `None`, `numpy.append`).
 pub fn append(a: &Array, values: &Array, axis: Option<isize>) -> Result<Array> {
     match axis {
-        None => concat_axis(&[&ravel_c(a)?, &ravel_c(values)?], 0),
+        None => {
+            let rows = [&ravel_c(a)?, &ravel_c(values)?];
+            if a.dtype() == values.dtype() && a.dtype().is_numeric() {
+                return crate::shape::concatenate(&rows, Some(0));
+            }
+            concat_axis(&rows, 0)
+        }
         Some(ax) => {
             let axis = resolve_axis(ax, a.ndim())?;
             concat_axis(&[a, values], axis)

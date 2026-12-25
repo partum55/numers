@@ -48,16 +48,19 @@ fn pick_into(src: &Array, axis: usize, at: &[i64], out: &Array) -> bool {
         let at = &at[from..to];
         // SAFETY: `s` is where the axis starts, with `len` tiles that lie `step` apart; `d` has
         // room for a tile for each index. The two arrays do not overlap.
-        unsafe {
-            match tile {
-                1 => tiles::<1>(s, step, len, at, d, tile),
-                2 => tiles::<2>(s, step, len, at, d, tile),
-                4 => tiles::<4>(s, step, len, at, d, tile),
-                8 => tiles::<8>(s, step, len, at, d, tile),
-                16 => tiles::<16>(s, step, len, at, d, tile),
-                _ => tiles::<0>(s, step, len, at, d, tile),
-            }
-        }
+        super::walk::simd(
+            #[inline(always)]
+            || unsafe {
+                match tile {
+                    1 => tiles::<1>(s, step, len, at, d, tile),
+                    2 => tiles::<2>(s, step, len, at, d, tile),
+                    4 => tiles::<4>(s, step, len, at, d, tile),
+                    8 => tiles::<8>(s, step, len, at, d, tile),
+                    16 => tiles::<16>(s, step, len, at, d, tile),
+                    _ => tiles::<0>(s, step, len, at, d, tile),
+                }
+            },
+        )
     };
     let grain = GRAIN.div_ceil(tile.div_ceil(es));
     if outer == 1 {
@@ -77,6 +80,7 @@ fn pick_into(src: &Array, axis: usize, at: &[i64], out: &Array) -> bool {
 ///
 /// # Safety
 /// `len` tiles are valid at `src`, `at.len()` at `dst` for writes, and they do not overlap.
+#[inline(always)]
 unsafe fn tiles<const N: usize>(
     src: *const u8,
     step: isize,

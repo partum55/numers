@@ -200,3 +200,26 @@ def test_unwrap(dtype):
         x = nr.asarray(p)
         for more in [{}, {"axis": 0}, {"discont": 4.0}, {"period": 1.5}, {"discont": 0.5, "period": 2.0}]:
             same(np.nan_to_num(np.asarray(nr.unwrap(x, **more))), np.nan_to_num(np.unwrap(p, **more)))
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i2", "u1", "c16", ">f8", "S3", "M8[s]"])
+def test_append_and_take(dtype):
+    r = np.random.default_rng(4)
+    for n in [0, 1, 9, 511, 512, 513, 5000, 40_000]:
+        a = (np.arange(n) % 251).astype("i8").astype(dtype)
+        x = nr.asarray(a)
+        same(nr.append(x, x[::-1]), np.append(a, a[::-1]))
+        same(nr.append(x, x[:0]), np.append(a, a[:0]))
+        if n:
+            for at in [r.integers(0, n, n), r.integers(-n, n, 700), r.integers(-n, 0, 9)]:
+                same(nr.take(x, nr.asarray(at)), np.take(a, at))
+                same(x[nr.asarray(at)], a[at])
+                same(nr.take(x[::-2], nr.asarray(at // 2)), np.take(a[::-2], at // 2))
+            for bad in [n, -n - 1]:
+                at = r.integers(0, n, 600)
+                at[555] = bad
+                with pytest.raises(IndexError) as expected:
+                    np.take(a, at)
+                with pytest.raises(IndexError) as got:
+                    nr.take(x, nr.asarray(at))
+                assert str(got.value) == str(expected.value)

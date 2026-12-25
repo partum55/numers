@@ -310,8 +310,15 @@ pub(crate) fn each<T: Send, R: Send>(items: Vec<T>, f: impl Fn(usize, T) -> R + 
 #[inline]
 fn threads_for(n: usize, grain: usize) -> Option<usize> {
     // The cheap test first: `pool()` costs a system call.
-    let (_, threads) = (n >= 2 * grain).then(pool_and_threads).flatten()?;
-    (threads > 1).then(|| (n / grain.max(1)).min(threads))
+    let (_, cores) = (n >= 2 * grain).then(pool_and_cores).flatten()?;
+    let (_, threads) = pool_and_threads()?;
+    let count = match n / grain.max(1) {
+        // Too few for every thread: more pieces than cores would leave two of them on one core,
+        // and the others waiting for those.
+        few if few < threads => few.min(cores),
+        _ => threads,
+    };
+    (count > 1).then_some(count)
 }
 
 /// The number of pieces that [`threads_for`] cuts `0..n` into: 1 for one thread.

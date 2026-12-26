@@ -96,7 +96,7 @@ def footer(m):
     threads = "both on all of them" if m.get("numpy_blas_threads") == "default" else "both on 1"
     vm = ", virtual machine" if m.get("virtual_machine") else ""
     return (f"{m['cpu']}, {m['logical_cpus']} threads ({threads}{vm}) · Python {m['python']} · "
-            f"NumPy {m['numpy']} · numers {m['numers']} ({m.get('numers_commit') or '?'}) · {m['date']}")
+            f"NumPy {m['numpy']} · numers {m['numers']} · {m['date']}")
 
 
 def svg(width, height, body, title):

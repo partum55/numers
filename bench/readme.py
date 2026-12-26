@@ -224,7 +224,6 @@ def machine():
         "numpy_blas": f"{blas.get('name')} {blas.get('version')}",
         "numpy_blas_threads": "1" if args.one_thread else "default",
         "numers": importlib.metadata.version("numers"),
-        "numers_commit": run("git", "rev-parse", "--short", "HEAD"),
         "numers_threads": int(os.environ.get("NUMERS_NUM_THREADS") or os.cpu_count() or 1),
         "rustc": run("rustc", "--version"),
         "build": "maturin develop --release",

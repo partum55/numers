@@ -268,3 +268,186 @@ for _ in range(200):
     TEXT.append(f"{rng.choice(['', '-'])}{digits}e{rng.choice([rng.randrange(-60, 60), rng.randrange(-5000, 4950)])}")
 for s in TEXT:
     row("parse", s, h(parse(s)))
+
+# The functions, in fixed point with BITS bits after the point, far more than the results show.
+BITS = 700
+
+
+def fixed(v, bits=BITS):
+    return v.numerator * 2**bits // v.denominator
+
+
+def series(x, first, step, bits=BITS):
+    """first + first * step(1) + ..., where step(n, t) gives term n from the one before."""
+    total, term, n = first, first, 1
+    while term not in (0, -1):
+        term = step(n, term)
+        total += term
+        n += 1
+    return total
+
+
+def ln2_():
+    third = 2**BITS // 3
+    total, power, n = 0, third, 1
+    while power:
+        total += power // n
+        power //= 9
+        n += 2
+    return 2 * total
+
+
+def pi_(bits):
+    def arctan(n):
+        total, power, k = 0, (1 << bits + 64) // n, 1
+        while power:
+            total += power // k if k % 4 == 1 else -(power // k)
+            power //= n * n
+            k += 2
+        return total
+    return 4 * (4 * arctan(5) - arctan(239)) >> 64
+
+
+LN2, PI = ln2_(), pi_(18000)
+
+
+def exp_(x):
+    """e^x for a fixed-point x, as (fixed point, power of two)."""
+    k = x // LN2
+    r = (x - k * LN2) >> 16
+    e = series(r, 1 << BITS, lambda n, t: (t * r >> BITS) // n)
+    for _ in range(16):
+        e = e * e >> BITS
+    return e, k
+
+
+def ln_(v):
+    """ln of a positive fraction, fixed point."""
+    k = v.numerator.bit_length() - v.denominator.bit_length()
+    v /= Fraction(2) ** k
+    # Square roots bring it near one, where 2 atanh((v-1)/(v+1)) is short.
+    x, roots = fixed(v, 2 * BITS), 16
+    for _ in range(roots):
+        x = math.isqrt(x << 2 * BITS)
+    one = 1 << 2 * BITS
+    y = ((x - one) << 2 * BITS) // (x + one)
+    y2, total, power, n = y * y >> 2 * BITS, 0, y, 1
+    while power not in (0, -1):
+        total += power // n
+        power = power * y2 >> 2 * BITS
+        n += 2
+    return (total << roots + 1 >> BITS) + k * LN2
+
+
+def sincos_(v):
+    """(sin, cos) of a fraction, fixed point."""
+    scaled = fixed(v, 18000)
+    q = (2 * scaled + PI // 2) // PI
+    r = scaled - q * PI // 2 >> 18000 - BITS
+    r2 = r * r >> BITS
+    s = series(r, r, lambda n, t: -(t * r2 >> BITS) // (2 * n * (2 * n + 1)))
+    c = series(r, 1 << BITS, lambda n, t: -(t * r2 >> BITS) // (2 * n * (2 * n - 1)))
+    return [(s, c), (c, -s), (-s, -c), (-c, s)][q % 4]
+
+
+def arctan_(v):
+    """arctan of a positive fraction, fixed point."""
+    if v > 1:
+        return (PI >> 18001 - BITS) - arctan_(1 / v)
+    x = fixed(v, 2 * BITS)
+    one = 1 << 2 * BITS
+    for _ in range(8):  # arctan(x) = 2 arctan(x / (1 + sqrt(1 + x^2)))
+        x = (x << 2 * BITS) // (one + math.isqrt(one * one + x * x))
+    x2, total, power, n = x * x >> 2 * BITS, 0, x, 1
+    while power not in (0, -1):
+        total += power // n
+        power = -(power * x2 >> 2 * BITS)
+        n += 2
+    return total << 8 >> BITS
+
+
+def out(x, k=0):
+    """The bits of a fixed-point x times 2^k."""
+    if k > 20000 or k < -20000:
+        return INF if k > 0 else 0
+    return rnd(x < 0, abs(Fraction(x, 2**BITS)) * Fraction(2) ** k)
+
+
+def fr(x):
+    return Fraction(x, 2**BITS)
+
+
+def root(v):
+    return Fraction(math.isqrt(fixed(v, 4 * BITS)), 2 ** (2 * BITS))
+
+
+def near(low, high):
+    return field(0x3FFF + rng.randrange(low, high), mantissa())
+
+
+for _ in range(150):
+    a = near(-90, 13)
+    v = signed(a)
+    e, k = exp_(fixed(v))
+    up, down = Fraction(e, 2**BITS) * Fraction(2) ** k, Fraction(2**BITS, e) * Fraction(2) ** -k
+    row("exp", h(a), h(out(e, k)))
+    row("expm1", h(a), h(rnd(v < 0, abs(up - 1))))
+    row("sinh", h(a), h(rnd(v < 0, abs(up - down) / 2)))
+    row("cosh", h(a), h(rnd(False, (up + down) / 2)))
+    row("tanh", h(a), h(rnd(v < 0, abs((up - down) / (up + down)))))
+    row("exp2", h(a), h(out(*exp_(fixed(v) * LN2 >> BITS))))
+    row("arcsinh", h(a), h(rnd(v < 0, fr(ln_(abs(v) + root(1 + v * v))))))
+    row("arctan", h(a), h(rnd(v < 0, fr(arctan_(abs(v))))))
+for _ in range(150):
+    a = near(-16000, 16000) & ~SIGN if rng.random() < 0.6 else near(-3, 3) & ~SIGN
+    if rng.random() < 0.1:
+        a = ONE + rng.choice([-1, 1]) * rng.randrange(1, 9)
+    v = value(a)
+    l = ln_(v)
+    row("log", h(a), h(out(l)))
+    row("log2", h(a), h(rnd(l < 0, abs(Fraction(l, LN2)))))
+    row("log10", h(a), h(rnd(l < 0, abs(Fraction(l, ln_(Fraction(10)))))))
+for _ in range(150):
+    a = near(-90, 16383) if rng.random() < 0.5 else near(-40, 8)
+    s, c = sincos_(signed(a))
+    row("sin", h(a), h(out(s)))
+    row("cos", h(a), h(out(c)))
+    row("tan", h(a), h(rnd((s < 0) != (c < 0), abs(Fraction(s, c)))))
+for _ in range(150):
+    a = near(-90, 0) if rng.random() < 0.8 else field(0x3FFE, ((1 << 112) - 1) ^ rng.getrandbits(rng.randrange(1, 112)))
+    v = signed(a)
+    m = abs(v)
+    angle = arctan_(m / root(1 - m * m))
+    row("arcsin", h(a), h(rnd(v < 0, fr(angle))))
+    row("arccos", h(a), h(out((PI >> 18001 - BITS) - (-angle if v < 0 else angle))))
+    row("arctanh", h(a), h(rnd(v < 0, fr(ln_((1 + m) / (1 - m))) / 2)))
+    row("log1p", h(a), h(rnd(v < 0, abs(fr(ln_(1 + v))))))
+    b = near(0, 60) & ~SIGN
+    if b != ONE:
+        w = value(b)
+        row("arccosh", h(b), h(out(ln_(w + root(w * w - 1)))))
+for _ in range(150):
+    a, b = near(-20, 20), near(-60, 60)
+    v, w = signed(a), signed(b)
+    angle = arctan_(abs(v / w))
+    row("arctan2", h(a), h(b), h(rnd(v < 0, fr((PI >> 18000 - BITS) - angle if w < 0 else angle))))
+    row("hypot", h(a), h(b), h(rnd(False, root(v * v + w * w))))
+    row("logaddexp", h(a), h(b), h(rnd(*(lambda t: (t < 0, abs(t)))(
+        max(v, w) + (fr(ln_(1 + (lambda e, k: Fraction(e, 2**BITS) * Fraction(2) ** k)(*exp_(fixed(-abs(v - w)))))) if abs(v - w) < 400 else Fraction(1, 2**400))))))
+    x, y = a & ~SIGN, field(0x3FFF + rng.randrange(-10, 14 - max(0, abs((a >> 112 & 0x7FFF) - 0x3FFF).bit_length() - 1)), mantissa())
+    row("power", h(x), h(y), h(out(*exp_(math.floor(ln_(value(x)) * signed(y))))))
+    n = rng.randrange(-30, 30)
+    row("power", h(a), h(rnd(n < 0, Fraction(abs(n)))), h(rnd(v < 0 and n % 2 == 1, abs(v) ** n)))
+    k = near(-16382, 16383)
+    cube = value(k & ~SIGN)
+    s = max(0, 300 - (cube.numerator.bit_length() - cube.denominator.bit_length()) // 3)
+    n = math.floor(cube * 8**s)
+    r = 1 << (n.bit_length() + 2) // 3
+    while (t := (2 * r + n // (r * r)) // 3) < r:
+        r = t
+    row("cbrt", h(k), h(rnd(neg(k), Fraction(r, 2**s))))
+for a, b in PAIRS[::3]:
+    if not (nan(a) or nan(b) or inf(a) or inf(b) or zero(b)):
+        v, w = signed(a), signed(b)
+        rest = abs(v) % abs(w)
+        row("fmod", h(a), h(b), h(rnd(neg(a), rest)))

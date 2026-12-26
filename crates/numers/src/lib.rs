@@ -66,6 +66,7 @@ pub mod float128;
 pub mod half;
 pub mod linalg;
 pub mod quad;
+mod quad_math;
 #[cfg(feature = "random")]
 pub mod random;
 #[cfg(feature = "random")]

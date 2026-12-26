@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use crate::array::Array;
 use crate::dtype::{DType, Item};
+use crate::element::Element;
 use crate::error::{Error, Result};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::RawBool;
@@ -55,11 +56,21 @@ pub enum FloatMode {
 /// # Ok::<(), numers::Error>(())
 /// ```
 #[derive(Clone)]
-pub struct Formatter(Arc<dyn Fn(Scalar) -> Option<String> + Send + Sync>);
+pub struct Formatter(Arc<Format>);
+
+type Format = dyn Fn(&Element) -> Option<String> + Send + Sync;
 
 impl Formatter {
     /// Wraps `f`, which gives the text of an element, or `None` for the usual one.
     pub fn new(f: impl Fn(Scalar) -> Option<String> + Send + Sync + 'static) -> Self {
+        Formatter(Arc::new(move |e| match e {
+            Element::Scalar(s) => f(*s),
+            _ => None,
+        }))
+    }
+
+    /// [`Formatter::new`] for elements of every dtype, text too.
+    pub fn of_elements(f: impl Fn(&Element) -> Option<String> + Send + Sync + 'static) -> Self {
         Formatter(Arc::new(f))
     }
 
@@ -72,7 +83,7 @@ impl Formatter {
                 .flat_map(|p| list.iter().map(move |&i| [&p[..], &[i]].concat()))
                 .collect();
         }
-        at.iter().map(|i| (self.0)(a.get_scalar(i).ok()?)).collect()
+        at.iter().map(|i| (self.0)(&a.element(i).ok()?)).collect()
     }
 }
 
@@ -190,8 +201,13 @@ pub fn array2string(a: &Array, o: &PrintOptions, separator: &str, prefix: &str) 
 
 /// `repr(a)`: `array([1, 2])`, with the shape and dtype when NumPy adds them.
 pub fn array_repr(a: &Array, o: &PrintOptions) -> String {
-    let prefix = "array(";
-    let body = format_array(a, o, ", ", prefix, o.linewidth as isize - 1);
+    array_repr_named(a, "array", o)
+}
+
+/// [`array_repr`] of a class with another name: `matrix([[1, 2]])`.
+pub fn array_repr_named(a: &Array, name: &str, o: &PrintOptions) -> String {
+    let prefix = format!("{name}(");
+    let body = format_array(a, o, ", ", &prefix, o.linewidth as isize - 1);
     let mut extras = Vec::new();
     if (a.is_empty() && a.shape() != [0]) || a.len() > o.threshold {
         let dims: Vec<_> = a.shape().iter().map(|n| n.to_string()).collect();
@@ -808,8 +824,13 @@ impl Digits {
         d
     }
 
+    /// How many digits there are after the point.
+    pub(crate) fn frac_len(&self) -> usize {
+        self.frac.len()
+    }
+
     /// Rust's formatting of a float, `-1.5` or `1.5e-7`.
-    fn parse(s: &str) -> Self {
+    pub(crate) fn parse(s: &str) -> Self {
         let negative = s.starts_with('-');
         let s = s.trim_start_matches('-');
         let (mant, exp) = match s.split_once('e') {

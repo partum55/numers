@@ -212,6 +212,20 @@ impl BusdayCalendar {
         Ok(sign * (n - (last - first) as i64))
     }
 
+    /// How many days [`BusdayCalendar::offset`] moves a date of each day of the week, where that is
+    /// all that counts: without holidays, and rolled one way.
+    fn moves(&self, offset: i64, roll: Roll) -> Result<Option<[i64; 7]>> {
+        let one_way = matches!(roll, Roll::Forward | Roll::Backward);
+        if !self.holidays.is_empty() || !one_way || offset.unsigned_abs() > 1 << 40 {
+            return Ok(None);
+        }
+        let mut moves = [0; 7];
+        for day in 0..7 {
+            moves[weekday(day)] = self.offset(day, offset, roll)? - day;
+        }
+        Ok(Some(moves))
+    }
+
     /// `date` rolled to a business day by `roll`, then moved by `offset` business days.
     pub fn offset(&self, date: i64, offset: i64, roll: Roll) -> Result<i64> {
         if date == NAT {
@@ -372,6 +386,25 @@ pub fn busday_offset(
     }
     let to = DType::Datetime(day_unit());
     let shape = out_shape(&[dates.shape(), offsets.shape()], out, 2, to)?;
+    if offsets.len() == 1
+        && let Some(by) = offsets.item_flat(0)?.to_i64()
+        && let Some(moves) = cal.moves(by, roll)?
+    {
+        let d = days(dates, 0)?.view_as(DType::I64)?.broadcast_to(&shape)?;
+        // Far from where the calendar overflows; other dates go through the checks below.
+        const FAR: i64 = 1 << 50;
+        let moved = d.map_binary_checked(
+            &Array::from_scalar(crate::Scalar::I64(FAR))?,
+            |d: i64, _: i64| match d {
+                NAT => NAT,
+                d => d.wrapping_add(moves[weekday(d)]),
+            },
+            |d, far, _| (d == NAT) | (d < far) & (d > -far),
+        )?;
+        if let Some(moved) = moved {
+            return stored(moved.view_as(to)?, out);
+        }
+    }
     let d = day_values(dates, 0, &shape)?;
     let o: Vec<i64> = offsets
         .astype(DType::I64)?

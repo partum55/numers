@@ -287,25 +287,8 @@ macro_rules! with_item {
     };
 }
 
-/// A row-major copy of row-major `a`, built in a `Vec`: the new memory is written once, where
-/// zeroed storage would be written twice. `None` for other layouts and opaque dtypes.
-pub(crate) fn copy_c_contiguous(a: &Array) -> Option<Array> {
-    if !a.is_c_contiguous() {
-        return None;
-    }
-    let copy = || -> Result<Array> {
-        with_item!(a.dtype(), T => {
-            let data = a.as_slice::<T>().ok_or(Error::InvalidValue)?;
-            crate::memory::fits::<T>(data.len())?;
-            let data = data.to_vec();
-            Array::from_vec(data, a.shape())
-        })
-    };
-    copy().ok()
-}
-
-/// A row-major array of `shape` holding `value` everywhere, built in a `Vec` for the same
-/// reason as [`copy_c_contiguous`]. `None` for opaque dtypes.
+/// A row-major array of `shape` holding `value` everywhere, built in a `Vec`: the new memory is
+/// written once, where zeroed storage would be written twice. `None` for opaque dtypes.
 pub(crate) fn full_c(dtype: DType, shape: &[usize], value: Scalar) -> Option<Array> {
     let n = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
     if n.checked_mul(dtype.size())? > isize::MAX as usize {
@@ -328,6 +311,10 @@ pub(crate) fn fill_scalar_in_place(dst: &Array, value: Scalar) -> Result<()> {
     if dst.has_internal_overlap() {
         return Err(Error::InvalidValue);
     }
+    if dst.dtype() == DType::F128 {
+        let value = crate::float128::scalar_array(value)?;
+        return copy_same_dtype(dst, &value.broadcast_to(dst.shape())?);
+    }
     let val = value.cast_checked(dst.dtype())?;
     if dst.is_empty() {
         return Ok(());
@@ -349,7 +336,7 @@ pub(crate) fn fill_scalar_in_place(dst: &Array, value: Scalar) -> Result<()> {
 
 /// Safely copies `src` into `dst` (which must have the same dtype and broadcastable shape).
 pub(crate) fn copy_same_dtype(dst: &Array, src: &Array) -> Result<()> {
-    if dst.dtype() != src.dtype() {
+    if dst.dtype().allocated() != src.dtype().allocated() {
         return Err(Error::IncompatibleDType {
             expected: dst.dtype(),
             got: src.dtype(),
@@ -576,34 +563,16 @@ pub fn from_scalar_checked(value: Scalar, dtype: DType) -> Result<Array> {
     Array::from_scalar(value.cast_checked(dtype)?)
 }
 
-/// Allocates an uninitialized-semantics (zeroed) array matching `a`'s shape/dtype/layout unless
-/// overridden (`dtype`, `order`, `shape`). Supports [`DType::Opaque`].
+/// Allocates an array matching `a`'s shape, dtype and layout unless overridden (`dtype`, `order`,
+/// `shape`), with whatever its memory held before (see [`Array::empty`]).
 pub fn empty_like(
     a: &Array,
     dtype: Option<DType>,
     order: CopyOrder,
     shape: Option<&[usize]>,
 ) -> Result<Array> {
-    let dt = dtype.unwrap_or(a.dtype());
-    let target_shape = shape.unwrap_or(a.shape());
-    match order {
-        CopyOrder::C => Array::empty(dt, target_shape, Order::C),
-        CopyOrder::F => Array::empty(dt, target_shape, Order::F),
-        CopyOrder::A => {
-            if target_shape.len() == a.ndim() && a.is_f_contiguous() && !a.is_c_contiguous() {
-                Array::empty(dt, target_shape, Order::F)
-            } else {
-                Array::empty(dt, target_shape, Order::C)
-            }
-        }
-        CopyOrder::K => {
-            if target_shape.len() == a.ndim() {
-                Array::alloc_k_order(dt, target_shape, &[a])
-            } else {
-                Array::empty(dt, target_shape, Order::C)
-            }
-        }
-    }
+    let (make, k_order) = (Array::empty, Array::empty_k_order);
+    made_like(a, dtype, order, shape, make, k_order)
 }
 
 /// Allocates a zero-filled array matching `a` unless overridden. Supports [`DType::Opaque`].
@@ -613,7 +582,31 @@ pub fn zeros_like(
     order: CopyOrder,
     shape: Option<&[usize]>,
 ) -> Result<Array> {
-    empty_like(a, dtype, order, shape)
+    let (make, k_order) = (Array::zeros, Array::alloc_k_order);
+    made_like(a, dtype, order, shape, make, k_order)
+}
+
+/// What `make`, or `k_order` for the memory order of `a`, gives for the dtype and shape of `a`
+/// unless overridden.
+fn made_like(
+    a: &Array,
+    dtype: Option<DType>,
+    order: CopyOrder,
+    shape: Option<&[usize]>,
+    make: fn(DType, &[usize], Order) -> Result<Array>,
+    k_order: fn(DType, &[usize], &[&Array]) -> Result<Array>,
+) -> Result<Array> {
+    let dtype = dtype.unwrap_or(a.dtype());
+    let shape = shape.unwrap_or(a.shape());
+    let same = shape.len() == a.ndim();
+    match order {
+        CopyOrder::K if same => k_order(dtype, shape, &[a]),
+        CopyOrder::F => make(dtype, shape, Order::F),
+        CopyOrder::A if same && a.is_f_contiguous() && !a.is_c_contiguous() => {
+            make(dtype, shape, Order::F)
+        }
+        _ => make(dtype, shape, Order::C),
+    }
 }
 
 /// Allocates a one-filled array matching `a` unless overridden.
@@ -663,6 +656,25 @@ pub fn arange_to(stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Arr
 /// Maximum number of elements allowed in [`arange`] to prevent accidental OOM.
 const MAX_ARANGE_LEN: usize = 1 << 30;
 
+/// [`arange`] between `float128`s.
+pub fn arange_f128(start: f128, stop: f128, step: f128) -> Result<Array> {
+    if step == f128::from(0u64) {
+        return Err(Error::ZeroStep);
+    }
+    let n = ((stop - start) / step).ceil().to_f64();
+    if n.is_nan() {
+        return Err(Error::value("arange: cannot compute length"));
+    }
+    if n > MAX_ARANGE_LEN as f64 {
+        return Err(Error::value("Maximum allowed size exceeded"));
+    }
+    let n = n.max(0.0) as usize;
+    let values: Vec<_> = (0..n as u64)
+        .map(|i| start + f128::from(i) * step)
+        .collect();
+    Array::from_vec(values, &[n])
+}
+
 /// Evenly spaced values within `[start, stop)` separated by `step` (`numpy.arange`).
 ///
 /// As in NumPy, the first two elements are `start` and `start + step` cast to the dtype, and the
@@ -670,11 +682,8 @@ const MAX_ARANGE_LEN: usize = 1 << 30;
 pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Array> {
     if dtype == Some(DType::F128) {
         // As long doubles in NumPy, the values are computed in the type itself.
-        let n = arange(start, stop, step, Some(DType::F64))?.len();
         let quad = |s| crate::float128::values(&crate::float128::scalar_array(s)?).map(|v| v[0]);
-        let (first, gap) = (quad(start)?, quad(step)?);
-        let values: Vec<_> = (0..n as u64).map(|i| first + f128::from(i) * gap).collect();
-        return Array::from_vec(values, &[n]);
+        return arange_f128(quad(start)?, quad(stop)?, quad(step)?);
     }
     if let Some(d) = dtype.filter(|d| !d.is_native()) {
         return arange(start, stop, step, Some(d.native()))?.in_order_of(d);
@@ -855,6 +864,11 @@ pub fn linspace_with(
             }
         }
     };
+    if target == DType::F128 {
+        // NumPy computes in float64 what starts and stops there.
+        let (a, step) = linspace_with(start, stop, num, endpoint, None)?;
+        return Ok((a.astype(target)?, step));
+    }
     target.numeric("linspace")?;
     for s in [start, stop] {
         s.dtype().numeric("linspace")?;
@@ -937,6 +951,9 @@ pub fn logspace(
             }
         }
     };
+    if target == DType::F128 {
+        return logspace(start, stop, num, endpoint, base, None)?.astype(target);
+    }
     target.numeric("logspace")?;
     for s in [start, stop, base] {
         s.dtype().numeric("logspace")?;
@@ -1012,6 +1029,16 @@ pub fn geomspace(
             }
         }
     };
+    if target == DType::F128 {
+        let ends = [Array::from_scalar(start)?, Array::from_scalar(stop)?];
+        let space = Space {
+            num,
+            endpoint,
+            dtype,
+            axis: 0,
+        };
+        return geomspace_arrays(&ends[0], &ends[1], space);
+    }
     target.numeric("geomspace")?;
     for s in [start, stop] {
         s.dtype().numeric("geomspace")?;
@@ -1128,7 +1155,8 @@ fn unary(op: Ufunc, a: &Array) -> Result<Array> {
 
 fn has_zero(a: &Array) -> Result<bool> {
     let mut zero = false;
-    a.for_each_scalar(|_, s| zero |= !s.to_bool())?;
+    a.astype(DType::Bool)?
+        .for_each_scalar(|_, s| zero |= !s.to_bool())?;
     Ok(zero)
 }
 
@@ -1390,6 +1418,19 @@ fn tri_mask(a: &Array, k: isize, upper: bool) -> Result<Array> {
     }
     let cols = out.shape()[out.ndim() - 1];
     let row_ax = out.ndim() - 2;
+    if !out.dtype().is_numeric() {
+        // Strings, times, records and float128 come from an array of their zeros.
+        let lower = tri(
+            out.shape()[row_ax],
+            Some(cols),
+            k - isize::from(upper),
+            DType::Bool,
+        )?;
+        let zeros = Array::zeros(out.dtype(), out.shape(), Order::C)?;
+        let (to, from) = if upper { (out, zeros) } else { (zeros, out) };
+        crate::manip::copyto(ArrayMut::alias(&to), &from, Casting::No, Some(&lower))?;
+        return Ok(to);
+    }
     let zero = Scalar::zero(out.dtype())?;
     with_item!(out.dtype(), T => {
         let zero_t = scalar_to_item::<T>(zero)?;
@@ -1500,6 +1541,7 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
     };
     let cols = n.unwrap_or(len);
     let dtype = match x.dtype() {
+        d if d == DType::F128 => d,
         DType::C64 | DType::C128 => DType::C128,
         DType::F32 | DType::F64 => DType::F64,
         d @ crate::dtype::not_numeric!() => {
@@ -1511,7 +1553,10 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
         _ => INTP,
     };
     crate::memory::check(len, cols.saturating_mul(dtype.size()))?;
-    let x_cast = cast_checked_array(x, dtype)?;
+    let x_cast = match dtype {
+        DType::F128 => x.clone(),
+        _ => cast_checked_array(x, dtype)?,
+    };
     let out = Array::zeros(dtype, &[len, cols], Order::C)?;
     if len == 0 || cols == 0 {
         return Ok(out);
@@ -1543,6 +1588,7 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
     match dtype {
         DType::C128 => fill_vander!(Complex<f64>, Complex::new(1.0, 0.0), |a, b| a * b),
         DType::F64 => fill_vander!(f64, 1.0, |a, b| a * b),
+        DType::F128 => fill_vander!(f128, f128::from(1i64), |a, b| a * b),
         DType::I32 => fill_vander!(i32, 1i32, i32::wrapping_mul),
         _ => fill_vander!(i64, 1i64, i64::wrapping_mul),
     }
@@ -1611,7 +1657,9 @@ pub fn indices(dims: &[usize], dtype: DType) -> Result<Array> {
     if ndim + 1 > MAX_NDIM {
         return Err(Error::TooManyDims(ndim + 1));
     }
-    dtype.numeric("indices")?;
+    if dtype != DType::F128 {
+        dtype.numeric("indices")?;
+    }
     let mut shape = Vec::with_capacity(ndim + 1);
     shape.push(ndim);
     shape.extend_from_slice(dims);
@@ -1646,7 +1694,9 @@ pub fn indices_sparse(dims: &[usize], dtype: DType) -> Result<Vec<Array>> {
     if ndim > MAX_NDIM {
         return Err(Error::TooManyDims(ndim));
     }
-    dtype.numeric("indices")?;
+    if dtype != DType::F128 {
+        dtype.numeric("indices")?;
+    }
     (0..ndim)
         .map(|axis| {
             let mut shape = vec![1usize; ndim];
@@ -1778,6 +1828,19 @@ pub fn window(w: Window, m: usize) -> Result<Array> {
         Window::Kaiser(beta) => window_kaiser(m, beta, &mut out),
     }
     Array::from_vec(out, &[m])
+}
+
+/// [`window`] in `float128`.
+///
+/// ```
+/// use numers::create::{Window, window_f128};
+///
+/// let w = window_f128(Window::Bartlett, 5)?.astype(numers::DType::F64)?;
+/// assert_eq!(w.to_vec::<f64>(), Some(vec![0.0, 0.5, 1.0, 0.5, 0.0]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn window_f128(w: Window, m: usize) -> Result<Array> {
+    crate::float128_fn::window(w, m)
 }
 
 /// Bartlett window of length `m`.

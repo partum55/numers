@@ -5,11 +5,12 @@
 //! that its element types are the dtypes the `Call` was made for.
 
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::dtype::{DType, Item};
 use crate::error::{Error, Result};
-use crate::kernels::element::{Cast, RawBool};
+use crate::kernels::element::{BLOCK, Cast, RawBool};
 use crate::kernels::walk::{binary, binary2, simd, unary, unary2, walk_par};
 use crate::layout::{MAX_NDIM, Order, broadcast_strides};
 use crate::{Array, Scalar};
@@ -137,11 +138,55 @@ pub(crate) fn run_loop_fresh(
     inputs: &[&Array],
     track_fp: bool,
 ) -> Result<(Array, bool, u8)> {
+    if let Some((n, inputs)) = flat_inputs(run, ops, shape) {
+        // SAFETY: the loop writes all `n` elements before anything reads them.
+        let target = unsafe { Array::uninit(result, shape, Order::C)? };
+        if n == 0 {
+            return Ok((target, true, 0));
+        }
+        let (ok, flags) = f(&Call {
+            shape: &[n],
+            a: (inputs[0].0, &inputs[0].1),
+            b: (inputs[1].0, &inputs[1].1),
+            out: (target.as_ptr(), &[1]),
+            mask: None,
+            track_fp,
+            input: run,
+            output: result,
+        });
+        return Ok((target, ok, flags));
+    }
     // SAFETY: without a mask, every loop writes every element of the target before anything
     // reads it; on an error the array is dropped unread.
     let target = unsafe { Array::alloc_k_order_uninit(result, shape, inputs)? };
     let (ok, flags) = run_loop(f, run, result, ops, &target, None, track_fp)?;
     Ok((target, ok, flags))
+}
+
+/// The address of an input and the step between its elements.
+type Input = (*const u8, [isize; 1]);
+
+/// Where the inputs begin and how far apart their elements are, for the usual call, which needs no
+/// plan: arrays of `run` in C order with the `shape` of the result (`n` elements), and scalars.
+fn flat_inputs(run: DType, ops: &[Operand<'_>], shape: &[usize]) -> Option<(usize, [Input; 2])> {
+    let input = |op: &Operand<'_>| match *op {
+        Operand::Slot(s) => Some((s.as_ptr().cast::<u8>(), [0])),
+        Operand::Array(a) => {
+            let usual = a.dtype() == run
+                && a.shape() == shape
+                && a.is_c_contiguous()
+                // An array in both orders may leave the order of the result to the other input.
+                && (shape.len() < 2 || !a.is_f_contiguous());
+            usual.then(|| (a.as_ptr().cast_const(), [1]))
+        }
+    };
+    let (first, last) = match ops {
+        [a] => (input(a)?, input(a)?),
+        [a, b] => (input(a)?, input(b)?),
+        _ => return None,
+    };
+    (run.is_numeric() && shape.len() <= crate::MAX_NDIM)
+        .then(|| (shape.iter().product(), [first, last]))
 }
 
 /// Runs `f` (a loop over `run` producing `result`) on `ops` into `target`, where `mask` is
@@ -267,25 +312,30 @@ pub(crate) fn run_loop(
         };
         return Ok(f(&c));
     }
-    // Unmasked L1 chunked cast-on-the-fly path (supports up to 16-byte C128 via `[u64; 2]`).
+    // Unmasked L1 chunked cast-on-the-fly path (supports up to 16-byte C128 via `[u64; 2]`). The
+    // buffers are not cleared, which would take longer than the loop itself on a small array.
     const CHUNK: usize = 1024;
+    const BYTES: usize = 16 * CHUNK;
+    type Buffer = MaybeUninit<[u64; BYTES / 8]>;
+    let chunk = (BYTES / 2 / run.size()).max(CHUNK);
     let out_size = result.size() as isize;
     let in_size = run.size() as isize;
     let ok = AtomicBool::new(true);
     let fp_acc = AtomicU8::new(0);
     if ops.len() == 1 {
         // SAFETY: inputs needing a cast do not alias `target` (detached above); `ptrs` and
-        // `strides` reach only elements of the inputs; the loops check their dtypes.
+        // `strides` reach only elements of the inputs; the loops check their dtypes. A chunk of
+        // elements of `run` fits in a buffer, and the loop reads the ones that a cast wrote.
         unsafe {
             walk_par(
                 shape,
                 [&so[..ndim], &strides[0][..ndim]],
                 |at, len, step| {
-                    let mut buf = [[0u64; 2]; CHUNK];
+                    let mut buf = Buffer::uninit();
                     let buf_ptr = buf.as_mut_ptr().cast::<u8>();
                     let mut done = 0usize;
                     while done < len {
-                        let n = (len - done).min(CHUNK);
+                        let n = (len - done).min(chunk);
                         let a_ptr = ptrs[0].offset(
                             (at[1] + done as isize * step[1]) * src_dtypes[0].size() as isize,
                         );
@@ -322,8 +372,8 @@ pub(crate) fn run_loop(
                 shape,
                 [&so[..ndim], &strides[0][..ndim], &strides[1][..ndim]],
                 |at, len, step| {
-                    let mut buf_a = [[0u64; 2]; CHUNK];
-                    let mut buf_b = [[0u64; 2]; CHUNK];
+                    let mut buf_a = Buffer::uninit();
+                    let mut buf_b = Buffer::uninit();
                     let pa_buf = buf_a.as_mut_ptr().cast::<u8>();
                     let pb_buf = buf_b.as_mut_ptr().cast::<u8>();
                     if needs_cast[0] && step[1] == 0 {
@@ -336,7 +386,7 @@ pub(crate) fn run_loop(
                     }
                     let mut done = 0usize;
                     while done < len {
-                        let n = (len - done).min(CHUNK);
+                        let n = (len - done).min(chunk);
                         let (a_ptr, sa) = if !needs_cast[0] {
                             (
                                 ptrs[0].offset((at[1] + done as isize * step[1]) * in_size),
@@ -577,9 +627,10 @@ pub(crate) fn two_fp<A: Item, O: Item>(
     c: &Call,
     f: impl Fn(A, A) -> O + Sync,
     quiet: impl Fn(O) -> bool + Sync,
+    settled: impl Fn(A, A, O) -> bool + Sync,
     fp: impl Fn(A, A, O) -> u8 + Sync,
 ) -> (bool, u8) {
-    two_fp_grain(c, f, quiet, fp, crate::kernels::walk::GRAIN)
+    two_fp_grain(c, f, quiet, settled, fp, crate::kernels::walk::GRAIN)
 }
 
 /// [`two_fp`] in pieces of at least `grain` elements for threads.
@@ -587,10 +638,11 @@ pub(crate) fn two_fp_grain<A: Item, O: Item>(
     c: &Call,
     f: impl Fn(A, A) -> O + Sync,
     quiet: impl Fn(O) -> bool + Sync,
+    settled: impl Fn(A, A, O) -> bool + Sync,
     fp: impl Fn(A, A, O) -> u8 + Sync,
     grain: usize,
 ) -> (bool, u8) {
-    two_fp_with(c, f, None, quiet, fp, grain)
+    two_fp_with(c, f, None, quiet, settled, fp, grain)
 }
 
 /// [`two_fp`] for a slow function (some 3 ns an element even with a kernel), with a kernel of
@@ -603,6 +655,7 @@ pub(crate) fn two_fp_block<A: Item, O: Item>(
     block: Option<crate::kernels::avx512::Pair<A, A, O>>,
     cheap: impl Fn(A) -> bool,
     quiet: impl Fn(O) -> bool + Sync,
+    settled: impl Fn(A, A, O) -> bool + Sync,
     fp: impl Fn(A, A, O) -> u8 + Sync,
 ) -> (bool, u8) {
     c.check::<A, O>();
@@ -613,14 +666,15 @@ pub(crate) fn two_fp_block<A: Item, O: Item>(
     } else {
         crate::kernels::walk::SLOW_GRAIN
     };
-    two_fp_with(c, f, block, quiet, fp, grain)
+    two_fp_with(c, f, block, quiet, settled, fp, grain)
 }
 
-fn two_fp_with<A: Item, O: Item>(
+pub(crate) fn two_fp_with<A: Item, O: Item>(
     c: &Call,
     f: impl Fn(A, A) -> O + Sync,
     block: Option<crate::kernels::avx512::Pair<A, A, O>>,
     quiet: impl Fn(O) -> bool + Sync,
+    settled: impl Fn(A, A, O) -> bool + Sync,
     fp: impl Fn(A, A, O) -> u8 + Sync,
     grain: usize,
 ) -> (bool, u8) {
@@ -667,6 +721,7 @@ fn two_fp_with<A: Item, O: Item>(
             block,
             #[inline(always)]
             move |o| !track | quiet(o),
+            settled,
             fp,
             grain,
         )
@@ -775,11 +830,14 @@ pub(crate) fn unary2_into<A: Item, O1: Item, O2: Item>(
 }
 
 /// Writes both fields of `f(a, b)` to `o1` and `o2`, broadcasting `a` and `b`.
+///
+/// `block` may do a block of contiguous elements at once.
 pub(crate) fn binary2_into<A: Item, B: Item, O1: Item, O2: Item>(
     a: &Array,
     b: &Array,
     o1: &Array,
     o2: &Array,
+    block: impl Fn(&[A; BLOCK], &[B; BLOCK]) -> Option<([O1; BLOCK], [O2; BLOCK])> + Sync,
     f: impl Fn(A, B) -> (O1, O2) + Sync,
 ) -> Result<()> {
     check_outs(o1, O1::DTYPE, o2, O2::DTYPE)?;
@@ -799,6 +857,7 @@ pub(crate) fn binary2_into<A: Item, B: Item, O1: Item, O2: Item>(
             (b.as_ptr().cast_const().cast(), &sb),
             (o1.as_ptr().cast(), &s1),
             (o2.as_ptr().cast(), &s2),
+            block,
             f,
         )
     }
@@ -816,19 +875,20 @@ unsafe fn cast_1d(from: DType, to: DType, src: *const u8, step: isize, dst: *mut
         with_real!(to, O => with_real!(from, I => {
             let src = src.cast::<I>();
             let dst = dst.cast::<O>();
-            simd(#[inline(always)] || unsafe {
+            // As slices, which the compiler knows to be apart, so that it takes many at a time.
+            // SAFETY: the caller's promises; what is about to be written may hold nothing yet.
+            let to = unsafe { std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<O>>(), len) };
+            simd(#[inline(always)] move || unsafe {
                 if step == 1 {
-                    for i in 0..len {
-                        dst.add(i).write(Cast::<O>::cast(*src.add(i)));
+                    let from = std::slice::from_raw_parts(src, len);
+                    for (o, &x) in to.iter_mut().zip(from) {
+                        o.write(Cast::<O>::cast(x));
                     }
                 } else if step == 0 {
-                    let v: O = Cast::<O>::cast(*src);
-                    for i in 0..len {
-                        dst.add(i).write(v);
-                    }
+                    to.fill(MaybeUninit::new(Cast::<O>::cast(*src)));
                 } else {
-                    for i in 0..len as isize {
-                        dst.offset(i).write(Cast::<O>::cast(*src.offset(i * step)));
+                    for (i, o) in to.iter_mut().enumerate() {
+                        o.write(Cast::<O>::cast(*src.offset(i as isize * step)));
                     }
                 }
             });

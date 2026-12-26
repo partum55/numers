@@ -1,86 +1,88 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 730" width="820" height="730" role="img" aria-label="Speedup of numers over NumPy for the most used operations at 1,000,000 elements" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
 <title>Speedup of numers over NumPy for the most used operations at 1,000,000 elements</title>
 <text x="24" y="32" font-size="18" font-weight="600" fill="#1f2328">Speedup over NumPy, 1,000,000 float64 elements (1000×1000 for matrices)</text>
-<text x="24" y="54" font-size="13" fill="#59636e">The 22 most used operations. Median of repeated runs. 16 faster, 6 slower.</text>
-<text x="434.0" y="88" font-size="12" text-anchor="end" fill="#59636e">← numers slower</text>
-<text x="450.0" y="88" font-size="12" fill="#59636e">numers faster →</text>
+<text x="24" y="54" font-size="13" fill="#59636e">The 22 most used operations. Median of repeated runs. 18 faster, 4 slower.</text>
+<text x="398.7" y="88" font-size="12" text-anchor="end" fill="#59636e">← numers slower</text>
+<text x="414.7" y="88" font-size="12" fill="#59636e">numers faster →</text>
 <line x1="230.0" x2="230.0" y1="96" y2="672" stroke="#d1d9e0" stroke-dasharray="2 4"/>
 <text x="230.0" y="690" font-size="12" text-anchor="middle" fill="#59636e">1/4×</text>
-<line x1="336.0" x2="336.0" y1="96" y2="672" stroke="#d1d9e0" stroke-dasharray="2 4"/>
-<text x="336.0" y="690" font-size="12" text-anchor="middle" fill="#59636e">1/2×</text>
-<line x1="548.0" x2="548.0" y1="96" y2="672" stroke="#d1d9e0" stroke-dasharray="2 4"/>
-<text x="548.0" y="690" font-size="12" text-anchor="middle" fill="#59636e">2×</text>
-<line x1="654.0" x2="654.0" y1="96" y2="672" stroke="#d1d9e0" stroke-dasharray="2 4"/>
-<text x="654.0" y="690" font-size="12" text-anchor="middle" fill="#59636e">4×</text>
+<line x1="318.3" x2="318.3" y1="96" y2="672" stroke="#d1d9e0" stroke-dasharray="2 4"/>
+<text x="318.3" y="690" font-size="12" text-anchor="middle" fill="#59636e">1/2×</text>
+<line x1="495.0" x2="495.0" y1="96" y2="672" stroke="#d1d9e0" stroke-dasharray="2 4"/>
+<text x="495.0" y="690" font-size="12" text-anchor="middle" fill="#59636e">2×</text>
+<line x1="583.3" x2="583.3" y1="96" y2="672" stroke="#d1d9e0" stroke-dasharray="2 4"/>
+<text x="583.3" y="690" font-size="12" text-anchor="middle" fill="#59636e">4×</text>
+<line x1="671.7" x2="671.7" y1="96" y2="672" stroke="#d1d9e0" stroke-dasharray="2 4"/>
+<text x="671.7" y="690" font-size="12" text-anchor="middle" fill="#59636e">8×</text>
 <line x1="760.0" x2="760.0" y1="96" y2="672" stroke="#d1d9e0" stroke-dasharray="2 4"/>
-<text x="760.0" y="690" font-size="12" text-anchor="middle" fill="#59636e">8×</text>
-<text x="442.0" y="690" font-size="12" text-anchor="middle" fill="#59636e">1×</text>
+<text x="760.0" y="690" font-size="12" text-anchor="middle" fill="#59636e">16×</text>
+<text x="406.7" y="690" font-size="12" text-anchor="middle" fill="#59636e">1×</text>
 <text x="216" y="117.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a[a &gt; 0.5]</text>
-<path d="M442.0 104.0 H710.9 Q714.9 104.0 714.9 108.0 V118.0 Q714.9 122.0 710.9 122.0 H442.0 Z" fill="#257de0"><title>a[a &gt; 0.5]: 6.0×</title></path>
-<text x="720.9" y="117.0" font-size="12" fill="#1f2328">6.0×</text>
-<text x="216" y="143.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.sin(a)</text>
-<path d="M442.0 130.0 H690.1 Q694.1 130.0 694.1 134.0 V144.0 Q694.1 148.0 690.1 148.0 H442.0 Z" fill="#257de0"><title>np.sin(a): 5.2×</title></path>
-<text x="700.1" y="143.0" font-size="12" fill="#1f2328">5.2×</text>
-<text x="216" y="169.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a.std()</text>
-<path d="M442.0 156.0 H670.0 Q674.0 156.0 674.0 160.0 V170.0 Q674.0 174.0 670.0 174.0 H442.0 Z" fill="#257de0"><title>a.std(): 4.6×</title></path>
-<text x="680.0" y="169.0" font-size="12" fill="#1f2328">4.6×</text>
-<text x="216" y="195.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.where(a &gt; b, a, b)</text>
-<path d="M442.0 182.0 H657.6 Q661.6 182.0 661.6 186.0 V196.0 Q661.6 200.0 657.6 200.0 H442.0 Z" fill="#257de0"><title>np.where(a &gt; b, a, b): 4.2×</title></path>
-<text x="667.6" y="195.0" font-size="12" fill="#1f2328">4.2×</text>
-<text x="216" y="221.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.sqrt(a)</text>
-<path d="M442.0 208.0 H597.1 Q601.1 208.0 601.1 212.0 V222.0 Q601.1 226.0 597.1 226.0 H442.0 Z" fill="#257de0"><title>np.sqrt(a): 2.8×</title></path>
-<text x="607.1" y="221.0" font-size="12" fill="#1f2328">2.8×</text>
-<text x="216" y="247.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a + b</text>
-<path d="M442.0 234.0 H585.9 Q589.9 234.0 589.9 238.0 V248.0 Q589.9 252.0 585.9 252.0 H442.0 Z" fill="#257de0"><title>a + b: 2.6×</title></path>
-<text x="595.9" y="247.0" font-size="12" fill="#1f2328">2.6×</text>
-<text x="216" y="273.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a * b</text>
-<path d="M442.0 260.0 H585.0 Q589.0 260.0 589.0 264.0 V274.0 Q589.0 278.0 585.0 278.0 H442.0 Z" fill="#257de0"><title>a * b: 2.6×</title></path>
-<text x="595.0" y="273.0" font-size="12" fill="#1f2328">2.6×</text>
-<text x="216" y="299.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.exp(a)</text>
-<path d="M442.0 286.0 H582.3 Q586.3 286.0 586.3 290.0 V300.0 Q586.3 304.0 582.3 304.0 H442.0 Z" fill="#257de0"><title>np.exp(a): 2.6×</title></path>
-<text x="592.3" y="299.0" font-size="12" fill="#1f2328">2.6×</text>
-<text x="216" y="325.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.log(a)</text>
-<path d="M442.0 312.0 H568.3 Q572.3 312.0 572.3 316.0 V326.0 Q572.3 330.0 568.3 330.0 H442.0 Z" fill="#257de0"><title>np.log(a): 2.3×</title></path>
-<text x="578.3" y="325.0" font-size="12" fill="#1f2328">2.3×</text>
-<text x="216" y="351.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.median(a)</text>
-<path d="M442.0 338.0 H555.4 Q559.4 338.0 559.4 342.0 V352.0 Q559.4 356.0 555.4 356.0 H442.0 Z" fill="#257de0"><title>np.median(a): 2.2×</title></path>
-<text x="565.4" y="351.0" font-size="12" fill="#1f2328">2.2×</text>
-<text x="216" y="377.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a.sum()</text>
-<path d="M442.0 364.0 H547.4 Q551.4 364.0 551.4 368.0 V378.0 Q551.4 382.0 547.4 382.0 H442.0 Z" fill="#257de0"><title>a.sum(): 2.0×</title></path>
-<text x="557.4" y="377.0" font-size="12" fill="#1f2328">2.0×</text>
-<text x="216" y="403.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a.max()</text>
-<path d="M442.0 390.0 H540.5 Q544.5 390.0 544.5 394.0 V404.0 Q544.5 408.0 540.5 408.0 H442.0 Z" fill="#257de0"><title>a.max(): 1.96×</title></path>
-<text x="550.5" y="403.0" font-size="12" fill="#1f2328">1.96×</text>
-<text x="216" y="429.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a.mean()</text>
-<path d="M442.0 416.0 H539.7 Q543.7 416.0 543.7 420.0 V430.0 Q543.7 434.0 539.7 434.0 H442.0 Z" fill="#257de0"><title>a.mean(): 1.94×</title></path>
-<text x="549.7" y="429.0" font-size="12" fill="#1f2328">1.94×</text>
-<text x="216" y="455.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.fft.fft(a)</text>
-<path d="M442.0 442.0 H515.8 Q519.8 442.0 519.8 446.0 V456.0 Q519.8 460.0 515.8 460.0 H442.0 Z" fill="#257de0"><title>np.fft.fft(a): 1.66×</title></path>
-<text x="525.8" y="455.0" font-size="12" fill="#1f2328">1.66×</text>
+<path d="M406.7 104.0 H743.1 Q747.1 104.0 747.1 108.0 V118.0 Q747.1 122.0 743.1 122.0 H406.7 Z" fill="#257de0"><title>a[a &gt; 0.5]: 14×</title></path>
+<text x="753.1" y="117.0" font-size="12" fill="#1f2328">14×</text>
+<text x="216" y="143.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.where(a &gt; b, a, b)</text>
+<path d="M406.7 130.0 H647.2 Q651.2 130.0 651.2 134.0 V144.0 Q651.2 148.0 647.2 148.0 H406.7 Z" fill="#257de0"><title>np.where(a &gt; b, a, b): 6.8×</title></path>
+<text x="657.2" y="143.0" font-size="12" fill="#1f2328">6.8×</text>
+<text x="216" y="169.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.sin(a)</text>
+<path d="M406.7 156.0 H623.6 Q627.6 156.0 627.6 160.0 V170.0 Q627.6 174.0 623.6 174.0 H406.7 Z" fill="#257de0"><title>np.sin(a): 5.7×</title></path>
+<text x="633.6" y="169.0" font-size="12" fill="#1f2328">5.7×</text>
+<text x="216" y="195.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a.std()</text>
+<path d="M406.7 182.0 H605.9 Q609.9 182.0 609.9 186.0 V196.0 Q609.9 200.0 605.9 200.0 H406.7 Z" fill="#257de0"><title>a.std(): 4.9×</title></path>
+<text x="615.9" y="195.0" font-size="12" fill="#1f2328">4.9×</text>
+<text x="216" y="221.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a.mean()</text>
+<path d="M406.7 208.0 H553.2 Q557.2 208.0 557.2 212.0 V222.0 Q557.2 226.0 553.2 226.0 H406.7 Z" fill="#257de0"><title>a.mean(): 3.3×</title></path>
+<text x="563.2" y="221.0" font-size="12" fill="#1f2328">3.3×</text>
+<text x="216" y="247.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a.sum()</text>
+<path d="M406.7 234.0 H551.4 Q555.4 234.0 555.4 238.0 V248.0 Q555.4 252.0 551.4 252.0 H406.7 Z" fill="#257de0"><title>a.sum(): 3.2×</title></path>
+<text x="561.4" y="247.0" font-size="12" fill="#1f2328">3.2×</text>
+<text x="216" y="273.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a.max()</text>
+<path d="M406.7 260.0 H546.9 Q550.9 260.0 550.9 264.0 V274.0 Q550.9 278.0 546.9 278.0 H406.7 Z" fill="#257de0"><title>a.max(): 3.1×</title></path>
+<text x="556.9" y="273.0" font-size="12" fill="#1f2328">3.1×</text>
+<text x="216" y="299.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.cumsum(a)</text>
+<path d="M406.7 286.0 H546.7 Q550.7 286.0 550.7 290.0 V300.0 Q550.7 304.0 546.7 304.0 H406.7 Z" fill="#257de0"><title>np.cumsum(a): 3.1×</title></path>
+<text x="556.7" y="299.0" font-size="12" fill="#1f2328">3.1×</text>
+<text x="216" y="325.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a + b</text>
+<path d="M406.7 312.0 H541.1 Q545.1 312.0 545.1 316.0 V326.0 Q545.1 330.0 541.1 330.0 H406.7 Z" fill="#257de0"><title>a + b: 3.0×</title></path>
+<text x="551.1" y="325.0" font-size="12" fill="#1f2328">3.0×</text>
+<text x="216" y="351.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">a * b</text>
+<path d="M406.7 338.0 H540.4 Q544.4 338.0 544.4 342.0 V352.0 Q544.4 356.0 540.4 356.0 H406.7 Z" fill="#257de0"><title>a * b: 2.9×</title></path>
+<text x="550.4" y="351.0" font-size="12" fill="#1f2328">2.9×</text>
+<text x="216" y="377.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.sqrt(a)</text>
+<path d="M406.7 364.0 H527.8 Q531.8 364.0 531.8 368.0 V378.0 Q531.8 382.0 527.8 382.0 H406.7 Z" fill="#257de0"><title>np.sqrt(a): 2.7×</title></path>
+<text x="537.8" y="377.0" font-size="12" fill="#1f2328">2.7×</text>
+<text x="216" y="403.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.exp(a)</text>
+<path d="M406.7 390.0 H517.7 Q521.7 390.0 521.7 394.0 V404.0 Q521.7 408.0 517.7 408.0 H406.7 Z" fill="#257de0"><title>np.exp(a): 2.5×</title></path>
+<text x="527.7" y="403.0" font-size="12" fill="#1f2328">2.5×</text>
+<text x="216" y="429.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.median(a)</text>
+<path d="M406.7 416.0 H513.6 Q517.6 416.0 517.6 420.0 V430.0 Q517.6 434.0 513.6 434.0 H406.7 Z" fill="#257de0"><title>np.median(a): 2.4×</title></path>
+<text x="523.6" y="429.0" font-size="12" fill="#1f2328">2.4×</text>
+<text x="216" y="455.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.log(a)</text>
+<path d="M406.7 442.0 H500.2 Q504.2 442.0 504.2 446.0 V456.0 Q504.2 460.0 500.2 460.0 H406.7 Z" fill="#257de0"><title>np.log(a): 2.2×</title></path>
+<text x="510.2" y="455.0" font-size="12" fill="#1f2328">2.2×</text>
 <text x="216" y="481.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.sort(a)</text>
-<path d="M442.0 468.0 H458.5 Q462.5 468.0 462.5 472.0 V482.0 Q462.5 486.0 458.5 486.0 H442.0 Z" fill="#257de0"><title>np.sort(a): 1.14×</title></path>
-<text x="468.5" y="481.0" font-size="12" fill="#1f2328">1.14×</text>
-<text x="216" y="507.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">rng.normal(size=n)</text>
-<path d="M442.0 494.0 H447.5 Q451.5 494.0 451.5 498.0 V508.0 Q451.5 512.0 447.5 512.0 H442.0 Z" fill="#257de0"><title>rng.normal(size=n): 1.06×</title></path>
-<text x="457.5" y="507.0" font-size="12" fill="#1f2328">1.06×</text>
-<text x="216" y="533.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">linalg.svd(A)</text>
-<path d="M442.0 520.0 H420.3 Q416.3 520.0 416.3 524.0 V534.0 Q416.3 538.0 420.3 538.0 H442.0 Z" fill="#ec4647"><title>linalg.svd(A): 0.85×</title></path>
-<text x="410.3" y="533.0" font-size="12" text-anchor="end" fill="#1f2328">0.85×</text>
-<text x="216" y="559.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.unique(a)</text>
-<path d="M442.0 546.0 H397.5 Q393.5 546.0 393.5 550.0 V560.0 Q393.5 564.0 397.5 564.0 H442.0 Z" fill="#ec4647"><title>np.unique(a): 0.73×</title></path>
-<text x="387.5" y="559.0" font-size="12" text-anchor="end" fill="#1f2328">0.73×</text>
+<path d="M406.7 468.0 H476.2 Q480.2 468.0 480.2 472.0 V482.0 Q480.2 486.0 476.2 486.0 H406.7 Z" fill="#257de0"><title>np.sort(a): 1.78×</title></path>
+<text x="486.2" y="481.0" font-size="12" fill="#1f2328">1.78×</text>
+<text x="216" y="507.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.unique(a)</text>
+<path d="M406.7 494.0 H465.2 Q469.2 494.0 469.2 498.0 V508.0 Q469.2 512.0 465.2 512.0 H406.7 Z" fill="#257de0"><title>np.unique(a): 1.63×</title></path>
+<text x="475.2" y="507.0" font-size="12" fill="#1f2328">1.63×</text>
+<text x="216" y="533.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.fft.fft(a)</text>
+<path d="M406.7 520.0 H461.4 Q465.4 520.0 465.4 524.0 V534.0 Q465.4 538.0 461.4 538.0 H406.7 Z" fill="#257de0"><title>np.fft.fft(a): 1.59×</title></path>
+<text x="471.4" y="533.0" font-size="12" fill="#1f2328">1.59×</text>
+<text x="216" y="559.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">rng.normal(size=n)</text>
+<path d="M406.7 546.0 H422.2 Q426.2 546.0 426.2 550.0 V560.0 Q426.2 564.0 422.2 564.0 H406.7 Z" fill="#257de0"><title>rng.normal(size=n): 1.17×</title></path>
+<text x="432.2" y="559.0" font-size="12" fill="#1f2328">1.17×</text>
 <text x="216" y="585.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">linalg.solve(A, B)</text>
-<path d="M442.0 572.0 H334.0 Q330.0 572.0 330.0 576.0 V586.0 Q330.0 590.0 334.0 590.0 H442.0 Z" fill="#ec4647"><title>linalg.solve(A, B): 0.48×</title></path>
-<text x="324.0" y="585.0" font-size="12" text-anchor="end" fill="#1f2328">0.48×</text>
-<text x="216" y="611.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">np.cumsum(a)</text>
-<path d="M442.0 598.0 H328.5 Q324.5 598.0 324.5 602.0 V612.0 Q324.5 616.0 328.5 616.0 H442.0 Z" fill="#ec4647"><title>np.cumsum(a): 0.46×</title></path>
-<text x="318.5" y="611.0" font-size="12" text-anchor="end" fill="#1f2328">0.46×</text>
-<text x="216" y="637.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">linalg.inv(A)</text>
-<path d="M442.0 624.0 H326.2 Q322.2 624.0 322.2 628.0 V638.0 Q322.2 642.0 326.2 642.0 H442.0 Z" fill="#ec4647"><title>linalg.inv(A): 0.46×</title></path>
-<text x="316.2" y="637.0" font-size="12" text-anchor="end" fill="#1f2328">0.46×</text>
-<text x="216" y="663.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">A @ B</text>
-<path d="M442.0 650.0 H302.7 Q298.7 650.0 298.7 654.0 V664.0 Q298.7 668.0 302.7 668.0 H442.0 Z" fill="#ec4647"><title>A @ B: 0.39×</title></path>
-<text x="292.7" y="663.0" font-size="12" text-anchor="end" fill="#1f2328">0.39×</text>
-<line x1="442.0" x2="442.0" y1="96" y2="672" stroke="#818b98" stroke-width="1.5"/>
-<text x="24" y="716" font-size="11" fill="#59636e">Intel(R) Xeon(R) Processor @ 2.80GHz, 4 threads (both on all of them, virtual machine) · Python 3.13.18 · NumPy 2.5.5 · numers 1.1.0 (addc96e) · 2026-12-24</text>
+<path d="M406.7 572.0 H405.7 Q401.7 572.0 401.7 576.0 V586.0 Q401.7 590.0 405.7 590.0 H406.7 Z" fill="#ec4647"><title>linalg.solve(A, B): 0.96×</title></path>
+<text x="395.7" y="585.0" font-size="12" text-anchor="end" fill="#1f2328">0.96×</text>
+<text x="216" y="611.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">linalg.inv(A)</text>
+<path d="M406.7 598.0 H405.3 Q401.3 598.0 401.3 602.0 V612.0 Q401.3 616.0 405.3 616.0 H406.7 Z" fill="#ec4647"><title>linalg.inv(A): 0.96×</title></path>
+<text x="395.3" y="611.0" font-size="12" text-anchor="end" fill="#1f2328">0.96×</text>
+<text x="216" y="637.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">A @ B</text>
+<path d="M406.7 624.0 H340.6 Q336.6 624.0 336.6 628.0 V638.0 Q336.6 642.0 340.6 642.0 H406.7 Z" fill="#ec4647"><title>A @ B: 0.58×</title></path>
+<text x="330.6" y="637.0" font-size="12" text-anchor="end" fill="#1f2328">0.58×</text>
+<text x="216" y="663.0" font-size="13" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" text-anchor="end" fill="#1f2328">linalg.svd(A)</text>
+<path d="M406.7 650.0 H335.9 Q331.9 650.0 331.9 654.0 V664.0 Q331.9 668.0 335.9 668.0 H406.7 Z" fill="#ec4647"><title>linalg.svd(A): 0.56×</title></path>
+<text x="325.9" y="663.0" font-size="12" text-anchor="end" fill="#1f2328">0.56×</text>
+<line x1="406.7" x2="406.7" y1="96" y2="672" stroke="#818b98" stroke-width="1.5"/>
+<text x="24" y="716" font-size="11" fill="#59636e">Intel(R) Xeon(R) Processor @ 2.10GHz, 4 threads (both on all of them, virtual machine) · Python 3.13.18 · NumPy 2.5.5 · numers 2.1.0 · 2026-12-26</text>
 </svg>

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::mem::size_of;
 
@@ -12,15 +13,18 @@ use faer::{Accum, Mat, MatMut, MatRef, Par, Side, c64};
 
 use crate::complex::Complex;
 use crate::half::{f16, narrow, widen};
+use crate::kernels::blocked;
 use crate::kernels::decomp::{self, Lu, Qr, Vectors};
 use crate::kernels::element::{Cast, Element, Number, RawBool};
-use crate::kernels::linalg_extra::einsum_path as kernel_einsum_path;
 pub use crate::kernels::linalg_extra::{
-    EinsumOptimize, EinsumPath, EinsumSpec, MatrixNormOrd, parse_subscripts,
+    EinsumOptimize, EinsumPath, EinsumPlan, EinsumSpec, MatrixNormOrd, parse_subscripts,
 };
+use crate::kernels::linalg_extra::{einsum_path as kernel_einsum_path, einsum_steps};
 use crate::kernels::manip::diagonal_layout;
 use crate::kernels::par;
 use crate::layout::shape_text;
+use crate::quad::f128;
+use crate::reduce::{ReduceOptions, Reduction, reduce_with};
 use crate::signals::{reporting_arithmetic, silently};
 use crate::ufunc::{Arg, Ufunc, call, narrow_report};
 use crate::{
@@ -94,6 +98,14 @@ pub type EigVals = Array;
 
 // Type Promotion & Casting Helpers (zero `crate::ufunc` / `kernels::typed`)
 
+/// The dtypes of products: those of [`ensure_numeric`] and `float128`.
+fn ensure_product(d: DType) -> Result<()> {
+    match d {
+        DType::F128 => Ok(()),
+        d => ensure_numeric(d),
+    }
+}
+
 fn ensure_numeric(d: DType) -> Result<()> {
     d.number("linear algebra")
 }
@@ -103,10 +115,10 @@ fn common_product_dtype(dtypes: &[DType]) -> Result<DType> {
     let Some((&first, rest)) = dtypes.split_first() else {
         return Err(Error::Empty);
     };
-    ensure_numeric(first)?;
+    ensure_product(first)?;
     let mut cur = first;
     for &d in rest {
-        ensure_numeric(d)?;
+        ensure_product(d)?;
         cur = promote_types(cur, d)?;
     }
     Ok(cur)
@@ -159,8 +171,8 @@ fn check_square(a: &Array) -> Result<()> {
 
 fn cast_array(a: &Array, target: DType) -> Result<Array> {
     let src = a.dtype();
-    ensure_numeric(src)?;
-    ensure_numeric(target)?;
+    ensure_product(src)?;
+    ensure_product(target)?;
     if src == target {
         return Ok(a.clone());
     }
@@ -169,6 +181,9 @@ fn cast_array(a: &Array, target: DType) -> Result<Array> {
             from: src,
             to: target,
         });
+    }
+    if src == DType::F128 || target == DType::F128 {
+        return a.astype(target);
     }
     macro_rules! map_from {
         ($src_ty:ty) => {
@@ -282,7 +297,8 @@ fn multiply_broadcast(a: &Array, b: &Array, run: DType) -> Result<Array> {
         DType::F64 => mul_t!(f64, |x, y| x * y),
         DType::C64 => mul_t!(Complex<f32>, |x, y| x * y),
         DType::C128 => mul_t!(Complex<f64>, |x, y| x * y),
-        d @ crate::dtype::not_numeric!() => Err(Error::UnsupportedDType {
+        DType::F128 => mul_t!(f128, |x, y| x * y),
+        d => Err(Error::UnsupportedDType {
             op: "multiply",
             dtype: d,
         }),
@@ -375,10 +391,8 @@ fn matmul_loop<T: Copy>(
     out
 }
 
-/// [`matmul_loop`] with faer's matrix product, for float and complex elements.
 /// A matrix times a vector, `[m, k, n]` with `n == 1` or `m == 1`, by the kernels for it rather
-/// than a matrix product: faer takes one thread below `GEMM_THREADS`, and these memory-bound loops
-/// want them all. `x` and `y` hold their operands in C order, or their transposes where `t`.
+/// than a matrix product: these loops are bound by memory and want every thread. `x` and `y` hold their operands in C order, or their transposes where `t`.
 fn matrix_vector<T: crate::kernels::element::Element + Send + Sync>(
     x: &[T],
     y: &[T],
@@ -386,7 +400,10 @@ fn matrix_vector<T: crate::kernels::element::Element + Send + Sync>(
     [ta, tb]: [bool; 2],
 ) -> Vec<T> {
     use crate::kernels::reduce::{rows_dot, weighted_rows};
-    if n == 1 {
+    if m == 1 && n == 1 {
+        // Two vectors: `dot`, which shares one long row among threads too.
+        vec![crate::kernels::reduce::dot(x, y)]
+    } else if n == 1 {
         // x @ y: the rows of x (C order) against y, or y weighting the rows of x's transpose.
         if ta {
             weighted_rows(x, y, k, m)
@@ -411,6 +428,7 @@ fn faer_view<E>(s: &[E], rows: usize, cols: usize, t: bool) -> MatRef<'_, E> {
     }
 }
 
+/// [`matmul_loop`] with faer's matrix product, for float and complex elements.
 fn matmul_faer<E: faer::traits::ComplexField + Copy + Send + Sync>(
     a: &[E],
     b: &[E],
@@ -421,19 +439,67 @@ fn matmul_faer<E: faer::traits::ComplexField + Copy + Send + Sync>(
     one: E,
 ) -> Vec<E> {
     let mut out = vec![zero; starts.len() * m * n];
-    let threads = m.saturating_mul(k).saturating_mul(n) >= par::GEMM_THREADS;
-    par::faer(threads, |par| {
-        for (o, &(sa, sb)) in out.chunks_exact_mut(m * n).zip(starts) {
-            faer::linalg::matmul::matmul(
-                MatMut::from_row_major_slice_mut(o, m, n),
-                Accum::Replace,
-                faer_view(&a[sa..sa + m * k], m, k, ta),
-                faer_view(&b[sb..sb + k * n], k, n, tb),
-                one,
-                par,
-            );
+    let work = m.saturating_mul(k).saturating_mul(n);
+    let threads =
+        |units: usize| par::count_for(units, par::GEMM_GRAIN.div_ceil((work / units).max(1)));
+    let product = |o: MatMut<'_, E>, a: MatRef<'_, E>, b: MatRef<'_, E>| {
+        faer::linalg::matmul::matmul(o, Accum::Replace, a, b, one, Par::Seq);
+    };
+    // The elements are the same sums over `k`, rounded at the same places, however the result
+    // is cut for the threads, so they do not change a bit.
+    if starts.len() > 1 {
+        // Whole matrices of a stack.
+        let grain = par::GEMM_GRAIN.div_ceil(work.max(1));
+        par::chunks(&mut out, m * n, grain, true, |first, part| {
+            for (o, &(sa, sb)) in part.chunks_exact_mut(m * n).zip(&starts[first..]) {
+                product(
+                    MatMut::from_row_major_slice_mut(o, m, n),
+                    faer_view(&a[sa..sa + m * k], m, k, ta),
+                    faer_view(&b[sb..sb + k * n], k, n, tb),
+                );
+            }
+        });
+        return out;
+    }
+    // One product keeps the arithmetic units of a core busy; those of a stack are often small
+    // and gain from the second thread.
+    let _cores = par::OnCores::only();
+    let (sa, sb) = starts[0];
+    let a = faer_view(&a[sa..sa + m * k], m, k, ta);
+    let b = faer_view(&b[sb..sb + k * n], k, n, tb);
+    // Strips of columns, several for each thread: the part of `b` behind a narrow one stays in
+    // the cache, and a thread that is late leaves its strips to the others. They begin at whole
+    // registers of any processor's kernel. A result with few columns is cut into rows.
+    const STRIP: usize = 48;
+    let by_columns = n >= m || n >= 2 * STRIP * threads(n);
+    let units = if by_columns { n } else { m };
+    let count = match threads(units) {
+        1 => 1,
+        threads => 4 * threads,
+    };
+    let mut rest = MatMut::from_row_major_slice_mut(&mut out, m, n);
+    let mut pieces = Vec::with_capacity(count);
+    let mut from = 0;
+    for i in 1..=count {
+        let to = match i == count {
+            true => units,
+            false => (units * i / count).next_multiple_of(STRIP).min(units),
+        };
+        if to == from {
+            continue;
         }
-    });
+        let (part, tail) = match by_columns {
+            true => rest.split_at_col_mut(to - from),
+            false => rest.split_at_row_mut(to - from),
+        };
+        rest = tail;
+        pieces.push(match by_columns {
+            true => (part, a, b.subcols(from, to - from)),
+            false => (part, a.subrows(from, to - from), b),
+        });
+        from = to;
+    }
+    par::each(pieces, |_, (o, a, b)| product(o, a, b));
     out
 }
 
@@ -586,7 +652,14 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
         DType::F64 => Array::from_vec(float!(f64), &out_shape),
         DType::C64 => Array::from_vec(complex!(f32), &out_shape),
         DType::C128 => Array::from_vec(complex!(f64), &out_shape),
-        d @ (DType::F16 | crate::dtype::not_numeric!()) => Err(Error::UnsupportedDType {
+        DType::F128 => {
+            let (x, y) = (c_slice::<f128>(&a_c)?, c_slice::<f128>(&b_c)?);
+            let mul_add = |o: f128, x: f128, y: f128| o + x * y;
+            let v = matmul_loop(x, y, &starts, dims, f128::from_bits(0), mul_add);
+            crate::float128::report_sums(&v, [x, y], "matmul")?;
+            Array::from_vec(v, &out_shape)
+        }
+        d => Err(Error::UnsupportedDType {
             op: "matmul",
             dtype: d,
         }),
@@ -598,129 +671,67 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
         let wide = flat_dot_sum(&widen(a)?, &widen(b)?, DType::F32, conjugate_a)?;
         return narrow_report(wide, "dot");
     }
-    let a = cast_array(a, run)?;
-    let b = cast_array(b, run)?;
-    let out = Array::zeros(run, &[], Order::C)?;
     if a.is_empty() {
-        return Ok(out);
+        return Array::zeros(run, &[], Order::C);
     }
-    let a_c = c_copy_if_needed(&a)?;
-    let b_c = c_copy_if_needed(&b)?;
+    let ready = |a: &Array| a.dtype() == run && a.is_c_contiguous();
+    let (a_cast, b_cast);
+    let (a_c, b_c) = if ready(a) && ready(b) {
+        (a, b)
+    } else {
+        a_cast = c_copy_if_needed(&cast_array(a, run)?)?;
+        b_cast = c_copy_if_needed(&cast_array(b, run)?)?;
+        (&a_cast, &b_cast)
+    };
     macro_rules! sum_t {
         ($t:ty) => {{
-            let sa = c_slice::<$t>(&a_c)?;
-            let sb = c_slice::<$t>(&b_c)?;
+            let sa = c_slice::<$t>(a_c)?;
+            let sb = c_slice::<$t>(b_c)?;
             let acc = crate::kernels::reduce::dot(sa, sb);
-            out.write_scalar(&[], ScalarItemExt::from_item(acc))?;
+            Array::from_vec(vec![acc], &[])
         }};
     }
-    reporting_arithmetic("dot", || {
-        match run {
-            DType::Bool => sum_t!(RawBool),
-            DType::I8 => sum_t!(i8),
-            DType::U8 => sum_t!(u8),
-            DType::I16 => sum_t!(i16),
-            DType::U16 => sum_t!(u16),
-            DType::I32 => sum_t!(i32),
-            DType::U32 => sum_t!(u32),
-            DType::I64 => sum_t!(i64),
-            DType::U64 => sum_t!(u64),
-            DType::F32 => sum_t!(f32),
-            DType::F64 => sum_t!(f64),
-            DType::C64 => {
-                let sa = c_slice::<Complex<f32>>(&a_c)?;
-                let sb = c_slice::<Complex<f32>>(&b_c)?;
-                let mut acc = Complex::<f32>::zero();
-                for (&x, &y) in sa.iter().zip(sb.iter()) {
-                    let lhs = if conjugate_a { x.conj() } else { x };
-                    acc += lhs * y;
-                }
-                out.write_scalar(&[], Scalar::C64(acc))?;
+    reporting_arithmetic("dot", || match run {
+        DType::Bool => sum_t!(RawBool),
+        DType::I8 => sum_t!(i8),
+        DType::U8 => sum_t!(u8),
+        DType::I16 => sum_t!(i16),
+        DType::U16 => sum_t!(u16),
+        DType::I32 => sum_t!(i32),
+        DType::U32 => sum_t!(u32),
+        DType::I64 => sum_t!(i64),
+        DType::U64 => sum_t!(u64),
+        DType::F32 => sum_t!(f32),
+        DType::F64 => sum_t!(f64),
+        DType::C64 => {
+            let sa = c_slice::<Complex<f32>>(a_c)?;
+            let sb = c_slice::<Complex<f32>>(b_c)?;
+            let mut acc = Complex::<f32>::zero();
+            for (&x, &y) in sa.iter().zip(sb.iter()) {
+                let lhs = if conjugate_a { x.conj() } else { x };
+                acc += lhs * y;
             }
-            DType::C128 => {
-                let sa = c_slice::<Complex<f64>>(&a_c)?;
-                let sb = c_slice::<Complex<f64>>(&b_c)?;
-                let mut acc = Complex::<f64>::zero();
-                for (&x, &y) in sa.iter().zip(sb.iter()) {
-                    let lhs = if conjugate_a { x.conj() } else { x };
-                    acc += lhs * y;
-                }
-                out.write_scalar(&[], Scalar::C128(acc))?;
-            }
-            DType::F16 | crate::dtype::not_numeric!() => unreachable!(),
+            Array::from_vec(vec![acc], &[])
         }
-        Ok(())
-    })?;
-    Ok(out)
-}
-
-trait ScalarItemExt: Item {
-    fn from_item(v: Self) -> Scalar;
-}
-impl ScalarItemExt for RawBool {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::Bool(bool::from(v))
-    }
-}
-impl ScalarItemExt for i8 {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::I8(v)
-    }
-}
-impl ScalarItemExt for u8 {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::U8(v)
-    }
-}
-impl ScalarItemExt for i16 {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::I16(v)
-    }
-}
-impl ScalarItemExt for u16 {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::U16(v)
-    }
-}
-impl ScalarItemExt for i32 {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::I32(v)
-    }
-}
-impl ScalarItemExt for u32 {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::U32(v)
-    }
-}
-impl ScalarItemExt for i64 {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::I64(v)
-    }
-}
-impl ScalarItemExt for u64 {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::U64(v)
-    }
-}
-impl ScalarItemExt for f32 {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::F32(v)
-    }
-}
-impl ScalarItemExt for f64 {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::F64(v)
-    }
-}
-impl ScalarItemExt for Complex<f32> {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::C64(v)
-    }
-}
-impl ScalarItemExt for Complex<f64> {
-    fn from_item(v: Self) -> Scalar {
-        Scalar::C128(v)
-    }
+        DType::C128 => {
+            let sa = c_slice::<Complex<f64>>(a_c)?;
+            let sb = c_slice::<Complex<f64>>(b_c)?;
+            let mut acc = Complex::<f64>::zero();
+            for (&x, &y) in sa.iter().zip(sb.iter()) {
+                let lhs = if conjugate_a { x.conj() } else { x };
+                acc += lhs * y;
+            }
+            Array::from_vec(vec![acc], &[])
+        }
+        DType::F128 => {
+            let (x, y) = (c_slice::<f128>(a_c)?, c_slice::<f128>(b_c)?);
+            let pairs = x.iter().zip(y);
+            let sum = pairs.fold(f128::from_bits(0), |s, (&x, &y)| s + x * y);
+            crate::float128::report_sums(&[sum], [x, y], "dot")?;
+            Array::from_vec(vec![sum], &[])
+        }
+        _ => unreachable!(),
+    })
 }
 
 /// Checks that the last axis of `a` has the length of `axis` of `b`.
@@ -876,6 +887,7 @@ pub fn cross_axes(
         DType::F64 => real!(f64),
         DType::C64 => complex!(f32),
         DType::C128 => complex!(f64),
+        DType::F128 => rows!(f128, |ak: f128, bl, al, bk| ak * bl - al * bk),
         _ => return Err(Error::InvalidValue),
     };
     let perm: Vec<usize> = (0..out_ax)
@@ -994,6 +1006,7 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
         // Below 32 elements the dot kernel's order is the plain running sum anyway.
         DType::F32 if k < 32 => sum_lanes!(f32, |acc: f32, x: f32, y: f32| acc + x * y),
         DType::F64 if k < 32 => sum_lanes!(f64, |acc: f64, x: f64, y: f64| acc + x * y),
+        DType::F128 => sum_lanes!(f128, |acc: f128, x: f128, y: f128| acc + x * y),
         DType::F32 => dot_lanes!(f32),
         DType::F64 => dot_lanes!(f64),
         DType::C64 => sum_lanes!(
@@ -1004,7 +1017,7 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
             Complex<f64>,
             |acc: Complex<f64>, x: Complex<f64>, y: Complex<f64>| acc + x.conj() * y
         ),
-        d @ (DType::F16 | crate::dtype::not_numeric!()) => Err(Error::UnsupportedDType {
+        d => Err(Error::UnsupportedDType {
             op: "vecdot",
             dtype: d,
         }),
@@ -1265,10 +1278,10 @@ pub fn multi_dot(arrays: &[&Array]) -> Result<Array> {
 pub fn einsum_path(
     subscripts: &str,
     shapes: &[&[usize]],
-    optimize: EinsumOptimize,
+    optimize: impl Into<EinsumPlan>,
 ) -> Result<EinsumPath> {
     let spec = parse_subscripts(subscripts, shapes)?;
-    Ok(kernel_einsum_path(&spec, optimize))
+    kernel_einsum_path(&spec, &optimize.into())
 }
 
 fn einsum_keep_order(spec: &EinsumSpec, ops: &[&Array]) -> Vec<usize> {
@@ -1365,8 +1378,10 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
     if axes_to_sum.is_empty() {
         return Ok(a.clone());
     }
-    if a.dtype() == DType::F16 {
-        return sum_axes(&a.astype(DType::F32)?, axes_to_sum)?.astype(DType::F16);
+    if a.dtype().is_float() || a.dtype().is_complex() {
+        // Pairwise, as `sum`: one running total would lose digits.
+        let axes: Vec<isize> = axes_to_sum.iter().map(|&i| i as isize).collect();
+        return Ufunc::Add.reduce(a, Some(&axes), ReduceOptions::default());
     }
     let nd = a.ndim();
     let mut is_sum = vec![false; nd];
@@ -1412,12 +1427,8 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
         DType::U32 => sum_t!(u32, |a: u32, b: u32| a.add(b)),
         DType::I64 => sum_t!(i64, |a: i64, b: i64| a.add(b)),
         DType::U64 => sum_t!(u64, |a: u64, b: u64| a.add(b)),
-        DType::F32 => sum_t!(f32, |a: f32, b: f32| a + b),
-        DType::F64 => sum_t!(f64, |a: f64, b: f64| a + b),
-        DType::C64 => sum_t!(Complex<f32>, |a: Complex<f32>, b: Complex<f32>| a + b),
-        DType::C128 => sum_t!(Complex<f64>, |a: Complex<f64>, b: Complex<f64>| a + b),
-        DType::F16 => unreachable!("summed as f32"),
-        d @ crate::dtype::not_numeric!() => Err(Error::UnsupportedDType {
+        DType::F128 => sum_t!(f128, |a: f128, b: f128| a + b),
+        d => Err(Error::UnsupportedDType {
             op: "sum",
             dtype: d,
         }),
@@ -1535,7 +1546,7 @@ fn contract_pair_arrays(
 pub fn einsum_with_spec(
     spec: &EinsumSpec,
     operands: &[&Array],
-    optimize: EinsumOptimize,
+    optimize: &EinsumPlan,
     order: CopyOrder,
     dtype_override: Option<DType>,
     casting: Casting,
@@ -1547,7 +1558,7 @@ pub fn einsum_with_spec(
 fn contract(
     spec: &EinsumSpec,
     operands: &[&Array],
-    optimize: EinsumOptimize,
+    optimize: &EinsumPlan,
     order: CopyOrder,
     dtype_override: Option<DType>,
     casting: Casting,
@@ -1564,7 +1575,7 @@ fn contract(
     let common_dtype = common_product_dtype(&dtypes)?;
     let target_dtype = match dtype_override {
         Some(dt) => {
-            ensure_numeric(dt)?;
+            ensure_product(dt)?;
             if !can_cast(common_dtype, dt, casting) {
                 return Err(Error::CastError {
                     from: common_dtype,
@@ -1576,7 +1587,7 @@ fn contract(
         None => common_dtype,
     };
 
-    let path = kernel_einsum_path(spec, optimize);
+    let steps = einsum_steps(spec, optimize)?;
     let mut active: Vec<(Array, Vec<usize>)> = Vec::with_capacity(operands.len());
     for (&op, labels) in operands.iter().zip(&spec.inputs) {
         // `casting='unsafe'` may drop imaginary parts.
@@ -1588,7 +1599,7 @@ fn contract(
         active.push(collapse_single_operand(&casted, labels, &spec.dim_sizes)?);
     }
 
-    for step in &path.steps {
+    for step in &steps {
         let mut at = step.clone();
         at.sort_unstable_by(|a, b| b.cmp(a));
         let mut group: Vec<_> = at.iter().map(|&i| active.remove(i)).collect();
@@ -1650,15 +1661,47 @@ fn contract(
     Ok(out)
 }
 
+/// The view of `a` that the subscripts ask for if they sum nothing: its axes reordered, or diagonals.
+fn einsum_view(spec: &EinsumSpec, a: &Array) -> Result<Option<Array>> {
+    let [labels] = &spec.inputs[..] else {
+        return Ok(None);
+    };
+    let mut strides = vec![0isize; spec.output.len()];
+    let mut shape = vec![0usize; spec.output.len()];
+    for (l, (&n, &stride)) in labels.iter().zip(a.shape().iter().zip(a.strides())) {
+        let Some(at) = spec.output.iter().position(|o| o == l) else {
+            return Ok(None);
+        };
+        if n != spec.dim_sizes[*l] {
+            return Ok(None);
+        }
+        shape[at] = n;
+        strides[at] += stride;
+    }
+    if spec.output.iter().any(|l| !labels.contains(l)) {
+        return Ok(None);
+    }
+    a.view(0, &shape, &strides).map(Some)
+}
+
 /// `numpy.einsum`: evaluates Einstein summation from a subscript string over `operands`.
 pub fn einsum(
     subscripts: &str,
     operands: &[&Array],
-    optimize: EinsumOptimize,
+    optimize: impl Into<EinsumPlan>,
     order: CopyOrder,
     dtype_override: Option<DType>,
     casting: Casting,
 ) -> Result<Array> {
+    if let [a] = operands
+        && order == CopyOrder::K
+        && a.dtype().is_numeric()
+        && a.dtype().is_native()
+        && dtype_override.is_none_or(|d| d == a.dtype())
+        && let Some(view) = einsum_view(&parse_subscripts(subscripts, &[a.shape()])?, a)?
+    {
+        return Ok(view);
+    }
     let common = operands
         .iter()
         .try_fold(DType::Bool, |d, a| promote_types(d, a.dtype()));
@@ -1673,7 +1716,14 @@ pub fn einsum(
     }
     let shapes: Vec<&[usize]> = operands.iter().map(|a| a.shape()).collect();
     let spec = parse_subscripts(subscripts, &shapes)?;
-    einsum_with_spec(&spec, operands, optimize, order, dtype_override, casting)
+    einsum_with_spec(
+        &spec,
+        operands,
+        &optimize.into(),
+        order,
+        dtype_override,
+        casting,
+    )
 }
 
 // Norms, Rank, Powers, Diagonal, Trace
@@ -1690,6 +1740,9 @@ fn real_scalar_to_array(val: f64, dt: DType, shape: &[usize], data: Vec<f64>) ->
 
 /// `numpy.linalg.vector_norm`: vector norm along `axes` (`None` => all axes).
 pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) -> Result<Array> {
+    if x.dtype() == DType::F128 {
+        return crate::float128_fn::vector_norm(x, axes, keepdims, ord);
+    }
     if axes.is_none()
         && ord == 2.0
         && let Some(out) = real_norm(x, keepdims, false)?
@@ -1832,6 +1885,9 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
     let nd = x.ndim();
     if nd < 2 {
         return Err(Error::ShapeMismatch);
+    }
+    if x.dtype() == DType::F128 {
+        return crate::float128_fn::matrix_norm(x, ord, keepdims);
     }
     // The orders that need singular values reject float16 below, as NumPy does.
     let by_svd = matches!(
@@ -2011,7 +2067,7 @@ pub fn norm(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<Array> {
-    ensure_numeric(x.dtype())?;
+    ensure_product(x.dtype())?;
     let two_norm = match ord {
         None => true,
         Some(NormOrd::Fro) => x.ndim() == 2,
@@ -2247,9 +2303,9 @@ fn identity_stack(dtype: DType, batch: &[usize], m: usize) -> Result<Array> {
 /// `numpy.linalg.matrix_power`: raises a square matrix (or stack) to integer power `n`.
 pub fn matrix_power(a: &Array, n: impl Into<i128>) -> Result<Array> {
     let n: i128 = n.into();
-    ensure_numeric(a.dtype())?;
     let nd = a.ndim();
     check_square(a)?;
+    ensure_product(a.dtype())?;
     let m = a.shape()[nd - 1];
     let batch = &a.shape()[..nd - 2];
 
@@ -2398,38 +2454,14 @@ pub fn trace(
     ax2: isize,
     dtype: Option<DType>,
 ) -> Result<Array> {
-    ensure_numeric(a.dtype())?;
+    ensure_product(a.dtype())?;
     let diag = diagonal(a, offset, ax1, ax2)?;
-    let default_dt = match a.dtype() {
-        DType::Bool | DType::I8 | DType::I16 | DType::I32 | DType::I64 => DType::I64,
-        DType::U8 | DType::U16 | DType::U32 | DType::U64 => DType::U64,
-        other => other,
+    // As NumPy: the `sum` of the diagonals, pairwise and with its errors.
+    let opts = ReduceOptions {
+        dtype,
+        ..ReduceOptions::default()
     };
-    let out_dt = dtype.unwrap_or(default_dt);
-    out_dt.numeric("trace")?;
-
-    let acc_dt = if out_dt.is_complex() || out_dt.is_float() {
-        out_dt
-    } else if matches!(
-        a.dtype(),
-        DType::Bool | DType::U8 | DType::U16 | DType::U32 | DType::U64
-    ) && !matches!(out_dt, DType::I8 | DType::I16 | DType::I32 | DType::I64)
-    {
-        DType::U64
-    } else {
-        DType::I64
-    };
-    // No copies where the diagonal is summed in its own type and gives the result's.
-    let casted = if diag.dtype() == acc_dt {
-        diag
-    } else {
-        diag.astype(acc_dt)?
-    };
-    let summed = sum_axes(&casted, &[casted.ndim() - 1])?;
-    if summed.dtype() == out_dt {
-        return Ok(summed);
-    }
-    cast_array(&summed, out_dt)
+    reduce_with(&diag, Reduction::Sum, Some(&[-1]), opts)
 }
 
 // Linear Solvers & Decompositions (`f64` and `faer::c64`, batched up to 64D)
@@ -2453,6 +2485,21 @@ trait SolverScalar:
     + 'static
 {
     fn from_real(x: f64) -> Self;
+    /// The elements of `a`, if they are of this type and in C order.
+    fn elements(_a: &Array) -> Option<&[Self]> {
+        None
+    }
+    /// The eigenvalues, smallest first, of the matrix with the lower triangle of `a`, and its
+    /// eigenvectors when `vectors`.
+    fn symmetric_eigen(a: Mat<Self>, vectors: bool) -> Result<(Vec<f64>, Option<Mat<Self>>)> {
+        let n = a.nrows();
+        let mut u = vectors.then(|| Mat::<Self>::zeros(n, n));
+        let out = u.as_mut().map(Mat::as_mut);
+        let values = par::faer(n * n >= 1 << 19, |par| {
+            decomp::self_adjoint_eigen(a.as_ref(), out, par)
+        })?;
+        Ok((values.into_iter().map(Self::real_part).collect(), u))
+    }
     fn abs_val(self) -> f64;
     fn scale_pow2(self, e: i32) -> Self;
     fn real_part(self) -> f64;
@@ -2468,6 +2515,17 @@ trait SolverScalar:
 }
 
 impl SolverScalar for f64 {
+    fn elements(a: &Array) -> Option<&[f64]> {
+        a.as_slice()
+    }
+    fn symmetric_eigen(a: Mat<f64>, vectors: bool) -> Result<(Vec<f64>, Option<Mat<f64>>)> {
+        if vectors && a.nrows() < blocked::FROM {
+            let mut u = Mat::zeros(a.nrows(), a.nrows());
+            let values = decomp::self_adjoint_eigen(a.as_ref(), Some(u.as_mut()), Par::Seq)?;
+            return Ok((values, Some(u)));
+        }
+        blocked::symmetric_eigen(a, vectors).ok_or(Error::NoConvergence)
+    }
     fn from_real(x: f64) -> Self {
         x
     }
@@ -2578,7 +2636,7 @@ fn load_solver_vec<T: SolverScalar>(
     a: &Array,
     target_work_dt: DType,
     refusal: impl FnOnce() -> Error,
-) -> Result<Vec<T>> {
+) -> Result<Cow<'_, [T]>> {
     let out = load_any_vec::<T>(a, target_work_dt)?;
     if !all_finite(&out) {
         return Err(refusal());
@@ -2586,15 +2644,19 @@ fn load_solver_vec<T: SolverScalar>(
     Ok(out)
 }
 
-fn load_any_vec<T: SolverScalar>(a: &Array, target_work_dt: DType) -> Result<Vec<T>> {
+/// The elements of `a` in C order as `T`, borrowed where that is what `a` holds.
+fn load_any_vec<T: SolverScalar>(a: &Array, target_work_dt: DType) -> Result<Cow<'_, [T]>> {
+    if let Some(s) = T::elements(a) {
+        return Ok(Cow::Borrowed(s));
+    }
     let c = c_copy_if_needed(&cast_array(a, target_work_dt)?)?;
-    Ok(if target_work_dt == DType::C128 {
+    Ok(Cow::Owned(if target_work_dt == DType::C128 {
         let s = array_to_c_vec::<Complex<f64>>(&c)?;
         s.into_iter().map(|z| T::from_re_im(z.re, z.im)).collect()
     } else {
         let s = array_to_c_vec::<f64>(&c)?;
         s.into_iter().map(T::from_real).collect()
-    })
+    }))
 }
 
 fn all_finite<T: SolverScalar>(x: &[T]) -> bool {
@@ -2620,7 +2682,8 @@ fn store_solver_vec<T: SolverScalar>(
 ) -> Result<Array> {
     match out_dt {
         DType::F32 | DType::F64 => {
-            store_real_vec(data.iter().map(|x| x.real_part()).collect(), shape, out_dt)
+            // In place for reals: the collected `Vec` takes over the memory of `data`.
+            store_real_vec(data.into_iter().map(T::real_part).collect(), shape, out_dt)
         }
         DType::C64 => Array::from_vec(
             data.iter()
@@ -2709,22 +2772,20 @@ fn solve_ieee<T: SolverScalar>(a: &[T], b: &[T], m: usize, nrhs: usize) -> Resul
 }
 
 fn mat_from_row_major<T: SolverScalar>(slice: &[T], m: usize, n: usize) -> Mat<T> {
-    MatRef::from_row_major_slice(slice, m, n).to_owned()
+    blocked::from_rows(slice, m, n)
 }
 
 fn push_mat_row_major<T: SolverScalar>(out: &mut Vec<T>, m: faer::MatRef<'_, T>) {
-    for i in 0..m.nrows() {
-        for j in 0..m.ncols() {
-            out.push(m[(i, j)]);
-        }
-    }
+    let at = out.len();
+    out.resize(at + m.nrows() * m.ncols(), T::from_real(0.0));
+    blocked::to_rows(&mut out[at..], m);
 }
 
 fn push_adjoint_row_major<T: SolverScalar>(out: &mut Vec<T>, m: faer::MatRef<'_, T>) {
-    for j in 0..m.ncols() {
-        for i in 0..m.nrows() {
-            out.push(m[(i, j)].conj_val());
-        }
+    let at = out.len();
+    push_mat_row_major(out, m.transpose());
+    if T::from_re_im(0.0, 1.0).imag_part() != 0.0 {
+        out[at..].iter_mut().for_each(|x| *x = x.conj_val());
     }
 }
 
@@ -2775,6 +2836,12 @@ fn lapack_zero_pivot<T: SolverScalar>(a: &[T], m: usize) -> bool {
         }
     }
     false
+}
+
+/// Whether a decomposition of `elements` in all should run on faer's threads: large, and not one
+/// of those that [`blocked`] shares among threads by itself.
+fn shares(elements: usize, columns: usize) -> bool {
+    elements >= 1 << 19 && !blocked::pays_off(columns)
 }
 
 fn solver_work_dtype(work_dt: DType) -> DType {
@@ -2840,7 +2907,7 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
     let b_b = b.broadcast_to(&b_bshape)?;
     let batch_count = crate::memory::elements::<[f64; 4]>(&batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = batch_count * m * m >= 1 << 19;
+    let big = shares(batch_count * m * m, m);
 
     #[allow(clippy::too_many_arguments)]
     fn solve_impl<T: SolverScalar>(
@@ -2869,8 +2936,7 @@ pub fn solve(a: &Array, b: &Array) -> Result<Array> {
                     res.extend(solve_ieee(ai, bi, m, nrhs)?);
                     continue;
                 }
-                let am = mat_from_row_major(ai, m, m);
-                let lu = Lu::new(am.as_ref(), par);
+                let lu = Lu::new(mat_from_row_major(ai, m, m), par);
                 if singular_lu(ai, lu.factors.as_ref()) {
                     return Err(Error::Singular);
                 }
@@ -2921,7 +2987,7 @@ pub fn inv(a: &Array) -> Result<Array> {
     }
     let batch_count = crate::memory::elements::<[f64; 4]>(&a.shape()[..nd - 2])?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 19;
+    let big = shares(a.len(), m);
 
     fn inv_impl<T: SolverScalar>(
         a: &Array,
@@ -2943,8 +3009,7 @@ pub fn inv(a: &Array) -> Result<Array> {
                     res.extend(solve_ieee(ai, &eye, m, m)?);
                     continue;
                 }
-                let am = mat_from_row_major(ai, m, m);
-                let lu = Lu::new(am.as_ref(), par);
+                let lu = Lu::new(mat_from_row_major(ai, m, m), par);
                 if singular_lu(ai, lu.factors.as_ref()) {
                     return Err(Error::Singular);
                 }
@@ -2993,7 +3058,7 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
     }
 
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 19;
+    let big = shares(a.len(), m);
 
     #[allow(clippy::too_many_arguments)]
     fn slogdet_impl<T: SolverScalar>(
@@ -3014,7 +3079,7 @@ pub fn slogdet(a: &Array) -> Result<(Array, Array)> {
             for idx in 0..batch_count {
                 let ai = &va[idx * a_len..(idx + 1) * a_len];
                 let (diagonal, p_sign) = if all_finite(ai) {
-                    let lu = Lu::new(mat_from_row_major(ai, m, m).as_ref(), par);
+                    let lu = Lu::new(mat_from_row_major(ai, m, m), par);
                     let forward = &lu.forward;
                     let mut seen = vec![false; forward.len()];
                     let mut p_sign = 1.0f64;
@@ -3124,7 +3189,7 @@ pub fn cholesky(a: &Array, upper: bool) -> Result<Array> {
     }
     let batch_count = crate::memory::elements::<[f64; 4]>(&a.shape()[..nd - 2])?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 19;
+    let big = shares(a.len(), m);
 
     fn chol_impl<T: SolverScalar>(
         a: &Array,
@@ -3189,7 +3254,7 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
     }
     let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 19;
+    let big = shares(a.len(), m.min(n));
 
     #[allow(clippy::too_many_arguments)]
     fn qr_impl<T: SolverScalar>(
@@ -3215,13 +3280,13 @@ pub fn qr(a: &Array, complete: bool) -> Result<(Array, Array)> {
                     m,
                     n,
                 ));
-                let qr = Qr::new(am.as_ref(), par);
+                let qr = Qr::new(am, par);
                 let q = qr.q(k, par);
                 push_mat_row_major(&mut qs, q.as_ref());
-                for i in 0..k {
-                    for j in 0..n {
-                        rs.push(qr.r(i, j).scale_pow2(e));
-                    }
+                let at = rs.len();
+                push_mat_row_major(&mut rs, qr.r(k).as_ref());
+                if e != 0 {
+                    rs[at..].iter_mut().for_each(|x| *x = x.scale_pow2(e));
                 }
             }
             (qs, rs)
@@ -3295,7 +3360,7 @@ fn qr_raw_impl<T: SolverScalar>(a: &Array, work_dt: DType) -> Result<(Array, Arr
     let (m, n) = (a.shape()[nd - 2], a.shape()[nd - 1]);
     let batch = &a.shape()[..nd - 2];
     // Columns are contiguous in the transposed matrix, which is also what comes out.
-    let mut h = load_any_vec::<T>(&a.m_t()?, solver_work_dtype(work_dt))?;
+    let mut h = load_any_vec::<T>(&a.m_t()?, solver_work_dtype(work_dt))?.into_owned();
     let k = m.min(n);
     let mut tau = Vec::with_capacity(batch.iter().product::<usize>() * k);
     for mat in h.chunks_mut((m * n).max(1)) {
@@ -3540,7 +3605,6 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
 
     let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn eigh_impl<T: SolverScalar>(
@@ -3549,7 +3613,6 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
         batch_count: usize,
         m: usize,
         upper: bool,
-        big: bool,
         w_shape: &[usize],
         work_dt: DType,
         real_dt: DType,
@@ -3557,29 +3620,24 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
         let va = load_solver_vec::<T>(a, solver_dt, no_eigenvalues)?;
         let a_len = m * m;
         let side = if upper { Side::Upper } else { Side::Lower };
-        let (ws, vs) = par::faer(big, |par| -> Result<(Vec<f64>, Vec<T>)> {
-            let mut ws = Vec::with_capacity(batch_count * m);
-            let mut vs = Vec::with_capacity(batch_count * a_len);
-            for idx in 0..batch_count {
-                let (am, e) = balanced_mat(mat_from_row_major(
-                    &va[idx * a_len..(idx + 1) * a_len],
-                    m,
-                    m,
-                ));
-                // The solver reads the lower triangle, which the adjoint fills from the upper.
-                let am = if side == Side::Upper {
-                    am.adjoint().to_owned()
-                } else {
-                    am
-                };
-                let mut u = Mat::<T>::zeros(m, m);
-                for w in decomp::self_adjoint_eigen(am.as_ref(), Some(u.as_mut()), par)? {
-                    ws.push(times_pow2_f64(w.real_part(), e));
-                }
-                push_mat_row_major(&mut vs, u.as_ref());
-            }
-            Ok((ws, vs))
-        })?;
+        let mut ws = Vec::with_capacity(batch_count * m);
+        let mut vs = Vec::with_capacity(batch_count * a_len);
+        for idx in 0..batch_count {
+            let (am, e) = balanced_mat(mat_from_row_major(
+                &va[idx * a_len..(idx + 1) * a_len],
+                m,
+                m,
+            ));
+            // The solver reads the lower triangle, which the adjoint fills from the upper.
+            let am = if side == Side::Upper {
+                am.adjoint().to_owned()
+            } else {
+                am
+            };
+            let (values, u) = T::symmetric_eigen(am, true)?;
+            ws.extend(values.into_iter().map(|w| times_pow2_f64(w, e)));
+            push_mat_row_major(&mut vs, u.expect("the vectors were asked for").as_ref());
+        }
         Ok((
             store_real_vec(ws, w_shape, real_dt)?,
             store_solver_vec(vs, a.shape(), work_dt)?,
@@ -3593,7 +3651,6 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
             batch_count,
             m,
             upper,
-            big,
             &w_shape,
             work_dt,
             real_dt,
@@ -3605,7 +3662,6 @@ pub fn eigh(a: &Array, upper: bool) -> Result<(Array, Array)> {
             batch_count,
             m,
             upper,
-            big,
             &w_shape,
             work_dt,
             real_dt,
@@ -3628,7 +3684,6 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
 
     let batch_count = crate::memory::elements::<[f64; 4]>(batch)?;
     let solver_dt = solver_work_dtype(work_dt);
-    let big = a.len() >= 1 << 19;
 
     #[allow(clippy::too_many_arguments)]
     fn eigvalsh_impl<T: SolverScalar>(
@@ -3637,32 +3692,27 @@ pub fn eigvalsh(a: &Array, upper: bool) -> Result<Array> {
         batch_count: usize,
         m: usize,
         upper: bool,
-        big: bool,
         w_shape: &[usize],
         real_dt: DType,
     ) -> Result<Array> {
         let va = load_solver_vec::<T>(a, solver_dt, no_eigenvalues)?;
         let a_len = m * m;
-        let ws = par::faer(big, |par| -> Result<Vec<f64>> {
-            let mut ws = Vec::with_capacity(batch_count * m);
-            for idx in 0..batch_count {
-                let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
-                // The solver reads the lower triangle, which the adjoint fills from the upper.
-                let am = if upper { am.adjoint().to_owned() } else { am };
-                let (am, e) = balanced_mat(am);
-                for w in decomp::self_adjoint_eigen(am.as_ref(), None, par)? {
-                    ws.push(times_pow2_f64(w.real_part(), e));
-                }
-            }
-            Ok(ws)
-        })?;
+        let mut ws = Vec::with_capacity(batch_count * m);
+        for idx in 0..batch_count {
+            let am = mat_from_row_major(&va[idx * a_len..(idx + 1) * a_len], m, m);
+            // The solver reads the lower triangle, which the adjoint fills from the upper.
+            let am = if upper { am.adjoint().to_owned() } else { am };
+            let (am, e) = balanced_mat(am);
+            let (values, _) = T::symmetric_eigen(am, false)?;
+            ws.extend(values.into_iter().map(|w| times_pow2_f64(w, e)));
+        }
         store_real_vec(ws, w_shape, real_dt)
     }
 
     if solver_dt == DType::C128 {
-        eigvalsh_impl::<c64>(a, solver_dt, batch_count, m, upper, big, &w_shape, real_dt)
+        eigvalsh_impl::<c64>(a, solver_dt, batch_count, m, upper, &w_shape, real_dt)
     } else {
-        eigvalsh_impl::<f64>(a, solver_dt, batch_count, m, upper, big, &w_shape, real_dt)
+        eigvalsh_impl::<f64>(a, solver_dt, batch_count, m, upper, &w_shape, real_dt)
     }
 }
 

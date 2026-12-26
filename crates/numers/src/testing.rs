@@ -432,7 +432,14 @@ impl Check<'_> {
         let held = if records && op == Ufunc::Equal {
             crate::structured::compare(self.x, self.y, false).map_err(invalid)?
         } else {
-            crate::ufunc::call(op, &args, None).map_err(invalid)?.array
+            match crate::ufunc::call(op, &args, None) {
+                // No loop for text and numbers: `==` says all unequal, nothing where there is nothing.
+                Err(Error::Type(_)) if op == Ufunc::Equal => {
+                    crate::ufunc::unequal_operands(op, self.x.shape(), self.y.shape())
+                        .map_err(invalid)?
+                }
+                r => r.map_err(invalid)?.array,
+            }
         };
         let mut held: Vec<RawBool> = held.to_vec().ok_or_else(|| invalid(Error::InvalidValue))?;
         // As NumPy does, NaT equals NaT.
@@ -463,11 +470,41 @@ impl Check<'_> {
         Err(self.fail(Reason::Mismatch(self.mismatch(&failing, held.len()))))
     }
 
+    /// `run` with a `float128` operand, computed in that.
+    // ponytail: the report has no largest differences, whose `Scalar` cannot hold a float128.
+    fn run_float128(&self) -> Result<(), AssertionDiff> {
+        let num = crate::f128::from_f64;
+        let failing = crate::float128_fn::failing(self.x, self.y, |a, b| {
+            let near = |tolerance: crate::f128| (a - b).abs() <= tolerance;
+            let held = match self.test {
+                Test::Equal => a == b,
+                Test::Less => a < b,
+                Test::Close { rtol, atol } => {
+                    a == b || b.is_finite() && near(num(atol) + b.abs() * num(rtol))
+                }
+                Test::Decimal(limit) => a == b || (a - b).abs() < num(limit),
+            };
+            held || self.equal_nan && a.is_nan() && b.is_nan()
+                || self.equal_inf && a.is_infinite() && a == b
+        })
+        .map_err(|e| self.fail(Reason::Invalid(e)))?;
+        if failing.is_empty() {
+            return Ok(());
+        }
+        let total = self.shape().iter().product();
+        Err(self.fail(Reason::Mismatch(self.mismatch(&failing, total))))
+    }
+
     /// NumPy's `assert_array_compare`.
     fn run(&self) -> Result<(), AssertionDiff> {
         let (x, y) = (self.x, self.y);
         comparable(x, y, self.strict).map_err(|r| self.fail(r))?;
         let (xd, yd) = (x.dtype().native(), y.dtype().native());
+        if crate::float128_fn::any(&[x, y])
+            && [xd, yd].iter().all(|&d| d == DType::F128 || d.is_numeric())
+        {
+            return self.run_float128();
+        }
         if !xd.is_numeric() || !yd.is_numeric() {
             return self.run_elements();
         }
@@ -479,9 +516,7 @@ impl Check<'_> {
             _ => Mode::Float,
         };
         if complex && matches!(self.test, Test::Less) {
-            return Err(self.fail(Reason::Invalid(Error::NotImplemented(
-                "ordering complex numbers",
-            ))));
+            return self.run_elements(); // in NumPy's order, the real part first
         }
         let (_, pairs) = pairs(x, y, mode).map_err(|e| self.fail(Reason::Invalid(e)))?;
         let n = pairs.len();

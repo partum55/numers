@@ -25,11 +25,13 @@ use crate::error::{Error, Result};
 use crate::index::{IndexItem, IndexOutput};
 use crate::kernels::avx512::Op as BlockOp;
 use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
-use crate::kernels::element::{Bits, Cast, Element, Float, Integer, Number, RawBool};
+use crate::kernels::element::{
+    BLOCK, Bits, Cast, DIV, Element, FMOD, Float, Integer, MODULO, Number, RawBool, quotients,
+};
 use crate::kernels::ufunc_loops::{
     Loop, Operand, Slot, binary2_into, checked, one, one_fp, one_fp_block, one_fp_split, run_loop,
-    slot_get, slot_put, slot_put_scalar, two, two_fp, two_fp_block, two_fp_grain, unary2_into,
-    with_real,
+    slot_get, slot_put, slot_put_scalar, two, two_fp, two_fp_block, two_fp_grain, two_fp_with,
+    unary2_into, with_real,
 };
 use crate::layout::{
     Dims, MAX_NDIM, Order, axis_order, broadcast_many, broadcast_strides, normalize_axes,
@@ -192,7 +194,8 @@ impl SubnormalCheck for f64 {
 #[inline]
 fn check_unary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, x: F, out: F) -> u8 {
     let mut f = 0u8;
-    if !x.isnan() {
+    // Only the float16 loop of `spacing` reports that infinity has no next number.
+    if !x.isnan() && (op != Ufunc::Spacing || x.isfinite()) {
         if out.isnan() {
             f |= FpFlags::INVALID.bits();
         } else if out.isinf() && x.isfinite() {
@@ -222,7 +225,7 @@ fn check_binary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, a: F, b: F,
     if !a.isnan() && !b.isnan() {
         if out.isnan() {
             f |= FpFlags::INVALID.bits();
-        } else if out.isinf() && a.isfinite() && b.isfinite() {
+        } else if out.isinf() && a.isfinite() && (b.isfinite() || op == Ufunc::Nextafter) {
             let is_div = matches!(
                 op,
                 Ufunc::Divide
@@ -295,6 +298,13 @@ fn check_unary_fp_complex<T: ComplexFloat + SubnormalCheck>(
     f
 }
 
+/// Whether no part of `z` is a normal number.
+#[inline(always)]
+fn tiny<T: ComplexFloat + SubnormalCheck>(z: Complex<T>) -> bool {
+    let small = |x: T| x == T::ZERO || x.subnormal_val();
+    small(z.re) & small(z.im)
+}
+
 #[inline]
 fn check_binary_fp_complex<T: ComplexFloat + SubnormalCheck>(
     op: Ufunc,
@@ -307,18 +317,29 @@ fn check_binary_fp_complex<T: ComplexFloat + SubnormalCheck>(
         let inputs_finite =
             a.re.isfinite() && a.im.isfinite() && b.re.isfinite() && b.im.isfinite();
         let out_inf = out.re.isinf() || out.im.isinf();
+        let b_zero = b.re == T::ZERO && b.im == T::ZERO;
+        let a_zero = a.re == T::ZERO && a.im == T::ZERO;
+        let divides = matches!(op, Ufunc::Divide | Ufunc::TrueDivide);
         if out.is_nan() {
             f |= FpFlags::INVALID.bits();
+            // `1 / 0` is (inf, nan): the division of the real part comes first.
+            if divides && b_zero && !a_zero {
+                f |= FpFlags::DIVIDE.bits();
+            }
         } else if out_inf && inputs_finite {
-            let b_zero = b.re == T::ZERO && b.im == T::ZERO;
-            let a_zero = a.re == T::ZERO && a.im == T::ZERO;
-            if (matches!(op, Ufunc::Divide | Ufunc::TrueDivide) && b_zero)
-                || (matches!(op, Ufunc::Power | Ufunc::FloatPower) && a_zero)
-            {
+            if (divides && b_zero) || (matches!(op, Ufunc::Power | Ufunc::FloatPower) && a_zero) {
                 f |= FpFlags::DIVIDE.bits();
             } else {
                 f |= FpFlags::OVER.bits();
             }
+        } else if inputs_finite
+            && !a_zero
+            && !b_zero
+            && (divides || op == Ufunc::Multiply)
+            && tiny(out)
+        {
+            // Two operands that are not 0 give a part that is not 0, unless it was too small.
+            f |= FpFlags::UNDER.bits();
         }
     }
     f
@@ -360,6 +381,11 @@ trait RealLoopReport: Element + Sized {
     fn quiet(_op: Ufunc, _out: Self) -> bool {
         false
     }
+    /// Whether `out = op(a, b)` cannot carry a floating-point flag, as [`Self::quiet`], where that
+    /// takes a look at the inputs too: a product or quotient that is zero because an operand is.
+    fn settled(op: Ufunc, _a: Self, _b: Self, out: Self) -> bool {
+        Self::quiet(op, out)
+    }
     fn check_unary_fp(_op: Ufunc, _a: Self, _out: Self) -> u8 {
         0
     }
@@ -394,6 +420,16 @@ impl RealLoopReport for f32 {
         let normal = (bits & inf != 0) & (bits & inf != inf);
         normal | ((bits << 1 == 0) & !zero_may_underflow(op))
     }
+    #[inline(always)]
+    fn settled(op: Ufunc, a: Self, b: Self, out: Self) -> bool {
+        let zero = |x: Self| x.to_bits() << 1 == 0;
+        let exact = match op {
+            Ufunc::Multiply => zero(a) | zero(b),
+            Ufunc::Divide | Ufunc::TrueDivide => zero(a),
+            _ => false,
+        };
+        Self::quiet(op, out) | (zero(out) & exact)
+    }
     #[inline]
     fn check_unary_fp(op: Ufunc, a: Self, out: Self) -> u8 {
         check_unary_fp_real(op, a, out)
@@ -413,6 +449,16 @@ impl RealLoopReport for f64 {
         let (bits, inf) = (out.to_bits(), Self::INFINITY.to_bits());
         let normal = (bits & inf != 0) & (bits & inf != inf);
         normal | ((bits << 1 == 0) & !zero_may_underflow(op))
+    }
+    #[inline(always)]
+    fn settled(op: Ufunc, a: Self, b: Self, out: Self) -> bool {
+        let zero = |x: Self| x.to_bits() << 1 == 0;
+        let exact = match op {
+            Ufunc::Multiply => zero(a) | zero(b),
+            Ufunc::Divide | Ufunc::TrueDivide => zero(a),
+            _ => false,
+        };
+        Self::quiet(op, out) | (zero(out) & exact)
     }
     #[inline]
     fn check_unary_fp(op: Ufunc, a: Self, out: Self) -> u8 {
@@ -527,15 +573,15 @@ macro_rules! ufuncs {
     };
     // Through the C library, some 10 ns an element: threads from fewer elements.
     (@loop $op:ident two_fp_slow $f:expr) => {
-        |c| two_fp_grain::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::SLOW_GRAIN)
+        |c| two_fp_grain::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::SLOW_GRAIN)
     };
     (@loop $op:ident two_fp $f:expr) => {
-        |c| two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+        |c| two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
     };
     (@loop $op:ident two_num_fp $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 two::<T, _>(c, $f)
             }
@@ -550,28 +596,29 @@ macro_rules! ufuncs {
             }
         }
     };
+    // ($f, the loop of blocks for floats).
     (@loop $op:ident division $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp_with::<T, _>(c, #[inline(always)] |a, b| (($f).0)(a, b), Some(($f).1), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::GRAIN)
             } else {
-                checked::<T>(c, int_div_flag, $f)
+                checked::<T>(c, int_div_flag, ($f).0)
             }
         }
     };
     (@loop $op:ident fmod $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp_with::<T, _>(c, #[inline(always)] |a, b| (($f).0)(a, b), Some(($f).1), #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o), crate::kernels::walk::GRAIN)
             } else {
-                checked::<T>(c, int_fmod_flag, $f)
+                checked::<T>(c, int_fmod_flag, ($f).0)
             }
         }
     };
     (@loop $op:ident power $f:expr) => {
         |c| {
             if T::IS_REAL_FLOAT {
-                two_fp_block::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), crate::kernels::avx512::power_block::<T>(), crate::kernels::avx512::power_shortcut::<T>, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+                two_fp_block::<T, _>(c, #[inline(always)] |a, b| ($f)(a, b), crate::kernels::avx512::power_block::<T>(), crate::kernels::avx512::power_shortcut::<T>, #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
             } else {
                 checked::<T>(c, int_power_flag, $f)
             }
@@ -579,7 +626,7 @@ macro_rules! ufuncs {
     };
     // A kernel of two inputs, with threads from fewer elements.
     (@loop $op:ident pair_slow $f:expr) => {
-        |c| two_fp_block::<T, _>(c, #[inline(always)] |a, b| (($f).0)(a, b), ($f).1, |_| false, #[inline(always)] |o| T::quiet(Ufunc::$op, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
+        |c| two_fp_block::<T, _>(c, #[inline(always)] |a, b| (($f).0)(a, b), ($f).1, |_| false, #[inline(always)] |o| T::quiet(Ufunc::$op, o), #[inline(always)] |a, b, o| T::settled(Ufunc::$op, a, b, o), |a, b, o| T::check_binary_fp(Ufunc::$op, a, b, o))
     };
     (@has $flag:ident) => { false };
     (@has float float $($rest:ident)*) => { true };
@@ -608,9 +655,9 @@ ufuncs! {
     }
     NumberLoop number {
         Subtract = c"subtract" two_num_fp Same, reports: T::subtract;
-        FloorDivide = c"floor_divide" division Same, reports: T::floor_divide;
-        Remainder = c"remainder" fmod Same, reports: T::remainder;
-        Fmod = c"fmod" fmod Same, reports: T::fmod;
+        FloorDivide = c"floor_divide" division Same, reports: (T::floor_divide, quotients::<T, DIV>);
+        Remainder = c"remainder" fmod Same, reports: (T::remainder, quotients::<T, MODULO>);
+        Fmod = c"fmod" fmod Same, reports: (T::fmod, quotients::<T, FMOD>);
         Power = c"power" power Same, reports: T::power;
         Negative = c"negative" one Same: T::negative;
         Positive = c"positive" one Same: |x| x;
@@ -780,9 +827,35 @@ fn c64_expm1(x: f64, y: f64) -> (f64, f64) {
     }
 }
 
+/// `ln |x + iy|`. Near the unit circle `hypot` rounds away what `ln` needs, so there it is
+/// `ln_1p(x² + y² - 1) / 2` with the squares and their sum in twice the precision.
+#[inline]
+fn ln_abs(x: f64, y: f64) -> f64 {
+    let h = x.hypot(y);
+    if !(0.7..1.5).contains(&h) {
+        return h.ln();
+    }
+    let (a, b) = (x.abs().max(y.abs()), x.abs().min(y.abs()));
+    let square = |v: f64| {
+        const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+        let t = SPLIT * v;
+        let hi = t - (t - v);
+        let lo = v - hi;
+        let p = v * v;
+        (p, ((hi * hi - p) + 2.0 * hi * lo) + lo * lo)
+    };
+    let ((a2, a_err), (b2, b_err)) = (square(a), square(b));
+    // Exact but for a2 below 1/2, where the sum is far from 0.
+    let d = a2 - 1.0;
+    let s = d + b2;
+    let v = s - d;
+    let s_err = (d - (s - v)) + (b2 - v);
+    0.5 * (s + (s_err + a_err + b_err)).ln_1p()
+}
+
 #[inline]
 fn c64_log(x: f64, y: f64) -> (f64, f64) {
-    (x.hypot(y).ln(), y.atan2(x))
+    (ln_abs(x, y), y.atan2(x))
 }
 
 #[inline]
@@ -813,8 +886,13 @@ fn c64_pow(xr: f64, xi: f64, yr: f64, yi: f64) -> (f64, f64) {
     if yi == 0.0 && yr == 2.0 {
         return (xr * xr - xi * xi, xr * xi + xi * xr);
     }
-    // Exact small integer exponent fast path.
-    if yi == 0.0 && yr.fract() == 0.0 && yr.abs() <= 32.0 && xr.is_finite() && xi.is_finite() {
+    // Small integer exponents by multiplication, in NumPy's order, which decides what infinities give.
+    if yi == 0.0 && yr == 3.0 {
+        let z = Complex::new(xr, xi);
+        let cube = z * (z * z);
+        return (cube.re, cube.im);
+    }
+    if yi == 0.0 && yr.fract() == 0.0 && yr.abs() < 100.0 {
         let mut e = yr as i32;
         let neg = e < 0;
         if neg {
@@ -830,6 +908,9 @@ fn c64_pow(xr: f64, xi: f64, yr: f64, yi: f64) -> (f64, f64) {
             e >>= 1;
         }
         if neg {
+            if acc.is_nan() {
+                return (f64::NAN, f64::NAN);
+            }
             let d = c_div(Complex::new(1.0, 0.0), acc);
             return (d.re, d.im);
         }
@@ -916,6 +997,52 @@ fn c64_tanh(x: f64, y: f64) -> (f64, f64) {
     ((2.0 * x).sinh() / d, (2.0 * y).sin() / d)
 }
 
+/// What `arcsin` and `arccosh` of `x + iy` share, for finite `x, y >= 0` below 1e150: the real
+/// part of `arccosh` and the real parts of `arcsin` and `arccos`, by the method of Hull, Fairgrieve
+/// and Tang ("Implementing the complex arcsine and arccosine functions using exception handling").
+#[inline]
+fn hull(x: f64, y: f64) -> (f64, f64, f64) {
+    if y < 1e-140 && x != 1.0 {
+        // y² would vanish.
+        return if x < 1.0 {
+            (y / ((1.0 - x) * (1.0 + x)).sqrt(), x.asin(), x.acos())
+        } else {
+            let root = ((x - 1.0) * (x + 1.0)).sqrt();
+            (
+                (x - 1.0 + root).ln_1p(),
+                std::f64::consts::FRAC_PI_2,
+                y / root,
+            )
+        };
+    }
+    let r = (x + 1.0).hypot(y);
+    let s = (x - 1.0).hypot(y);
+    let a = 0.5 * (r + s);
+    // The distances of the foci, less those along the axis.
+    let right = r + (x + 1.0);
+    let re = if a <= 1.5 {
+        let am1 = if x < 1.0 {
+            0.5 * (y * (y / right) + y * (y / (s + (1.0 - x))))
+        } else {
+            0.5 * (y * (y / right) + (s + (x - 1.0)))
+        };
+        (am1 + (am1 * (a + 1.0)).sqrt()).ln_1p()
+    } else {
+        (a + (a * a - 1.0).sqrt()).ln()
+    };
+    let b = x / a;
+    if b <= 0.6417 {
+        return (re, b.asin(), b.acos());
+    }
+    let ax = a + x;
+    let side = if x <= 1.0 {
+        (0.5 * ax * (y * (y / right) + (s + (1.0 - x)))).sqrt()
+    } else {
+        y * (0.5 * (ax / right + ax / (s + (x - 1.0)))).sqrt()
+    };
+    (re, (x / side).atan(), (side / x).atan())
+}
+
 #[inline]
 fn c64_arcsinh(x: f64, y: f64) -> (f64, f64) {
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
@@ -934,24 +1061,15 @@ fn c64_arcsinh(x: f64, y: f64) -> (f64, f64) {
     if x == 0.0 && y == 0.0 {
         return (x, y);
     }
-    let neg = x.is_sign_negative();
-    let (ax, ay) = if neg { (-x, -y) } else { (x, y) };
-    let (re, im) = if ax > 1e150 || ay.abs() > 1e150 {
+    let (ax, ay) = (x.abs(), y.abs());
+    let (re, im) = if ax > 1e150 || ay > 1e150 {
         let (lr, li) = c64_log(ax, ay);
         (lr + std::f64::consts::LN_2, li)
-    } else if ax < 1e-4 && ay.abs() < 1e-4 {
-        let z2r = ax * ax - ay * ay;
-        let z2i = 2.0 * ax * ay;
-        let (sr, si) = c64_sqrt(1.0 + z2r, z2i);
-        let d = c_div(Complex::new(z2r, z2i), Complex::new(1.0 + sr, si));
-        c64_log1p(ax + d.re, ay + d.im)
     } else {
-        let z2r = ax * ax - ay * ay;
-        let z2i = 2.0 * ax * ay;
-        let (sr, si) = c64_sqrt(1.0 + z2r, z2i);
-        c64_log(ax + sr, ay + si)
+        let (re, im, _) = hull(ay, ax);
+        (re, im)
     };
-    if neg { (-re, -im) } else { (re, im) }
+    (re.copysign(x), im.copysign(y))
 }
 
 #[inline]
@@ -981,11 +1099,9 @@ fn c64_arccosh(x: f64, y: f64) -> (f64, f64) {
         let (lr, li) = c64_log(x, y);
         return (lr + std::f64::consts::LN_2, li);
     }
-    let (r1, i1) = c64_sqrt(x - 1.0, y);
-    let (r2, i2) = c64_sqrt(x + 1.0, y);
-    let pr = r1 * r2 - i1 * i2;
-    let pi = r1 * i2 + i1 * r2;
-    c64_log(x + pr, y + pi)
+    let (re, _, angle) = hull(x.abs(), y.abs());
+    let im = if x < 0.0 { PI - angle } else { angle };
+    (re, im.copysign(y))
 }
 
 #[inline]
@@ -1104,7 +1220,9 @@ where
                     one_fp::<Complex<T>, Complex<T>>(
                         c,
                         $f,
-                        |_| false,
+                        // Only an infinity or a NaN carries a flag.
+                        #[inline(always)]
+                        |o: Complex<T>| o.re.isfinite() & o.im.isfinite(),
                         |a, o| check_unary_fp_complex(Ufunc::$op_kind, a, o),
                     )
                 },
@@ -1116,10 +1234,14 @@ where
         ($op_kind:ident, $f:expr) => {
             (
                 |c| {
+                    // Underflow is ignored unless asked for, and looking for it takes time.
+                    let under = get_err().under != ErrAction::Ignore;
                     two_fp::<Complex<T>, Complex<T>>(
                         c,
                         $f,
-                        |_| false,
+                        #[inline(always)]
+                        |o: Complex<T>| o.re.isfinite() & o.im.isfinite() & !(under && tiny(o)),
+                        |_, _, _| false,
                         |a, b, o| check_binary_fp_complex(Ufunc::$op_kind, a, b, o),
                     )
                 },
@@ -1425,6 +1547,9 @@ impl Ufunc {
     /// The loop that NumPy's `dtype=dtype` (the dtype of the result) selects: the loop dtype, or
     /// `None` if the result has this dtype whatever the loop.
     pub fn loop_of_result(self, dtype: DType) -> Result<Option<DType>> {
+        if dtype == DType::F128 && crate::float128::has_loop(self) {
+            return Ok(Some(dtype));
+        }
         let loops = self.loops();
         if loops.iter().all(|&(_, res)| res == dtype) {
             return Ok(None);
@@ -1467,6 +1592,27 @@ impl Ufunc {
     }
 
     /// The core reduction that computes `self.reduce`, if there is one.
+    fn is_logical(self) -> bool {
+        matches!(
+            self,
+            Ufunc::LogicalAnd | Ufunc::LogicalOr | Ufunc::LogicalXor
+        )
+    }
+
+    /// [`Ufunc::reduce`] with a `float128` as `initial`, which no [`Scalar`] is.
+    pub fn reduce_from(
+        self,
+        a: &Array,
+        axes: Option<&[isize]>,
+        opts: ReduceOptions<'_>,
+        initial: crate::f128,
+    ) -> Result<Array> {
+        let what = self
+            .reduction()
+            .ok_or_else(|| self.unsupported(DType::F128))?;
+        crate::reduce::reduce_from(a, what, axes, opts, initial)
+    }
+
     fn reduction(self) -> Option<Reduction> {
         Some(match self {
             Ufunc::Add => Reduction::Sum,
@@ -1554,8 +1700,10 @@ impl Ufunc {
         if !a.dtype().is_native() {
             return self.reduce(&a.to_native()?, axes, opts.dup());
         }
+        let wide = crate::float128::has_loop(self)
+            && crate::float128_fn::wanted(a.dtype(), opts.dtype, opts.out());
         // The reductions of variable-width strings write into `out` themselves.
-        if !a.dtype().is_vstring() {
+        if !a.dtype().is_vstring() && !wide {
             crate::element::numbers_only("out=", [opts.out().map(Array::dtype)])?;
         }
         // Raw bytes are true when one of them is not zero.
@@ -1566,6 +1714,9 @@ impl Ufunc {
             )
         {
             return self.reduce(&a.astype(DType::Bool)?, axes, opts.dup());
+        }
+        if a.dtype().is_numeric() && wide {
+            return self.reduce(&a.astype(DType::F128)?, axes, opts.dup());
         }
         if !a.dtype().is_numeric() {
             return match self.reduction() {
@@ -1755,7 +1906,10 @@ impl Ufunc {
             );
         }
         let out_dtype = out.map(Array::dtype);
-        crate::element::numbers_only("reduceat", [Some(a.dtype()), dtype, out_dtype])?;
+        let quad = dtype.unwrap_or(a.dtype()) == DType::F128;
+        if !quad {
+            crate::element::numbers_only("reduceat", [Some(a.dtype()), dtype, out_dtype])?;
+        }
         let ax = resolve_axis(axis, a.ndim())?;
         if indices.ndim() != 1 {
             let wrong = if indices.ndim() == 0 { "small" } else { "deep" };
@@ -1777,6 +1931,13 @@ impl Ufunc {
                 }),
             })
             .collect::<Result<Vec<usize>>>()?;
+        if quad && dtype.is_none() && self.is_logical() {
+            let a = a.astype(DType::Bool)?;
+            return self.reduceat(&a, indices, axis, None, out.map(ArrayMut::alias));
+        }
+        if quad {
+            return store(crate::float128::reduceat(self, a, &at, ax)?, out);
+        }
         let dtype = self.reduction_dtype(a.dtype(), dtype, out.map(Array::dtype))?;
         if self == Ufunc::Add && dtype == DType::F16 {
             // NumPy's float16 sums accumulate in float32 and round once.
@@ -2080,8 +2241,23 @@ impl Ufunc {
             return crate::reduce::cumsum(a, Some(axis), dtype, out.map(ArrayMut::alias));
         }
         let out_dtype = out.map(Array::dtype);
-        crate::element::numbers_only("accumulate", [Some(a.dtype()), dtype, out_dtype])?;
         let ax = resolve_axis(axis, a.ndim())?;
+        let truths = match dtype {
+            Some(d) => d.is_bool(),
+            None => self.is_logical(),
+        };
+        if truths && a.dtype() == DType::F128 {
+            return self.accumulate(
+                &a.astype(DType::Bool)?,
+                axis,
+                dtype,
+                out.map(ArrayMut::alias),
+            );
+        }
+        if dtype.unwrap_or(a.dtype()) == DType::F128 {
+            return store(crate::float128::accumulate(self, a, ax)?, out);
+        }
+        crate::element::numbers_only("accumulate", [Some(a.dtype()), dtype, out_dtype])?;
         let dtype = self.reduction_dtype(a.dtype(), dtype, out.map(Array::dtype))?;
         let dst = match out {
             Some(o) if o.dtype() == dtype && o.shape() == a.shape() => o.clone(),
@@ -2187,6 +2363,13 @@ impl Ufunc {
             _ => {}
         }
         let dtype = a.dtype();
+        if dtype == DType::F128 {
+            let (shape, slots) = selected(a, key)?;
+            let b = b
+                .map(|b| materialize_input(b, dtype)?.broadcast_to(&shape))
+                .transpose()?;
+            return crate::float128::at(self, ArrayMut::alias(a), &slots, b.as_ref());
+        }
         dtype.numeric("ufunc.at")?;
         if let Some(d) = b.and_then(|b| match b {
             Input::Array(x) => Some(x.dtype()),
@@ -2551,6 +2734,22 @@ fn extract_axis0_indices(indices: &Array, len: usize) -> Result<Vec<usize>> {
     // The usual index dtypes, read straight from memory.
     macro_rules! typed {
         ($t:ty) => {{
+            // All of them in range, as is usual: two loops that vectorize.
+            if let (Some(all), Ok(end)) = (indices.as_slice::<$t>(), <$t>::try_from(len)) {
+                let (low, high) = crate::kernels::walk::simd(
+                    #[inline(always)]
+                    || {
+                        all.iter().fold((0, 0), |(low, high): ($t, $t), &i| {
+                            (low.min(i), high.max(i))
+                        })
+                    },
+                );
+                if low >= -end && high < end {
+                    crate::memory::fits::<usize>(all.len())?;
+                    let from_end = |i: $t| (i + (i >> (<$t>::BITS - 1) & end)) as usize;
+                    return Ok(all.iter().map(|&i| from_end(i)).collect());
+                }
+            }
             let mut out = crate::memory::room(indices.len())?;
             let mut err = None;
             indices.for_each_strided::<$t>(|v| {
@@ -2733,6 +2932,13 @@ pub(crate) fn to_float(d: DType) -> Option<DType> {
 }
 
 pub(crate) fn common_inputs(op: Ufunc, args: &[Input]) -> Option<DType> {
+    if let [Input::Array(a), rest @ ..] = args
+        && rest
+            .iter()
+            .all(|b| matches!(b, Input::Array(b) if b.dtype() == a.dtype()))
+    {
+        return (rank(a.dtype()) != u8::MAX).then_some(a.dtype());
+    }
     let mut typed = [DType::Bool; 4];
     let mut n_typed = 0usize;
     for a in args {
@@ -3011,13 +3217,13 @@ fn clip_impl(
         return Ok(o.clone());
     }
     // Times have no clipping loop of their own: the bounds are `maximum` and `minimum`.
-    if a.dtype().is_time() {
+    let bounds = [low, high].map(crate::element::dtype_of);
+    if a.dtype().is_time() || bounds.contains(&Some(DType::F128)) || a.dtype() == DType::F128 {
         if let (Some(lo), Some(hi)) = (low, high) {
             let raised = clip_impl(a, Some(lo), None, None)?;
             return clip_impl(&raised, None, Some(hi), out);
         }
     } else {
-        let bounds = [low, high].map(crate::element::dtype_of);
         crate::element::numbers_only("clip", [Some(a.dtype()), out.map(Array::dtype)])?;
         crate::element::numbers_only("clip", bounds)?;
     }
@@ -3181,7 +3387,10 @@ fn clip_impl(
 fn materialize_input(inp: Input<'_>, dtype: DType) -> Result<Array> {
     match inp {
         Input::Array(a) => a.astype(dtype),
-        number if dtype == DType::F16 => materialize_input(number, DType::F64)?.astype(dtype),
+        Input::Int(i) if dtype == DType::F128 => Array::from_scalar(Scalar::I64(i))?.astype(dtype),
+        number if matches!(dtype, DType::F16 | DType::F128) => {
+            materialize_input(number, DType::F64)?.astype(dtype)
+        }
         other => {
             let mut slot = [0u64; 2];
             write_input_scalar(other, dtype, &mut slot)?;
@@ -3518,6 +3727,30 @@ pub fn call_inputs(
         return f16_via_f32(op, args, out, where_mask, casting, result);
     }
     let (f, _) = op.find(run).ok_or(Error::InvalidValue)?;
+    // Arrays of one shape into a new one, the most usual call, have nothing to broadcast.
+    if out.is_none()
+        && where_mask.is_none()
+        && let Some(arrays) = alike(args)
+    {
+        let arrays = &arrays[..args.len()];
+        let track_fp = op.reports() && fp_tracking_enabled();
+        let (array, ok, fp_bits) = crate::kernels::ufunc_loops::run_loop_fresh(
+            f,
+            run,
+            result,
+            &[
+                Operand::Array(arrays[0]),
+                Operand::Array(arrays[args.len() - 1]),
+            ][..args.len()],
+            arrays[0].shape(),
+            arrays,
+            track_fp,
+        )?;
+        if fp_bits != 0 {
+            report(FpFlags::from_bits(fp_bits), op.label())?;
+        }
+        return Ok(Done { array, failed: !ok });
+    }
     crate::element::numbers_only("out=", [out.map(Array::dtype)])?;
 
     if let Some(m) = where_mask
@@ -3663,6 +3896,15 @@ pub fn call_inputs(
         array: target,
         failed: !ok,
     })
+}
+
+/// The one or two `args` of a ufunc, if they are arrays of the same shape. One counts twice.
+fn alike<'a>(args: &[Input<'a>]) -> Option<[&'a Array; 2]> {
+    match *args {
+        [Input::Array(a)] => Some([a, a]),
+        [Input::Array(a), Input::Array(b)] if a.shape() == b.shape() => Some([a, b]),
+        _ => None,
+    }
 }
 
 /// Compares int64 with uint64 exactly, as NumPy's own loop for the two does: a negative number is
@@ -3829,18 +4071,40 @@ fn f16_via_f32(
     let name = op.text();
     let mut done = if matches!(op, Ufunc::Nextafter | Ufunc::Spacing) {
         // These step in float16 units, so they cannot run in float32.
-        if where_mask.is_some() {
-            return Err(Error::NotImplemented(
-                "nextafter/spacing of float16 with where",
-            ));
+        let mut x = materialize_input(args[0], DType::F16)?;
+        if let Some(m) = where_mask {
+            // Zeros, which report nothing, stand where the mask is false.
+            let shape = crate::layout::broadcast_many(&[x.shape(), m.shape()])?;
+            let picked = Array::zeros(DType::F16, &shape, Order::C)?;
+            let (from, m) = (x.broadcast_to(&shape)?, m.broadcast_to(&shape)?);
+            assign_masked(&picked, &from, &m.astype(DType::Bool)?)?;
+            x = picked;
         }
-        let x = materialize_input(args[0], DType::F16)?;
+        let flags = std::sync::atomic::AtomicU8::new(0);
+        let flag = |f: FpFlags| {
+            flags.fetch_or(f.bits(), std::sync::atomic::Ordering::Relaxed);
+        };
         let r = if op == Ufunc::Spacing {
-            x.map_unary::<f16, f32>(|x| x.spacing().to_f32())?
+            x.map_unary::<f16, f32>(|x| {
+                let r = x.spacing();
+                if !x.is_finite() {
+                    flag(FpFlags::INVALID);
+                } else if !r.is_finite() {
+                    flag(FpFlags::OVER);
+                }
+                r.to_f32()
+            })?
         } else {
             let y = materialize_input(args[1], DType::F16)?;
-            x.map_binary::<f16, f16, f32>(&y, |x, y| x.next_after(y).to_f32())?
+            x.map_binary::<f16, f16, f32>(&y, |x, y| {
+                let r = x.next_after(y);
+                if x.is_finite() && !r.is_finite() && !r.is_nan() {
+                    flag(FpFlags::OVER);
+                }
+                r.to_f32()
+            })?
         };
+        report(FpFlags::from_bits(flags.into_inner()), name)?;
         Done {
             array: r,
             failed: false,
@@ -3892,6 +4156,12 @@ pub fn ldexp(args: &[Arg], out: Option<ArrayMut<'_>>) -> Result<Array> {
     let out = out.map(ArrayMut::get);
     if args.len() != 2 {
         return Err(Error::InvalidValue);
+    }
+    if let [Arg::Array(x), n] = *args
+        && x.dtype() == DType::F128
+        && out.is_none()
+    {
+        return crate::float128::ldexp(x, &materialize_input(n.into(), DType::I64)?);
     }
     for a in args {
         if let Arg::Array(x) = a {
@@ -4058,6 +4328,15 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
         let (q, r) = crate::datetime::divmod(&inputs)?;
         return Ok((q, r, false));
     }
+    if out.is_none()
+        && args
+            .iter()
+            .any(|a| matches!(a, Arg::Array(x) if x.dtype() == DType::F128))
+    {
+        let one = |a: Arg<'_>| materialize_input(a.into(), DType::F128);
+        let (q, r) = crate::float128::divmod(&one(args[0])?, &one(args[1])?)?;
+        return Ok((q, r, false));
+    }
     for a in args {
         if let Arg::Array(x) = a {
             x.dtype().numeric("divmod")?;
@@ -4120,10 +4399,15 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
     let fp_flags = AtomicU8::new(0);
     let track = fp_tracking_enabled();
     macro_rules! run_divmod {
-        ($t:ty, $is_flt:expr) => {
-            binary2_into::<$t, $t, $t, $t>(&a, &b, &q, &r, |x, y| {
-                let qv = <$t as Number>::floor_divide(x, y);
-                let rv = <$t as Number>::remainder(x, y);
+        ($t:ty, $is_flt:expr) => {{
+            // The pairs of such a block have nothing to report.
+            let block = <$t as Number>::divmod_block;
+            let block = |x: &[$t; BLOCK], y: &[$t; BLOCK]| {
+                let [q, r, _] = block(x, y)?;
+                Some((q, r))
+            };
+            binary2_into::<$t, $t, $t, $t>(&a, &b, &q, &r, block, |x, y| {
+                let (qv, rv) = <$t as Number>::divmod(x, y);
                 if !$is_flt && <$t as Number>::division_fails(x, y) {
                     failed.store(true, Ordering::Relaxed);
                     let fl = int_div_flag(x, y, qv);
@@ -4137,7 +4421,7 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
                 }
                 (qv, rv)
             })?
-        };
+        }};
     }
     match run {
         DType::I8 => run_divmod!(i8, false),
@@ -4267,15 +4551,17 @@ pub enum MixedUfunc {
     Frexp,
     Modf,
     Ldexp,
+    Isnat,
 }
 
 impl MixedUfunc {
     /// Every one of them.
-    pub const ALL: [MixedUfunc; 4] = [
+    pub const ALL: [MixedUfunc; 5] = [
         MixedUfunc::Divmod,
         MixedUfunc::Frexp,
         MixedUfunc::Modf,
         MixedUfunc::Ldexp,
+        MixedUfunc::Isnat,
     ];
 
     /// NumPy's name for this ufunc.
@@ -4285,6 +4571,7 @@ impl MixedUfunc {
             MixedUfunc::Frexp => "frexp",
             MixedUfunc::Modf => "modf",
             MixedUfunc::Ldexp => "ldexp",
+            MixedUfunc::Isnat => "isnat",
         }
     }
 
@@ -4292,14 +4579,14 @@ impl MixedUfunc {
     pub fn inputs(self) -> usize {
         match self {
             MixedUfunc::Divmod | MixedUfunc::Ldexp => 2,
-            MixedUfunc::Frexp | MixedUfunc::Modf => 1,
+            MixedUfunc::Frexp | MixedUfunc::Modf | MixedUfunc::Isnat => 1,
         }
     }
 
     /// The number of results.
     pub fn outputs(self) -> usize {
         match self {
-            MixedUfunc::Ldexp => 1,
+            MixedUfunc::Ldexp | MixedUfunc::Isnat => 1,
             _ => 2,
         }
     }
@@ -4318,6 +4605,9 @@ impl MixedUfunc {
                 .iter()
                 .flat_map(|&d| [vec![d, DType::I32, d], vec![d, DType::I64, d]])
                 .collect(),
+            MixedUfunc::Isnat => [DType::Datetime, DType::Timedelta]
+                .map(|of| vec![of(crate::datetime::TimeUnit::GENERIC), DType::Bool])
+                .to_vec(),
         }
     }
 
@@ -4417,7 +4707,9 @@ impl MixedUfunc {
         let mask = where_mask
             .map(|m| cast_to(m, DType::Bool)?.broadcast_to(&shape))
             .transpose()?;
-        if let Some(m) = &mask {
+        if let Some(m) = &mask
+            && self != MixedUfunc::Isnat
+        {
             // An operand that raises no error stands in for the ones that are not computed.
             let run = match self {
                 MixedUfunc::Divmod => Ufunc::FloorDivide
@@ -4455,6 +4747,7 @@ impl MixedUfunc {
             MixedUfunc::Frexp => frexp(&unary()?, None).map(|(m, e)| vec![m, e])?,
             MixedUfunc::Modf => modf(&unary()?, None).map(|(f, i)| vec![f, i])?,
             MixedUfunc::Ldexp => vec![ldexp(&args, None)?],
+            MixedUfunc::Isnat => vec![crate::datetime::isnat(&unary()?)?],
         };
         for (r, o) in results.iter().zip(out) {
             if let Some(o) = o
@@ -4625,10 +4918,12 @@ impl Gufunc {
         }
         let (name, signature) = (self.name(), self.signature());
         let others = [opts.dtype, opts.out().map(Array::dtype)];
-        for d in [a.dtype(), b.dtype()] {
-            d.number(name)?;
+        let given = [Some(a.dtype()), Some(b.dtype())];
+        for d in given.into_iter().chain(others).flatten() {
+            if d != DType::F128 {
+                d.number(name)?;
+            }
         }
-        crate::element::numbers_only(name, others)?;
         let [ca, cb, mut co] = self.core_dims(a.ndim(), b.ndim());
         for (i, (x, need)) in [(a, ca), (b, cb)].into_iter().enumerate() {
             if x.ndim() < need {
@@ -4742,6 +5037,12 @@ fn two_out_unary(
     is_frexp: bool,
 ) -> Result<(Array, Array)> {
     let d = a.dtype();
+    if d == DType::F128 && out.is_none() {
+        return match is_frexp {
+            true => crate::float128::frexp(a),
+            false => crate::float128::modf(a),
+        };
+    }
     d.number(if is_frexp { "frexp" } else { "modf" })?;
     if let Some((x, y)) = out {
         crate::element::numbers_only("out=", [Some(x.dtype()), Some(y.dtype())])?;

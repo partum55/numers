@@ -141,6 +141,8 @@ def register_as_ndarray(on=True):
 
 
 def _array_ufunc(self, ufunc, method, *inputs, **kwargs):
+    if not callable(ufunc):
+        raise TypeError(f"__array_ufunc__ needs a ufunc, not {type(ufunc).__name__!r}")
     if isinstance(ufunc, _ufunc):  # ``super()`` of a subclass with its own ``__array_ufunc__``
         # As NumPy's, which leaves an operand with an override of its own to that: no recursion.
         for x in (*inputs, *(kwargs.get("out") or ()), kwargs.get("where")):
@@ -187,7 +189,7 @@ def _array_function(self, func, types, args, kwargs):
 for _cls in _OURS:
     _cls.__array_ufunc__ = _array_ufunc
     _cls.__array_function__ = _array_function
-Array.__array_priority__ = 1.0  # scalars have NumPy's own, the lowest
+Array.__array_priority__ = 0.0  # scalars have NumPy's own, the lowest
 
 
 def _array_wrap(self, array, context=None, return_scalar=False):
@@ -196,7 +198,7 @@ def _array_wrap(self, array, context=None, return_scalar=False):
     out = asarray(array)
     if type(self) is not Array:
         out = out.view(type(self))
-    return out[()] if return_scalar and not out.ndim else out
+    return out[()] if return_scalar and type(self) is Array and not out.ndim else out
 
 
 Array.__array_wrap__ = _array_wrap

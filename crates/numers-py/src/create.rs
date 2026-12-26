@@ -93,6 +93,7 @@ pub fn _like(
         None => None,
     };
     let r = guard(py, kind, || match (kind, fill) {
+        ("empty", _) => create::empty_like(&x, dtype, order, shape.as_deref()),
         ("ones", _) => create::ones_like(&x, dtype, order, shape.as_deref()),
         ("full", Some(v)) => create::full_like(&x, v, dtype, order, shape.as_deref()),
         _ => create::zeros_like(&x, dtype, order, shape.as_deref()),
@@ -556,19 +557,25 @@ pub fn diag_indices_from(py: Python<'_>, arr: &Obj<'_>) -> PyResult<Py<PyAny>> {
 /// `bartlett`, `blackman`, `hamming`, `hanning`, `kaiser` windows of `m` points.
 #[pyfunction]
 #[pyo3(signature = (kind, m, beta=0.0))]
-pub fn _window(py: Python<'_>, kind: &str, m: f64, beta: f64) -> PyResult<Py<PyAny>> {
+pub fn _window(py: Python<'_>, kind: &str, m: &Obj<'_>, beta: f64) -> PyResult<Py<PyAny>> {
+    let quad = crate::scalar::float128_array(m)?.is_some();
+    let m: f64 = m.extract()?;
     if m.fract() != 0.0 {
         return Err(PyTypeError::new_err(format!(
             "the number of points must be whole, got {m}"
         )));
     }
     let m = m.max(0.0) as usize;
-    let r = guard(py, kind, || match kind {
-        "bartlett" => create::bartlett(m),
-        "blackman" => create::blackman(m),
-        "hamming" => create::hamming(m),
-        "hanning" => create::hanning(m),
-        _ => create::kaiser(m, beta),
+    let window = match kind {
+        "bartlett" => create::Window::Bartlett,
+        "blackman" => create::Window::Blackman,
+        "hamming" => create::Window::Hamming,
+        "hanning" => create::Window::Hanning,
+        _ => create::Window::Kaiser(beta),
+    };
+    let r = guard(py, kind, || match quad {
+        true => create::window_f128(window, m),
+        false => create::window(window, m),
     })?;
     new(py, r)
 }

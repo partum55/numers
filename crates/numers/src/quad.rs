@@ -34,7 +34,7 @@ pub struct f128(u128);
 
 /// The number nearest to `(sig + something below one) * 2^exp`, where `sticky` says the something
 /// is not zero. `sig` is below `2^126`, and holds at least 115 bits when `sticky` is set.
-fn round(neg: bool, sig: u128, exp: i32, sticky: bool) -> f128 {
+pub(crate) fn round(neg: bool, sig: u128, exp: i32, sticky: bool) -> f128 {
     let sign = if neg { SIGN } else { 0 };
     if sig == 0 {
         return f128(sign);
@@ -130,7 +130,7 @@ impl f128 {
     }
 
     /// `(sig, exp)` with a magnitude of `sig * 2^exp`, for a finite number.
-    fn parts(self) -> (u128, i32) {
+    pub(crate) fn parts(self) -> (u128, i32) {
         let field = (self.0 >> 112 & 0x7fff) as i32;
         match field {
             0 => (self.0 & MAN, MIN_EXP),
@@ -381,15 +381,19 @@ impl Div for f128 {
             a <<= 1;
             ea -= 1;
         }
-        // ponytail: long division, a bit a step; a reciprocal by Newton's method if it matters.
+        // Long division, 15 bits a step: `rest` is below `b`, and so below 2^113.
         let (mut quot, mut rest) = (1u128, a - b);
-        for _ in 0..115 {
-            rest <<= 1;
-            quot <<= 1;
-            if rest >= b {
+        let top = (b >> 64) as u64 + 1;
+        for bits in [15, 15, 15, 15, 15, 15, 15, 10] {
+            rest <<= bits;
+            // From the leading bits, and never too much; short by two at most.
+            let mut digit = u128::from((rest >> 64) as u64 / top);
+            rest -= digit * b;
+            while rest >= b {
                 rest -= b;
-                quot |= 1;
+                digit += 1;
             }
+            quot = quot << bits | digit;
         }
         round(neg, quot, ea - eb - 115, rest != 0)
     }

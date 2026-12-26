@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyString};
 
-use numers::{DType, ErrAction, ErrState, FloatMode, Formatter, PrintOptions, Scalar, Sign};
+use numers::{DType, Element, ErrAction, ErrState, FloatMode, Formatter, PrintOptions, Sign};
 
 use crate::convert::to_array;
 
@@ -143,7 +143,8 @@ pub fn printed(text: String) -> PyResult<String> {
 }
 
 /// NumPy's `formatter` dict for the dtypes that numers has: `all`, then `int_kind`, `float_kind` and
-/// `complex_kind`, then `bool`, `int`, `float` and `complexfloat`, the later ones first.
+/// `complex_kind`, then `bool`, `int`, `float`, `complexfloat`, `datetime`, `timedelta` and `numpystr`,
+/// the later ones first.
 fn formatter(d: &Bound<'_, PyDict>) -> PyResult<Formatter> {
     let find = |keys: &[&str]| -> PyResult<Option<Py<PyAny>>> {
         for k in keys {
@@ -157,16 +158,27 @@ fn formatter(d: &Bound<'_, PyDict>) -> PyResult<Formatter> {
     let of_int = find(&["int", "int_kind", "all"])?;
     let of_float = find(&["float", "float_kind", "all"])?;
     let of_complex = find(&["complexfloat", "complex_kind", "all"])?;
-    Ok(Formatter::new(move |x: Scalar| {
+    let of_datetime = find(&["datetime", "all"])?;
+    let of_timedelta = find(&["timedelta", "all"])?;
+    let of_text = find(&["numpystr", "str_kind", "all"])?;
+    Ok(Formatter::of_elements(move |x: &Element| {
         let f = match x.dtype() {
             DType::Bool => &of_bool,
+            DType::Datetime(_) => &of_datetime,
+            DType::Timedelta(_) => &of_timedelta,
+            d if d.is_text() => &of_text,
+            d if !d.is_numeric() => return None,
             d if d.is_float() => &of_float,
             d if d.is_complex() => &of_complex,
             _ => &of_int,
         };
         let f = f.as_ref()?;
         let word = Python::attach(|py| {
-            let word = f.bind(py).call1((crate::scalar::to_py(py, x)?,))?;
+            let a = x.to_array(x.dtype());
+            let a = a.map_err(|e| crate::error::to_py(py, e, "array2string"))?;
+            let word = f
+                .bind(py)
+                .call1((crate::scalar::element_to_py(py, a, None)?,))?;
             Ok(word.cast_into::<PyString>()?.to_string())
         });
         Some(word.unwrap_or_else(|e| {
@@ -174,6 +186,17 @@ fn formatter(d: &Bound<'_, PyDict>) -> PyResult<Formatter> {
             String::new()
         }))
     }))
+}
+
+thread_local! {
+    /// `override_repr=` of `set_printoptions`.
+    static REPR: std::cell::RefCell<Option<Py<PyAny>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The `repr` of an array by the function that `set_printoptions(override_repr=)` was given.
+pub fn override_repr(a: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let f = REPR.with_borrow(|f| f.as_ref().map(|f| f.clone_ref(a.py())));
+    f.map(|f| f.bind(a.py()).call1((a,))?.extract()).transpose()
 }
 
 /// The thread's print options as NumPy's `get_printoptions()` dict.
@@ -193,13 +216,14 @@ pub fn _get_printoptions(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     let formatter = FORMATTER.with_borrow(|f| f.as_ref().map(|f| f.clone_ref(py)));
     d.set_item("formatter", formatter)?;
     d.set_item("legacy", false)?;
-    d.set_item("override_repr", py.None())?;
+    let repr = REPR.with_borrow(|f| f.as_ref().map(|f| f.clone_ref(py)));
+    d.set_item("override_repr", repr)?;
     Ok(d)
 }
 
 /// Sets the given print options on this thread; `formatter` is reset if it is not given, as in NumPy.
 #[pyfunction]
-#[pyo3(signature = (precision=None, threshold=None, edgeitems=None, linewidth=None, suppress=None, nanstr=None, infstr=None, sign=None, floatmode=None, formatter=None))]
+#[pyo3(signature = (precision=None, threshold=None, edgeitems=None, linewidth=None, suppress=None, nanstr=None, infstr=None, sign=None, floatmode=None, formatter=None, override_repr=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn _set_printoptions(
     precision: Option<usize>,
@@ -212,6 +236,7 @@ pub fn _set_printoptions(
     sign: Option<&str>,
     floatmode: Option<&str>,
     formatter: Option<Bound<'_, PyDict>>,
+    override_repr: Option<Py<PyAny>>,
 ) -> PyResult<()> {
     let mut o: PrintOptions = numers::get_printoptions();
     o.precision = precision.unwrap_or(o.precision);
@@ -247,6 +272,7 @@ pub fn _set_printoptions(
             }
         };
     }
+    REPR.set(override_repr);
     o.formatter = formatter.as_ref().map(self::formatter).transpose()?;
     numers::set_printoptions(o);
     FORMATTER.set(formatter.map(Bound::unbind));

@@ -138,6 +138,9 @@ pub fn real_if_close(a: &Array, tol: f64) -> Result<Option<Array>> {
         let real = real_if_close(&a.to_native()?, tol)?;
         return real.map(|r| r.in_order_of(d)).transpose();
     }
+    if d == DType::F128 {
+        return Ok(None);
+    }
     d.numeric("real_if_close")?;
     if real_dtype(d).is_none() {
         return Ok(None);
@@ -186,6 +189,17 @@ pub fn real_if_close(a: &Array, tol: f64) -> Result<Option<Array>> {
 pub fn conj(a: &Array, out: Option<ArrayMut<'_>>) -> Result<Array> {
     let out = out.map(ArrayMut::get);
     let d = a.dtype();
+    if d == DType::F128 {
+        let copy = a.try_copy_with(crate::layout::CopyOrder::K)?;
+        let Some(o) = out else { return Ok(copy) };
+        crate::manip::copyto(
+            ArrayMut::alias(o),
+            &copy,
+            crate::dtype::Casting::SameKind,
+            None,
+        )?;
+        return Ok(o.clone());
+    }
     if !d.is_numeric() {
         return Err(Error::Type("cannot conjugate non-numeric dtype".into()));
     }
@@ -248,6 +262,9 @@ pub fn conj(a: &Array, out: Option<ArrayMut<'_>>) -> Result<Array> {
 /// `numpy.angle(a, deg)`: counterclockwise phase angle in `(-pi, pi]` (or degrees when `deg = true`).
 pub fn angle(a: &Array, deg: bool) -> Result<Array> {
     let d = a.dtype();
+    if d == DType::F128 {
+        return crate::float128_fn::angle(a, deg);
+    }
     d.numeric("angle")?;
     match d {
         // atan2 in float32 rounded to float16, then NumPy's `a *= 180/pi` in float16.
@@ -312,7 +329,9 @@ pub fn angle(a: &Array, deg: bool) -> Result<Array> {
 
 fn is_complex_or_real(a: &Array, want_real: bool) -> Result<Array> {
     let d = a.dtype();
-    d.numeric("iscomplex and isreal")?;
+    if d != DType::F128 {
+        d.numeric("iscomplex and isreal")?;
+    }
     match d {
         DType::C64 => a.map_unary(|z: Complex<f32>| RawBool::from((z.im == 0.0) == want_real)),
         DType::C128 => a.map_unary(|z: Complex<f64>| RawBool::from((z.im == 0.0) == want_real)),
@@ -355,6 +374,9 @@ pub fn isrealobj(a: &Array) -> bool {
 /// `uint16`; `complex128` for all other numeric types (`bool`, 32/64-bit ints, floats, `complex128`).
 pub fn sort_complex(a: &Array) -> Result<Array> {
     let d = a.dtype();
+    if d == DType::F128 {
+        return sort_complex(&a.astype(DType::C128)?);
+    }
     d.numeric("sort_complex")?;
     if a.ndim() == 0 {
         return Err(Error::AxisOutOfRange { axis: 0, ndim: 0 });

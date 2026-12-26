@@ -3,11 +3,115 @@
 //! straight between the buffers, where building a view per position cost far more than the copy.
 
 use crate::kernels::par;
-use crate::{Array, Error, MAX_NDIM, Result};
+use crate::{Array, Error, MAX_NDIM, Order, Result};
 
 /// Elements copied from which gathering on threads pays off: below, the copy is bound by memory
 /// and starting threads costs more than it saves.
 const GRAIN: usize = 1 << 18;
+
+/// Indices resolved and checked at a time: few enough for the first-level cache.
+const BATCH: usize = 512;
+
+/// `src.take(at, axis)` of this shape in one pass over the indices, negative ones counted from the
+/// end; `None` if one of them is out of range. For numbers in C order or 1-d.
+pub(crate) fn pick(src: &Array, axis: usize, at: &[i64], shape: &[usize]) -> Result<Option<Array>> {
+    let src = &src.with_width()?;
+    // SAFETY: `pick_into` writes every element, or fails and the array is dropped unread.
+    let out = unsafe { Array::uninit(src.dtype(), shape, Order::C)? };
+    Ok(pick_into(src, axis, at, &out).then_some(out))
+}
+
+/// [`pick`] into an array, which holds nothing useful where it returns false.
+fn pick_into(src: &Array, axis: usize, at: &[i64], out: &Array) -> bool {
+    let (shape, es) = (src.shape(), src.itemsize());
+    let len = shape[axis];
+    let outer: usize = shape[..axis].iter().product();
+    let tile = shape[axis + 1..].iter().product::<usize>() * es;
+    assert!(src.is_c_contiguous() || src.ndim() == 1);
+    assert!(out.is_c_contiguous() && out.is_writeable() && out.itemsize() == es);
+    assert!(out.len() * es == outer * at.len() * tile && !out.may_overlap(src));
+    if tile == 0 || at.is_empty() || outer == 0 {
+        return true;
+    }
+    let step = match src.ndim() {
+        1 => src.strides()[0],
+        _ => tile as isize,
+    };
+    // False for an index out of range among `at[from..to]`.
+    let run = |o: usize, from: usize, to: usize| -> bool {
+        // SAFETY: `o` is a place of the axes before `axis`, and `from..to` are places in `at`.
+        let (s, d) = unsafe {
+            (
+                src.as_ptr().cast_const().add(o * len * tile),
+                out.as_ptr().add((o * at.len() + from) * tile),
+            )
+        };
+        let at = &at[from..to];
+        // SAFETY: `s` is where the axis starts, with `len` tiles that lie `step` apart; `d` has
+        // room for a tile for each index. The two arrays do not overlap.
+        super::walk::simd(
+            #[inline(always)]
+            || unsafe {
+                match tile {
+                    1 => tiles::<1>(s, step, len, at, d, tile),
+                    2 => tiles::<2>(s, step, len, at, d, tile),
+                    4 => tiles::<4>(s, step, len, at, d, tile),
+                    8 => tiles::<8>(s, step, len, at, d, tile),
+                    16 => tiles::<16>(s, step, len, at, d, tile),
+                    _ => tiles::<0>(s, step, len, at, d, tile),
+                }
+            },
+        )
+    };
+    let grain = GRAIN.div_ceil(tile.div_ceil(es));
+    if outer == 1 {
+        // Elements from all over the array fill the cache that the threads of a core share.
+        let _cores = (tile == es).then(par::OnCores::only);
+        return par::map_pieces(at.len(), grain, |from, to| run(0, from, to))
+            .into_iter()
+            .all(|ok| ok);
+    }
+    par::map_pieces(outer, grain.div_ceil(at.len()), |from, to| {
+        (from..to).all(|o| run(o, 0, at.len()))
+    })
+    .into_iter()
+    .all(|ok| ok)
+}
+
+/// Copies the tile of `size` bytes at each index of `at`, `step` bytes apart from `src` on, to
+/// `dst`, one after the other; false if an index is out of range. `N` is as in [`copy_elem`].
+///
+/// # Safety
+/// `len` tiles are valid at `src`, `at.len()` at `dst` for writes, and they do not overlap.
+#[inline(always)]
+unsafe fn tiles<const N: usize>(
+    src: *const u8,
+    step: isize,
+    len: usize,
+    at: &[i64],
+    mut dst: *mut u8,
+    size: usize,
+) -> bool {
+    let mut places = [0usize; BATCH];
+    for at in at.chunks(BATCH) {
+        let mut out_of_range = false;
+        for (p, &i) in places.iter_mut().zip(at) {
+            *p = (if i < 0 { i.wrapping_add(len as i64) } else { i }) as u64 as usize;
+            out_of_range |= *p >= len;
+        }
+        if out_of_range {
+            return false;
+        }
+        for &p in &places[..at.len()] {
+            // SAFETY: `p` is below `len`, and `dst` moves on by one tile for each index.
+            unsafe {
+                copy_elem::<N>(src.offset(p as isize * step), dst, size);
+                dst = dst.add(size);
+            }
+        }
+    }
+    true
+}
 
 /// Coordinates along one axis, each below `below`.
 pub(crate) struct Coords {
@@ -370,11 +474,26 @@ fn split(
     )
 }
 
+/// [`gather`] to a new array of `shape`, which has elements.
+pub(crate) fn gathered(
+    src: &Array,
+    coords: &[Coords],
+    shape: &[usize],
+    block: &[usize],
+    insert: usize,
+) -> Result<Array> {
+    let src = &src.with_width()?;
+    // SAFETY: `gather` writes every element, or fails and the array is dropped unread.
+    let out = unsafe { Array::uninit(src.dtype(), shape, Order::C)? };
+    gather(src, coords, &out, block, insert)?;
+    Ok(out)
+}
+
 /// Advanced-index gather. `src` has `coords.len()` leading axes that `coords` pick from (one
 /// array of `count` coordinates per axis) and then the tail axes. `dst` has the tail axes with the
 /// `count` positions as a block of axes in C order inserted after the first `insert` of them:
 /// `dst[t0.., m.., t1..] = src[coords[..][m], t0.., t1..]`.
-pub(crate) fn gather(
+fn gather(
     src: &Array,
     coords: &[Coords],
     dst: &Array,
@@ -499,7 +618,7 @@ pub(crate) fn scatter(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DType, Order};
+    use crate::DType;
 
     fn c(pos: Vec<usize>, below: usize) -> Coords {
         Coords::new(pos, below).unwrap()

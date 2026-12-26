@@ -172,7 +172,34 @@ fn parse<'py>(
 }
 
 /// The Python objects of the operands: those given, where the iterator uses them as they are.
-fn operands(py: Python<'_>, it: &NdIter, given: &[Obj<'_>]) -> PyResult<Vec<Py<PyArray>>> {
+/// The class of an array that the iterator allocates as operand `i`: that of the operand with the
+/// highest `__array_priority__`. `None` for a plain array, or with the flag `no_subtype`.
+fn subtype<'py>(
+    given: &[Obj<'py>],
+    op_flags: Option<&Obj<'py>>,
+    i: usize,
+) -> PyResult<Option<Obj<'py>>> {
+    let mut best: Option<(f64, Obj<'py>)> = None;
+    for o in given.iter().filter(|o| crate::ufunc::has_wrap(o)) {
+        let priority = o.getattr("__array_priority__").and_then(|p| p.extract())?;
+        if o.is_instance_of::<PyArray>() && best.as_ref().is_none_or(|b| priority > b.0) {
+            best = Some((priority, o.get_type().into_any()));
+        }
+    }
+    let Some((_, kind)) = best else {
+        return Ok(None);
+    };
+    let flags = op_flags.map(|f| f.get_item(i)).transpose()?;
+    let plain = flags.is_some_and(|f| f.contains("no_subtype").unwrap_or(false));
+    Ok((!plain).then_some(kind))
+}
+
+fn operands(
+    py: Python<'_>,
+    it: &NdIter,
+    given: &[Obj<'_>],
+    op_flags: Option<&Obj<'_>>,
+) -> PyResult<Vec<Py<PyArray>>> {
     (0..it.nop())
         .map(|i| {
             let used = it.operand(i);
@@ -188,6 +215,20 @@ fn operands(py: Python<'_>, it: &NdIter, given: &[Obj<'_>]) -> PyResult<Vec<Py<P
                 && same(&a.borrow().inner)
             {
                 return Ok(a.clone().unbind());
+            }
+            if obj.is_none()
+                && let Some(kind) = subtype(given, op_flags, i)?
+            {
+                let made = Bound::new(py, PyArray::new(used.clone()))?;
+                return match made.call_method1("view", (kind,)) {
+                    Ok(v) if v.getattr("ndim")?.extract::<usize>()? == used.ndim() => {
+                        Ok(v.cast_into::<PyArray>()?.unbind())
+                    }
+                    _ => Err(PyRuntimeError::new_err(
+                        "Iterator automatic output has an array subtype which changed the \
+                         dimensions of the output",
+                    )),
+                };
             }
             // Memory of another library stays alive through its object.
             let base = (!obj.is_none() && !obj.is_instance_of::<PyArray>()).then_some(obj);
@@ -327,7 +368,7 @@ impl PyNdIter {
         }
         options.shape = itershape.map(axis_list).transpose()?;
         let it = guard(py, "nditer", move || crate::ffi::nditer(specs, &options))?;
-        let ops = operands(py, &it, &objects)?;
+        let ops = operands(py, &it, &objects, op_flags)?;
         let levels = Py::new(py, Levels(it.into()))?;
         Ok(PyNdIter {
             levels,
@@ -387,7 +428,8 @@ impl PyNdIter {
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
-        slf.read(slf.py(), |_| Ok(()))?;
+        slf.read(slf.py(), |_| Ok(()))
+            .map_err(|_| PyRuntimeError::new_err("operation on non-initialized iterator"))?;
         Ok(slf)
     }
 
@@ -606,7 +648,12 @@ pub fn nested_iters<'py>(
     let all = guard(py, "nested_iters", move || {
         crate::ffi::nested_iters(specs, &axes, &options)
     })?;
-    let ops = operands(py, all.level(0).map_err(|e| err(py, e))?, &objects)?;
+    let ops = operands(
+        py,
+        all.level(0).map_err(|e| err(py, e))?,
+        &objects,
+        op_flags,
+    )?;
     let depth = all.depth();
     let levels = Py::new(py, Levels(all))?;
     let iters = (0..depth)

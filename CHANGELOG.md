@@ -6,6 +6,91 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-26
+
+numers 2.1.0 is faster and closer to NumPy: every failure of NumPy's own test suite that had no explanation is fixed or
+listed with its reason, and `float128` has the elementary functions and the functions of whole arrays. On the README's
+benchmark numers runs at 1.44x NumPy's speed on average (geometric mean of 3,438 timings); on one and the same machine
+the code measured for 2.0.0 gave 1.12x and the speed work of 2.1.0 1.45x. The
+[README](https://github.com/partum55/numers/blob/main/README.md#benchmarks) has the details.
+
+### Changed
+
+- Many functions that were slower than NumPy's are faster, on one thread and on several:
+  - matrix products, `inv`, `solve`, `det`, `cholesky`, `qr`, `eigh` and `eigvalsh` from about 200x200 on share their
+    work between the threads better; `matmul` of two vectors uses threads;
+  - `cumsum` and `cumprod`, operations of arrays of different dtypes (a mask times floats, integers plus floats),
+    `sum(axis=1)` and `trace`;
+  - every call on small arrays does less besides its work: ufuncs, slices, `ravel`, `reshape`, `take`, `a[idx]`,
+    `concatenate`, `tolist`, `tobytes`, reductions of a whole array;
+  - copies of transposed arrays and of columns, and so `ascontiguousarray`, `asfortranarray`, `column_stack`,
+    `dstack` and `c_`; `add.at`;
+  - `sort`, `partition` and `argpartition` of `float64` and `int64` with AVX-512, also on threads, `unique`, `argmax`,
+    `argmin`, `lexsort`, `bincount`, `ravel_multi_index`, `unravel_index`;
+  - arithmetic, comparisons, sums and unit casts of dates, `datetime_as_string`, `busday_offset`, `numers.strings`,
+    `divmod`, `//`, `%` and `fmod` of floats;
+  - `numers.random`: every distribution that draws floats, `integers`, `binomial`, and all of the legacy
+    `RandomState`. The numbers drawn for a seed are the same.
+- `empty`, `empty_like` and Rust's `Array::empty` no longer fill numbers, dates and raw bytes with zeros: as in NumPy,
+  an element holds whatever its memory held before, until it is written. Text and records are still zeros.
+- With several threads, matrix decompositions of 192x192 and larger may differ from before in the last digits, as
+  they already did from one machine to another.
+- On processors whose cores run two threads each, a matrix product, a decomposition and `a[indices]` take one thread
+  per core instead of two, which slowed each other down. `NUMERS_NUM_THREADS` still sets the number for everything.
+- `argpartition` puts the elements on each side of `kth` in another order than before.
+- In Rust, two types grew, so code that names all of their parts has to be adapted: `io_text::GenFromTxt` has new
+  fields (end a literal with `..GenFromTxt::default()`; it is no longer `UnwindSafe`), and `MixedUfunc` has the variant
+  `Isnat`, which makes `MixedUfunc::ALL` longer.
+- `numers::layout::INLINE_NDIM` is 4 instead of 8: arrays of up to 4 dimensions keep their shape without an
+  allocation, and an `Array` takes 128 bytes instead of 256.
+
+### Added
+
+- The elementary functions, `power`, `fmod`, `divmod`, `frexp`, `clip` and the other ufuncs, `accumulate`, `reduceat` and
+  `at` of `float128`, and the functions of whole arrays in it: products, norms, `cumsum`, `linspace`, `arange`, `sort`
+  based functions, `nan*`, `median` and the other quantiles, `histogram`, `cov`, `convolve`, `gradient`,
+  `polyval`, `pad`, set operations and `numers.testing`. Python integers of any size go into it.
+- `genfromtxt` takes `usemask`, `defaultfmt`, `autostrip`, `replace_space`, `deletechars`, `max_rows`, columns of fixed
+  widths, and converters with structured dtypes and by name.
+- `usemask=True` in `numers.lib.recfunctions`: `merge_arrays`, `append_fields`, `stack_arrays`, `join_by`.
+- `signature=` of a ufunc takes several dtypes, and `frompyfunc` gives a ufunc with
+  `reduce`, `at` and the other methods.
+- Subclasses of `numers.Array` are kept as in NumPy, through `__array_finalize__` and `__array_wrap__`. The methods of
+  ufuncs hand a call over to `__array_ufunc__`, and `sum`, `max` and similar call a method that a subclass wrote with
+  only the arguments given.
+- `datetime_as_string(timezone=)` takes `'local'` and `tzinfo` objects.
+- `set_printoptions(override_repr=)`, `load(max_header_size=)`, pickling without copying (protocol 5), `tril` and
+  `triu` of strings, dates and records, and `encode`/`decode` of `numers.strings` with every codec of Python.
+
+### Fixed
+
+- `Generator.choice(p=)` draws NumPy's numbers for the same seed; with `replace=False` it drew others.
+- Complex `log` near the unit circle, `arcsin`, `arcsinh` and their relatives lost digits; complex `power` gave `inf`
+  where NumPy gives `nan`.
+- Indexing with an empty array next to other index arrays put its axes in the wrong place.
+- `einsum` adds long sums pairwise and rounds `float16` once, and returns a view where NumPy does.
+- `fft` of prime lengths is more exact.
+- `loadtxt(max_rows=)` leaves the rest of an open file for the next call, and `load` can be called again on a stream
+  with several arrays.
+- Writing into an unaligned field of a packed record changes the record.
+- `isin` of `int64` with `uint64` compares exactly instead of as `float64`.
+- `"today"` is the local date, as in NumPy.
+- Copies, sorts and joins of text fields without width (`S0`, `U0`) read memory that was not theirs and could crash.
+- `np.str_("a") + array` raised `TypeError`; `==` of records leaves an object with a higher `__array_priority__` or
+  `__array_ufunc__ = None` to compare itself.
+- `union1d` and the other set operations of times raised `ValueError`.
+- `datetime_as_string` writes units whose count does not fit 64 bits; `complex64(1j, 1j)` is an error.
+- `array(memmap, subok=True)` raised `TypeError`; `structured_to_unstructured` of a `recarray` gives a `recarray`.
+- `polyval` of a masked array keeps the mask, and `numers.testing` puts `err_msg` after the header, as in NumPy.
+- `isnat` is a ufunc, and `diag` of a matrix is a read-only view, as in NumPy.
+- `any`, `max`, `sum` and the other reductions of a subclass go through its `__array_ufunc__`, and functions of several
+  arrays give the class with the highest `__array_priority__`.
+- Many errors and warnings have NumPy's type, order and text, among them those of `bool` given as a size or an axis,
+  of buffers, DLPack and `__array__`.
+- `trace` warns about an overflow and rounds as NumPy's does.
+- A slice with bounds that do not fit in 64 bits is clipped, as in NumPy, instead of an `OverflowError`.
+- `squeeze` of an array without axes of length 1 gives the array itself, as in NumPy.
+
 ## [2.0.0] - 2026-12-24
 
 numers 2.0.0 closes a soundness hole in the Rust library, which changes how Rust code writes into arrays; the
@@ -620,7 +705,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/partum55/numers/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/partum55/numers/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/partum55/numers/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/partum55/numers/compare/v1.0.0-rc.4...v1.0.0

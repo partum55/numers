@@ -26,6 +26,8 @@ const MEXP: usize = 19937;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mt19937 {
     key: [u32; N],
+    /// What the draws give for each word of `key`.
+    draws: [u32; N],
     pos: usize,
     /// What it was seeded from; `None` after legacy seeding, as in NumPy.
     pub seed_seq: Option<SeedSequence>,
@@ -37,12 +39,8 @@ impl Mt19937 {
         let mut key = [0; N];
         key.copy_from_slice(&seed_seq.generate_state_u32(N));
         key[0] = 0x8000_0000; // the most significant bit assures a non-zero state
-        Self {
-            key,
-            // NumPy starts at the last word, not past it.
-            pos: N - 1,
-            seed_seq: Some(seed_seq),
-        }
+        // NumPy starts at the last word, not past it.
+        Self::with_key(key, N - 1, Some(seed_seq))
     }
 
     /// `numpy.random.MT19937(seed)`.
@@ -59,11 +57,7 @@ impl Mt19937 {
                 .wrapping_mul(prev ^ (prev >> 30))
                 .wrapping_add(i as u32);
         }
-        Self {
-            key,
-            pos: N,
-            seed_seq: None,
-        }
+        Self::with_key(key, N, None)
     }
 
     /// The legacy seeding of `numpy.random.seed([..])` (`init_by_array`); `seed` must not be empty.
@@ -91,6 +85,7 @@ impl Mt19937 {
             mix(1_566_083_941, &|i| (i as u32).wrapping_neg());
         }
         mt.key[0] = 0x8000_0000;
+        mt.draws = tempered(&mt.key);
         Ok(mt)
     }
 
@@ -133,8 +128,17 @@ impl Mt19937 {
         let key = key
             .try_into()
             .map_err(|_| Error::Value("state key must have 624 words".into()))?;
-        (self.key, self.pos) = (key, pos);
+        (self.key, self.pos, self.draws) = (key, pos, tempered(&key));
         Ok(())
+    }
+
+    fn with_key(key: [u32; N], pos: usize, seed_seq: Option<SeedSequence>) -> Self {
+        Self {
+            key,
+            draws: tempered(&key),
+            pos,
+            seed_seq,
+        }
     }
 
     /// The recurrence for word `i`.
@@ -146,35 +150,64 @@ impl Mt19937 {
         key[i] = key[mid] ^ (y >> 1) ^ ((y & 1).wrapping_neg() & 0x9908_b0df);
     }
 
+    /// The next 624 words.
+    #[cold]
+    fn refill(&mut self) {
+        let old = self.key;
+        let twisted = |mid: u32, a: u32, b: u32| {
+            let y = (a & 0x8000_0000) | (b & 0x7fff_ffff);
+            mid ^ (y >> 1) ^ ((y & 1).wrapping_neg() & 0x9908_b0df)
+        };
+        crate::kernels::walk::simd(
+            #[inline(always)]
+            || {
+                // As `twist` for one word after another, in runs of words that do not need each
+                // other, so that the compiler takes many at a time.
+                for (i, new) in self.key[..N - M].iter_mut().enumerate() {
+                    *new = twisted(old[i + M], old[i], old[i + 1]);
+                }
+                let mut from = N - M;
+                while from < N - 1 {
+                    let to = (from + (N - M)).min(N - 1);
+                    let (before, new) = self.key.split_at_mut(from);
+                    let mid = &before[from - (N - M)..];
+                    let (a, b) = (&old[from..to], &old[from + 1..to + 1]);
+                    for (((new, &mid), &a), &b) in new.iter_mut().zip(mid).zip(a).zip(b) {
+                        *new = twisted(mid, a, b);
+                    }
+                    from = to;
+                }
+                self.key[N - 1] = twisted(self.key[M - 1], old[N - 1], self.key[0]);
+            },
+        );
+        self.draws = tempered(&self.key);
+        self.pos = 0;
+    }
+
     /// The next 32 random bits.
-    #[inline]
+    #[inline(always)]
     pub fn next_u32(&mut self) -> u32 {
         if self.pos >= N {
-            for i in 0..N {
-                Self::twist(&mut self.key, i);
-            }
-            self.pos = 0;
+            self.refill();
         }
-        let mut y = self.key[self.pos];
+        let y = self.draws[self.pos];
         self.pos += 1;
-        y ^= y >> 11;
-        y ^= (y << 7) & 0x9d2c_5680;
-        y ^= (y << 15) & 0xefc6_0000;
-        y ^ (y >> 18)
+        y
     }
 
     /// Two draws, the first one in the high half.
-    #[inline]
+    #[inline(always)]
     pub fn next_u64(&mut self) -> u64 {
         let high = u64::from(self.next_u32());
         high << 32 | u64::from(self.next_u32())
     }
 
     /// `[0.0, 1.0)` with 53 bits from two draws.
-    #[inline]
+    #[inline(always)]
     pub fn next_f64(&mut self) -> f64 {
+        // The upper 27 and 26 bits, one after the other.
         let (a, b) = (self.next_u32() >> 5, self.next_u32() >> 6);
-        (f64::from(a) * 67_108_864.0 + f64::from(b)) / 9_007_199_254_740_992.0
+        crate::random::unit_f64((u64::from(a) << 26 | u64::from(b)) << 11)
     }
 
     /// A raw output, as `random_raw` gives it: 32 bits.
@@ -207,8 +240,26 @@ impl Mt19937 {
                 }
             }
         }
+        acc.draws = tempered(&acc.key);
         *self = acc;
     }
+}
+
+/// What each word of the state gives when it is drawn.
+fn tempered(key: &[u32; N]) -> [u32; N] {
+    crate::kernels::walk::simd(
+        #[inline(always)]
+        || {
+            let mut draws = *key;
+            for y in &mut draws {
+                *y ^= *y >> 11;
+                *y ^= (*y << 7) & 0x9d2c_5680;
+                *y ^= (*y << 15) & 0xefc6_0000;
+                *y ^= *y >> 18;
+            }
+            draws
+        },
+    )
 }
 
 /// `x**(2**128)` modulo the characteristic polynomial, 32 coefficients a word.

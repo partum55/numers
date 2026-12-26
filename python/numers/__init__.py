@@ -30,7 +30,7 @@ from ._indexing import (argwhere, bincount, copyto, extract, fill_diagonal, flat
                        pad, place, put_along_axis, putmask, ravel_multi_index, select, setdiff1d, setxor1d,
                        take_along_axis, union1d, unique, unique_all, unique_counts, unique_inverse, unique_values,
                        unpackbits, unravel_index)
-from ._misc import (apply_along_axis, apply_over_axes, base_repr, binary_repr, can_cast, finfo, format_float_positional,
+from ._misc import (_CopyMode, _NoValue, apply_along_axis, apply_over_axes, base_repr, binary_repr, can_cast, finfo, format_float_positional,
                     format_float_scientific, frompyfunc, iinfo, isdtype, isfortran, isscalar, issubdtype, iterable, ndenumerate,
                     ndindex, promote_types, result_type, vectorize)
 from ._types import ScalarType, common_type, mintypecode, sctypeDict, typecodes, typename
@@ -44,8 +44,7 @@ from ._numers import (Array, __version__, arange, dtype, empty, from_dlpack, ful
 from ._scalars import (bool, bytes_, character, complex64, complex128, complexfloating, datetime64, flexible, float16,
                        float32, float64, float128, floating, generic, inexact, int8, int16, int32, int64, integer, number,
                        signedinteger, str_, timedelta64, uint8, uint16, uint32, uint64, unsignedinteger, void)
-from ._datetime import (busday_count, busday_offset, busdaycalendar, datetime_as_string, datetime_data, is_busday,
-                        isnat)
+from ._datetime import (busday_count, busday_offset, busdaycalendar, datetime_as_string, datetime_data, is_busday)
 from ._info import info
 from ._interop import register_as_ndarray
 from ._numers import flatiter
@@ -76,8 +75,6 @@ acos, acosh, asin, asinh, atan, atanh, atan2, pow = arccos, arccosh, arcsin, arc
 bitwise_invert, bitwise_left_shift, bitwise_right_shift = invert, left_shift, right_shift
 true_divide = divide
 _errcall = None
-# NumPy's marker for an argument that was not given.
-_NoValue = type("_NoValueType", (), {"__repr__": lambda self: "<no value>"})()
 
 newaxis = None
 little_endian = _sys.byteorder == "little"
@@ -132,6 +129,8 @@ def _subclass(a, dtype, copy, order, ndmin, ndmax):
     data = _numers._asarray(a, dtype, copy, order, ndmin, ndmax)
     if data.dtype == a.dtype and data.shape == a.shape and data.strides == a.strides and shares_memory(data, a):
         return a
+    if isinstance(a, _numers.memmap):
+        return data  # a copy is in memory, not in the file
     through = getattr(type(a), "_numers_array", None)
     return data.view(type(a)) if through is None else through(a, data)
 
@@ -144,11 +143,16 @@ def ascontiguousarray(a, dtype=None, *, like=None):
     return out.reshape(1) if out.ndim == 0 else out
 
 
-def _reconstruct(shape, typestr, data):
+def _reconstruct(shape, typestr, data, order="C"):
     """Unpickles an ``Array``."""
     if isinstance(data, list):  # variable-width strings, whose bytes mean nothing apart
         return array(data, dtype=typestr).reshape(shape)
-    return _numers._frombytes(data, typestr, shape)
+    if isinstance(data, bytes):
+        a = _numers._frombytes(data, typestr, shape if order == "C" else shape[::-1])
+        return a if order == "C" else a.T
+    # A buffer of pickle protocol 5, whose memory the array uses.
+    data = data.raw() if hasattr(data, "raw") else data
+    return frombuffer(data, typestr).reshape(shape, order=order) if memoryview(data).nbytes else empty(shape, typestr, order)
 
 
 def __getattr__(name):

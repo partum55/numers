@@ -70,7 +70,8 @@ def test_attributes(name):
     ours, theirs = getattr(nr, name), getattr(np, name)
     for attr in ("nin", "nout", "nargs", "identity", "signature", "__name__", "__qualname__"):
         assert getattr(ours, attr) == getattr(theirs, attr) or theirs.identity != theirs.identity
-    wanted = {t for t in theirs.types if not set(t) & set("gGOMmpPqQ")}
+    times = "" if name == "isnat" else "Mm"  # the only ufunc that lists its loops of times
+    wanted = {t for t in theirs.types if not set(t) & set("gGOpPqQ" + times)}
     assert {t for t in ours.types if not set(t) & set("pPqQ")} == wanted
     assert ours.ntypes == len(ours.types) and pickle.loads(pickle.dumps(ours)) is ours
     assert list(inspect.signature(ours).parameters)[-4:] == list(inspect.signature(theirs).parameters)[-4:]

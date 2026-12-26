@@ -10,7 +10,6 @@ import warnings
 
 from . import _numers as _n
 from . import linalg
-from ._config import get_printoptions, printoptions
 from ._misc import isscalar
 from ._products import dot
 from ._scalars import generic
@@ -92,6 +91,14 @@ class matrix(_Array):
             out = _m(out)
         return out if cls is matrix else _Array.view(out, cls)
 
+    def __array_finalize__(self, obj):
+        # An array seen as a matrix is 2-D at once; what comes of a matrix gets its shape from the methods.
+        if self.ndim != 2 and not isinstance(obj, matrix):
+            shape = tuple(x for x in self.shape if x > 1) if self.ndim > 2 else self.shape
+            if len(shape) > 2:
+                raise ValueError("shape too large to be a matrix.")
+            self._set_shape((1,) * (2 - len(shape)) + shape)
+
     def __getitem__(self, index):
         out = _Array.__getitem__(self, index)
         if not isinstance(out, _Array):
@@ -101,7 +108,12 @@ class matrix(_Array):
         if out.ndim == 1:  # a column if the second index picked one, else a row
             column = hasattr(index, "__len__") and len(index) > 1 and isscalar(index[1])
             out = out.reshape((out.size, 1) if column else (1, out.size))
-        return _Array.view(out, matrix)
+        if isinstance(out, matrix):
+            return out
+        shape, out = out.shape, _Array.view(out, matrix)
+        if out.shape != shape:  # `x[None]` stays 3-D
+            out._set_shape(shape)
+        return out
 
     def __setitem__(self, index, value):
         # As NumPy, a view is assigned through ``__getitem__``, so a column takes an (n, 1) value.
@@ -116,12 +128,6 @@ class matrix(_Array):
 
     def __reduce__(self):
         return _m, (self.A,)
-
-    def __repr__(self):
-        # As array's, one character narrower for the longer name.
-        with printoptions(linewidth=get_printoptions()["linewidth"] - 1):
-            text = _Array.__repr__(self)
-        return "matrix" + text.removeprefix("array").replace("\n", "\n ")
 
     def __mul__(self, other):
         if isinstance(other, (_Array, list, tuple)):
@@ -264,6 +270,7 @@ class matrix(_Array):
     astype.__doc__ = _Array.astype.__doc__
 
     __numers_wrap__ = staticmethod(_m)  # for the results of ufuncs
+    _numers_own = True  # makes its results itself: see `derived_class` in Rust
 
 
 builtins_type = type  # ``view`` has a parameter named ``type``
@@ -359,28 +366,46 @@ def _fields(*which):
         parts = [_m(x) if i in which else x for i, x in enumerate(out)]
         return type(out)(*parts) if hasattr(out, "_fields") else tuple(parts)
 
+    made.which = which
     return made
 
 
+def _of_class(of, out, which):
+    """The results ``out`` as arrays of the class of ``of``: of a tuple those in ``which``."""
+    if which is None or not isinstance(out, tuple):
+        return _n._kept(of, out)
+    parts = [_n._kept(of, x) if i in which else x for i, x in enumerate(out)]
+    return type(out)(*parts) if hasattr(out, "_fields") else tuple(parts)
+
+
 # The functions that give a matrix for a matrix in NumPy, beside the ufuncs and the methods of ``Array``.
-_SAME = ("angle append apply_along_axis array_split cumulative_prod cumulative_sum delete diagflat diff dot "
-         "empty_like fix flip fliplr flipud full_like gradient hsplit inner insert isclose isneginf isposinf isreal "
+_SAME = ("angle apply_along_axis array_split cumulative_prod cumulative_sum delete diagflat diff dot "
+         "empty_like fix flip fliplr flipud full_like gradient hsplit inner isclose isneginf isposinf isreal "
          "kron moveaxis nan_to_num nancumprod nancumsum nanpercentile nanquantile ones_like percentile piecewise "
-         "ptp quantile real_if_close roll rollaxis rot90 split take_along_axis tile trim_zeros unstack vsplit zeros_like")
+         "ptp quantile real_if_close roll rollaxis rot90 split tile trim_zeros unstack vsplit zeros_like")
 _JOINS = "block column_stack concat concatenate hstack vstack"
+# Those that give a scalar, not an array without axes, for an array of a program's own class.
+_SCALAR = {"argmax", "argmin", "inner", "nanargmax", "nanargmin", "nanpercentile", "nanquantile", "percentile",
+           "quantile", "trace"}
 _ALONG = "average median nanargmax nanargmin nanmax nanmean nanmedian nanmin nanprod nanstd nansum nanvar"
 
 
-def _keeping(function, made=_same, of=slice(None), joins=False):
-    """``function``, its result made by ``made`` when an argument among ``of`` is a matrix (or, if it ``joins``, a
-    sequence with one in it)."""
+def _keeping(function, made=_same, first=0, last=sys.maxsize, joins=False, derived=False):
+    """``function``, its result made by ``made`` when an argument from ``first`` up to ``last`` is a matrix (or, if
+    it ``joins``, a sequence with one in it), or of the class of an argument that a program ``derived`` from ``Array``."""
+    scalar = function.__name__ in _SCALAR
+
     @functools.wraps(function)
     def keeping(*args, **kwargs):
         out = function(*args, **kwargs)
-        for a in (*args, *kwargs.values())[of]:
-            if isinstance(a, matrix) or joins and type(a) in (tuple, list) and any(isinstance(x, matrix) for x in a):
-                return out if kwargs.get("subok") is False else made(out, args, kwargs)
-        return out
+        of = _n._holder(matrix, args, kwargs, first, last, joins)
+        if of is None or kwargs.get("subok") is False:
+            return out
+        if isinstance(of, matrix):
+            return out if derived else made(out, args, kwargs)
+        if out is kwargs.get("out") or scalar and not isinstance(out, _Array):
+            return out
+        return _of_class(of, out, getattr(made, "which", None))
 
     return keeping
 
@@ -391,11 +416,18 @@ def _keep_matrices(numers):
     table = [(numers, name, {}) for name in _SAME.split()]
     table += [(numers, name, {"joins": True}) for name in _JOINS.split()]
     table += [(numers, name, {"made": _along(1)}) for name in _ALONG.split()]
-    table += [(numers, "trapezoid", {"made": _along(3, -1)})]
+    table += [(numers, "trapezoid", {"made": _along(3, -1)}), (numers, "append", {"joins": True})]
+    table += [(numers, name, {"derived": True}) for name in ["diag", "i0", "ix_", "setdiff1d", "unique", "unique_values"]]
+    table += [(numers, name, {"derived": True, "last": 2}) for name in ("geomspace", "linspace", "logspace")]
+    table += [(numers, name, {"last": 1}) for name in ("insert", "take_along_axis")]
+    table += [(numers, "resize", {"derived": True, "joins": True})]
+    table += [(numers, name, {}) for name in ["ediff1d", "meshgrid", "packbits", "unpackbits"]]
+    table += [(numers, "extract", {"derived": True, "first": 1}), (numers, "polyval", {"first": 1}),
+              (linear, "matrix_transpose", {})]
     table += [(linear, name, {}) for name in ("cholesky", "inv", "matmul", "matrix_power", "pinv")]
     table += [(linear, "multi_dot", {"joins": True}),
-              (linear, "solve", {"of": slice(1, 2)}),  # as ``b``
-              (linear, "lstsq", {"made": _fields(0, 1), "of": slice(1, 2)}),
+              (linear, "solve", {"first": 1, "last": 2}),  # as ``b``
+              (linear, "lstsq", {"made": _fields(0, 1), "first": 1, "last": 2}),
               (linear, "qr", {"made": _fields(0, 1)}),
               (linear, "svd", {"made": _fields(0, 2)}),
               (linear, "eig", {"made": _fields(1)}),
@@ -407,3 +439,5 @@ def _keep_matrices(numers):
             made[function] = _keeping(function, **how)
             made[function].__module__ = namespace["__name__"]  # pickled by this name
         namespace[name] = made[function]
+    vectorize = numers["vectorize"]
+    vectorize.__call__ = _keeping(vectorize.__call__, first=1)

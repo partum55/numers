@@ -125,6 +125,8 @@ def _wrap(cls, a):
 class recarray(_Array):
     """An array of records whose fields are also attributes: ``r.x`` is ``r['x']``."""
 
+    _numers_own = True  # makes its results itself: see `derived_class` in Rust
+
     def __new__(cls, shape, dtype=None, buf=None, offset=0, strides=None, formats=None, names=None, titles=None,
                 byteorder=None, aligned=False, order="C"):
         descr = _dtype(dtype) if dtype is not None else format_parser(formats, names, titles, aligned,

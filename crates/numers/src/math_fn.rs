@@ -14,6 +14,7 @@ use crate::datetime::{NAT, TimeUnit};
 use crate::dtype::{Casting, DType, INTP, can_cast, promote_types};
 use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
+use crate::float128_fn;
 use crate::half::{f16, narrow, widen};
 use crate::kernels::complex::Complex;
 use crate::kernels::element::{Element, Float, Number, RawBool};
@@ -105,6 +106,9 @@ pub fn round(a: &Array, decimals: i32) -> Result<Array> {
 
 fn rounded(a: &Array, decimals: i32) -> Result<Array> {
     let dtype = a.dtype();
+    if dtype == DType::F128 {
+        return float128_fn::round(a, decimals);
+    }
     dtype.numeric("round")?;
     if dtype == DType::Bool && decimals < 0 {
         return Err(Error::dtype(
@@ -159,6 +163,9 @@ fn rounded(a: &Array, decimals: i32) -> Result<Array> {
 }
 
 fn isinf_signed(a: &Array, positive: bool) -> Result<Array> {
+    if a.dtype() == DType::F128 {
+        return float128_fn::isinf_signed(a, positive);
+    }
     if a.dtype().is_complex() || !a.dtype().is_numeric() {
         return Err(Error::Type(format!(
             "This operation is not supported for {} values because it would be ambiguous.",
@@ -202,7 +209,9 @@ fn replace_float<T: Float>(v: T, nan_v: T, pinf_v: T, ninf_v: T) -> T {
 /// Replaces NaNs and infinities with finite numbers (`numpy.nan_to_num(..., copy=True)`),
 /// supporting `C64`/`C128`.
 pub fn nan_to_num(a: &Array, nan: f64, posinf: Option<f64>, neginf: Option<f64>) -> Result<Array> {
-    a.dtype().native().numeric("nan_to_num")?;
+    if a.dtype().native() != DType::F128 {
+        a.dtype().native().numeric("nan_to_num")?;
+    }
     let out = a.try_copy_with(CopyOrder::K)?;
     nan_to_num_in_place(ArrayMut::alias(&out), nan, posinf, neginf)?;
     Ok(out)
@@ -227,6 +236,9 @@ pub fn nan_to_num_in_place(
             nan_to_num_in_place(ArrayMut::alias(a), nan, posinf, neginf).map(|()| a.clone())
         })
         .map(drop);
+    }
+    if a.dtype() == DType::F128 {
+        return float128_fn::nan_to_num_in_place(a, nan, posinf, neginf);
     }
     match a.dtype() {
         d @ crate::dtype::not_numeric!() => Err(Error::NotYet {
@@ -333,6 +345,9 @@ fn close_compare_dtype(a: DType, b: DType) -> Result<DType> {
 
 /// Elementwise tolerance comparison (`numpy.isclose`), supporting `C64`/`C128`.
 pub fn isclose(a: &Array, b: &Array, rtol: f64, atol: f64, equal_nan: bool) -> Result<Array> {
+    if float128_fn::any(&[a, b]) {
+        return float128_fn::isclose(a, b, rtol, atol, equal_nan);
+    }
     let cmp_dt = close_compare_dtype(a.dtype(), b.dtype())?;
     let ac = cast_checked_array(a, cmp_dt)?;
     let bc = cast_checked_array(b, cmp_dt)?;
@@ -371,8 +386,15 @@ pub fn isclose_with(
         Ok(call(op, &[Arg::Array(x), Arg::Array(y)], None)?.array)
     };
     let one = |op, x: &Array| -> Result<Array> { Ok(call(op, &[Arg::Array(x)], None)?.array) };
-    let dt = promote_types(b.dtype(), DType::F64)?;
-    let b = cast_checked_array(b, dt)?;
+    let time = b.dtype().is_time();
+    let b = match time {
+        true => b.clone(),
+        false => cast_checked_array(b, promote_types(b.dtype(), DType::F64)?)?,
+    };
+    let nan = |x: &Array| match time {
+        true => crate::datetime::isnat(x),
+        false => one(Ufunc::Isnan, x),
+    };
     let far = one(Ufunc::Absolute, &op(Ufunc::Subtract, a, &b)?)?;
     let limit = op(
         Ufunc::Add,
@@ -388,11 +410,7 @@ pub fn isclose_with(
     if !equal_nan {
         return Ok(close);
     }
-    let nans = op(
-        Ufunc::LogicalAnd,
-        &one(Ufunc::Isnan, a)?,
-        &one(Ufunc::Isnan, &b)?,
-    )?;
+    let nans = op(Ufunc::LogicalAnd, &nan(a)?, &nan(&b)?)?;
     op(Ufunc::LogicalOr, &close, &nans)
 }
 
@@ -537,6 +555,9 @@ pub fn array_equiv(a: &Array, b: &Array) -> Result<bool> {
 
 /// Whether `a == b` everywhere, for dtypes that are not numeric; `false` if they do not compare.
 fn all_equal(a: &Array, b: &Array) -> Result<bool> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(true);
+    }
     let eq = match call(Ufunc::Equal, &[Arg::Array(a), Arg::Array(b)], None) {
         Ok(eq) => eq.array,
         Err(Error::UnsupportedDType { .. } | Error::Type(_) | Error::Promotion(_)) => {
@@ -563,29 +584,43 @@ fn all_equal_nan(a: &Array, b: &Array) -> Result<bool> {
         .all(|(&h, (&x, &y))| h || (x && y)))
 }
 
-/// The numeric set routine `f` run on the ranks of `a` and `b`, of which one is not numeric
-/// (see [`crate::element::ranks`]), with the ranks it returns turned back into elements.
+/// The ranks of the elements of `a` and `b` (see [`crate::element::ranks`]), where a NaT of one is
+/// no NaT of the other.
+fn ranks_of_two(a: &Array, b: &Array) -> Result<[Array; 2]> {
+    let mut r = crate::element::ranks(&[a, b])?;
+    let (mut y, x) = (r.remove(1), r.remove(0));
+    if y.dtype() == DType::U64 && b.dtype().native().is_time() {
+        y = y.map_unary::<u64, u64>(|k| k.min(u64::MAX - 1))?;
+    }
+    Ok([x, y])
+}
+
+/// The numeric set routine `f` run on `r`, the ranks of `a` and `b`, of which one is not numeric,
+/// with the ranks it returns turned back into elements.
 fn by_ranks(
     a: &Array,
     b: &Array,
+    r: &[Array],
     f: impl FnOnce(&Array, &Array) -> Result<Array>,
 ) -> Result<Array> {
-    let r = crate::element::ranks(&[a, b])?;
     let both = crate::shape::concatenate(&[a, b], None)?;
     let keys = crate::shape::concatenate(&[&r[0], &r[1]], None)?;
-    let keys: Vec<i64> = keys.to_vec().ok_or(Error::InvalidValue)?;
-    let mut at = vec![0i64; keys.len()];
-    for (i, &k) in keys.iter().enumerate() {
-        at[k as usize] = i as i64;
-    }
+    let keys: Vec<i64> = keys
+        .astype(DType::I64)?
+        .to_vec()
+        .ok_or(Error::InvalidValue)?;
+    let at: std::collections::HashMap<i64, i64> = keys.into_iter().zip(0..).collect();
     let out = f(&r[0], &r[1])?.astype(DType::I64)?;
     let out: Vec<i64> = out.to_vec().ok_or(Error::InvalidValue)?;
-    let picks = Array::from_vec(out.iter().map(|&k| at[k as usize]).collect(), &[out.len()])?;
+    let picks = Array::from_vec(out.iter().map(|k| at[k]).collect(), &[out.len()])?;
     both.take(&picks, None)
 }
 
 /// Normalized sinc function `sin(pi * x) / (pi * x)` (`numpy.sinc`).
 pub fn sinc(a: &Array) -> Result<Array> {
+    if a.dtype() == DType::F128 {
+        return float128_fn::sinc(a);
+    }
     if a.dtype() == DType::F16 {
         return narrow(sinc(&widen(a)?)?);
     }
@@ -613,6 +648,9 @@ pub fn sinc(a: &Array) -> Result<Array> {
 
 /// Modified Bessel function of the first kind, order 0 (`numpy.i0`).
 pub fn i0(a: &Array) -> Result<Array> {
+    if a.dtype() == DType::F128 {
+        return float128_fn::i0(a);
+    }
     if a.dtype() == DType::F16 {
         return narrow(i0(&widen(a)?)?);
     }
@@ -628,6 +666,7 @@ pub fn i0(a: &Array) -> Result<Array> {
     }
 }
 
+#[inline(always)]
 fn unwrap_lane<T: Float>(row: &mut [T], discont: f64, period: f64) {
     if row.len() <= 1 {
         return;
@@ -642,13 +681,14 @@ fn unwrap_lane<T: Float>(row: &mut [T], discont: f64, period: f64) {
     for slot in row.iter_mut().skip(1) {
         let cur = *slot;
         let dd = cur.subtract(prev);
-        let mut ddmod = dd.subtract(low).remainder(per).add(low);
-        if ddmod == low && dd > zero {
-            ddmod = half;
-        }
+        // The usual step is no jump, and needs no remainder.
         let corr = if dd.absolute() < disc {
             zero
         } else {
+            let mut ddmod = dd.subtract(low).remainder(per).add(low);
+            if ddmod == low && dd > zero {
+                ddmod = half;
+            }
             ddmod.subtract(dd)
         };
         acc = acc.add(corr);
@@ -667,14 +707,23 @@ pub fn unwrap(p: &Array, discont: Option<f64>, axis: isize, period: f64) -> Resu
     if !period.is_finite() || period == 0.0 || disc.is_nan() {
         return Err(Error::InvalidValue);
     }
+    if p.dtype() == DType::F128 {
+        return float128_fn::unwrap(p, discont, ax, period);
+    }
     let dt = real_float_for(p.dtype())?;
     let out = cast_checked_array(p, dt)?.try_copy_with(CopyOrder::K)?;
     match dt {
         DType::F32 => out.update_rows::<f32>(ax as isize, |_, row| {
-            unwrap_lane(row, disc, period);
+            crate::kernels::walk::simd(
+                #[inline(always)]
+                || unwrap_lane(row, disc, period),
+            );
         })?,
         DType::F64 => out.update_rows::<f64>(ax as isize, |_, row| {
-            unwrap_lane(row, disc, period);
+            crate::kernels::walk::simd(
+                #[inline(always)]
+                || unwrap_lane(row, disc, period),
+            );
         })?,
         _ => unreachable!(),
     }
@@ -743,7 +792,7 @@ pub fn diff(
         ));
     }
     let ax = resolve_axis(axis, nd)?;
-    if !a.dtype().is_time() {
+    if !a.dtype().is_time() && a.dtype() != DType::F128 {
         a.dtype().numeric("diff")?;
     }
     if prepend.is_none() && append.is_none() {
@@ -804,6 +853,15 @@ pub fn weights_along(weights: &Array, a: &Array, axes: &[isize]) -> Result<Optio
 /// `to_end` (`numpy.ediff1d`).
 pub fn ediff1d(a: &Array, to_end: Option<&Array>, to_begin: Option<&Array>) -> Result<Array> {
     let dtype = a.dtype();
+    if dtype == DType::F128 {
+        let ends = [to_begin, to_end].map(|p| p.map(ravel_c).transpose());
+        let [begin, end] = ends;
+        let (begin, end) = (begin?, end?);
+        return diff(&ravel_c(a)?, 1, 0, None, None).and_then(|mid| {
+            let parts: Vec<&Array> = begin.iter().chain([&mid]).chain(end.iter()).collect();
+            crate::shape::concatenate(&parts, Some(0))?.astype(dtype)
+        });
+    }
     if dtype == DType::Bool || !dtype.is_numeric() {
         return Err(Error::InvalidValue);
     }
@@ -1060,12 +1118,20 @@ pub fn gradient(
     if let DType::Datetime(unit) | DType::Timedelta(unit) = f.dtype() {
         return time_gradient(f, unit, spacing, axes, edge_order);
     }
-    if f.dtype() == DType::Bool || !f.dtype().is_numeric() {
+    let quad = f.dtype() == DType::F128;
+    if f.dtype() == DType::Bool || !(f.dtype().is_numeric() || quad) {
         return Err(Error::InvalidValue);
     }
     let norm_axes = normalize_axes(axes, f.ndim())?;
     if spacing.len() != norm_axes.len() {
         return Err(Error::dtype("invalid number of arguments"));
+    }
+    if quad {
+        let parts = norm_axes.iter().zip(spacing).map(|(&ax, sp)| {
+            GradCoeffs::new(f.shape()[ax], sp, edge_order)?; // for its errors
+            float128_fn::gradient(f, sp, ax, edge_order)
+        });
+        return parts.collect();
     }
     let dtype = common_float_for(f.dtype())?;
     let base = cast_checked_array(f, dtype)?;
@@ -1109,6 +1175,9 @@ pub fn trapezoid(y: &Array, x: Option<&Array>, dx: f64, axis: isize) -> Result<A
 fn integrate(y: &Array, x: Option<&Array>, dx: f64, axis: isize) -> Result<Array> {
     let nd = y.ndim();
     let ax = resolve_axis(axis, nd)?;
+    if float128_fn::any(&[y]) || x.is_some_and(|x| float128_fn::any(&[x, y])) {
+        return float128_fn::trapezoid(y, x, dx, ax);
+    }
     if y.dtype() == DType::Bool
         || !y.dtype().is_numeric()
         || x.is_some_and(|xv| xv.dtype() == DType::Bool || !xv.dtype().is_numeric())
@@ -1258,7 +1327,9 @@ fn conv_corr_impl(a: &Array, v: &Array, mode: ConvolveMode, is_convolve: bool) -
         // NumPy's float16 correlate accumulates in float32.
         return narrow(conv_corr_impl(&widen(a)?, &widen(v)?, mode, is_convolve)?);
     }
-    if a.ndim() > 1 || v.ndim() > 1 || !a.dtype().is_numeric() || !v.dtype().is_numeric() {
+    let quad = float128_fn::any(&[a, v]);
+    let numbers = a.dtype().is_numeric() && v.dtype().is_numeric();
+    if a.ndim() > 1 || v.ndim() > 1 || !(numbers || quad) {
         return Err(Error::InvalidValue);
     }
     for (x, name, place) in [(a, "a", "first"), (v, "v", "second")] {
@@ -1269,6 +1340,9 @@ fn conv_corr_impl(a: &Array, v: &Array, mode: ConvolveMode, is_convolve: bool) -
                 format!("{place} array argument cannot be empty")
             }));
         }
+    }
+    if quad {
+        return float128_fn::convolve(a, v, mode, is_convolve);
     }
     let dtype = promote_types(a.dtype(), v.dtype())?;
     let a_flat = ravel_c(&cast_checked_array(a, dtype)?)?;
@@ -1766,6 +1840,10 @@ pub fn cov(
     aweights: Option<&[f64]>,
     dtype: Option<DType>,
 ) -> Result<Array> {
+    let quad = |d: Option<DType>| d.is_none_or(|d| d == DType::F128);
+    if quad(dtype) && (dtype.is_some() || float128_fn::any(&[m, y.unwrap_or(m)])) {
+        return float128_fn::cov(m, y, rowvar, ddof, fweights, aweights);
+    }
     crate::element::numbers_only("cov", [Some(m.dtype()), y.map(Array::dtype), dtype])?;
     let base_dt = match y {
         Some(yv) => promote_types(m.dtype(), yv.dtype())?,
@@ -1785,6 +1863,10 @@ pub fn cov(
 
 /// Pearson product-moment correlation coefficients (`numpy.corrcoef`).
 pub fn corrcoef(x: &Array, y: Option<&Array>, rowvar: bool, dtype: Option<DType>) -> Result<Array> {
+    let quad = |d: Option<DType>| d.is_none_or(|d| d == DType::F128);
+    if quad(dtype) && (dtype.is_some() || float128_fn::any(&[x, y.unwrap_or(x)])) {
+        return float128_fn::corrcoef(x, y, rowvar);
+    }
     crate::element::numbers_only("corrcoef", [Some(x.dtype()), y.map(Array::dtype), dtype])?;
     if dtype == Some(DType::F16) {
         return narrow(corrcoef(x, y, rowvar, Some(DType::F32))?);
@@ -1860,6 +1942,10 @@ pub fn digitize(x: &Array, bins: &Array, right: bool) -> Result<Array> {
             0 => "object of too small depth for desired array",
             _ => "object too deep for desired array",
         }));
+    }
+    if float128_fn::any(&[x, bins]) {
+        let ranks = crate::element::ranks(&[x, bins])?;
+        return digitize(&ranks[0], &ranks[1], right);
     }
     if bins.dtype().is_complex() || !x.dtype().is_numeric() || !bins.dtype().is_numeric() {
         return Err(Error::Type(format!(
@@ -2093,7 +2179,7 @@ fn estimate_bin_count(
         Bins::Count(_) | Bins::Edges(_) | Bins::Array(_) => unreachable!(),
     };
     if stone_suboptimal {
-        return Err(Error::InvalidValue);
+        report(FpFlags::INVALID, "stone")?; // not an error: a warning of its own in NumPy
     }
     if width == 0.0 || !width.is_finite() {
         return Ok(1);
@@ -2124,6 +2210,9 @@ fn bin_edges(
     bins: Bins<'_>,
     range: Option<(f64, f64)>,
 ) -> Result<Array> {
+    if float128_fn::any(&[a]) || matches!(bins, Bins::Array(e) if float128_fn::any(&[a, e])) {
+        return float128_fn::bin_edges(a, bins, range);
+    }
     if a.dtype() == DType::Bool || a.dtype().is_complex() || !a.dtype().is_numeric() {
         return Err(Error::InvalidValue);
     }
@@ -2157,14 +2246,9 @@ fn bin_edges(
                     estimate_bin_count(flat, other, first, last, range.is_some(), integral)?
                 }
             };
-            let out_dt = if a.dtype() == DType::F32 {
-                DType::F32
-            } else {
-                DType::F64
-            };
-            let edges = if out_dt == DType::F32 {
-                // NumPy's edges come from float32 ends for float32 data, so are computed in it.
-                let end = |x: f64| Array::from_vec(vec![x as f32], &[]);
+            let edges = if matches!(a.dtype(), DType::F16 | DType::F32) {
+                // The edges of narrow data come from ends of its dtype, so are computed in it.
+                let end = |x: f64| Array::from_vec(vec![x], &[])?.astype(a.dtype());
                 let space = crate::create::Space {
                     num: n_bins + 1,
                     endpoint: true,
@@ -2178,7 +2262,7 @@ fn bin_edges(
                     Scalar::F64(last),
                     n_bins + 1,
                     true,
-                    Some(out_dt),
+                    Some(DType::F64),
                 )?
             };
             let ef = to_f64_vec(&edges)?;
@@ -2192,7 +2276,7 @@ fn bin_edges(
     }
 }
 
-fn find_bin(edges: &[f64], val: f64) -> Option<usize> {
+fn find_bin<T: PartialOrd + Copy>(edges: &[T], val: T) -> Option<usize> {
     let nb = edges.len().checked_sub(1)?;
     if nb == 0 || !(val >= edges[0] && val <= edges[nb]) {
         return None;
@@ -2213,6 +2297,35 @@ fn find_bin(edges: &[f64], val: f64) -> Option<usize> {
     Some(lo)
 }
 
+/// The histogram of times over given edges, counted in the ticks of their common unit.
+fn histogram_time(a: &Array, bins: Bins<'_>) -> Result<(Array, Array)> {
+    let Bins::Array(e) = bins else {
+        return Err(Error::InvalidValue);
+    };
+    if e.ndim() != 1 {
+        return Err(Error::value("`bins` must be 1d, when an array"));
+    }
+    let unit = crate::dtype::promote_types(a.dtype(), e.dtype())?;
+    let ticks = |x: &Array| -> Result<Vec<i64>> {
+        let ticks = x.astype(unit)?.astype(DType::I64)?;
+        ticks.to_vec().ok_or(Error::InvalidValue)
+    };
+    let edges = ticks(e)?;
+    if edges.windows(2).any(|w| w[0] > w[1]) {
+        return Err(Error::value(
+            "`bins` must increase monotonically, when an array",
+        ));
+    }
+    let mut counts = vec![0isize; edges.len().checked_sub(1).ok_or(Error::InvalidValue)?];
+    for t in ticks(a)? {
+        if let Some(b) = find_bin(&edges, t) {
+            counts[b] += 1;
+        }
+    }
+    let n = counts.len();
+    Ok((intp_from_isize(counts, &[n])?, e.try_copy(Order::C)?))
+}
+
 /// Computes a 1-D histogram `(hist, bin_edges)` (`numpy.histogram`). With `weights` and without
 /// `density` the histogram has their dtype.
 pub fn histogram(
@@ -2222,6 +2335,13 @@ pub fn histogram(
     density: bool,
     weights: Option<&Array>,
 ) -> Result<(Array, Array)> {
+    if a.dtype().is_time() && weights.is_none() && !density {
+        return histogram_time(a, bins);
+    }
+    let quad = |x: &Array| float128_fn::any(&[a, x]);
+    if quad(a) || weights.is_some_and(quad) || matches!(bins, Bins::Array(e) if quad(e)) {
+        return float128_fn::histogram(a, bins, range, density, weights);
+    }
     let Some(w) = weights else {
         return histogram_f64(a, bins, range, density, None);
     };
@@ -2656,69 +2776,36 @@ pub fn lexsort(keys: &[Array], axis: isize) -> Result<Array> {
         return Err(Error::value("all keys need to be the same shape"));
     }
     if shape.is_empty() {
-        return Err(Error::InvalidValue);
+        // The order of one element, for the axis 0 that an array of numbers has not.
+        return match axis {
+            0 | -1 => Array::zeros(INTP, shape, Order::C),
+            _ => resolve_axis(axis, 0).and_then(|_| Err(Error::InvalidValue)),
+        };
     }
     let ax = resolve_axis(axis, shape.len())?;
     let n_keys = keys.len();
-    let lane_len = shape[ax];
     if shape.contains(&0) {
         return Array::zeros(INTP, shape, Order::C);
     }
-
-    // Collect lanes of RankKeys per key array along `ax`.
-    let mut key_lanes: Vec<Vec<Vec<RankKey>>> = Vec::with_capacity(n_keys);
-    for key in keys {
-        let mut lanes = Vec::new();
-        let norm = cast_checked_array(key, key.dtype())?;
-        // Use per-lane extraction via slice/for_each_scalar on moved-axis view.
-        let mut perm: Vec<usize> = (0..shape.len()).filter(|&d| d != ax).collect();
-        perm.push(ax);
-        let moved = norm.permute(&perm)?;
-        let total_lanes = moved.len() / lane_len;
-        crate::memory::fits::<[RankKey; 2]>(moved.len())?;
-        let mut flat = Vec::with_capacity(moved.len());
-        moved.for_each_scalar(|_, s| flat.push(RankKey::from_scalar(s).0))?;
-        for l in 0..total_lanes {
-            lanes.push(flat[l * lane_len..(l + 1) * lane_len].to_vec());
-        }
-        key_lanes.push(lanes);
+    let ax = ax as isize;
+    let sorts = |k: &Array| crate::sort::argsort(k, Some(ax), crate::sort::SortKind::Stable);
+    // The last key alone, which decides where no two of its elements are equal.
+    let along = |a: &Array, order: &Array| match a.ndim() {
+        1 => crate::index::take(a, order, Some(0)),
+        _ => crate::manip::take_along_axis(a, order, Some(ax)),
+    };
+    let last = &keys[n_keys - 1];
+    let order = sorts(last)?;
+    if n_keys == 1 || !crate::sort::has_ties(&along(last, &order)?, ax)? {
+        return Ok(order);
     }
-
-    let n_lanes = key_lanes[0].len();
-    let mut out_lanes: Vec<Vec<isize>> = Vec::with_capacity(n_lanes);
-    #[allow(clippy::needless_range_loop)]
-    for lane in 0..n_lanes {
-        let mut order: Vec<usize> = (0..lane_len).collect();
-        order.sort_by(|&a, &b| {
-            for k in (0..n_keys).rev() {
-                let ord = key_lanes[k][lane][a].cmp(&key_lanes[k][lane][b]);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            a.cmp(&b)
-        });
-        out_lanes.push(order.into_iter().map(|i| i as isize).collect());
+    // By each key in turn, as NumPy: a stable sort keeps the order by the keys before.
+    let mut order = sorts(first)?;
+    for key in &keys[1..] {
+        let by = sorts(&along(key, &order)?)?;
+        order = along(&order, &by)?;
     }
-
-    let out = Array::zeros(INTP, shape, Order::C)?;
-    let mut lane_idx = 0usize;
-    if INTP == DType::I64 {
-        out.update_rows::<i64>(ax as isize, |_, row| {
-            for (dst, &src) in row.iter_mut().zip(&out_lanes[lane_idx]) {
-                *dst = src as i64;
-            }
-            lane_idx += 1;
-        })?;
-    } else {
-        out.update_rows::<i32>(ax as isize, |_, row| {
-            for (dst, &src) in row.iter_mut().zip(&out_lanes[lane_idx]) {
-                *dst = src as i32;
-            }
-            lane_idx += 1;
-        })?;
-    }
-    Ok(out)
+    Ok(order)
 }
 
 /// Elementwise membership test `element in test_elements` (`numpy.isin`).
@@ -2729,7 +2816,16 @@ pub fn isin(
     invert: bool,
     table: bool,
 ) -> Result<Array> {
+    let no_table = || {
+        Err(Error::value(
+            "The 'table' method is only supported for boolean or integer arrays. Please select \
+             'sort' or None for kind.",
+        ))
+    };
     if !(element.dtype().is_numeric() && test_elements.dtype().is_numeric()) {
+        if table {
+            return no_table();
+        }
         let r = crate::element::ranks(&[element, test_elements])?;
         let found = isin(&r[0], &r[1], assume_unique, invert, false)?;
         if element.dtype().is_time() {
@@ -2738,11 +2834,25 @@ pub fn isin(
         return Ok(found);
     }
     let dt = promote_types(element.dtype(), test_elements.dtype())?;
+    let whole = |a: &Array| a.dtype().is_integer();
+    if dt.is_float() && whole(element) && whole(test_elements) {
+        // Signed ones and uint64 have no integer dtype in common; no negative one is in the other.
+        let signed = |a: &Array| -> Result<Vec<i64>> { a.astype(DType::I64)?.values() };
+        if test_elements.dtype() != DType::U64 {
+            let mut test = signed(test_elements)?;
+            test.retain(|&v| v >= 0);
+            let n = test.len();
+            let test = Array::from_vec(test, &[n])?.astype(DType::U64)?;
+            return isin(element, &test, assume_unique, invert, table);
+        }
+        let bits = element.astype(DType::U64)?;
+        let found = isin(&bits, test_elements, assume_unique, false, table)?;
+        let hits = found.values::<RawBool>()?.into_iter().zip(signed(element)?);
+        let flags = hits.map(|(f, v)| RawBool::from((f.truthy() && v >= 0) ^ invert));
+        return Array::from_vec(flags.collect(), element.shape());
+    }
     if table && (dt.is_float() || dt.is_complex()) {
-        return Err(Error::value(
-            "The 'table' method is only supported for boolean or integer arrays. Please select \
-             'sort' or None for kind.",
-        ));
+        return no_table();
     }
     let el = cast_checked_array(element, dt)?;
     let test = cast_checked_array(test_elements, dt)?;
@@ -2894,9 +3004,11 @@ pub fn intersect1d(
     return_indices: bool,
 ) -> Result<(Array, Option<(Array, Array)>)> {
     if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
-        let r = crate::element::ranks(&[a, b])?;
+        let r = ranks_of_two(a, b)?;
         let found = intersect1d(&r[0], &r[1], assume_unique, return_indices)?.1;
-        let values = by_ranks(a, b, |x, y| Ok(intersect1d(x, y, assume_unique, false)?.0))?;
+        let values = by_ranks(a, b, &r, |x, y| {
+            Ok(intersect1d(x, y, assume_unique, false)?.0)
+        })?;
         return Ok((values, found));
     }
     let dt = promote_types(a.dtype(), b.dtype())?;
@@ -2960,7 +3072,7 @@ pub fn intersect1d(
 /// Sorted union of unique elements from `a` and `b` (`numpy.union1d`).
 pub fn union1d(a: &Array, b: &Array) -> Result<Array> {
     if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
-        return by_ranks(a, b, union1d);
+        return by_ranks(a, b, &crate::element::ranks(&[a, b])?, union1d);
     }
     let dt = promote_types(a.dtype(), b.dtype())?;
     let ac = cast_checked_array(a, dt)?;
@@ -3031,7 +3143,9 @@ pub fn setdiff1d(a: &Array, b: &Array, assume_unique: bool) -> Result<Array> {
 /// Sorted exclusive-or of unique elements in `a` and `b` (`numpy.setxor1d`).
 pub fn setxor1d(a: &Array, b: &Array, assume_unique: bool) -> Result<Array> {
     if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
-        return by_ranks(a, b, |x, y| setxor1d(x, y, assume_unique));
+        return by_ranks(a, b, &ranks_of_two(a, b)?, |x, y| {
+            setxor1d(x, y, assume_unique)
+        });
     }
     let dt = promote_types(a.dtype(), b.dtype())?;
     let ac = cast_checked_array(a, dt)?;

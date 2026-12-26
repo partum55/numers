@@ -443,6 +443,11 @@ pub(crate) fn argsort(
     kind: SortKind,
     descending: bool,
 ) -> Result<Array> {
+    if descending && a.dtype() == DType::F128 {
+        // The least of the negated numbers first, and NaN last all the same.
+        let turned = float128::ufunc(Ufunc::Negative, &[Input::Array(a)], None)?;
+        return argsort(&turned, axis, kind, false);
+    }
     let rank = ranks(&[a])?.remove(0);
     if descending && a.dtype().is_time() {
         // NaT, the greatest rank, stays last when the others turn around.
@@ -474,6 +479,9 @@ pub(crate) fn sort_in_place(
         return Err(Error::ReadOnly);
     }
     let axis = resolve_axis(axis, a.ndim())? as isize;
+    if a.itemsize() == 0 {
+        return Ok(()); // strings of no width, all equal
+    }
     let order = argsort(a, Some(axis), kind, descending)?;
     copy_into(&crate::manip::take_along_axis(a, &order, Some(axis))?, a)
 }
@@ -523,7 +531,7 @@ pub(crate) fn where_select(cond: &Array, x: Input, y: Input) -> Result<Array> {
         Input::Int(v) => Element::Scalar(Scalar::I64(v)).to_array(dtype),
         _ => Err(Error::InvalidValue), // refused by `result_type`
     };
-    let (x, y) = (array(x)?, array(y)?);
+    let (x, y) = (array(x)?.with_width()?, array(y)?.with_width()?);
     let shape = broadcast_many(&[cond.shape(), x.shape(), y.shape()])?;
     let cond = cond.astype(DType::Bool)?.broadcast_to(&shape)?;
     let out = y.broadcast_to(&shape)?.try_copy(Order::C)?;

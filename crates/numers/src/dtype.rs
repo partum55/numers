@@ -430,6 +430,16 @@ impl DType {
         !matches!(self, not_numeric!())
     }
 
+    /// Whether every pattern of bytes is an element: not of text, whose code points have a range,
+    /// nor of dtypes that hold others or point to their data.
+    pub(crate) const fn takes_any_bytes(self) -> bool {
+        match self {
+            DType::Swapped(d) => d.takes_any_bytes(),
+            DType::F128 | DType::Opaque { .. } | DType::Bytes(_) => true,
+            d => d.is_numeric() || d.is_time(),
+        }
+    }
+
     /// `Datetime` or `Timedelta`.
     pub const fn is_time(self) -> bool {
         matches!(self, DType::Datetime(_) | DType::Timedelta(_))
@@ -877,37 +887,45 @@ pub fn result_type(args: &[Operand]) -> Result<DType> {
     let mut strong: Option<DType> = None;
     let mut weak: Option<Kind> = None;
     // As NumPy, the higher kinds promote first, so that the order of the arguments does not
-    // matter: (uint16, int8, float16) is float32 and not float64.
-    let mut ordered: Vec<Operand> = args.to_vec();
-    // What is no number stays first, as it was.
-    ordered.sort_by_key(|a| {
-        let of = match a {
-            Operand::Array(d) => Some(kind(d.native())),
-            _ => None,
-        };
-        std::cmp::Reverse((matches!(of, Some(Err(_))), of.and_then(Result::ok)))
-    });
-    for &arg in &ordered {
-        let d = match arg {
-            Operand::Array(d) => d.native(),
-            Operand::Bool => DType::Bool,
-            Operand::Int(_) => {
-                weak = weak.max(Some(Kind::Signed));
+    // matter: (uint16, int8, float16) is float32 and not float64. What is no number stays first.
+    // There are few kinds, so one pass for each takes the place of a sort.
+    let rank = |a: &Operand| match a {
+        Operand::Array(d) if d.native().is_numeric() => (false, kind(d.native()).ok()),
+        Operand::Array(_) => (true, None),
+        _ => (false, None),
+    };
+    let mut next = args.iter().map(rank).max();
+    while let Some(level) = next {
+        next = None;
+        for arg in args {
+            let r = rank(arg);
+            if r < level {
+                next = next.max(Some(r));
+            }
+            if r != level {
                 continue;
             }
-            Operand::Float(_) => {
-                weak = weak.max(Some(Kind::Float));
-                continue;
-            }
-            Operand::Complex => {
-                weak = Some(Kind::Complex);
-                continue;
-            }
-        };
-        strong = Some(match strong {
-            Some(s) => promote_types(s, d)?,
-            None => d,
-        });
+            let d = match *arg {
+                Operand::Array(d) => d.native(),
+                Operand::Bool => DType::Bool,
+                Operand::Int(_) => {
+                    weak = weak.max(Some(Kind::Signed));
+                    continue;
+                }
+                Operand::Float(_) => {
+                    weak = weak.max(Some(Kind::Float));
+                    continue;
+                }
+                Operand::Complex => {
+                    weak = Some(Kind::Complex);
+                    continue;
+                }
+            };
+            strong = Some(match strong {
+                Some(s) => promote_types(s, d)?,
+                None => d,
+            });
+        }
     }
     if let [Operand::Int(v)] = *args {
         return [INTP, DType::I64, DType::U64]

@@ -1,0 +1,862 @@
+base=np.arange(3)
+class A:
+    def __array__(self,dtype=None,copy=None): return base
+r=[np.array(A()) is base, np.array(A(),copy=False) is base, np.array(A(),copy=None) is base, np.asarray(A()) is base, np.array(A(),order='F') is base, np.array(A(),ndmin=2) is base]
+--
+base=np.arange(3)
+class A:
+    def __array__(self,dtype=None): return base
+r=np.array(A(),copy=True) is base
+--
+base=np.arange(3)
+class A:
+    def __array__(self,dtype=None): return base
+r=np.array(A(),copy=False)
+--
+class A:
+    def __array__(self,dtype=None,copy=None): pass
+r=np.array(A())
+--
+a=np.ones((3,3),int)
+r=a.__array__(float,copy=False)
+--
+class R:
+    def __bool__(self): raise ValueError
+r=np.array(1,copy=R())
+--
+r=np.array(np.float64(1),copy=False)
+--
+r=np.array(1,copy=False)
+--
+class dt: dtype='f8'
+r=np.dtype(dt)
+--
+class O(np.ndarray):
+    def __array_ufunc__(self,ufunc,method,*inputs,**kw):
+        if 'out' in kw:
+            k=kw.copy(); k.pop('out'); kw['out'][0][...]=getattr(ufunc,method)(*inputs,**k)
+A=np.array([0]).view(O); np.multiply(np.array([6]),np.array([5]),A); r=[A[0],type(A).__name__]
+--
+r=np.array([np.array(1,dtype='i,i')[...],np.array(2,dtype='i,i')[...]],dtype='V')
+--
+r=np.array([np.array(1,dtype='i,i')[()],np.array(2,dtype='i,i')[()]],dtype='V')
+--
+class S:
+    def __array_ufunc__(self,u,m,*i,**kw): return kw
+r=np.add(S(),[1],sig='ii->i')
+--
+class B(np.ndarray):
+    @property
+    def __array_finalize__(self): raise RuntimeError('x')
+r=np.arange(3).view(B)
+--
+b=np.array([(1,2)],'i1,i2'); r=hash(b[0])
+--
+a=np.eye(3).diagonal(); r=[a.flags.writeable,a.flags.owndata,np.diag(np.eye(3)).flags.writeable,np.diag(np.eye(3)).flags.owndata]
+--
+r=pickle.loads(pickle.dumps(np.arange(5),2)).flags.writeable
+--
+a=np.arange(6).reshape(2,3).T.copy('F'); bufs=[]; s=pickle.dumps(a,5,buffer_callback=bufs.append); r=[len(bufs),pickle.loads(s,buffers=bufs)]
+--
+a=np.zeros((2,3),order='F'); bufs=[]; s=pickle.dumps(a,5,buffer_callback=bufs.append); r=[len(bufs),pickle.loads(s,buffers=bufs).flags.f_contiguous]
+--
+a=np.zeros((4,3),order='F')[:,1:].T[::1]; bufs=[]; s=pickle.dumps(a,5,buffer_callback=bufs.append); r=[len(bufs)]
+--
+r=np.array([(1,2)],'i4,i4')[0][[ 'f0','f1']]
+--
+r=np.array([(1,2)],'i4,i4')[0][()]
+--
+r=np.array([(1,2)],'i4,i4')[0][...]
+--
+r=np.array([(1,2)],'i4,i4')[0][-1]
+--
+x=np.zeros(1,'i4,i4'); s=x[0]; s[...]=(3,4); r=x
+--
+x=np.array((1,1),'i4,i4')[()]; r=np.asarray(x).base is x
+--
+a=np.array(['a','b']); r=a.view('U0') 
+--
+a=np.ones((3,2),'S2'); a.partition(1); r=a
+--
+a=np.zeros(3,dtype=np.dtype('V0')); r=[a.itemsize,np.sort(np.zeros(3,'S4')).itemsize]
+--
+a=np.empty((3,),dtype=np.dtype([('a','S0')])['a']); a.sort(); np.partition(a,1); r=[pickle.loads(pickle.dumps(a)).itemsize, a.resize((4,),refcheck=False)]
+--
+a=np.empty((3,),dtype=np.dtype([('a','S0')])['a']); r=a.view('U0').itemsize
+--
+a=np.array([1]); r=(a==np.array([(1,2)],'i4,i4'))
+--
+class M(np.ndarray): pass
+a=np.arange(2).view(M); r=[type(a==a).__name__,type(a==np.arange(3)[:2]).__name__,type(a!=[0,1]).__name__]
+--
+class M(np.ndarray): pass
+a=np.array(['a']).view(M); r=[type(a==a).__name__,type(a==1).__name__]
+--
+class M(np.ndarray): pass
+a=np.zeros(2,'i4,i4').view(M); r=[type(a==a).__name__]
+--
+r=np.arange(3)=='a'
+--
+class N:
+    def __array__(self,*a,**k): raise TypeError('no')
+r=np.arange(3)==N()
+--
+class N:
+    def __array_ufunc__(self,*a,**k): raise TypeError('no')
+r=np.arange(3)==N()
+--
+r=np.array(1).astype('i1',casting='same_value')
+--
+r=np.array([300]).astype('i1',casting='same_value')
+--
+class M(np.ndarray): pass
+a=np.array([[1.,2],[3,4]]).view(M); b=np.array([1.,2]); r=[type(x).__name__ for x in (np.linalg.solve(a,b[:,None]),np.linalg.solve(a.view(np.ndarray),b.view(M)),np.linalg.inv(a),*np.linalg.eig(a),*np.linalg.svd(a),np.linalg.pinv(a),np.linalg.eigvals(a),*np.linalg.lstsq(a,b)[:2])]
+--
+a=np.empty((0,0)); r=[np.linalg.solve(a,np.empty((0,))),np.linalg.solve(a,np.empty((0,2))),np.linalg.inv(a),np.linalg.eig(a)[0],np.linalg.pinv(a)]
+--
+a=np.ones((2,2),'c8'); r=[x.dtype.name for x in (np.linalg.inv(a+np.eye(2)),np.linalg.eig(a)[0],np.linalg.eigh(a)[0],np.linalg.pinv(a),np.linalg.solve(a+np.eye(2),a))]
+--
+r=np.linalg.eig(np.empty((0,0)))
+--
+r=np.linalg.eigh(np.empty((0,2,2),'f4'))
+--
+class M(np.ndarray): pass
+r=[type(x).__name__ for x in np.linalg.eigh(np.empty((0,2,2),'f4').view(M))]
+--
+r=np.array([[1,2]],dtype='f8',copy=None)
+--
+r=np.linalg.matrix_power(np.ones((2,3)),2)
+--
+a=np.ma.array([1.,2],mask=[0,1]); r=[np.ma.sqrt(a),a.astype('c16').real,np.ma.exp(a.astype('c16'))]
+--
+a=np.ma.array([(1,2)],'i4,i4',mask=[(0,1)]); r=[(a==a),(a!=a)]
+--
+class E:
+    def __eq__(s,o): return NotImplemented
+a=np.ma.array([(1,2)],'i4,i4',mask=[(0,1)]); r=a==5
+--
+a=np.ma.array([1,2,3,4],'i2'); r=a.view([('a','i2'),('b','i2')])
+--
+a=np.ma.array(np.arange(4,dtype='i2').reshape(2,2),mask=[[0,1],[0,0]]); r=a.view('i4')
+--
+a=np.ma.array([1.,2.,3.],mask=[0,1,0]); a.fill_value=9; r=(a.astype('c8')).fill_value
+--
+with np.errstate(all='ignore'): r=np.ma.array([1+1j,2],mask=[0,1],fill_value=1j).astype(float).fill_value
+--
+r=np.ma.core.getmask(np.ma.array([1,2]))
+--
+x=np.arange(12.)*0+np.arange(12.); m=np.zeros((1,12)); r=np.ma.cov(np.ma.array(x,mask=[1]+[0]*11),rowvar=False)
+--
+r=np.polynomial.polyutils.mapdomain(np.matrix([0,.5]),[0,1],[1,2])
+--
+class M(np.ndarray): pass
+r=type(np.polynomial.polyutils.mapdomain(np.array([0,.5]).view(M),[0,1],[1,2])).__name__
+--
+r=np.polynomial.polynomial.polyval(np.ma.array([1.,2],mask=[0,1]),[1,2])
+--
+np.testing.assert_array_equal(np.array([1,2]),np.matrix([1,2]))
+--
+r=np.random.Generator(np.random.PCG64(1)).multivariate_hypergeometric([1,2],1,method='x')
+--
+r=np.random.Generator(np.random.PCG64(1)).multivariate_hypergeometric([10**9,1],1,method='marginals')
+--
+r=np.random.Generator(np.random.PCG64(1)).multivariate_hypergeometric([10**9,1],1,method='count')
+--
+r=np.random.Generator(np.random.PCG64(1)).choice(10,(3,),False,np.arange(10)/45.)
+--
+r=np.random.Generator(np.random.PCG64(1)).choice(4,3,False,[.1,.3,.5,.1])
+--
+a=np.ma.masked_values(np.reshape(range(20),(5,4))%5-1,-1); np.random.RandomState(1).shuffle(a); r=a
+--
+r=np.random.RandomState(1); r.set_state(('MT19937',[1]*624,1)); r=r.randint(5)
+--
+s=np.random.RandomState(1); s.set_state(list(s.get_state())); r=s.randint(100)
+--
+s=np.random.RandomState(1); s.set_state('a')
+--
+r=np.random.RandomState(1).randint(0,10,3,dtype='>i4')
+--
+r=np.random.Generator(np.random.PCG64(1)).integers(0,2**65,dtype='u8')
+--
+r=np.random.Generator(np.random.PCG64(1)).integers([0],[2**65],dtype='u8')
+--
+a=np.arange(5); del a[1]
+--
+a=np.arange(5); a[1:2]=[]; r=a
+--
+a=np.zeros(5,'S1'); a[...]='asdfg'; r=a
+--
+a=np.zeros((1,5),'S1'); a[0]='asdfg'; r=a
+--
+r=np.array('asdfg','S1')
+--
+r=np.array(['asdfg','abcde'],'c')
+--
+r=np.fromstring('1+2j 3',complex,sep=' ')
+--
+r=np.array([300.,1e40]).astype('f4')
+--
+r=np.array([1e40+1j]).astype('c8')
+--
+a=np.zeros(1,'i4'); a[0]=np.nan
+--
+a=np.zeros(1,'f4'); a[:]=1e200; r=a
+--
+a=np.zeros(1,'f2'); a.fill(1e6); r=a
+--
+a=np.zeros((2,2),'f4'); a[[0]]=1e200; r=a
+--
+a=np.zeros(3,'f4'); a.flat[:]=1e200; r=a
+--
+a=np.zeros(3,'f4'); np.copyto(a,1e200,casting='same_kind'); r=a
+--
+a=np.zeros(3,'f4'); np.put(a,[0],[1e200]); r=a
+--
+a=np.zeros(3,'f4'); np.place(a,[1,0,0],[1e200]); r=a
+--
+r=np.concatenate([np.array([1e200])],dtype='f4',casting='unsafe')
+--
+class A(np.ndarray):
+    def sum(self,*a,**k): raise NotImplementedError
+r=np.sum(np.arange(3).view(A),keepdims=True)
+--
+r=np.require([1,2],None,['C','F'])
+--
+r=np.require([1,2],None,'Q')
+--
+class M(np.ndarray): pass
+a=np.arange(3).view(M); r=[type(np.require(a,None,'E')).__name__,type(np.require(a,None,'EO')).__name__,type(np.require(a)).__name__]
+--
+class M(np.ndarray): pass
+r=[type(np.resize(np.arange(3).view(M),(2,2))).__name__,type(np.resize(np.arange(0).view(M),(2,2))).__name__]
+--
+r=np.r_[0:36:100j].shape,np.r_[0:36:np.complex64(100j)].shape
+--
+r=np.mgrid[0.1:0.3:3j,],np.mgrid[0.1:0.3:np.complex64(3j),]
+--
+r=np.ogrid[0.1:0.3:3j,0:3]
+--
+r=[np.unravel_index(np.array([1,2],d),(2,2)) for d in ('i1','u1','i8')]
+--
+r=np.unravel_index(np.array([1,2],'u8'),(2,2))
+--
+r=np.unravel_index([1.],(2,2))
+--
+r=np.unravel_index([],(10,3,5))
+--
+r=np.unravel_index(np.array([]),(10,3,5))
+--
+r=np.ravel_multi_index(([],[]),(10,3))
+--
+class M(np.ndarray): pass
+r=[type(x).__name__ for x in np.unique(np.array([2,1]).view(M),return_index=True)]
+--
+r=np.count_nonzero(np.array(['','a']))
+--
+r=np.count_nonzero(np.array([['','a']]),axis=1)
+--
+r=np.count_nonzero(np.array([[' ','a']]),axis=1)
+--
+r=np.tril(np.ones((2,2),'S1')),np.triu(np.array([['a','b'],['c','d']]))
+--
+r=np.tril(np.ones((2,2),'m8[s]'))
+--
+a=np.array([3,1,2]); r=a.partition(5)
+--
+a=np.array([3,1,2],'M8[s]'); r=np.partition(a,5)
+--
+a=np.array([3,1,2],'M8[s]'); r=np.argpartition(a,5)
+--
+a=np.array([3,1,2+1j],'c8'); r=np.partition(a,1)
+--
+a=np.array([],'c8'); r=np.partition(a,0)
+--
+r=np.gradient(np.arange(25).reshape(5,5),np.cumsum(np.ones(5)))
+--
+r=np.gradient(np.arange(25).reshape(5,5),1,1,1)
+--
+r=np.gradient(np.arange(25).reshape(5,5),1,1,axis=1)
+--
+x=np.cumsum(np.ones(5)); r=np.gradient(np.arange(25).reshape(5,5),x,x,x)
+--
+r=np.gradient(np.arange(25).reshape(5,5),np.ones(2),np.ones(2))
+--
+r=[np.histogram_bin_edges(np.tile(np.arange(9),1000),b) for b in ('auto','fd','doane','scott','rice','sturges')]
+--
+r=np.histogram_bin_edges(np.tile(np.arange(9),1000),'stone')
+--
+class M(np.ndarray): pass
+a=np.eye(3).view(M); f=np.vectorize(np.matmul,signature='(m,m),(m)->(m)'); r=[type(f(a,a)).__name__,type(np.vectorize(lambda x,y:x*y)(a,a)).__name__]
+--
+class M(np.ndarray): data=1
+r=np.apply_along_axis(lambda a:a.data,0,np.zeros((6,3)).view(M))
+--
+class M(np.ndarray): pass
+r=type(np.apply_along_axis(lambda a:a.sum(),0,np.zeros((6,3)).view(M))).__name__
+--
+class M(np.ndarray): pass
+r=type(np.apply_along_axis(lambda a:np.diag(a),0,np.zeros((6,3)).view(M))).__name__
+--
+r=np.fft.ifft([1,2],0)
+--
+r=np.fft.fft([1,2],-1)
+--
+r=np.fft.rfft([1,2],0)
+--
+r=np.fft.irfft([1,2],0)
+--
+r=np.fft.fft([])
+--
+r=np.add(1,2,out=...,)
+--
+r=np.divmod(1,2,out=(...,...))
+--
+r=np.add(np.ones(3),1,out=np.empty((1,)))
+--
+r=np.cumsum([1,2],out=np.array(0))
+--
+f=np.vecdot; r=f(np.ones((2,3)),np.ones((2,3)),axes=[1,1,0])
+--
+f=np.vecdot; r=f(np.ones((2,3)),np.ones((2,3)),axes=[1,1,()])
+--
+f=np.vecdot; r=f(np.ones((2,3)),np.ones((2,3)),axes=[1,1])
+--
+r=np.divmod(np.arange(3),2,out=np.empty(3))
+--
+import inspect; r=str(inspect.signature(np.matmul)),str(inspect.signature(np.add)),str(inspect.signature(np.divmod))
+--
+r=np.nanargmax([])
+--
+r=np.nanargmin(np.array([]))
+--
+r=np.nanmean(np.ones(3),out=np.zeros((),int))
+--
+r=np.mean(np.ones(3),dtype=np.dtype('D')),np.std(np.ones(3),dtype='F')
+--
+r=np.isin([1,2],[1.,2.],kind='table')
+--
+r=np.isin(np.array([1],'m8[s]'),np.array([1],'m8[s]'),kind='table')
+--
+r=[type(x).__name__ for x in np.where(5,[1],[2])]
+--
+class F(float): pass
+r=[type(np.float16(1)+F(2)).__name__,type(F(2)+np.float32(1)).__name__,type(np.int8(1)+F(2)).__name__]
+--
+class F(int): pass
+r=[type(np.float16(1)+F(2)).__name__,type(F(2)*np.int8(1)).__name__,type(np.int8(1)-F(2)).__name__]
+--
+class F(complex): pass
+r=[type(np.float16(1)+F(2)).__name__,type(F(2)*np.int8(1)).__name__]
+--
+r=[np.float64(1)==None,np.str_('a')==None,np.void(b'a')==None,np.datetime64('NaT')==None,np.timedelta64(1)!=None]
+--
+r=np.uint8(5)==None, np.array(1)==None, np.array([1])!=None
+--
+r=np.str_('a')+'b','b'+np.str_('a'),b'a'+np.bytes_(b'b')
+--
+r=np.__array_namespace_info__().default_dtypes()
+--
+r=np.loadtxt(io.StringIO("1,2\n3,4"),delimiter=",",comments="123",quotechar='"')
+--
+r=np.loadtxt(io.StringIO("1,2\n3,4"),delimiter=",",comments=["#","%"],quotechar='"')
+--
+t=io.StringIO("1,2\n3,4")
+try: np.loadtxt(t,delimiter=",",comments="123",quotechar='"')
+except ValueError: pass
+r=np.loadtxt(t,delimiter=",",comments=("#",),quotechar="'")
+--
+class B:
+    def __len__(s): return 100
+    def __getitem__(s,i):
+        if i==50: raise RuntimeError('bad')
+        return f"{i}, {i+1}"
+r=np.loadtxt(B(),dtype=int,delimiter=",")
+--
+class B:
+    def __len__(s): return 3
+    def __getitem__(s,i):
+        if i==3: raise IndexError
+        return f"{i}, {i+1}"
+r=np.loadtxt(B(),dtype=int,delimiter=",")
+--
+def g(): yield from ["1,2",b"3, 5",12738]
+r=np.loadtxt(g(),dtype="i,i",delimiter=",")
+--
+r=np.loadtxt(["1,1\n"],dtype="i,2i",usecols=[0],delimiter=",")
+--
+r=np.loadtxt(["1 2 3"],usecols=np.uint8(1))
+--
+r=np.loadtxt(["1 2 3"],usecols=np.array([1,2]))
+--
+r=np.loadtxt(["1 2 3"],usecols=1.5)
+--
+r=np.loadtxt(["1 2 3"],usecols=[0,1.5])
+--
+s=io.BytesIO(); r=np.lib.format.read_array_header_1_0(s)
+--
+s=io.BytesIO(b'1'); r=np.lib.format.read_array_header_1_0(s)
+--
+s=io.BytesIO(b"\x93NUMPY\x01\x006\x00{'descr': 'x', 'shape': (1, 2), }                    \n"); r=np.lib.format.read_array_header_1_0(s)
+--
+X=np.matrix([[.1,.9],[.8,.2]]); m=np.ma.masked_array(X,mask=[[1,0],[0,0]]); b=m>.5; r=[type(b).__name__,b.all(0).shape,b.any(1).shape,m.count(axis=0).shape,m.mean(axis=0).shape,m.sum(axis=1).shape]
+--
+a=np.ma.masked_array(np.matrix([1,2,3,4]),mask=[0,0,0,0]); b=a.compressed(); r=[b,type(b).__name__]
+--
+x=np.array([(1,2)],[('a',np.int8),('b',np.int8)]); r=x.view(dtype='<i2',type=np.matrix)
+--
+r=np.hstack(([],'aaa'))
+--
+r=np.hstack(([1.5],'aaa'))
+--
+class S(np.ndarray): pass
+x=np.array([1,2,3]).view(S); r=np.add(x,x,x) is x
+--
+c=np.zeros(2,[('a',float),('b',float),('c',float)]); b=np.zeros(2,[('a',float),('b',float)]); np.testing.assert_array_equal(c,b)
+--
+np.testing.assert_almost_equal(np.array([np.inf,0]),np.array([np.inf,1]))
+--
+np.testing.assert_almost_equal(np.array([1,2]),np.array([0,0]))
+--
+np.testing.assert_allclose(np.timedelta64(1),np.timedelta64(2),atol=3)
+--
+a=np.array([0]); a+=1; r=a
+--
+r=np.dtype('i4,(2,)f4').descr
+--
+r=np.dtype({'names':['a','b'],'formats':['i4','f4'],'offsets':[0,8],'itemsize':16}).descr
+--
+d=np.dtype({'names':['a','b'],'formats':['i4','f4'],'offsets':[0,4],'itemsize':100},align=True); r=[np.concatenate([np.zeros(1,d),np.zeros(1,d)]).dtype.itemsize,np.can_cast(d,'i4,f4')]
+--
+r=np.array([b'1+1j',b'2']).astype('c16')
+--
+r=np.array(['1+1j','2']).astype('c16')
+--
+r=np.array(['a']).astype('c16')
+--
+r=np.complex128('1+2j'),np.complex64('1')
+--
+r=np.array('1+1j').astype('c8')
+--
+r=np.array([b'x']).astype('c8')
+--
+r=np.format_float_positional(np.float32(3.4028235e38),unique=False,precision=0)
+--
+r=type(np.geomspace(np.array(1.).view(type('S',(np.ndarray,),{})),2)).__name__
+--
+r=np.less(np.array([1+2j]),np.array([1+3j]))
+--
+np.testing.assert_array_less(np.array([1+2j]),np.array([1+3j]))
+--
+r=[]
+for d in np.typecodes['All']:
+    if d in 'Ogq GO': continue
+    try: a=np.arange(10).astype(d)
+    except Exception as e: r.append((d,type(e).__name__)); continue
+    for f in (a.partition,a.argpartition):
+        try: f(10); r.append((d,'ok'))
+        except Exception as e: r.append((d,type(e).__name__))
+--
+a=np.eye(3); r=[a.diagonal().flags.writeable,np.diag(a).flags.writeable,np.diagonal(a).flags.owndata]
+--
+class A:
+    def __array__(self,dtype=None,copy=None): return np.array(0)
+class Z:
+    def __index__(self): return 0
+a=np.zeros((1,1)); r=[type(a[Z(),A()]).__name__,type(a[Z(),np.array(0)]).__name__]
+--
+a=np.arange(10); b=[]; s=pickle.dumps(a,buffer_callback=b.append,protocol=5); c=pickle.loads(s,buffers=b); a[0]=-1; r=c[0]
+--
+r=np.array(['a','b'])==np.array([b'a',b'b'])
+--
+r=np.array('a'*10,dtype='U'+str(2**29))
+--
+r=np.add(np.ones(3),1,signature='ff->f')
+--
+r=np.power(np.arange(3),-1)
+--
+r=np.bool8
+--
+r=np.cumproduct
+--
+r=np.string
+--
+r=np.in1d
+--
+r=np.trapz
+--
+r=np.row_stack
+--
+r=np.count_nonzero(np.array(['',' ','a','0'],'S'),axis=0)
+--
+r=np.count_nonzero(np.array(['1','2'],'U'),axis=0),np.count_nonzero(np.array([(1,2)],'i4,i4'),axis=0)
+--
+r=np.count_nonzero(np.array([1,2],'M8[s]'),axis=0)
+--
+r=np.count_nonzero(np.array([[1,2],[0,0]],'m8[s]'),axis=1)
+--
+class K(np.ndarray):
+    def sum(self,axis=None,dtype=None,out=None): return 'x'
+r=np.sum(np.arange(3).view(K),keepdims=True)
+--
+class K(np.ndarray):
+    def sum(self,axis=None,dtype=None,out=None): return 'x'
+r=np.sum(np.arange(3).view(K))
+--
+class K(np.ndarray):
+    def sort(self): pass
+r=np.sort(np.arange(3).view(K))
+--
+class K(np.ndarray):
+    def sort(self,axis=-1,kind=None,order=None): raise NotImplementedError('mine')
+r=np.sort(np.arange(3).view(K))
+--
+r=np.complex128(1,2),np.complex64(1.5,2)
+--
+r=np.fromfile('/nonexistent')
+--
+r=np.isin(np.array([0,1],'u8'),np.array([-128,0,127],'i8'),kind='table')
+--
+r=np.isin(np.array([0,1],'u1'),np.array([-128,0,127],'i2'),kind='table')
+--
+r=np.nanargmin(np.empty((0,3)),axis=0)
+--
+r=np.nanargmax(np.empty((2,0)),axis=1)
+--
+r=np.interp(np.array(1.),[0,2],[0,4j])
+--
+r=np.datetime_as_string(np.datetime64('2020-01-01T00:00','m'),timezone='UTC')
+--
+r=np.datetime_as_string(np.datetime64('2020-01-01T00:00','m'),timezone=datetime.timezone(datetime.timedelta(hours=2)))
+--
+r=np.datetime_as_string(np.array(['2020-01-01T12:00'],'M8[m]'),timezone=datetime.timezone.utc)
+--
+r=np.datetime_as_string(np.datetime64('2020-01-01T00:00','m'),timezone='local')
+--
+r=np.datetime_as_string(np.datetime64('2020-01-01','D'),timezone='UTC')
+--
+r=np.datetime_as_string(np.datetime64('2020-01-01','D'),timezone='local')
+--
+r=np.float16(1)//np.float16(0),np.float32(5)%0
+--
+r=np.nextafter(np.float32(1),2),np.spacing(np.int64(5))
+--
+a=np.arange(6,dtype='>f4'); it=np.nditer(a,[],[['readwrite','updateifcopy']],casting='equiv',op_dtypes=[np.dtype('f4')])
+try:
+    with it:
+        it.operands[0][:]=0; raise ValueError
+except ValueError: pass
+r=a
+--
+a=np.arange(6,dtype='>f4'); it=np.nditer(a,[],[['readwrite','updateifcopy']],casting='equiv',op_dtypes=[np.dtype('f4')])
+with it: pass
+r=it.operands
+--
+a=np.arange(6,dtype='>f4'); it=np.nditer(a,[],[['readwrite','updateifcopy']],casting='equiv',op_dtypes=[np.dtype('f4')])
+with it: pass
+it.__enter__()
+--
+class O(np.ndarray):
+    def squeeze(self): return super().squeeze()
+a=np.array([[1],[2]]).view(O); r=[np.squeeze(a)]
+try: np.squeeze(a,axis=1)
+except TypeError: r.append('T')
+--
+class K(np.ndarray):
+    def mean(self,axis=None,dtype=None,out=None): return ('m',axis)
+r=np.mean(np.arange(3).view(K),axis=0)
+--
+class K(np.ndarray):
+    def max(self,axis=None,out=None,**k): return sorted(k.items())
+r=np.max(np.arange(3).view(K),keepdims=True,initial=2)
+--
+class K(np.ndarray):
+    def var(self,axis=None,dtype=None,out=None,ddof=9,**k): return ddof,sorted(k.items())
+r=np.var(np.arange(3).view(K)),np.var(np.arange(3).view(K),ddof=1)
+--
+class K(np.ndarray):
+    def any(self,axis=None,out=None): return 'any'
+r=np.any(np.arange(3).view(K))
+--
+m=np.matrix([[1,2],[3,4]]); r=[np.sum(m,axis=0),np.max(m),np.mean(m,axis=1),np.std(m),np.any(m,axis=0),np.prod(m)]
+--
+m=np.ma.array([1,2,3],mask=[0,1,0]); r=[np.sum(m),np.max(m),np.mean(m),np.var(m),np.all(m)]
+--
+r=[np.sum([[1,2],[3,4]],axis=0,keepdims=True),np.max([1,2],initial=5),np.any([0,1],where=[True,False]),np.std([1.,2,4],ddof=1)]
+--
+r=np.array([1e300]).astype('f4')
+--
+r=np.array([1e5]).astype('f2')
+--
+a=np.empty(3,'f2'); a[0]=70000; r=a[0]
+--
+a=np.empty(3,'f2'); a.fill(70000.); r=a
+--
+a=np.empty(3,'f4'); np.copyto(a,1e300); r=a
+--
+a=np.empty(3,'f4'); a[[0,1]]=np.float64(1e300); r=a[:2]
+--
+a=np.empty(3,'f4'); a[:]=np.array([1e300]*3); r=a
+--
+r=np.array('70000',dtype='f2')
+--
+r=np.array(10**100,dtype='f4')
+--
+r=np.array([2e300j]).astype('F')
+--
+r=np.array([1e300,1.]).astype('f4',casting='unsafe'),np.float32(1e300)
+--
+a=np.zeros(3,'i4'); a[0:1]=np.array([np.inf]); r=a[1:]
+--
+a=np.zeros(3,'f4'); a.flat=np.array([1e300]); r=a
+--
+r=np.concatenate([np.array([1e300]),np.array([1.])],dtype='f4',casting='unsafe')
+--
+r=np.array([1e300,2]).astype([('a','f4')])
+--
+r=np.nextafter(np.array([1,2],'f2'),3,where=[True,False],out=np.zeros(2,'f2'))
+--
+np.set_printoptions(override_repr=lambda a:'X'); r=repr(np.arange(2)); np.set_printoptions(override_repr=None)
+--
+r=np.nextafter(np.finfo('f2').max,np.float16(np.inf))
+--
+r=np.r_[0:36:np.complex64(100j)].shape
+--
+r=np.mgrid[0.1:0.3:np.complex64(3j)],np.mgrid[0.1:0.3:np.complex64(3j),]
+--
+np.set_printoptions(edgeitems=1,threshold=1)
+A=np.arange(30,dtype='<i8').view([('i','<i8',(5,2,3))]); r=repr(A)
+np.set_printoptions(edgeitems=3,threshold=1000)
+--
+r=np.zeros(4,dtype=[('a','S0,S0'),('b','u1')])['a'].itemsize,np.empty(3,dtype='S0,S0').itemsize,np.zeros(4,dtype='S0,u1')['f0'].itemsize
+--
+x=np.zeros(4,dtype=[('I',int),('S','S0')])['S']; xx=x.reshape(2,2); r=[xx.itemsize,xx[:].dtype.itemsize,repr(xx)]
+--
+x=np.zeros(4,dtype=[('I',int),('S','S0')])['S']; b=io.BytesIO(); np.save(b,x); b.seek(0); r=np.load(b).itemsize
+--
+np.add(1,2,...)
+--
+np.negative(1,out=(...,))
+--
+np.divmod(1,2,out=(np.empty(()),...))
+--
+np.add.reduce(1,out=(...,))
+--
+a=np.arange(27.).reshape(3,3,3); b=np.arange(10.,19.).reshape(3,1,3); r=np.vecdot(a,b,axes=[(-1,),(-1,),()],keepdims=False)
+--
+a=np.arange(27.).reshape(3,3,3); b=np.arange(10.,19.).reshape(3,1,3); r=np.vecdot(a,b,axes=[0,0,0],keepdims=True),np.vecdot(a,b,axes=[0,2,0],keepdims=True)
+--
+a=np.arange(27.).reshape(3,3,3); b=np.arange(10.,19.).reshape(3,1,3); r=np.vecdot(a,b,axes=[0,0],keepdims=False)
+--
+np.matmul(np.ones((2,2)),np.ones((2,2)),keepdims=True)
+--
+np.add(1.,1.,keepdims=False)
+--
+r=np.einsum('i->ij',[0,0])
+--
+class S(np.ndarray): pass
+a=np.array([5,7,1,2,1],'M8[D]'); r=S(a.shape,dtype='M8[D]',buffer=a)
+--
+class S(np.ndarray): pass
+a=np.array(['5','7'],'U1'); r=S(a.shape,dtype='U1',buffer=a)
+--
+class S(np.ndarray): pass
+a=np.array([(5,7)],'i4,i4'); r=S(a.shape,dtype=a.dtype,buffer=a)
+--
+r=np.format_float_positional(np.finfo(np.float32).max,unique=False,precision=0),np.format_float_positional(np.float32(1e10),unique=False,precision=5)
+--
+r=np.format_float_positional(np.finfo(np.float32).max,unique=False,precision=1000,trim='.')
+--
+r=np.format_float_positional(np.float16(1.),precision=0),np.format_float_positional(np.float16(1.3),trim='k',precision=4),np.format_float_scientific(np.float16(1024))
+--
+r=np.require([1,2],'f4',['Q'])
+--
+r=np.require(np.ones((2,2)),None,['C','F'])
+--
+r=np.require(np.ones((2,2),order='F'),'f4',['C','W','O']).flags.c_contiguous
+--
+r=[]
+class S(np.ndarray): pass
+for o in ('C','F','A','W','O','E',None):
+    x=np.require(np.ones((2,3)).view(S),None,o and [o]); r.append(type(x).__name__)
+--
+np.fft.ifft(np.zeros(3),n=0)
+--
+np.fft.fft(np.zeros(3),n=-1)
+--
+r=np.matmul(np.ones((3,0)),np.ones((0,4)),np.zeros((2,2)))
+--
+r=np.lib.stride_tricks.as_strided(np.arange(4),(2,))
+--
+class K(np.ndarray):
+    def __array_wrap__(self,a,c=None,s=False): r=a.view(K); r.info='w'; return r
+k=np.arange(6).reshape(2,3).view(K); r=type(np.apply_along_axis(lambda x:x.sum(),0,k)).__name__,type(np.apply_along_axis(lambda x:x,0,k)).__name__
+--
+a=np.array([(1,2.),(3,4.)],'i4,f8'); from importlib import import_module as im
+q=im(np.__name__+'.lib.recfunctions'); b=np.zeros((2,),[('a','f8'),('b','f8')]); u=q.structured_to_unstructured(b); u[0,0]=5; r=b,u.base is None
+--
+np.testing.assert_array_equal(np.rec.array([(1,2)],'i4,i4'),np.rec.array([(1,2)],'i4,f8'))
+--
+np.testing.assert_equal(np.rec.array([(0.,1)],[('a','f8'),('b','i4')]),np.rec.array([(0.,1)],[('c','f8'),('b','i4')]))
+--
+s=np.random.RandomState(1); s.set_state(1)
+--
+s=np.random.RandomState(1); s.set_state(('x',1))
+--
+r=np.ravel_multi_index(np.array([[1,0],[1,6]],'u8'),(5,8))
+--
+r=np.array([1,2])[...,'a']
+--
+r=np.lib.format.descr_to_dtype('x')
+--
+r=np.fromfile(io.BytesIO(b'ab'))
+--
+r=np.datetime_as_string(np.array(['2011-03-16'],'M8[D]'),unit='s',casting='safe')
+--
+a=np.array(5,dtype='>i4'); r=a.item(),a[()]
+--
+r=complex(np.array([1+2j]))
+--
+r=np.array([1,2,3],dtype=complex)>np.array(2)
+--
+r=np.char.decode(np.array([],dtype='S')),np.array_equal(np.char.decode(np.array([],dtype='S')),[])
+--
+np.testing.assert_array_equal(np.char.decode(np.array([],dtype='S')),[]); r=1
+--
+r=np.array([],'U1')==np.array([])
+--
+a=np.diag(np.eye(3)); r=a.flags.writeable,a.flags.owndata
+--
+class S(np.ndarray): pass
+arr=np.arange(10); v=arr.view(S); w=v[...]; arr.flags.writeable=False; w.flags.writeable=False; w.flags.writeable=True; r=w.flags.writeable
+--
+class F:
+    def __init__(s,a): s.arr=a; s.__array_interface__=a.__array_interface__
+v=np.asarray(F(np.arange(10))); w=v[...]; w.flags.writeable=False; w.flags.writeable=True; v.flags.writeable=False; w.flags.writeable=False
+r=[w.flags.writeable]
+try: w.flags.writeable=True
+except ValueError as e: r+=['no']
+--
+z=np.zeros(10,dtype=[('I',int),('S','S0')])['S']; r=[np.sort(z).dtype.itemsize,z.sort(),np.partition(z,2).shape,z.argsort().shape]
+--
+z=np.zeros(10,dtype=[('I',int),('S','S0')])['S'].copy(); z.resize(25); z.resize((10,10)); r=z.shape,z.itemsize
+--
+z=np.zeros(10,dtype=[('I',int),('S','S0')])['S']; r=z.view('S').dtype.itemsize,z.view(('S',1)).shape
+--
+d=np.dtype({'names':['a','b'],'formats':['i4','f'],'itemsize':100},align=True); r=np.promote_types(d,d).itemsize
+--
+d=np.dtype({'names':['a','b'],'formats':['i4','f'],'offsets':[0,12]}); r=np.promote_types(d,d).itemsize,np.result_type(d,d).itemsize,np.result_type(d).itemsize,np.concatenate([np.zeros(1,d)]*2).dtype.itemsize,np.where([True],np.zeros(1,d),np.zeros(1,d)).dtype.itemsize
+--
+import operator; r=[]
+class M(np.ndarray):
+    n=0
+    def __array_wrap__(s,a,c=None,q=False): type(s).n+=1; return super().__array_wrap__(a,c,q)
+for d1,d2 in (([('f','i')],)*2,('M8','d'),('d','d')):
+    M.n=0; a=np.zeros(5,d1); b=np.zeros(5,d2).view(M); r+=[type(a==b).__name__,type(b==a).__name__,type(a!=b).__name__,M.n]
+--
+A=np.array(['a','b'],'S'); B=np.array(['a','c'],'U'); r=np.equal(A,B,signature='UU->?',casting='unsafe'),np.less(A,B,signature='SS->?',casting='unsafe')
+--
+A=np.array(['a','b'],'S'); B=np.array(['a','c'],'U'); r=np.equal(A,B,signature='UU->?')
+--
+a=np.arange(12).reshape(2,3,2); b=np.arange(8).reshape(2,2,2,1)+1; r=np.matmul(a,b,axes=[(0,-1),(1,2),(-2,-1)]); c=np.empty((1,2,2,3)); d=np.matmul(a,b,out=c,axes=[(-2,-1),(-2,-1),(3,0)]); r=r,c is d,c
+--
+class A:
+    def __array__(s,dtype=None,copy=None): return np.zeros(1)
+    def __array_wrap__(s,arr,context,return_scalar): r=type(s)(); r.arr=arr; return r
+class B(A): __array_priority__=20.
+r=[]; x=np.zeros(1); a=A(); b=B()
+for p in ((x,a),(x,b),(a,x),(a,b),(b,a),(b,b)): r+=[type(np.minimum(*p)).__name__]
+r+=[type(np.exp(a)).__name__]
+--
+a=np.array([1,2,3]); w=np.array([True,False,True])
+class O(np.ndarray):
+    def __array_ufunc__(s,u,m,*i,**k): return 'O',sorted(k)
+r=np.negative(a,where=w.view(O),out=np.zeros(3,int))
+--
+from importlib import import_module as im
+D=np.dtypes.StringDType; r=[]
+for na in (None,object()):
+    a=np.array(['b',na,'a',na,'b'],dtype=D(na_object=na))
+    for e in (True,False): u=np.unique(a,sorted=False,equal_nan=e); r+=[sum(x is na for x in u),sorted(x for x in u if x is not na)]
+--
+r=np.sort(np.array(['b',None],dtype=np.dtypes.StringDType(na_object=None)))
+--
+import zipfile; b=io.BytesIO()
+with zipfile.ZipFile(b,'w') as z:
+    for n in ('test1.npy','test2'):
+        q=io.BytesIO(); np.save(q,np.arange(3)); z.writestr(n,q.getvalue())
+    z.writestr('metadata',b'Name: Test')
+b.seek(0); n=np.load(b); r=n['test1'],n['test1.npy'],n['test2'],n['metadata'],n.files
+--
+class S(np.ndarray): pass
+r=[]
+for f in (lambda x:x.sum(),lambda x:np.array(1).view(S),lambda x:x.view(S),lambda x:np.zeros((2,2)).view(S)):
+    q=np.apply_along_axis(f,0,np.arange(6.).reshape(3,2)); r+=[type(q).__name__,q.shape]
+    q=np.apply_along_axis(f,0,np.arange(6.).reshape(3,2).view(S)); r+=[type(q).__name__]
+--
+class S(np.ndarray):
+    def __new__(c,*a,**k): return np.array(*a,subok=True,**k).view(c)
+    def __array_finalize__(s,o): s.info=getattr(o,'info','')+' finalized'
+im=__import__('importlib').import_module; st=im(np.__name__+'.lib.stride_tricks'); a=S([1,2,3,4]); a.info='simple'
+v=st.as_strided(a,shape=(2,),strides=(16,),subok=True); w=np.broadcast_arrays(a,np.arange(4).reshape(-1,1),subok=True); q=np.broadcast_to(a,(2,4),subok=True); r=type(v).__name__,v.info,type(w[0]).__name__,w[0].info,type(w[1]).__name__,type(q).__name__,q.info,type(np.broadcast_to(a,(2,4))).__name__
+--
+r=np.vecdot(np.arange(6).reshape(3,2),np.ones(2),np.empty(3))
+--
+r=np.positive([1,2],out=np.empty(1))
+--
+r=np.add(np.ones(()),np.ones((4,3)),out=np.empty((4,1)))
+--
+r=np.array([1,2],dtype='i4,i4')['f0'].base is None
+--
+class A:
+    def __array__(s,dtype=None,copy=None): return np.zeros(1)
+    def __array_wrap__(s,arr,context,return_scalar): return 'A'
+class B(A): __array_priority__=-20.
+class C(A): __array_priority__=-2e6
+class S(np.ndarray): __array_priority__=-5.
+x=np.zeros(1); r=[]
+for o in (A(),B(),C()): r+=[str(type(np.minimum(x,o))),str(type(np.minimum(o,x))),str(type(np.minimum(o,x.view(S)))),str(type(np.minimum(x.view(S),o)))]
+r+=[type(np.minimum(x,x.view(S))).__name__,type(np.minimum(x.view(S),x)).__name__]; r=[q.replace('numers.Array','numpy.ndarray') for q in r]
+--
+mv=np.ma.core.mvoid; r=mv((1,2),mask=(0,1),dtype='i4,i4').view(np.ma.MaskedArray)
+--
+mv=np.ma.core.mvoid; r=mv((1,2),mask=(0,1),dtype='i4,i4').view(np.ma.MaskedArray).view('i4')
+--
+mv=np.ma.core.mvoid; r=mv((1,2),mask=(0,1),dtype='i4,i4').view([('A','i4'),('B','i4')])
+--
+a=np.ma.array(list(zip([1.,2.],[3.,4.])),mask=[(1,0),(0,0)],dtype=[('a',float),('b',float)]); t=a[0].view([('A',float),('B',float)]); r=type(t).__name__,t.mask.dtype.names,t['A'],t['B']
+--
+x=np.ma.array([1.,2.,3.],mask=[0,1,0]); r=[]
+for f in ['sqrt','conjugate','fabs','floor','logical_not','add','true_divide','fmod','hypot','less','logical_xor']:
+    u=getattr(np,f); m=getattr(np.ma.core,f); q=(x,)*u.nin; r+=[f,u(*q),m(*q)]
+--
+u=np.array([1.,2.]); m=np.ma.core.logical_not; r=m(np.ma.array(u,mask=[0,1])),np.logical_not(np.ma.array(u,mask=[0,1]))
+--
+s=np.random.RandomState(1); g=s.__getstate__(); r=type(g).__name__; s.__setstate__(g)
+--
+import pickle; s=np.random.RandomState(1); r=pickle.loads(pickle.dumps(s)).randint(100)==s.randint(100)
+--
+g=np.random.default_rng(1); q=g.__reduce__(); r=len(q); b=q[0]('PCG64DXSM'); r=type(b.bit_generator).__name__
+--
+x=np.array([1.00000000001,2.00000000002,3.00003]); y=np.array([1.00000000002,2.00000000003,3.00004]); np.testing.assert_almost_equal(x,y)
+--
+np.testing.assert_array_almost_equal(np.array([1.00000000001,2.00000000002,3.00003]),np.array([1.00000000002,2.00000000003,3.00004]))
+--
+np.testing.assert_equal(np.array([1,2]),np.matrix([1,2]))
+--
+class S(np.ndarray): pass
+np.testing.assert_equal(np.array([1,2]).view(S),np.array([1,3]).view(S))
+--
+class E(np.ndarray):
+    def __array_function__(self,*a,**k): return NotImplemented
+a=np.array([1.,2.]).view(E); np.testing.assert_array_equal(a,a); r=1
+--
+a=np.matrix([[1,2],[3,4]]); b=np.arange(4).reshape(1,2,2); i=np.nditer([a,b,None],[],[['readonly'],['readonly'],['writeonly','allocate','no_subtype']]); r=type(i.operands[2]).__name__,i.operands[2].shape
+--
+im=__import__('importlib').import_module; m=im(np.__name__+'.matlib'); r=type(m.empty((2,))).__name__,m.empty((2,)).shape,m.zeros((2,)).shape,m.ones(2).shape,m.eye(2),m.identity(2),m.rand(2,3).shape,m.randn((2,3)).shape,m.repmat(np.arange(2),2,2)
+--
+class M(np.ndarray): __array_priority__=1.
+m=np.array([1]).view(M); r=type(np.resize(m,5)).__name__,type(np.resize(m,0)).__name__,type(np.resize(np.array([]).view(M),5)).__name__
+--
+r=np.array2string(np.arange(1001),formatter={'int':lambda x:'x'})
+--
+r=np.array2string(np.array([(1,2.)],'i4,f8'),formatter={'float':lambda x:'x'},suffix='abc'),np.array2string(np.array([1,2]),separator='',prefix='abc')

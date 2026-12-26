@@ -28,6 +28,7 @@ use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, INTP, Item, can_cast, promote_types};
 use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
+use crate::float128_fn;
 use crate::half::{f16, narrow, widen};
 use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
 use crate::kernels::element::{Bits, Cast, Element, Float, Number, RawBool, Reduce};
@@ -418,6 +419,10 @@ pub fn reduce_with(
     if !a.dtype().is_numeric() {
         return crate::element::reduce(a, what, axes, opts.dup());
     }
+    let arithmetic = !matches!(what, Any | All | Argmax | Argmin);
+    if arithmetic && float128_fn::wanted(a.dtype(), opts.dtype, opts.out()) {
+        return crate::element::reduce(&a.astype(DType::F128)?, what, axes, opts.dup());
+    }
     crate::element::numbers_only("dtype=", [opts.dtype])?;
     crate::element::numbers_only("out=", [opts.out().map(Array::dtype)])?;
     let to_f16 = opts.dtype == Some(DType::F16)
@@ -684,6 +689,16 @@ fn reduce_cast_dtype(
                 dtype,
             )
         }
+        // Computed as complex numbers, and the real result given as one.
+        Var | Std if dtype.is_complex() => {
+            let bare = ReduceOptions {
+                dtype: None,
+                out: None,
+                ..opts.dup()
+            };
+            let r = reduce_inner(&a.astype(dtype)?, what, axes, bare, real_of(dtype))?;
+            write_out_or_return(r.astype(dtype)?, opts.out(), what)
+        }
         Var | Std | Norm if matches!(dtype, DType::F32 | DType::F64) => {
             let target_in = if a.dtype().is_complex() {
                 if dtype == DType::F32 {
@@ -941,6 +956,25 @@ fn reduce_inner(
     opts: ReduceOptions<'_>,
     dtype: DType,
 ) -> Result<Array> {
+    // The whole array to one number, which leaves nothing to plan.
+    if !a.is_empty()
+        && !opts.keepdims
+        && opts.initial.is_none()
+        && opts.where_.is_none()
+        && opts.out().is_none()
+        && (axes.is_none() || axes == Some(&[0]) || axes == Some(&[-1]))
+        && (a.ndim() == 1 || a.ndim() > 1 && axes.is_none() && !matches!(what, Argmax | Argmin))
+    {
+        let inner_rows = a.shape()[..a.ndim() - 1].iter().product();
+        let run = || dispatch_reduce(a, what, dtype, 1, 0, inner_rows, opts.ddof, None, None);
+        // NumPy's variance squares the deviations with a ufunc of its own, which reports.
+        let (one, flags) = match what {
+            Var | Std => reporting_arithmetic("square", run)?,
+            _ => run()?,
+        };
+        report(flags, op_name(what))?;
+        return one.view(0, &[], &[]);
+    }
     let ReductionPlan {
         lost,
         left_shape,
@@ -2497,6 +2531,21 @@ fn fold_permuted<T: Item, R: Copy>(
     mask_rows: Option<&[RawBool]>,
 ) -> Result<Vec<R>> {
     let mut out = vec![start; results];
+    if mask_rows.is_none()
+        && let Some(s) = perm_a.as_slice::<T>()
+        && !s.is_empty()
+    {
+        // The elements of one result after those of another: folded where they lie.
+        crate::kernels::walk::simd(
+            #[inline(always)]
+            || {
+                for (acc, own) in out.iter_mut().zip(s.chunks_exact(s.len() / results)) {
+                    *acc = own.iter().fold(*acc, |acc, &x| op(acc, load(x)));
+                }
+            },
+        );
+        return Ok(out);
+    }
     if n_kept == 0 && mask_rows.is_none() {
         if results > 0 {
             let mut acc = start;
@@ -2540,9 +2589,33 @@ fn fold_permuted_pairwise<T: Item + 'static, R: Copy + Send + 'static>(
         }
         if results > 0 {
             let mut acc = BufferedAcc::new(start);
-            perm_a.for_each_strided::<T>(|x| acc.push(load(x), &op))?;
+            if perm_a.ndim() == 1 && perm_a.len() <= NUMPY_BUFFER {
+                acc.buf.reserve(perm_a.len());
+                perm_a.for_each_strided::<T>(|x| acc.buf.push(load(x)))?;
+            } else {
+                perm_a.for_each_strided::<T>(|x| acc.push(load(x), &op))?;
+            }
             out[0] = acc.finish(&op);
         }
+        return Ok(out);
+    }
+    if mask_rows.is_none()
+        && let Some(s) = perm_a.as_slice::<T>()
+        && !s.is_empty()
+    {
+        // Rows of contiguous elements, those of one result after another: summed where they lie,
+        // on threads.
+        let row = perm_a.shape()[perm_a.ndim() - 1];
+        let each = inner_rows.max(1) * row;
+        let grain = (crate::kernels::walk::GRAIN / each).max(1);
+        crate::kernels::par::chunks(&mut out, 1, grain, true, |first, part| {
+            for (i, acc) in part.iter_mut().enumerate() {
+                let rows = &s[(first + i) * each..(first + i + 1) * each];
+                for row in rows.chunks_exact(row) {
+                    *acc = op(*acc, pairwise_tree(row, &load, &op));
+                }
+            }
+        });
         return Ok(out);
     }
     let mut tmp = Vec::new();
@@ -2614,9 +2687,16 @@ where
         }
         return Ok((sums, counts));
     }
+    let all = skip.is_none();
     let skip = |x| skip.as_ref().is_some_and(|f| f(x));
     let mut tmp = Vec::new();
     visit_permuted::<T>(perm_a, n_kept, inner_rows, mask_rows, |slot, row, mask| {
+        if all && mask.is_none() && !row.is_empty() {
+            let chunk = pairwise_tree(row, &|x: T| x.cast(), &T::Mean::add);
+            sums[slot] = sums[slot].add(chunk);
+            counts[slot] += row.len();
+            return;
+        }
         tmp.clear();
         for (j, &x) in row.iter().enumerate() {
             if mask.is_none_or(|m| bool::from(m[j])) && !skip(x) {
@@ -2758,10 +2838,14 @@ pub fn nan_cumulate_with(
 /// `a` with `value` in place of every NaN.
 fn nan_replaced(a: &Array, value: Scalar) -> Result<Array> {
     use crate::ufunc::{Arg, Ufunc, call};
-    if !a.dtype().is_float() && !a.dtype().is_complex() {
+    let quad = a.dtype() == DType::F128;
+    if !quad && !a.dtype().is_float() && !a.dtype().is_complex() {
         return Ok(a.clone());
     }
     let isnan = call(Ufunc::Isnan, &[Arg::Array(a)], None)?.array;
+    if quad {
+        return isnan.where_select(value, a);
+    }
     isnan.where_select(value.cast_unsafe(a.dtype())?, a)
 }
 
@@ -2783,6 +2867,22 @@ fn cumulate_impl(
     if !a.dtype().is_native() {
         let a = a.to_native()?;
         return cumulate_impl(&a, axis, multiply, include_initial, dtype, out, skip_nan);
+    }
+    if a.dtype() != DType::F128 && float128_fn::wanted(a.dtype(), dtype, out) {
+        let a = a.astype(DType::F128)?;
+        return cumulate_impl(&a, axis, multiply, include_initial, dtype, out, skip_nan);
+    }
+    if a.dtype() == DType::F128 && (multiply || include_initial || skip_nan) {
+        let (a, axis) = float128_fn::along(a, axis)?;
+        let r = float128_fn::cumulate(&a, axis, multiply, include_initial, skip_nan)?;
+        let r = r.astype(dtype.unwrap_or(DType::F128))?;
+        return match out {
+            None => Ok(r),
+            Some(out) => {
+                crate::manip::copyto(ArrayMut::alias(out), &r, Casting::SameKind, None)?;
+                Ok(out.clone())
+            }
+        };
     }
     if !a.dtype().is_numeric() {
         if multiply || include_initial || skip_nan {
@@ -2813,7 +2913,11 @@ fn cumulate_impl(
 
     let (src, ax) = match axis {
         None => {
-            let flat = a.try_copy(Order::C)?;
+            // Only read, so an array already in this order needs no copy.
+            let flat = match a.is_c_contiguous() {
+                true => a.clone(),
+                false => a.try_copy(Order::C)?,
+            };
             let n = flat.len();
             let flat = flat.reshape(&[n]).ok_or(Error::InvalidValue)?;
             (flat, 0usize)
@@ -2907,6 +3011,21 @@ fn fill_array_scalar(arr: &Array, val: Scalar) -> Result<()> {
     }
 }
 
+/// `out[i] = op(out[i - 1], load(row[i]))`, from `load(row[0])`.
+#[inline]
+fn running<T: Copy>(row: &[T], out: &mut [T], load: impl Fn(T) -> T, op: impl Fn(T, T) -> T) {
+    let (Some((&first, row)), Some((slot, out))) = (row.split_first(), out.split_first_mut())
+    else {
+        return;
+    };
+    let mut acc = load(first);
+    *slot = acc;
+    for (o, &x) in out.iter_mut().zip(row) {
+        acc = op(acc, load(x));
+        *o = acc;
+    }
+}
+
 fn run_cumulate_typed(
     src: &Array,
     dst: &Array,
@@ -2914,35 +3033,27 @@ fn run_cumulate_typed(
     multiply: bool,
     skip_nan: bool,
 ) -> Result<()> {
-    let ax = axis as isize;
     macro_rules! run_prim {
         ($t:ty, $nan_check:expr, $zero:expr, $one:expr, $add:expr, $mul:expr) => {{
-            let mut rows = Vec::new();
-            src.for_each_row::<$t>(ax, |_, row| {
-                let mut acc = if multiply { $one } else { $zero };
-                let mut out_row = Vec::with_capacity(row.len());
-                for (i, &v) in row.iter().enumerate() {
-                    let x = if skip_nan && $nan_check(v) {
-                        if multiply { $one } else { $zero }
-                    } else {
-                        v
-                    };
-                    acc = if i == 0 {
-                        x
-                    } else if multiply {
-                        $mul(acc, x)
-                    } else {
-                        $add(acc, x)
-                    };
-                    out_row.push(acc);
-                }
-                rows.push(out_row);
-            })?;
-            let mut idx = 0usize;
-            dst.update_rows::<$t>(ax, |_, out_row| {
-                out_row.copy_from_slice(&rows[idx]);
-                idx += 1;
-            })
+            // Each loop is compiled for its operation: a test of `multiply` for every element, and
+            // the lanes gathered in a list first, took longer than the sums.
+            let load = |v: $t| match skip_nan && $nan_check(v) {
+                true if multiply => $one,
+                true => $zero,
+                false => v,
+            };
+            src.zip_lanes_into::<$t, $t, ()>(
+                ArrayMut::alias(dst),
+                axis,
+                src.shape()[axis],
+                || (),
+                |(), row, out| match (multiply, skip_nan) {
+                    (false, false) => running(row, out, |x| x, $add),
+                    (true, false) => running(row, out, |x| x, $mul),
+                    (false, true) => running(row, out, load, $add),
+                    (true, true) => running(row, out, load, $mul),
+                },
+            )
         }};
     }
     match src.dtype() {
@@ -3045,19 +3156,29 @@ pub fn average(
     axes: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<(Array, Array)> {
-    a.dtype().numeric("average")?;
+    let quad = float128_fn::any(&[a]) || weights.is_some_and(|w| float128_fn::any(&[a, w]));
+    if !quad {
+        a.dtype().numeric("average")?;
+    }
     let Some(w) = weights else {
         let ReductionPlan {
             left_shape, count, ..
         } = plan_reduction(a, axes, keepdims)?;
         let avg = reduce(a, Mean, axes, keepdims, 0)?;
         let w_dt = avg.dtype();
-        let w_scalar = Scalar::F64(count as f64).cast_unsafe(w_dt)?;
-        let sow = Array::full(w_dt, &left_shape, w_scalar, Order::C)?;
+        let sow = if quad {
+            Array::full(DType::F64, &left_shape, Scalar::F64(count as f64), Order::C)?
+                .astype(w_dt)?
+        } else {
+            let w_scalar = Scalar::F64(count as f64).cast_unsafe(w_dt)?;
+            Array::full(w_dt, &left_shape, w_scalar, Order::C)?
+        };
         return Ok((avg, sow));
     };
 
-    w.dtype().numeric("average")?;
+    if !quad {
+        w.dtype().numeric("average")?;
+    }
     let ReductionPlan {
         lost,
         left_shape,
@@ -3095,6 +3216,9 @@ pub fn average(
         return Err(Error::ShapeMismatch);
     };
 
+    if quad {
+        return float128_fn::average(a, &w_aligned, axes, keepdims);
+    }
     let x_cast = a.astype(dtype)?;
     let w_cast = w_aligned.astype(dtype)?;
     let prod =
@@ -3179,6 +3303,9 @@ pub fn nan_reduce(
     let dtype = a.dtype();
     if dtype.is_time() {
         return nan_reduce_time(a, what, axes, keepdims);
+    }
+    if dtype == DType::F128 {
+        return float128_fn::nan_reduce(a, what, axes, keepdims, ddof);
     }
     dtype.numeric("nan functions")?;
     if dtype == DType::F16 {
@@ -3354,6 +3481,32 @@ pub fn nan_reduce_with(
     }
 }
 
+/// [`reduce_with`] with a `float128` as `initial`, which no [`Scalar`] is; that of `opts` is not
+/// used.
+pub fn reduce_from(
+    a: &Array,
+    what: Reduction,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+    initial: crate::f128,
+) -> Result<Array> {
+    let a = a.to_native()?;
+    if a.dtype() == DType::F128 || float128_fn::wanted(a.dtype(), opts.dtype, opts.out()) {
+        let a = a.astype(DType::F128)?;
+        return crate::float128::reduce_from(&a, what, axes, opts, Some(initial));
+    }
+    let initial = Some(Scalar::F64(initial.to_f64()));
+    reduce_with(
+        &a,
+        what,
+        axes,
+        ReduceOptions {
+            initial,
+            ..opts.dup()
+        },
+    )
+}
+
 fn nan_reduce_opts(
     a: &Array,
     what: NanOp,
@@ -3362,7 +3515,20 @@ fn nan_reduce_opts(
 ) -> Result<Array> {
     use crate::ufunc::Ufunc;
     let plain = opts.dtype.is_none() && opts.initial.is_none() && opts.where_.is_none();
-    let has_nan = a.dtype().is_float() || a.dtype().is_complex();
+    let d = a.dtype();
+    if d.is_numeric() && float128_fn::wanted(d, opts.dtype, opts.out()) {
+        return nan_reduce_opts(&a.astype(DType::F128)?, what, axes, opts);
+    }
+    let has_nan = d.is_float() || d.is_complex() || d == DType::F128;
+    let inexact = |d: DType| d.is_float() || d.is_complex() || d == DType::F128;
+    if matches!(what, NanOp::Mean | NanOp::Var | NanOp::Std)
+        && has_nan
+        && opts.out().is_some_and(|o| !inexact(o.dtype()))
+    {
+        return Err(Error::Type(
+            "If a is inexact, then out must be inexact".into(),
+        ));
+    }
     let r = match what {
         _ if plain => nan_reduce(a, what, axes, opts.keepdims, opts.ddof)?,
         NanOp::Ptp => return Err(Error::InvalidValue),
@@ -3378,7 +3544,11 @@ fn nan_reduce_opts(
             };
             let r = op.reduce(a, axes, opts.dup())?;
             let mut all_nan = false;
-            r.for_each_scalar(|_, s| all_nan |= s.is_nan())?;
+            let near = match r.dtype() {
+                DType::F128 => r.astype(DType::F64)?,
+                _ => r.clone(),
+            };
+            near.for_each_scalar(|_, s| all_nan |= s.is_nan())?;
             if all_nan {
                 report(FpFlags::INVALID, nan_op_name(what))?;
             }
@@ -3396,7 +3566,7 @@ fn nan_reduce_opts(
                 x = m.where_select(a, Scalar::from_nan_of(a.dtype())?)?;
             }
             if let Some(d) = opts.dtype {
-                if !d.is_float() && !d.is_complex() {
+                if !d.is_float() && !d.is_complex() && d != DType::F128 {
                     return Err(Error::UnsupportedDType {
                         op: nan_op_name(what),
                         dtype: d,
@@ -3442,9 +3612,11 @@ pub fn var_about(
     skip_nan: bool,
 ) -> Result<(Array, bool)> {
     use crate::ufunc::{Arg, Ufunc, call};
-    a.dtype().numeric("var")?;
-    mean.dtype().numeric("var")?;
-    let inexact = |d: DType| d.is_float() || d.is_complex();
+    if !float128_fn::any(&[a, mean]) {
+        a.dtype().numeric("var")?;
+        mean.dtype().numeric("var")?;
+    }
+    let inexact = |d: DType| d.is_float() || d.is_complex() || d == DType::F128;
     let skip_nan = skip_nan && inexact(a.dtype());
     if skip_nan && opts.dtype.is_some_and(|d| !inexact(d)) {
         return Err(Error::Type(
@@ -3918,6 +4090,9 @@ where
 /// or over the flattened array when `axis` is `None`. Returns [`Error::Empty`] on empty axes or
 /// all-NaN slices.
 pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) -> Result<Array> {
+    if a.dtype() == DType::F128 {
+        return float128_fn::nan_arg(a, axis, keepdims, largest);
+    }
     if !a.dtype().is_time() {
         a.dtype().numeric("nanargmax and nanargmin")?;
     }

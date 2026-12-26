@@ -10,12 +10,16 @@ from ._numers import (append, block, broadcast_arrays, broadcast_shapes, broadca
 
 def _with_mask(f):
     """``f``, which moves the elements of one array, moving the mask of a masked array too."""
+    def of_subclass(a, args, kwargs):
+        through = getattr(type(a), "_map", None)
+        if through is None:
+            return f(a, *args, **kwargs)
+        return through(a, lambda x: f(x, *args, **kwargs))
+
     @_functools.wraps(f)
     def g(*args, **kwargs):
         if args and type(args[0]) is not _n.Array:
-            through = getattr(type(args[0]), "_map", None)
-            if through is not None:
-                return through(args[0], lambda x: f(x, *args[1:], **kwargs))
+            return of_subclass(args[0], args[1:], kwargs)
         return f(*args, **kwargs)
     return g
 
@@ -128,7 +132,7 @@ def trim_zeros(filt, trim="fb", axis=None):
     return filt[start:start + size]
 
 
-def where(condition, x=None, y=None):
+def where(condition, x=None, y=None, /):
     if x is None and y is None:
         return _n._asarray(condition, None, None, None).nonzero()
     if x is None or y is None:

@@ -46,12 +46,11 @@ def test_genfromtxt_structured(text, kw):
     assert repr(got.tolist()) == repr(want.tolist())
 
 
-@pytest.mark.parametrize("text, kw", [("0x10 1", {}), ("1 2", {"converters": {0: lambda s: "a"}})])
-def test_genfromtxt_structured_not_yet(text, kw):
-    """A column of longdouble, or converters that give text: numers has neither."""
-    assert np.genfromtxt(io.StringIO(text), dtype=None, **kw).dtype.names is not None
+def test_genfromtxt_structured_not_yet():
+    """A column of longdouble, which numers has not."""
+    assert np.genfromtxt(io.StringIO("0x10 1"), dtype=None).dtype.names is not None
     with pytest.raises(NotImplementedError):
-        nr.genfromtxt(io.StringIO(text), dtype=None, **kw)
+        nr.genfromtxt(io.StringIO("0x10 1"), dtype=None)
 
 
 def test_genfromtxt_empty():

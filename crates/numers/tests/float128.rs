@@ -5,8 +5,8 @@ use numers::reduce::{ReduceOptions, Reduction, reduce_with};
 use numers::sort::{SortKind, argsort, sort, unique};
 use numers::ufunc::{Arg, Ufunc, call};
 use numers::{
-    Array, Casting, DType, ErrAction, ErrState, Error, Order, Scalar, can_cast, f128,
-    promote_types, result_type, with_errstate, write_npy,
+    Array, Casting, DType, ErrAction, ErrState, Order, Scalar, can_cast, f128, promote_types,
+    result_type, with_errstate, write_npy,
 };
 
 fn q(v: &[&str]) -> Array {
@@ -124,11 +124,8 @@ fn arithmetic_and_comparison() {
         assert!(call(Ufunc::Divide, &[Arg::Array(&one), Arg::Array(&zero)], None).is_err());
         assert!(call(Ufunc::Sqrt, &[Arg::Array(&q(&["-1"]))], None).is_err());
     });
-    // Not yet: a clear error, not a float64 answer.
-    assert!(matches!(
-        call(Ufunc::Sin, &[Arg::Array(&one)], None),
-        Err(Error::NotYet { .. })
-    ));
+    let sin = apply(Ufunc::Sin, &[&one]);
+    assert!(words(&sin)[0].starts_with("0.841470984807896506652502321630299"));
 }
 
 #[test]

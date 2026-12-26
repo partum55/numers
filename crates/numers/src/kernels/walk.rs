@@ -1,5 +1,6 @@
 //! Loops over strided memory.
 
+use super::element::BLOCK;
 use crate::layout::MAX_NDIM;
 
 /// The axes from outermost to innermost, in the order that walks memory best.
@@ -803,7 +804,8 @@ pub unsafe fn unary_fp_split<A: Copy, O: Copy>(
 }
 
 /// [`binary`] that also returns the floating-point flags `fp(a, b, out)` gives, checked as in
-/// [`unary_fp`].
+/// [`unary_fp`]. `settled(a, b, out)` is true where `fp` can only give none, a cheap second test for
+/// blocks that hold results `quiet` alone cannot clear, such as the zeros of a product with a mask.
 ///
 /// # Safety
 /// As for [`unary`], for both inputs.
@@ -817,6 +819,7 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
     f: impl Fn(A, B) -> O + Sync,
     block: Option<crate::kernels::avx512::Pair<A, B, O>>,
     quiet: impl Fn(O) -> bool + Sync,
+    settled: impl Fn(A, B, O) -> bool + Sync,
     fp: impl Fn(A, B, O) -> u8 + Sync,
     grain: usize,
 ) -> u8 {
@@ -828,15 +831,21 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
             let fl = match (step, block) {
                 ([1, sa @ (0 | 1), sb @ (0 | 1)], Some(block)) if sa + sb > 0 => simd(
                     #[inline(always)]
-                    || binary_fp_block_run(o, a, b, len, [sa, sb], block, &quiet, &fp),
+                    || binary_fp_block_run(o, a, b, len, [sa, sb], block, &quiet, &settled, &fp),
                 ),
                 _ => simd(
                     #[inline(always)]
                     || match step {
-                        [1, 1, 1] => binary_fp_run(o, a, b, len, [1, 1, 1], &f, &quiet, &fp),
-                        [1, 1, 0] => binary_fp_run(o, a, b, len, [1, 1, 0], &f, &quiet, &fp),
-                        [1, 0, 1] => binary_fp_run(o, a, b, len, [1, 0, 1], &f, &quiet, &fp),
-                        s => binary_fp_run(o, a, b, len, s, &f, &quiet, &fp),
+                        [1, 1, 1] => {
+                            binary_fp_run(o, a, b, len, [1, 1, 1], &f, &quiet, &settled, &fp)
+                        }
+                        [1, 1, 0] => {
+                            binary_fp_run(o, a, b, len, [1, 1, 0], &f, &quiet, &settled, &fp)
+                        }
+                        [1, 0, 1] => {
+                            binary_fp_run(o, a, b, len, [1, 0, 1], &f, &quiet, &settled, &fp)
+                        }
+                        s => binary_fp_run(o, a, b, len, s, &f, &quiet, &settled, &fp),
                     },
                 ),
             };
@@ -846,6 +855,29 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
         })
     }
     flags.into_inner()
+}
+
+/// The flags `fp` gives for a block of `n` elements `of(k)` that were not all quiet: none, by a
+/// loop that vectorizes, where `settled` is true for each of them.
+#[inline(always)]
+fn block_flags<A, B, O>(
+    n: usize,
+    of: impl Fn(usize) -> (A, B, O),
+    settled: &impl Fn(A, B, O) -> bool,
+    fp: &impl Fn(A, B, O) -> u8,
+) -> u8 {
+    let mut ok = true;
+    for k in 0..n {
+        let (x, z, y) = of(k);
+        ok &= settled(x, z, y);
+    }
+    if ok {
+        return 0;
+    }
+    (0..n).fold(0, |flags, k| {
+        let (x, z, y) = of(k);
+        flags | fp(x, z, y)
+    })
 }
 
 /// The loop of [`binary_fp`] for contiguous elements (an input may be one element, step 0) with
@@ -861,6 +893,7 @@ unsafe fn binary_fp_block_run<A: Copy, B: Copy, O: Copy>(
     [sa, sb]: [isize; 2],
     block: crate::kernels::avx512::Pair<A, B, O>,
     quiet: &impl Fn(O) -> bool,
+    settled: &impl Fn(A, B, O) -> bool,
     fp: &impl Fn(A, B, O) -> u8,
 ) -> u8 {
     let mut flags = 0;
@@ -891,10 +924,11 @@ unsafe fn binary_fp_block_run<A: Copy, B: Copy, O: Copy>(
                 ok &= quiet(*o.add(i + k));
             }
             if !ok {
-                for k in 0..n {
+                let of = |k: usize| {
                     let (x, z) = (*src_a.add(k * sa as usize), *src_b.add(k * sb as usize));
-                    flags |= fp(x, z, *o.add(i + k));
-                }
+                    (x, z, *o.add(i + k))
+                };
+                flags |= block_flags(n, of, settled, fp);
             }
         }
         i += n;
@@ -912,6 +946,7 @@ unsafe fn binary_fp_run<A: Copy, B: Copy, O: Copy>(
     [so, sa, sb]: [isize; 3],
     f: &impl Fn(A, B) -> O,
     quiet: &impl Fn(O) -> bool,
+    settled: &impl Fn(A, B, O) -> bool,
     fp: &impl Fn(A, B, O) -> u8,
 ) -> u8 {
     let mut flags = 0;
@@ -931,13 +966,12 @@ unsafe fn binary_fp_run<A: Copy, B: Copy, O: Copy>(
                 }
             }
             if !ok {
-                for k in i..i + n {
-                    // SAFETY: as above; `out` was just written.
-                    unsafe {
-                        let (x, z) = (*a.offset(k as isize * sa), *b.offset(k as isize * sb));
-                        flags |= fp(x, z, *o.offset(k as isize * so));
-                    }
-                }
+                // SAFETY: as above; `out` was just written.
+                let of = |k: usize| unsafe {
+                    let k = (i + k) as isize;
+                    (*a.offset(k * sa), *b.offset(k * sb), *o.offset(k * so))
+                };
+                flags |= block_flags(n, of, settled, fp);
             }
             i += n;
         }
@@ -967,9 +1001,7 @@ unsafe fn binary_fp_run<A: Copy, B: Copy, O: Copy>(
             unsafe { o.offset((i + k) as isize * so).write(y) };
         }
         if !ok {
-            for k in 0..n {
-                flags |= fp(xs[k], zs[k], ys[k]);
-            }
+            flags |= block_flags(n, |k| (xs[k], zs[k], ys[k]), settled, fp);
         }
         i += n;
     }
@@ -1086,6 +1118,7 @@ unsafe fn unary2_run<A: Copy, O1, O2>(
 }
 
 /// Writes both fields of `f(a, b)` to `out1` and `out2` for every element. Strides count elements.
+/// `block` is tried first for blocks of contiguous elements; `f` does those for which it gives none.
 ///
 /// # Safety
 /// As for [`binary`], for both outputs.
@@ -1096,6 +1129,7 @@ pub unsafe fn binary2<A: Copy, B: Copy, O1, O2>(
     b: (*const B, &[isize]),
     out1: (*mut O1, &[isize]),
     out2: (*mut O2, &[isize]),
+    block: impl Fn(&[A; BLOCK], &[B; BLOCK]) -> Option<([O1; BLOCK], [O2; BLOCK])> + Sync,
     f: impl Fn(A, B) -> (O1, O2) + Sync,
 ) {
     // SAFETY: the caller's promises; `f` is `Sync`.
@@ -1105,22 +1139,51 @@ pub unsafe fn binary2<A: Copy, B: Copy, O1, O2>(
             let (a, b) = (a.0.offset(at[2]), b.0.offset(at[3]));
             simd(
                 #[inline(always)]
-                || binary2_run(o1, o2, a, b, len, step, &f),
+                || binary2_run(o1, o2, a, b, len, step, &block, &f),
             )
         })
     }
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn binary2_run<A: Copy, B: Copy, O1, O2>(
-    o1: *mut O1,
-    o2: *mut O2,
-    a: *const A,
-    b: *const B,
-    len: usize,
+    mut o1: *mut O1,
+    mut o2: *mut O2,
+    mut a: *const A,
+    mut b: *const B,
+    mut len: usize,
     step: [isize; 4],
+    block: &impl Fn(&[A; BLOCK], &[B; BLOCK]) -> Option<([O1; BLOCK], [O2; BLOCK])>,
     f: &impl Fn(A, B) -> (O1, O2),
 ) {
+    if let [1, 1, sa @ (0 | 1), sb @ (0 | 1)] = step {
+        while len >= BLOCK {
+            // SAFETY: the caller's promises, for the next `BLOCK` elements.
+            unsafe {
+                let (mut x, mut y) = ([*a; BLOCK], [*b; BLOCK]);
+                if sa == 1 {
+                    a.copy_to_nonoverlapping(x.as_mut_ptr(), BLOCK);
+                }
+                if sb == 1 {
+                    b.copy_to_nonoverlapping(y.as_mut_ptr(), BLOCK);
+                }
+                if let Some((r1, r2)) = block(&x, &y) {
+                    o1.cast::<[O1; BLOCK]>().write(r1);
+                    o2.cast::<[O2; BLOCK]>().write(r2);
+                } else {
+                    for k in 0..BLOCK {
+                        let (r1, r2) = f(x[k], y[k]);
+                        o1.add(k).write(r1);
+                        o2.add(k).write(r2);
+                    }
+                }
+                (a, b) = (a.offset(BLOCK as isize * sa), b.offset(BLOCK as isize * sb));
+                (o1, o2) = (o1.add(BLOCK), o2.add(BLOCK));
+            }
+            len -= BLOCK;
+        }
+    }
     macro_rules! run {
         ($so1:expr, $so2:expr, $sa:expr, $sb:expr) => {
             for i in 0..len as isize {

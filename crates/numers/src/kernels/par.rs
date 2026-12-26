@@ -1,5 +1,6 @@
 //! Threads for long loops. The results are those of one thread, to the bit.
 
+use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError, TryLockError};
@@ -9,16 +10,25 @@ use crate::err_state::FpFlags;
 /// The pool: `NUMERS_NUM_THREADS` threads, or one per logical processor. None for one thread, and
 /// in a child process after `fork`, which has none of the threads of its parent.
 fn pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: OnceLock<Option<(rayon::ThreadPool, u32)>> = OnceLock::new();
-    let (pool, pid) = POOL
+    pool_and_cores().map(|(pool, _)| pool)
+}
+
+/// The pool, and how many of its threads can have a core to themselves: all of them where
+/// `NUMERS_NUM_THREADS` gave their number.
+fn pool_and_cores() -> Option<(&'static rayon::ThreadPool, usize)> {
+    static POOL: OnceLock<Option<(rayon::ThreadPool, usize, u32)>> = OnceLock::new();
+    let (pool, cores, pid) = POOL
         .get_or_init(|| {
             // Elsewhere the floating point errors of other threads could not be collected.
             if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
                 return None;
             }
-            let n = match std::env::var("NUMERS_NUM_THREADS") {
-                Ok(n) => n.trim().parse().ok()?,
-                Err(_) => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            let (n, cores) = match std::env::var("NUMERS_NUM_THREADS") {
+                Ok(n) => n.trim().parse().map(|n: usize| (n, n)).ok()?,
+                Err(_) => {
+                    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    (n, super::cores::physical(n))
+                }
             };
             if n < 2 {
                 return None;
@@ -28,10 +38,42 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
                 .thread_name(|i| format!("numers-{i}"))
                 .build()
                 .ok()?;
-            Some((pool, std::process::id()))
+            Some((pool, cores, std::process::id()))
         })
         .as_ref()?;
-    (*pid == std::process::id()).then_some(pool)
+    (*pid == std::process::id()).then_some((pool, *cores))
+}
+
+thread_local! {
+    /// Whether a [`OnCores`] of this thread is alive.
+    static ON_CORES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, the loops that its thread shares take one thread for each core.
+///
+/// The two threads of a core share its arithmetic units and its caches. A loop that waits for
+/// memory or for one result to make the next leaves them idle at times, and gains from the second
+/// thread; a product of matrices keeps them busy, and is slower with it.
+pub(crate) struct OnCores(bool);
+
+impl OnCores {
+    #[must_use]
+    pub(crate) fn only() -> OnCores {
+        OnCores(ON_CORES.replace(true))
+    }
+}
+
+impl Drop for OnCores {
+    fn drop(&mut self) {
+        ON_CORES.set(self.0);
+    }
+}
+
+/// The pool, and the number of its threads that a job of this thread may take now.
+fn pool_and_threads() -> Option<(&'static rayon::ThreadPool, usize)> {
+    let (pool, cores) = pool_and_cores()?;
+    let n = pool.current_num_threads();
+    Some((pool, if ON_CORES.get() { cores.min(n) } else { n }))
 }
 
 /// Runs `f` on numers' pool of threads and returns its result, so that a library with parallel
@@ -268,9 +310,27 @@ pub(crate) fn each<T: Send, R: Send>(items: Vec<T>, f: impl Fn(usize, T) -> R + 
 #[inline]
 fn threads_for(n: usize, grain: usize) -> Option<usize> {
     // The cheap test first: `pool()` costs a system call.
-    let pool = (n >= 2 * grain).then(pool).flatten()?;
-    Some((n / grain.max(1)).min(pool.current_num_threads()))
+    let (_, cores) = (n >= 2 * grain).then(pool_and_cores).flatten()?;
+    let (_, threads) = pool_and_threads()?;
+    let count = match n / grain.max(1) {
+        // Too few for every thread: more pieces than cores would leave two of them on one core,
+        // and the others waiting for those.
+        few if few < threads => few.min(cores),
+        _ => threads,
+    };
+    (count > 1).then_some(count)
 }
+
+/// The number of pieces that [`threads_for`] cuts `0..n` into: 1 for one thread.
+#[inline]
+pub(crate) fn count_for(n: usize, grain: usize) -> usize {
+    threads_for(n, grain).unwrap_or(1)
+}
+
+/// Multiplications of a matrix product for each thread, at least: some 60 x 60 x 60 in all.
+/// The threads of the team, which are still awake after a loop or a product shortly before, start
+/// within 2 microseconds, and one that sleeps costs nothing, as its piece is done by another.
+pub(crate) const GEMM_GRAIN: usize = 1 << 17;
 
 /// `job(i)` for every `i < count`, shared among the threads, with the errors they raise raised
 /// here and a panic of any of them resumed here once all have finished.
@@ -294,7 +354,10 @@ fn spread(count: usize, job: &(dyn Fn(usize) + Sync)) {
         errors.fetch_or(raised, Ordering::Relaxed);
     };
     match team::get() {
-        Some((team, _turn)) => team.run(count, &piece),
+        Some((team, _turn)) => {
+            let threads = pool_and_threads().map_or(1, |(_, threads)| threads);
+            team.run(count, threads, &piece);
+        }
         None => {
             let pool = pool().expect("a pool, as `threads_for` found");
             pool.scope(|s| {
@@ -344,6 +407,8 @@ mod team {
         /// pieces.
         job: AtomicUsize,
         count: AtomicUsize,
+        /// How many threads may take pieces of it: the caller and the first ones of the team.
+        limit: AtomicUsize,
         /// The job's number in the high half, and the next piece to take in the low half.
         next: AtomicU64,
         /// Pieces finished.
@@ -370,6 +435,7 @@ mod team {
                     generation: AtomicU64::new(0),
                     job: AtomicUsize::new(0),
                     count: AtomicUsize::new(0),
+                    limit: AtomicUsize::new(0),
                     next: AtomicU64::new(CLOSED),
                     done: AtomicUsize::new(0),
                     asleep: (1..n).map(|_| AtomicBool::new(false)).collect(),
@@ -427,9 +493,16 @@ mod team {
     fn work(team: &'static Team, me: usize) {
         IN_TEAM.set(true);
         let mut seen = 0;
+        let mut awake = AWAKE;
         loop {
-            let generation = wait(team, me, seen);
+            let generation = wait(team, me, seen, awake);
             seen = generation;
+            if me + 1 >= team.limit.load(Acquire) {
+                // Asleep at once: awake, it would take time from the thread on its core.
+                awake = Duration::ZERO;
+                continue;
+            }
+            awake = AWAKE;
             let count = team.count.load(Acquire);
             let job = team.job.load(Acquire);
             while let Some(i) = take(team, generation, count, me + 1) {
@@ -443,8 +516,8 @@ mod team {
         }
     }
 
-    /// Waits for a job other than `seen`: awake for [`AWAKE`], then asleep.
-    fn wait(team: &Team, me: usize, seen: u64) -> u64 {
+    /// Waits for a job other than `seen`: awake for the time `awake`, then asleep.
+    fn wait(team: &Team, me: usize, seen: u64, awake: Duration) -> u64 {
         let ready = || {
             let g = team.generation.load(Acquire);
             (g != seen && g.is_multiple_of(2)).then_some(g)
@@ -457,7 +530,7 @@ mod team {
                 }
                 std::hint::spin_loop();
             }
-            if start.elapsed() > AWAKE {
+            if start.elapsed() > awake {
                 break;
             }
         }
@@ -473,18 +546,19 @@ mod team {
     }
 
     impl Team {
-        pub(super) fn run(&self, count: usize, piece: &(dyn Fn(usize) + Sync)) {
+        pub(super) fn run(&self, count: usize, limit: usize, piece: &(dyn Fn(usize) + Sync)) {
             let generation = self.generation.load(Relaxed) + 2;
             // Read by the threads only for the pieces they take, which this call waits for.
             let job: Job = piece;
             self.generation.store(generation - 1, SeqCst);
             self.job.store(&raw const job as usize, Release);
             self.count.store(count, Release);
+            self.limit.store(limit, Release);
             self.done.store(0, Relaxed);
             self.next.store((generation & 0xffff_ffff) << 32, Release);
             self.generation.store(generation, SeqCst);
             let threads = self.threads.get().map_or(&[][..], Vec::as_slice);
-            for (thread, asleep) in threads.iter().zip(&self.asleep).take(count - 1) {
+            for (thread, asleep) in threads.iter().zip(&self.asleep).take(count.min(limit) - 1) {
                 if asleep.swap(false, SeqCst) {
                     thread.unpark();
                 }
@@ -505,14 +579,6 @@ mod team {
     }
 }
 
-/// Multiplications in a matrix product from which threads pay off: some 810 x 810 x 810. Below,
-/// waking every thread of the pool (see `faer`) can cost a time slice of the system's scheduler
-/// on a busy machine, more than the work saves, the more so with NumPy's BLAS threads beside,
-/// which wait awake after each call: measured on 4 cores with NumPy called in between, threads
-/// made 256 to 700 slower and 1000 two to three times faster.
-// ponytail: the broadcast in `faer` sets this floor; collect the errors without it to go lower.
-pub(crate) const GEMM_THREADS: usize = 1 << 29;
-
 /// `f(par)`, with `par` numers' pool for faer to use, or one thread where there is none, the work
 /// is too small to share or the caller is itself on one of numers' threads. With a pool, `f` runs on it, and
 /// errors raised on any of its threads meanwhile are raised here. faer's own process-wide setting
@@ -521,14 +587,19 @@ pub(crate) fn faer<R: Send>(threads: bool, f: impl FnOnce(faer::Par) -> R + Send
     // On a pool thread (inside `install`), and in a piece of a loop (whose caller may be a pool
     // thread that spins until the piece is done), one thread: waiting for `FAER` or for the pool
     // there could deadlock, and the errors stay on this thread.
-    let Some(pool) = threads
-        .then(pool)
-        .flatten()
-        .filter(|pool| pool.current_thread_index().is_none() && !team::IN_TEAM.get())
+    // One for each core: faer's work is products of matrices.
+    let _cores = OnCores::only();
+    let Some((pool, threads)) =
+        threads
+            .then(pool_and_threads)
+            .flatten()
+            .filter(|&(pool, threads)| {
+                threads > 1 && pool.current_thread_index().is_none() && !team::IN_TEAM.get()
+            })
     else {
         return f(faer::Par::Seq);
     };
-    let par = faer::Par::rayon(pool.current_num_threads());
+    let par = faer::Par::rayon(threads);
     // One call at a time: the threads of two would take each other's errors. A rayon worker does
     // not wait for its turn: while it waits for numers' pool it runs other jobs of its own, and one
     // of those may come here while the same thread holds the lock.
@@ -593,6 +664,43 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         assert_eq!(errors & 0x04, 0x04);
         let _ = errors;
+    }
+
+    /// A job with a limit is done whole, by no more threads than that.
+    #[test]
+    fn a_job_takes_no_more_threads_than_its_limit() {
+        let Some((team, _turn)) = super::team::get() else {
+            return;
+        };
+        let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+        for limit in [1, 2] {
+            threads.lock().unwrap().clear();
+            let done: Vec<_> = (0..100)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect();
+            team.run(done.len(), limit, &|i| {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                threads.lock().unwrap().insert(std::thread::current().id());
+                done[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+            assert!(done.into_iter().all(|x| x.into_inner() == 1));
+            assert!(threads.lock().unwrap().len() <= limit);
+        }
+    }
+
+    /// The limit ends with the scope that set it, and holds for the calls inside.
+    #[test]
+    fn heavy_work_takes_a_thread_for_each_core() {
+        let threads = || super::pool_and_threads().map(|(_, threads)| threads);
+        let all = threads();
+        {
+            let _outer = super::OnCores::only();
+            let cores = threads();
+            assert!(cores <= all);
+            drop(super::OnCores::only());
+            assert_eq!(threads(), cores);
+        }
+        assert_eq!(threads(), all);
     }
 
     /// A rayon worker that waits for numers' pool runs other jobs of its own pool meanwhile; one

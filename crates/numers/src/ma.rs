@@ -34,7 +34,7 @@ use crate::math_fn::{self, ConvolveMode, Spacing};
 use crate::reduce::{NanOp, ReduceOptions, Reduction, reduce_with};
 use crate::shape::{JoinMode, join};
 use crate::sort::SortKind;
-use crate::structured::{self, StructLayout};
+use crate::structured;
 use crate::ufunc::{Input, Ufunc, call_inputs};
 use crate::{Array, CopyOrder, IndexMode, Scalar};
 
@@ -108,26 +108,7 @@ fn uf(op: Ufunc, args: &[Input<'_>]) -> Result<Array> {
     Ok(done.array)
 }
 
-/// The dtype of the mask of an array of `dtype` (`numpy.ma.make_mask_descr`): `bool`, and for
-/// records a `bool` in place of every element of every field.
-///
-/// ```
-/// use numers::{DType, ma::mask_dtype};
-///
-/// let d = mask_dtype(DType::parse("i4,(2,)f8")?)?;
-/// assert_eq!(d.to_string(), "[('f0', '?'), ('f1', '?', (2,))]");
-/// # Ok::<(), numers::Error>(())
-/// ```
-pub fn mask_dtype(dtype: DType) -> Result<DType> {
-    let Some(layout) = dtype.fields() else {
-        return Ok(DType::Bool);
-    };
-    let mut fields = layout.fields().to_vec();
-    for f in &mut fields {
-        f.dtype = mask_dtype(f.dtype)?;
-    }
-    StructLayout::packed(fields, false)
-}
+pub use crate::structured::mask_dtype;
 
 /// A mask as plain `bool`s: that of records gets a last axis with one for every element.
 fn bits(mask: &Array) -> Result<Array> {
@@ -273,7 +254,7 @@ pub fn default_fill_value(dtype: DType) -> Result<Element> {
         DType::Datetime(u) => Element::Scalar(Scalar::Datetime(i64::MIN, u)),
         DType::Timedelta(u) => Element::Scalar(Scalar::Timedelta(i64::MIN, u)),
         d if d.is_integer() => Element::Scalar(Scalar::I64(999_999)),
-        d if d.is_float() => Element::Scalar(Scalar::F64(1e20)),
+        d if d.is_float() || d == DType::F128 => Element::Scalar(Scalar::F64(1e20)),
         d if d.is_complex() => Element::Scalar(Scalar::C128(crate::Complex::new(1e20, 0.0))),
         d if d.fields().is_some() => Element::Record(record_of(d, &|f| {
             let e = default_fill_value(f)?;
@@ -308,6 +289,9 @@ pub fn extreme_fill_value(dtype: DType, largest: bool) -> Result<Array> {
         DType::Str(_) | DType::Bytes(_) | DType::VString(_) => {
             let e = default_fill_value(d)?;
             e.to_array(e.dtype())
+        }
+        d if d.native() == DType::F128 => {
+            Array::from_scalar(extreme_fill(DType::F64, largest)?)?.astype(DType::F128)
         }
         d => Array::from_scalar(extreme_fill(d, largest)?),
     })

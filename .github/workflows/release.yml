@@ -1,4 +1,5 @@
-# Push a tag like v0.1.0 to release: CI tests the wheels and the sdist, this publishes exactly
+# Push a tag like v0.1.0 to a commit of main to release it: CI on main builds and tests the wheels and the sdist of that
+# very commit, and this publishes exactly
 # those files to PyPI, the crate to crates.io, and makes a GitHub release. Both registries use
 # trusted publishing, so no tokens are stored here: on pypi.org and crates.io this repository,
 # this file and the environments pypi and crates-io are allowed to publish.
@@ -21,12 +22,44 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
 
-  ci:
+  # Nothing is built here: the files are those of the CI run on main, which must have passed.
+  dist:
     needs: version
-    uses: ./.github/workflows/ci.yml
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      checks: read
+    steps:
+      - name: Wait for CI of this commit on main
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GitHub can take more than 20 minutes to list a new run.
+          for attempt in $(seq 80); do
+            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --commit "$GITHUB_SHA" \
+              --json databaseId,event --jq 'map(select(.event != "pull_request"))[0].databaseId // empty')
+            [ -n "$run" ] && break
+            sleep 30
+          done
+          [ -n "$run" ] || { echo "no CI run on main for $GITHUB_SHA: push it to main, or start CI there by hand"; exit 1; }
+          gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 60
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+          run-id: ${{ steps.ci.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
 
   pypi:
-    needs: ci
+    needs: dist
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -34,14 +67,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: dist-*
-          merge-multiple: true
+          name: dist
           path: dist
       - uses: astral-sh/setup-uv@v7
       - run: uv publish --trusted-publishing always dist/*
 
   crates-io:
-    needs: ci
+    needs: dist
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
@@ -95,8 +127,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: dist-*
-          merge-multiple: true
+          name: dist
           path: dist
       - name: The notes are the version's section of CHANGELOG.md
         run: |

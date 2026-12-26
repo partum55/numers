@@ -37,6 +37,7 @@ pub struct ArrayMut<'a>(&'a Array);
 impl<'a> ArrayMut<'a> {
     /// For arrays the library made itself.
     pub(crate) fn alias(a: &'a Array) -> Self {
+        a.storage.note_write();
         ArrayMut(a)
     }
 
@@ -113,6 +114,7 @@ impl MaskedArray {
         key: &[IndexItem],
         value: Option<&MaskedArray>,
     ) -> Result<()> {
+        self.note_write();
         self.set_unchecked(key, value)
     }
 
@@ -125,6 +127,7 @@ impl MaskedArray {
         key: &[IndexItem],
         value: &MaskedArray,
     ) -> Result<()> {
+        self.note_write();
         self.set_by_masked_key_unchecked(key, value)
     }
 
@@ -137,6 +140,7 @@ impl MaskedArray {
         cond: &MaskedArray,
         values: &MaskedArray,
     ) -> Result<()> {
+        self.note_write();
         self.putmask_unchecked(cond, values)
     }
 
@@ -145,8 +149,26 @@ impl MaskedArray {
     /// # Safety
     /// As for [`Array::writer_shared`].
     pub unsafe fn apply_inplace_shared(&mut self, op: Ufunc, b: Operand<'_>) -> Result<()> {
+        self.note_write();
         self.apply_inplace_unchecked(op, b)
     }
+
+    fn note_write(&self) {
+        self.data.storage.note_write();
+        if let Some(mask) = &self.mask {
+            mask.storage.note_write();
+        }
+    }
+}
+
+/// What new memory holds.
+#[derive(Clone, Copy)]
+enum Fill {
+    Zeros,
+    /// Whatever was there, which may be read.
+    Any,
+    /// Nothing: every element of a number has to be written before it is read.
+    Uninit,
 }
 
 impl Array {
@@ -182,6 +204,7 @@ impl Array {
     /// [`Array::as_slice`], [`Array::element_bytes`] or anything else that borrows elements), and
     /// no other thread may read or write the elements that are written.
     pub unsafe fn writer_shared(&self) -> ArrayMut<'_> {
+        self.storage.note_write();
         ArrayMut(self)
     }
 
@@ -195,7 +218,22 @@ impl Array {
         strides: &[isize],
         writeable: bool,
     ) -> Result<Self> {
-        let layout = Layout::new(shape, strides)?;
+        Self::with_layout(
+            storage,
+            offset,
+            dtype,
+            Layout::new(shape, strides)?,
+            writeable,
+        )
+    }
+
+    fn with_layout(
+        storage: Arc<Storage>,
+        offset: usize,
+        dtype: DType,
+        layout: Layout,
+        writeable: bool,
+    ) -> Result<Self> {
         check_bounds(&storage, offset, dtype, &layout)?;
         if writeable && storage.is_read_only() {
             return Err(Error::ReadOnly);
@@ -211,20 +249,30 @@ impl Array {
 
     /// Zero-initialized array of `dtype` and `shape` laid out in `order`.
     pub fn zeros(dtype: DType, shape: &[usize], order: Order) -> Result<Self> {
-        Self::alloc(dtype, shape, order, false)
+        Self::alloc(dtype, shape, order, Fill::Zeros)
     }
 
-    fn alloc(dtype: DType, shape: &[usize], order: Order, uninit: bool) -> Result<Self> {
+    /// [`Array::zeros`] whose elements hold nothing yet, for a result about to be written in full:
+    /// numbers only, as anything else may have bytes that no element covers.
+    ///
+    /// # Safety
+    /// Every element must be written before any is read or the array is shared.
+    pub(crate) unsafe fn uninit(dtype: DType, shape: &[usize], order: Order) -> Result<Self> {
+        Self::alloc(dtype, shape, order, Fill::Uninit)
+    }
+
+    fn alloc(dtype: DType, shape: &[usize], order: Order, fill: Fill) -> Result<Self> {
         let dtype = dtype.allocated();
         let layout = Layout::contiguous(shape, dtype.size(), order)?;
         // As `check_bounds`, which every view of the result goes through.
         crate::memory::addressable(shape, dtype.size())?;
         let bytes = layout.len() * dtype.size();
-        let storage = if uninit && dtype.is_numeric() {
-            // SAFETY: only for `alloc_k_order_uninit`, whose caller writes every element first.
-            unsafe { Storage::uninit(bytes) }
-        } else {
-            Storage::try_zeroed(bytes)
+        let storage = match fill {
+            // SAFETY: only for `uninit` and `alloc_k_order_uninit`, whose callers write every
+            // element first.
+            Fill::Uninit if dtype.is_numeric() => unsafe { Storage::uninit(bytes) },
+            Fill::Any if dtype.takes_any_bytes() => Storage::unzeroed(bytes),
+            _ => Storage::try_zeroed(bytes),
         };
         let storage = Arc::new(storage.map_err(|_| {
             Error::Memory(format!(
@@ -243,9 +291,18 @@ impl Array {
         })
     }
 
-    /// Uninitialized-semantics allocation (backed by zeroed OS pages for memory safety).
+    /// Array of `dtype` and `shape` with whatever its memory held before, to be written over: any
+    /// numbers, dates and bytes. Text and records are zeros, as in [`Array::zeros`].
+    ///
+    /// As with `numpy.empty`, what an element holds before it is written may be a piece of what
+    /// this process has freed.
     pub fn empty(dtype: DType, shape: &[usize], order: Order) -> Result<Self> {
-        Self::zeros(dtype, shape, order)
+        Self::alloc(dtype, shape, order, Fill::Any)
+    }
+
+    /// [`Array::empty`] in the memory order of [`Array::alloc_k_order`].
+    pub(crate) fn empty_k_order(dtype: DType, shape: &[usize], inputs: &[&Array]) -> Result<Self> {
+        Self::alloc_k(dtype, shape, inputs, Fill::Any)
     }
 
     /// One-initialized array of `dtype` and `shape` laid out in `order`.
@@ -593,7 +650,7 @@ impl Array {
     /// Allocates a new array of `dtype` and `shape`, laid out in NumPy's `"K"` memory order
     /// derived from `inputs`, falling back to C order when there are no compatible inputs.
     pub fn alloc_k_order(dtype: DType, shape: &[usize], inputs: &[&Array]) -> Result<Self> {
-        Self::alloc_k(dtype, shape, inputs, false)
+        Self::alloc_k(dtype, shape, inputs, Fill::Zeros)
     }
 
     /// [`Array::alloc_k_order`] whose elements hold nothing yet, for a result about to be
@@ -606,13 +663,13 @@ impl Array {
         shape: &[usize],
         inputs: &[&Array],
     ) -> Result<Self> {
-        Self::alloc_k(dtype, shape, inputs, true)
+        Self::alloc_k(dtype, shape, inputs, Fill::Uninit)
     }
 
-    fn alloc_k(dtype: DType, shape: &[usize], inputs: &[&Array], uninit: bool) -> Result<Self> {
+    fn alloc_k(dtype: DType, shape: &[usize], inputs: &[&Array], fill: Fill) -> Result<Self> {
         let ndim = shape.len();
         if ndim <= 1 || shape.contains(&0) {
-            return Self::alloc(dtype, shape, Order::C, uninit);
+            return Self::alloc(dtype, shape, Order::C, fill);
         }
         let mut strides = Vec::with_capacity(inputs.len());
         for inp in inputs {
@@ -627,7 +684,7 @@ impl Array {
             }
         }
         if strides.is_empty() {
-            return Self::alloc(dtype, shape, Order::C, uninit);
+            return Self::alloc(dtype, shape, Order::C, fill);
         }
         let stride_refs: Vec<&[isize]> = strides.iter().map(|s| s.as_slice()).collect();
         let order = crate::layout::axis_order(ndim, &stride_refs)?;
@@ -637,7 +694,7 @@ impl Array {
             laid[i] = shape[ax];
             back[ax] = i;
         }
-        Self::alloc(dtype, &laid, Order::C, uninit)?.permute(&back)
+        Self::alloc(dtype, &laid, Order::C, fill)?.permute(&back)
     }
 
     /// Contiguous read-only slice when `T` matches `dtype` and the array is C-contiguous.
@@ -657,18 +714,17 @@ impl Array {
 
     /// Strided zero-copy view `delta` bytes from `self`'s base element.
     pub fn view(&self, delta: isize, shape: &[usize], strides: &[isize]) -> Result<Self> {
+        self.view_at(delta, Layout::new(shape, strides)?)
+    }
+
+    /// [`Array::view`] with a layout.
+    pub(crate) fn view_at(&self, delta: isize, layout: Layout) -> Result<Self> {
         let offset = (self.offset as isize)
             .checked_add(delta)
             .ok_or(Error::InvalidValue)?;
         let offset = usize::try_from(offset).map_err(|_| Error::InvalidValue)?;
-        Self::new(
-            self.storage.clone(),
-            offset,
-            self.dtype,
-            shape,
-            strides,
-            self.writeable,
-        )
+        let storage = self.storage.clone();
+        Self::with_layout(storage, offset, self.dtype, layout, self.writeable)
     }
 
     /// Reinterpret this view's bytes as `dtype` with modified shape/strides.
@@ -929,6 +985,14 @@ impl Array {
         Ok(unsafe { std::slice::from_raw_parts(copy.as_ptr().cast::<T>(), n).to_vec() })
     }
 
+    /// Text without width as its copies hold it, one character wide; any other array as it is.
+    pub(crate) fn with_width(&self) -> Result<Array> {
+        match self.dtype.allocated() == self.dtype {
+            true => Ok(self.clone()),
+            false => Array::zeros(self.dtype, self.shape(), Order::C),
+        }
+    }
+
     /// Copies elements into a fresh storage laid out in `order`.
     ///
     /// # Panics
@@ -939,13 +1003,22 @@ impl Array {
 
     /// [`Array::copy`], or [`Error::Memory`] if there is no memory for it.
     pub fn try_copy(&self, order: Order) -> Result<Self> {
-        if (order == Order::C || self.ndim() <= 1)
-            && let Some(out) = crate::create::copy_c_contiguous(self)
-        {
+        // SAFETY: the loop below writes every element.
+        let out = unsafe { Self::uninit(self.dtype, self.shape(), order)? };
+        if self.itemsize() == 0 {
+            return Ok(out); // text without width becomes one character wide, all zeros
+        }
+        crate::vstring::adopt(&out, self);
+        let whole = match order {
+            Order::C => self.is_c_contiguous(),
+            Order::F => self.is_f_contiguous(),
+        };
+        if whole {
+            let n = out.nbytes();
+            // SAFETY: both hold `n` bytes without gaps in the same order, `out` in new memory.
+            unsafe { out.as_ptr().copy_from_nonoverlapping(self.as_ptr(), n) };
             return Ok(out);
         }
-        let out = Self::zeros(self.dtype, self.shape(), order)?;
-        crate::vstring::adopt(&out, self);
         let copy_fn = match order {
             Order::C => crate::kernels::shape::copy_strided_c,
             Order::F => crate::kernels::shape::copy_strided_f,
@@ -1322,6 +1395,44 @@ impl Array {
             }
         }
         Ok(out)
+    }
+
+    /// [`Array::map_binary`], or `None` where `good(a, b, f(a, b))` is false for some elements. It is
+    /// checked in the same pass, a block of results at a time.
+    pub(crate) fn map_binary_checked<A: Item, B: Item, O: Item>(
+        &self,
+        other: &Array,
+        f: impl Fn(A, B) -> O + Sync,
+        good: impl Fn(A, B, O) -> bool + Sync,
+    ) -> Result<Option<Array>> {
+        self.check_dtype(A::DTYPE)?;
+        other.check_dtype(B::DTYPE)?;
+        let shape = crate::layout::broadcast_shapes(self.shape(), other.shape())?;
+        let ba = self.broadcast_to(&shape)?;
+        let bb = other.broadcast_to(&shape)?;
+        let out = Self::alloc_k_order(O::DTYPE, &shape, &[&ba, &bb])?;
+        if out.is_empty() {
+            return Ok(Some(out));
+        }
+        let sa = ba.element_strides();
+        let sb = bb.element_strides();
+        let so = out.element_strides();
+        // SAFETY: dtypes/shapes/strides match and `out` is freshly allocated.
+        let bad = unsafe {
+            crate::kernels::walk::binary_fp(
+                &shape,
+                (ba.as_ptr().cast::<A>(), &sa),
+                (bb.as_ptr().cast::<B>(), &sb),
+                (out.as_ptr().cast::<O>(), &so),
+                f,
+                None,
+                |_| false,
+                &good,
+                |a, b, o| u8::from(!good(a, b, o)),
+                crate::kernels::walk::GRAIN,
+            )
+        };
+        Ok((bad == 0).then_some(out))
     }
 
     /// Applies binary `f` from `self` and `other` into `out`, broadcasting and guarding overlap.

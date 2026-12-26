@@ -24,6 +24,7 @@ pub mod index;
 #[cfg(feature = "io")]
 pub mod io;
 pub mod io_binary;
+mod io_genfromtxt;
 #[cfg(feature = "io")]
 pub mod io_npz;
 pub mod io_text;
@@ -63,9 +64,11 @@ pub mod busday;
 pub mod complex;
 pub mod fft;
 pub mod float128;
+mod float128_fn;
 pub mod half;
 pub mod linalg;
 pub mod quad;
+mod quad_math;
 #[cfg(feature = "random")]
 pub mod random;
 #[cfg(feature = "random")]
@@ -111,8 +114,8 @@ pub use limits::{FloatInfo, IntInfo};
 pub use memmap::MapMode;
 pub use nditer::NdIter;
 pub use print::{
-    FloatMode, Formatter, PrintOptions, Sign, array_repr, array_str, array2string,
-    get_printoptions, set_printoptions, with_printoptions,
+    FloatMode, Formatter, PrintOptions, Sign, array_repr, array_repr_named, array_str,
+    array2string, get_printoptions, set_printoptions, with_printoptions,
 };
 pub use quad::f128;
 #[cfg(feature = "random")]

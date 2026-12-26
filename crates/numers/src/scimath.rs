@@ -22,6 +22,9 @@ fn any(a: &Array, f: impl Fn(f64) -> bool) -> Result<bool> {
                 DType::Bool | DType::U8 | DType::U16 | DType::U32 | DType::U64 => {
                     a.for_each_scalar(|_, v| found |= v.to_f64().is_some_and(&f))?;
                 }
+                DType::F128 => {
+                    a.for_each_strided::<crate::f128>(|v| found |= f(v.to_f64()))?;
+                }
                 dtype => return Err(Error::UnsupportedDType { op: "emath", dtype }),
             }
         };

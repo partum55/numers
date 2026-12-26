@@ -4,15 +4,15 @@
 
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyInt, PyString, PyTuple};
+use pyo3::types::{PyDict, PyInt, PyString, PyTuple};
 
 use numers::reduce::{ReduceOptions, Reduction};
 use numers::sort::{SearchSide, SortKind};
 use numers::ufunc::Ufunc;
 use numers::{Array, DType, IndexMode, Order};
 
-use crate::array::{PyArray, axes_of, reduction_axes, result};
-use crate::convert::{check_len, native, parse_order, sized, to_array};
+use crate::array::{PyArray, axes_of, kept, reduction_axes, result};
+use crate::convert::{c_axis, check_len, native, parse_order, sized, to_array};
 use crate::dtype::to_dtype;
 use crate::error::{check_imaginary, deprecated, guard, guard_sized, guard_view};
 use crate::ffi::shared_mut;
@@ -31,6 +31,46 @@ fn values(slf: &Bound<'_, PyArray>) -> PyResult<Array> {
 
 fn view(slf: &Bound<'_, PyArray>, a: Array) -> PyResult<Py<PyAny>> {
     Ok(PyArray::wrap_view(slf, a)?.into_any())
+}
+
+/// The result of a method of `slf`: `out` if given, else `r` as an array of its class.
+fn done(
+    slf: &Bound<'_, PyArray>,
+    r: Array,
+    out: Option<Bound<'_, PyArray>>,
+) -> PyResult<Py<PyAny>> {
+    let given = out.is_some();
+    let r = result(slf.py(), r, out)?;
+    if given { Ok(r) } else { kept(slf, r) }
+}
+
+/// [`done`], where `r` is still to be copied into `out`.
+fn done_into(
+    slf: &Bound<'_, PyArray>,
+    r: Array,
+    out: Option<Bound<'_, PyArray>>,
+) -> PyResult<Py<PyAny>> {
+    let given = out.is_some();
+    let r = into_out(slf.py(), r, out)?;
+    if given { Ok(r) } else { kept(slf, r) }
+}
+
+/// Whether `out` is of a kind that `a` does not cast to, which NumPy still allows with a warning.
+fn warn_of_kind(a: &Array, out: &Option<Bound<'_, PyArray>>) -> PyResult<bool> {
+    let Some(o) = out else { return Ok(false) };
+    if numers::can_cast(
+        a.dtype(),
+        o.borrow().inner.dtype(),
+        numers::Casting::SameKind,
+    ) {
+        return Ok(false);
+    }
+    deprecated(
+        o.py(),
+        "Implicit casting of output to a different kind is deprecated. In a future version, this \
+         will result in an error. (Deprecated NumPy 2.5)",
+    )?;
+    Ok(true)
 }
 
 fn out_inner(out: &Option<Bound<'_, PyArray>>) -> Option<Array> {
@@ -72,6 +112,17 @@ pub fn dtype_opt(d: Option<&Obj<'_>>) -> PyResult<Option<DType>> {
     d.filter(|d| !d.is_none()).map(to_dtype).transpose()
 }
 
+/// The number `initial=`: a scalar, or a float128, which is none.
+pub fn initial_of(o: &Obj<'_>) -> PyResult<(Option<numers::Scalar>, Option<numers::f128>)> {
+    if let Some(a) = crate::scalar::float128_array(o)? {
+        return Ok((None, a.to_vec::<numers::f128>().map(|v| v[0])));
+    }
+    match infer(o)? {
+        Some(s) => Ok((Some(s), None)),
+        None => Err(PyTypeError::new_err("initial must be a number")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reduce(
     slf: &Bound<'_, PyArray>,
@@ -86,12 +137,40 @@ fn reduce(
     where_: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let py = slf.py();
+    // NumPy reduces with the ufunc, which the `__array_ufunc__` of a subclass takes over.
+    let ufunc = match what {
+        Reduction::Sum => Some("add"),
+        Reduction::Prod => Some("multiply"),
+        Reduction::Max => Some("maximum"),
+        Reduction::Min => Some("minimum"),
+        Reduction::Any => Some("logical_or"),
+        Reduction::All => Some("logical_and"),
+        _ => None,
+    };
+    if let Some(name) = ufunc
+        && crate::ufunc::takes_over(slf.as_any())
+    {
+        let kw = PyDict::new(py);
+        kw.set_item("axis", axis)?;
+        kw.set_item("dtype", dtype)?;
+        kw.set_item("keepdims", keepdims)?;
+        for (key, value) in [("initial", initial), ("where", where_)] {
+            if let Some(v) = value {
+                kw.set_item(key, v)?;
+            }
+        }
+        if let Some(out) = out {
+            kw.set_item("out", out)?;
+        }
+        let ufunc = py.import("numers")?.getattr(name)?;
+        return Ok(ufunc.call_method("reduce", (slf,), Some(&kw))?.unbind());
+    }
     let a = values(slf)?;
     let strict = matches!(what, Reduction::Mean | Reduction::Var | Reduction::Std);
     let axes = reduction_axes(py, axis, a.ndim(), strict)?;
-    let initial = match initial.filter(|i| !i.is_none()) {
-        Some(i) => Some(infer(i)?.ok_or_else(|| PyTypeError::new_err("initial must be a number"))?),
-        None => None,
+    let (initial, quad) = match initial.filter(|i| !i.is_none()) {
+        Some(i) => initial_of(i)?,
+        None => (None, None),
     };
     let mask = match where_.filter(|w| !w.is_none()) {
         Some(w) => Some(to_array(w, Some(DType::Bool))?.0),
@@ -110,12 +189,13 @@ fn reduce(
         check_imaginary(py, a.dtype(), d)?;
     }
     let r = guard_sized(py, op, a.len(), || {
-        numers::reporting_casts("reduce", || {
-            numers::reduce::reduce_with(&a, what, axes.as_deref(), opts)
+        numers::reporting_casts("reduce", || match quad {
+            Some(x) => numers::reduce::reduce_from(&a, what, axes.as_deref(), opts, x),
+            None => numers::reduce::reduce_with(&a, what, axes.as_deref(), opts),
         })
     })
     .map_err(|e| no_identity(py, e, op))?;
-    result(py, r, out)
+    done(slf, r, out)
 }
 
 fn no_identity(py: Python<'_>, e: PyErr, op: &str) -> PyErr {
@@ -291,7 +371,7 @@ fn clip_bound(b: Option<&Obj<'_>>, a: &Array, upper: bool) -> PyResult<Option<Op
 
 /// `r` into `out`, which must have its shape (`what` names the function in the message).
 fn exact_out(
-    py: Python<'_>,
+    slf: &Bound<'_, PyArray>,
     r: Array,
     out: Option<Bound<'_, PyArray>>,
     what: &str,
@@ -301,7 +381,7 @@ fn exact_out(
             "output array does not match result of {what}"
         )));
     }
-    into_out(py, r, out)
+    done_into(slf, r, out)
 }
 
 pub fn index_mode(mode: &str) -> PyResult<IndexMode> {
@@ -511,7 +591,7 @@ macro_rules! moment {
                         1,
                     )?;
                 }
-                result(py, r, out)
+                done(slf, r, out)
             }
         }
     };
@@ -534,17 +614,21 @@ macro_rules! arg_extreme {
             #[pyo3(signature = (axis=None, out=None, *, keepdims=false))]
             fn $name(
                 slf: &Bound<'_, Self>,
-                axis: Option<isize>,
+                #[pyo3(from_py_with = c_axis)] axis: Option<isize>,
                 out: Option<Bound<'_, PyArray>>,
                 keepdims: bool,
             ) -> PyResult<Py<PyAny>> {
                 let a = values(slf)?;
                 let o = out_inner(&out);
+                let safe = numers::Casting::Safe;
                 if let Some(o) = o.as_ref()
-                    && o.dtype().native() != numers::INTP
+                    && !numers::can_cast(o.dtype(), numers::INTP, safe)
                 {
                     return Err(crate::error::cast_error(o.dtype(), numers::INTP, "safe"));
                 }
+                // A narrower `out` gets the indices when they are known.
+                let narrow = o.clone().filter(|o| o.dtype().native() != numers::INTP);
+                let o = o.filter(|_| narrow.is_none());
                 let opts = ReduceOptions {
                     keepdims,
                     out: o.as_ref().map(shared_mut),
@@ -592,7 +676,19 @@ macro_rules! arg_extreme {
                         false => e,
                     }
                 })?;
-                result(slf.py(), r, out)
+                if let Some(narrow) = narrow {
+                    guard(slf.py(), $op, || {
+                        if narrow.shape() != r.shape() {
+                            return Err(numers::Error::ShapeMismatch);
+                        }
+                        let r = r.astype(narrow.dtype())?;
+                        numers::ufunc::assign(shared_mut(&narrow), &r)
+                    })?;
+                }
+                match r.ndim() {
+                    0 => result(slf.py(), r, out), // a scalar for every class
+                    _ => done(slf, r, out),
+                }
             }
         }
     };
@@ -621,7 +717,7 @@ macro_rules! cumulative {
             #[pyo3(signature = (axis=None, dtype=None, out=None))]
             fn $name(
                 slf: &Bound<'_, Self>,
-                axis: Option<isize>,
+                #[pyo3(from_py_with = c_axis)] axis: Option<isize>,
                 dtype: Option<&Obj<'_>>,
                 out: Option<Bound<'_, PyArray>>,
             ) -> PyResult<Py<PyAny>> {
@@ -629,10 +725,19 @@ macro_rules! cumulative {
                 if let Some(d) = dtype {
                     check_imaginary(slf.py(), a.dtype(), d)?;
                 }
+                if let Some(o) = &o {
+                    let flat = [a.len()];
+                    let shape = if axis.is_none() { &flat } else { a.shape() };
+                    if o.shape() != shape {
+                        return Err(PyValueError::new_err(
+                            "provided out is the wrong size for the accumulation.",
+                        ));
+                    }
+                }
                 let r = guard(slf.py(), $op, || {
                     numers::reporting_casts($op, || $f(&a, axis, dtype, o.as_ref().map(shared_mut)))
                 })?;
-                result(slf.py(), r, out)
+                done(slf, r, out)
             }
         }
     };
@@ -717,7 +822,7 @@ impl PyArray {
             true => numers::sort::argsort_descending(&a, axis, kind),
             false => a.argsort(axis, kind),
         })?;
-        result(slf.py(), r, None)
+        done(slf, r, None)
     }
 
     /// Partially sorts the array in place so that the kth element is where a sort puts it.
@@ -752,7 +857,7 @@ impl PyArray {
         let r = guard_sized(slf.py(), "argpartition", a.len(), || {
             a.argpartition(&kth, axis)
         })?;
-        result(slf.py(), r, None)
+        done(slf, r, None)
     }
 
     /// The indices where values go into this sorted 1-D array to keep it sorted.
@@ -805,7 +910,7 @@ impl PyArray {
             if !numers::can_cast(r.dtype(), to, parsed) {
                 return Err(crate::error::cast_error(r.dtype(), to, rule));
             }
-            return into_out(slf.py(), r, out);
+            return done_into(slf, r, out);
         }
         let (a, o) = (values(slf)?, out_inner(&out));
         let (lo, hi) = (clip_bound(min, &a, false)?, clip_bound(max, &a, true)?);
@@ -823,7 +928,7 @@ impl PyArray {
             }
             r => {
                 let r = r.map_err(|e| crate::error::to_py(slf.py(), e, "clip"))?;
-                result(slf.py(), r, out)
+                done(slf, r, out)
             }
         }
     }
@@ -841,7 +946,7 @@ impl PyArray {
         let r = guard(slf.py(), "multiply", || {
             numers::math_fn::round(&a, decimals)
         })?;
-        into_out(slf.py(), r, out)
+        done_into(slf, r, out)
     }
 
     /// The array flattened to 1-D, a view where possible.
@@ -851,10 +956,16 @@ impl PyArray {
     fn ravel(slf: &Bound<'_, Self>, order: &str) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
         let order = layout_order(&a, order)?;
-        view(
-            slf,
-            guard_sized(slf.py(), "ravel", a.len(), || a.ravel(order))?,
-        )
+        // A view, for which nothing is computed.
+        let flat = match order {
+            Order::C => a.is_c_contiguous(),
+            Order::F => a.is_f_contiguous(),
+        };
+        let r = match flat {
+            true => guard_view(slf.py(), "ravel", || a.ravel(order))?,
+            false => guard_sized(slf.py(), "ravel", a.len(), || a.ravel(order))?,
+        };
+        view(slf, r)
     }
 
     /// A 1-D copy of the array.
@@ -865,7 +976,7 @@ impl PyArray {
         let a = inner(slf);
         let order = layout_order(&a, order)?;
         let flat = guard_sized(slf.py(), "flatten", a.len(), || a.try_flatten(order))?;
-        result(slf.py(), flat, None)
+        done(slf, flat, None)
     }
 
     /// The array without its axes of length one.
@@ -874,6 +985,10 @@ impl PyArray {
     #[pyo3(signature = (axis=None))]
     fn squeeze(slf: &Bound<'_, Self>, axis: Option<&Obj<'_>>) -> PyResult<Py<PyAny>> {
         let (a, axes) = (inner(slf), axes_of(axis)?);
+        // As NumPy, an array with nothing to squeeze is its own result.
+        if axes.is_none() && !a.shape().contains(&1) {
+            return Ok(slf.clone().into_any().unbind());
+        }
         view(
             slf,
             guard_view(slf.py(), "squeeze", || a.squeeze(axes.as_deref()))?,
@@ -926,7 +1041,10 @@ impl PyArray {
         let r = guard_sized(slf.py(), "trace", a.len(), || {
             numers::linalg::trace(&a, offset, axis1, axis2, dtype)
         })?;
-        into_out(slf.py(), r, out)
+        match r.ndim() {
+            0 => into_out(slf.py(), r, out), // a scalar for every class
+            _ => done_into(slf, r, out),
+        }
     }
 
     /// The dot product with another array.
@@ -939,8 +1057,11 @@ impl PyArray {
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
         let (a, b) = (values(slf)?, to_array(b, None)?.0);
-        let r = guard(slf.py(), "dot", || numers::linalg::dot(&a, &b))?;
-        into_out(slf.py(), r, out)
+        let work = a
+            .len()
+            .saturating_mul(b.len().min(a.shape().last().copied().unwrap_or(1)));
+        let r = guard_sized(slf.py(), "dot", work, || numers::linalg::dot(&a, &b))?;
+        done_into(slf, r, out)
     }
 
     /// The complex conjugate, element-wise.
@@ -960,7 +1081,7 @@ impl PyArray {
         if let Some(o) = &out {
             write_out(slf.py(), &r, o, "conjugate", "")?;
         }
-        result(slf.py(), r, out)
+        done(slf, r, out)
     }
 
     /// The complex conjugate, element-wise.
@@ -978,28 +1099,16 @@ impl PyArray {
     fn take(
         slf: &Bound<'_, Self>,
         indices: &Obj<'_>,
-        axis: Option<isize>,
+        #[pyo3(from_py_with = c_axis)] axis: Option<isize>,
         out: Option<Bound<'_, PyArray>>,
         mode: &str,
     ) -> PyResult<Py<PyAny>> {
         let (a, idx, mode) = (inner(slf), index_array(indices)?, index_mode(mode)?);
-        if let Some(o) = &out
-            && !numers::can_cast(
-                a.dtype(),
-                o.borrow().inner.dtype(),
-                numers::Casting::SameKind,
-            )
-        {
-            deprecated(
-                slf.py(),
-                "Implicit casting of output to a different kind. This will raise an error in \
-                 future versions (Deprecated NumPy 2.5)",
-            )?;
-        }
+        warn_of_kind(&a, &out)?;
         let r = guard_sized(slf.py(), "take", a.len(), || {
             numers::index::take_with(&a, &idx, axis, mode)
         })?;
-        exact_out(slf.py(), r, out, "ndarray.take")
+        exact_out(slf, r, out, "ndarray.take")
     }
 
     /// Sets the elements at the given flat indices to values.
@@ -1010,7 +1119,7 @@ impl PyArray {
         let (a, idx) = (inner(slf), index_array(indices)?);
         let vals = to_array(values, Some(a.dtype()))?.0;
         let mode = index_mode(mode)?;
-        guard_sized(slf.py(), "put", a.len(), || {
+        guard_sized(slf.py(), "put", idx.len(), || {
             numers::manip::put(shared_mut(&a), &idx, &vals, mode)
         })
     }
@@ -1022,7 +1131,7 @@ impl PyArray {
     fn repeat(
         slf: &Bound<'_, Self>,
         repeats: &Obj<'_>,
-        axis: Option<isize>,
+        #[pyo3(from_py_with = c_axis)] axis: Option<isize>,
     ) -> PyResult<Py<PyAny>> {
         let a = inner(slf);
         let reps: Vec<i64> = repeats
@@ -1036,8 +1145,10 @@ impl PyArray {
                     .map_err(|_| PyValueError::new_err("repeats may not contain negative values."))
             })
             .collect::<PyResult<Vec<_>>>()?;
-        let r = guard(slf.py(), "repeat", || a.repeat(&reps, axis))?;
-        result(slf.py(), r, None)
+        let most = reps.iter().copied().max().unwrap_or(0);
+        let work = a.len().saturating_mul(most).max(a.len());
+        let r = guard_sized(slf.py(), "repeat", work, || a.repeat(&reps, axis))?;
+        done(slf, r, None)
     }
 
     /// An array built from a list of choices, picked by this index array.
@@ -1060,12 +1171,17 @@ impl PyArray {
             }
             _ => choices.iter().collect(),
         };
+        if choices.len() > 64 {
+            return Err(PyValueError::new_err(
+                "Need at least 0 and at most 64 array objects.",
+            ));
+        }
         let choices = common_arrays(slf.py(), &choices)?;
         let mode = index_mode(mode)?;
         let r = guard(slf.py(), "choose", || {
             numers::manip::choose(&a, &choices, mode)
         })?;
-        into_out(slf.py(), r, out)
+        done_into(slf, r, out)
     }
 
     /// The slices along an axis where the condition is true.
@@ -1075,14 +1191,24 @@ impl PyArray {
     fn compress(
         slf: &Bound<'_, Self>,
         condition: &Obj<'_>,
-        axis: Option<isize>,
+        #[pyo3(from_py_with = c_axis)] axis: Option<isize>,
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
         let (a, cond) = (inner(slf), to_array(condition, None)?.0);
+        let to = match (warn_of_kind(&a, &out)?, &out) {
+            (true, Some(o)) => {
+                Some(o.borrow().inner.dtype()).filter(|d| d.is_numeric() && a.dtype().is_numeric())
+            }
+            _ => None,
+        };
         let r = guard_sized(slf.py(), "compress", a.len(), || {
-            numers::manip::compress(&cond, &a, axis)
+            let r = numers::manip::compress(&cond, &a, axis)?;
+            match to {
+                Some(to) => r.astype(to),
+                None => Ok(r),
+            }
         })?;
-        into_out(slf.py(), r, out)
+        done_into(slf, r, out)
     }
 
     /// The values of `dtype` at byte `offset` of every element, a view where it can be.
@@ -1113,8 +1239,7 @@ impl PyArray {
         let values = crate::convert::assigned(py, &a, &key, val, dtype)?;
         guard(py, "setfield", || {
             numers::structured::setfield(shared_mut(&a), &values, dtype, offset)
-        })?;
-        slf.borrow().write_back(py)
+        })
     }
 
     /// The array with the bytes of every number reversed; `inplace` changes the array itself.
@@ -1123,7 +1248,7 @@ impl PyArray {
         let (py, a) = (slf.py(), inner(slf));
         if !inplace {
             let r = guard_sized(py, "byteswap", a.len(), || numers::manip::byteswap(&a))?;
-            return Ok(Py::new(py, PyArray::new(r))?.into_any());
+            return kept(slf, Py::new(py, PyArray::new(r))?.into_any());
         }
         if !a.is_writeable() {
             return Err(PyValueError::new_err(
@@ -1261,8 +1386,7 @@ impl PyArray {
             return Ok(());
         }
         let path: std::path::PathBuf = fid.extract()?;
-        let file = std::fs::File::create(&path)
-            .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
+        let file = std::fs::File::create(&path)?;
         guard(py, "tofile", || {
             numers::io_binary::tofile(std::io::BufWriter::new(file), &a, sep, format)
         })

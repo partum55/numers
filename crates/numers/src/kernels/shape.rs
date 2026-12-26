@@ -24,33 +24,71 @@ pub unsafe fn copy_strided_c(
     let last = shape[shape.len() - 1];
     let step = strides[shape.len() - 1];
     if let Some(near) = nearest_axis(shape, strides) {
-        let copy = match elem_size {
-            1 => copy_tiles::<1>,
-            2 => copy_tiles::<2>,
-            4 => copy_tiles::<4>,
-            8 => copy_tiles::<8>,
-            16 => copy_tiles::<16>,
-            _ => copy_tiles::<0>,
-        };
-        return unsafe { copy(shape, src, strides, dst, elem_size, near) };
+        return unsafe { copy_tiles(shape, src, strides, dst, elem_size, near) };
     }
+    // SAFETY: the rows lie in `src`, and take their places in `dst` one after the other.
     walk::lines(shape, [strides], |_, [off]| unsafe {
         let row = src.offset(off);
-        if step == elem_size as isize {
-            let bytes = last * elem_size;
-            dst.copy_from_nonoverlapping(row, bytes);
-            dst = dst.add(bytes);
-        } else {
-            for i in 0..last as isize {
-                dst.copy_from_nonoverlapping(row.offset(i * step), elem_size);
-                dst = dst.add(elem_size);
-            }
-        }
+        copy_run(dst, elem_size as isize, row, step, last, elem_size);
+        dst = dst.add(last * elem_size);
     });
 }
 
 /// Rows and columns of the tiles of [`copy_tiles`].
 const TILE: usize = 32;
+
+/// Copies 4 rows of `width` elements of 8 bytes, which lie one after the other along the rows and
+/// `from` bytes apart along the columns of `src`, to rows `to` bytes apart. False, with nothing
+/// done, where the processor has no AVX2.
+///
+/// # Safety
+/// All of these elements are valid at `src` and `dst`, and none of one is one of the other.
+#[inline(always)]
+unsafe fn turn_4_rows(src: *const u8, from: isize, dst: *mut u8, to: isize, width: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+
+        /// # Safety
+        /// As for the function around, and the processor has AVX2.
+        #[target_feature(enable = "avx2")]
+        unsafe fn turn(src: *const u8, from: isize, dst: *mut u8, to: isize, width: usize) {
+            let whole = width & !3;
+            for col in (0..whole as isize).step_by(4) {
+                // SAFETY: columns `col..col + 4` of the 4 rows.
+                unsafe {
+                    let load = |k: isize| _mm256_loadu_pd(src.offset((col + k) * from).cast());
+                    let store = |k: isize, x| {
+                        _mm256_storeu_pd(dst.offset(k * to + col * 8).cast(), x);
+                    };
+                    let (a, b, c, d) = (load(0), load(1), load(2), load(3));
+                    let (ab, cd) = (_mm256_unpacklo_pd(a, b), _mm256_unpacklo_pd(c, d));
+                    let (ab_, cd_) = (_mm256_unpackhi_pd(a, b), _mm256_unpackhi_pd(c, d));
+                    store(0, _mm256_permute2f128_pd::<0x20>(ab, cd));
+                    store(1, _mm256_permute2f128_pd::<0x20>(ab_, cd_));
+                    store(2, _mm256_permute2f128_pd::<0x31>(ab, cd));
+                    store(3, _mm256_permute2f128_pd::<0x31>(ab_, cd_));
+                }
+            }
+            for k in 0..4 {
+                // SAFETY: the columns that are left of row `k`.
+                unsafe {
+                    let src = src.offset(whole as isize * from + k * 8);
+                    let dst = dst.offset(k * to + whole as isize * 8);
+                    copy_typed::<u64>(dst, 8, src, from, width - whole);
+                }
+            }
+        }
+        if walk::level() > walk::Level::Generic {
+            // SAFETY: the caller's promises; the level has AVX2.
+            unsafe { turn(src, from, dst, to, width) };
+            return true;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (src, from, dst, to, width);
+    false
+}
 
 /// The axis along which the elements of `src` are closest, if that is not the last one and the
 /// array is large enough for [`copy_tiles`]: transposed arrays, mostly.
@@ -64,11 +102,11 @@ fn nearest_axis(shape: &[usize], strides: &[isize]) -> Option<usize> {
 }
 
 /// [`copy_strided_c`] in square tiles over axis `near` and the last one, so that each cache line
-/// of either side is used up before it is dropped, and on threads. `N` is as in `copy_elem`.
+/// of either side is used up before it is dropped, and on threads.
 ///
 /// # Safety
 /// As for [`copy_strided_c`]; `shape` has no zeros, and `near` is not its last axis.
-unsafe fn copy_tiles<const N: usize>(
+unsafe fn copy_tiles(
     shape: &[usize],
     src: *const u8,
     strides: &[isize],
@@ -97,20 +135,32 @@ unsafe fn copy_tiles<const N: usize>(
             }
             let rows = band * TILE..shape[near].min((band + 1) * TILE);
             for left in (0..shape[last]).step_by(TILE) {
-                for row in rows.clone() {
-                    let s = s + row as isize * strides[near];
-                    let d = d + row as isize * out[near];
-                    for col in left..shape[last].min(left + TILE) {
-                        let col = col as isize;
-                        // SAFETY: every axis is indexed within `shape`, for which the caller
-                        // vouches on both sides.
-                        unsafe {
-                            super::gather::copy_elem::<N>(
-                                src.offset(s + col * strides[last]),
-                                dst.offset(d + col * elem_size as isize),
-                                elem_size,
-                            );
+                let width = TILE.min(shape[last] - left);
+                let (s, d) = (
+                    s + left as isize * strides[last],
+                    d + (left * elem_size) as isize,
+                );
+                // SAFETY: every axis is indexed within `shape`, for which the caller vouches on
+                // both sides.
+                unsafe {
+                    let (src, dst) = (src.offset(s), dst.offset(d));
+                    let place = |row: usize| {
+                        let row = row as isize;
+                        (src.offset(row * strides[near]), dst.offset(row * out[near]))
+                    };
+                    let mut row = rows.start;
+                    if elem_size == 8 && strides[near] == 8 {
+                        while row + 4 <= rows.end {
+                            let (s, d) = place(row);
+                            if !turn_4_rows(s, strides[last], d, out[near], width) {
+                                break;
+                            }
+                            row += 4;
                         }
+                    }
+                    for row in row..rows.end {
+                        let (s, d) = place(row);
+                        copy_run(d, elem_size as isize, s, strides[last], width, elem_size);
                     }
                 }
             }
@@ -159,18 +209,10 @@ pub unsafe fn copy_strided_to(
         unsafe { dst.0.copy_from_nonoverlapping(src.0, elem_size) };
         return;
     }
-    let es = elem_size as isize;
+    // SAFETY: each run lies in both arrays.
     walk::walk(shape, [dst.1, src.1], |at, len, step| unsafe {
-        let (d0, s0) = (dst.0.offset(at[0]), src.0.offset(at[1]));
-        if step == [es, es] {
-            d0.copy_from_nonoverlapping(s0, len * elem_size);
-        } else {
-            let [sd, ss] = step;
-            for i in 0..len as isize {
-                d0.offset(i * sd)
-                    .copy_from_nonoverlapping(s0.offset(i * ss), elem_size);
-            }
-        }
+        let (d, s) = (dst.0.offset(at[0]), src.0.offset(at[1]));
+        copy_run(d, step[0], s, step[1], len, elem_size);
     });
 }
 
@@ -349,6 +391,15 @@ pub unsafe fn tile_raw(
 
 /// Safe wrapper copying `src` into `dst` (matching dtype and shape, guarding overlap).
 pub(crate) fn copy_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
+    let (from, to) = (src.dtype(), dst.dtype());
+    if from != to && from.allocated() == to.allocated() && src.shape() == dst.shape() {
+        // One of the two is text without width, whose elements are all empty.
+        if to.size() == 0 {
+            return Ok(());
+        }
+        let empty = crate::Array::zeros(to, &[], crate::Order::C)?;
+        return copy_into(&empty.broadcast_to(dst.shape())?, dst);
+    }
     if src.dtype() != dst.dtype() {
         return Err(Error::IncompatibleDType {
             expected: dst.dtype(),
@@ -396,6 +447,100 @@ pub(crate) fn copy_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// `parts`, of one dtype, one after the other along `axis` of `out`, whose length there is the
+/// sum of theirs.
+pub(crate) fn join_into(parts: &[crate::Array], out: &crate::Array, axis: usize) -> Result<()> {
+    let mut at = 0usize;
+    for a in parts {
+        let len = a.shape()[axis];
+        if len > 0 {
+            copy_into(a, &out.slice(axis, at, 1, len)?)?;
+            at += len;
+        }
+    }
+    match at == out.shape()[axis] {
+        true => Ok(()),
+        false => Err(Error::ShapeMismatch),
+    }
+}
+
+/// [`join_into`] a new array of `shape`.
+pub(crate) fn joined(
+    parts: &[crate::Array],
+    dtype: crate::DType,
+    shape: &[usize],
+    axis: usize,
+) -> Result<crate::Array> {
+    if shape.contains(&0) {
+        return crate::Array::zeros(dtype, shape, crate::Order::C);
+    }
+    // SAFETY: `join_into` writes every element, or fails and the array is dropped unread.
+    let out = unsafe { crate::Array::uninit(dtype, shape, crate::Order::C)? };
+    join_into(parts, &out, axis)?;
+    Ok(out)
+}
+
+/// The elements of `rows` one after another in a new array; `None` unless they are contiguous 1-D
+/// arrays of numbers of one native dtype, and few enough for one thread to copy.
+pub(crate) fn lined_up(rows: &[&crate::Array]) -> Result<Option<crate::Array>> {
+    let dtype = rows[0].dtype();
+    let usual = |a: &&crate::Array| a.dtype() == dtype && a.ndim() == 1 && a.is_c_contiguous();
+    if !(dtype.is_numeric() && dtype.is_native() && rows.iter().all(usual)) {
+        return Ok(None);
+    }
+    let total: usize = rows.iter().map(|a| a.len()).sum();
+    if total * dtype.size() > 1 << 18 {
+        return Ok(None);
+    }
+    // SAFETY: the copies below write all `total` elements.
+    let out = unsafe { crate::Array::uninit(dtype, &[total], crate::Order::C)? };
+    let mut to = out.as_ptr();
+    for a in rows {
+        let bytes = a.len() * dtype.size();
+        // SAFETY: `a` is contiguous, and `out` is new and has room for it after those before.
+        unsafe {
+            to.copy_from_nonoverlapping(a.as_ptr().cast_const(), bytes);
+            to = to.add(bytes);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// [`roll_into`] a new array.
+pub(crate) fn rolled(src: &crate::Array, shifts: &[isize]) -> Result<crate::Array> {
+    // SAFETY: `roll_into` writes every element, or fails and the array is dropped unread.
+    let out = unsafe { crate::Array::uninit(src.dtype(), src.shape(), crate::Order::C)? };
+    if src.itemsize() > 0 {
+        roll_into(src, &out, shifts)?;
+    }
+    Ok(out)
+}
+
+/// [`repeat_into`] a new array of `shape`.
+pub(crate) fn repeated(
+    src: &crate::Array,
+    shape: &[usize],
+    axis: usize,
+    repeats: &[usize],
+) -> Result<crate::Array> {
+    // SAFETY: `repeat_into` writes every element, or fails and the array is dropped unread.
+    let out = unsafe { crate::Array::uninit(src.dtype(), shape, crate::Order::C)? };
+    if src.itemsize() > 0 {
+        repeat_into(src, &out, axis, repeats)?;
+    }
+    Ok(out)
+}
+
+/// [`tile_into`] a new array of `shape`.
+pub(crate) fn tiled(src: &crate::Array, shape: &[usize]) -> Result<crate::Array> {
+    // SAFETY: `tile_into` writes every element, or fails and the array is dropped unread.
+    let out = unsafe { crate::Array::uninit(src.dtype(), shape, crate::Order::C)? };
+    if src.itemsize() > 0 {
+        tile_into(src, &out)?;
+    }
+    Ok(out)
 }
 
 /// Safe wrapper shifting `src` along multiple axes by `shifts` into `dst`.
@@ -714,8 +859,11 @@ unsafe fn put_typed<T: Copy>(dst: *mut u8, vals: *const u8, pos: &[usize], n: us
                 d.add(p).write_unaligned(x);
             }
         } else {
-            for (k, &p) in pos.iter().enumerate() {
-                d.add(p).write_unaligned(v.add(k % n).read_unaligned());
+            // The values again and again, without a division for each.
+            for part in pos.chunks(n) {
+                for (k, &p) in part.iter().enumerate() {
+                    d.add(p).write_unaligned(v.add(k).read_unaligned());
+                }
             }
         }
     }

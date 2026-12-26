@@ -17,7 +17,6 @@ use crate::convert::to_array;
 use crate::error::{capture, check_imaginary, guard, signal};
 use crate::ffi::shared_mut;
 use crate::methods::{dtype_opt, into_out, no_numbers_in_text, write_out};
-use crate::scalar::infer;
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -51,7 +50,11 @@ pub fn _nan(
     let axes = reduction_axes(py, axis, x.ndim(), false)?;
     let initial = initial
         .filter(|i| !i.is_none())
-        .map(|i| infer(i)?.ok_or_else(|| PyTypeError::new_err("initial must be a number")))
+        .map(|i| match crate::methods::initial_of(i)? {
+            // ponytail: a float128 as the nearest float64 here; `reduce_from` if its digits matter.
+            (_, Some(x)) => Ok(numers::Scalar::F64(x.to_f64())),
+            (s, _) => s.ok_or_else(|| PyTypeError::new_err("initial must be a number")),
+        })
         .transpose()?;
     let mask = crate::ufunc::mask_of(r#where)?;
     let out = crate::ufunc::out_of(out)?;
@@ -154,6 +157,12 @@ pub fn _nanarg(
     .map_err(
         |e| match e.is_instance_of::<PyValueError>(py) && !x.is_empty() {
             true => PyValueError::new_err("All-NaN slice encountered"),
+            false if e.value(py).to_string() == "nothing is given" => {
+                PyValueError::new_err(format!(
+                    "attempt to get {} of an empty sequence",
+                    if largest { "argmax" } else { "argmin" }
+                ))
+            }
             false => e,
         },
     )?;
@@ -259,7 +268,11 @@ pub fn _median(
         // NumPy's `nanmedian` warns once for every slice of NaN alone.
         let mut slices = 0;
         if nan && !lanes_empty {
-            r.for_each_scalar(|_, s| slices += usize::from(s.is_nan()))
+            let near = match r.dtype() {
+                numers::DType::F128 => r.astype(numers::DType::F64),
+                _ => Ok(r.clone()),
+            };
+            near.and_then(|r| r.for_each_scalar(|_, s| slices += usize::from(s.is_nan())))
                 .map_err(|e| crate::error::to_py(py, e, "divide"))?;
         }
         for _ in 0..slices.max(1) {
@@ -306,8 +319,12 @@ pub fn _quantile(
     let qa = to_array(q, None)?.0;
     let mut in_range = true;
     let top = if percent { 100.0 } else { 1.0 };
+    let near = match qa.dtype() {
+        numers::DType::F128 => guard(py, "quantile", || qa.astype(numers::DType::F64))?,
+        _ => qa.clone(),
+    };
     guard(py, "quantile", || {
-        qa.for_each_scalar(|_, s| {
+        near.for_each_scalar(|_, s| {
             in_range &= s.to_f64().is_some_and(|q| (0.0..=top).contains(&q));
         })
     })?;
@@ -321,7 +338,12 @@ pub fn _quantile(
     let axes = axes_of(axis)?;
     let weights = weights
         .filter(|w| !w.is_none())
-        .map(|w| to_array(w, None).map(|w| w.0))
+        .map(|w| match to_array(w, None)?.0 {
+            w if w.dtype() == numers::DType::F128 => {
+                guard(py, "quantile", || w.astype(numers::DType::F64))
+            }
+            w => Ok(w),
+        })
         .transpose()?;
     if let Some(w) = &weights {
         if method != "inverted_cdf" {

@@ -79,3 +79,59 @@ pub fn bins_monotonicity<T: PartialOrd>(bins: &[T]) -> i8 {
         0
     }
 }
+
+/// The smallest and the largest of `v`, which is not empty.
+pub(crate) fn extent(v: &[i64]) -> (i64, i64) {
+    super::walk::simd(
+        #[inline(always)]
+        || {
+            v.iter()
+                .fold((v[0], v[0]), |(low, high), &x| (low.min(x), high.max(x)))
+        },
+    )
+}
+
+/// How often each of `0..length` occurs in `v`, whose elements lie in that range.
+pub(crate) fn counts(v: &[i64], length: usize) -> Vec<usize> {
+    // Equal numbers in a row would each wait for the count the one before has just written, so
+    // that the numbers take turns between tables, which are added up at the end. Not worth it
+    // where the tables are not much smaller than the data.
+    const TABLES: usize = 4;
+    let count = |v: &[i64]| {
+        let mut out = vec![0usize; length];
+        if v.len() / 8 < length {
+            for &x in v {
+                out[x as usize] += 1;
+            }
+            return out;
+        }
+        let mut tables = vec![0usize; (TABLES - 1) * length];
+        let (second, rest) = tables.split_at_mut(length);
+        let (third, fourth) = rest.split_at_mut(length);
+        let (chunks, tail) = v.as_chunks::<TABLES>();
+        for &[a, b, c, d] in chunks {
+            out[a as usize] += 1;
+            second[b as usize] += 1;
+            third[c as usize] += 1;
+            fourth[d as usize] += 1;
+        }
+        for &x in tail {
+            out[x as usize] += 1;
+        }
+        for table in [second, third, fourth] {
+            for (o, x) in out.iter_mut().zip(table) {
+                *o += *x;
+            }
+        }
+        out
+    };
+    let grain = (1usize << 15).max(length.saturating_mul(16));
+    let mut parts = super::par::map_pieces(v.len(), grain, |from, to| count(&v[from..to]));
+    let mut out = parts.swap_remove(0);
+    for part in parts {
+        for (o, x) in out.iter_mut().zip(part) {
+            *o += x;
+        }
+    }
+    out
+}

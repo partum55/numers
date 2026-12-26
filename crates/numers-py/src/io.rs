@@ -6,22 +6,20 @@ use std::io::Cursor;
 
 use std::sync::Mutex;
 
-use pyo3::exceptions::{
-    PyMemoryError, PyNotImplementedError, PyOSError, PyTypeError, PyValueError,
-};
+use pyo3::exceptions::{PyMemoryError, PyOSError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use numers::io::FileKind;
 use numers::io_text::{
-    self, Converter, ElementConverter, Encoding, Fmt, GenFromTxt, LoadTxt, SaveTxt,
+    self, Column, ElementConverter, Encoding, Fmt, GenFromTxt, LoadTxt, NameCase, SaveTxt, Widths,
 };
-use numers::{Array, DType, Element, Error, Order, Scalar, io_binary, io_npz};
+use numers::{Array, DType, Element, Error, Order, io_binary, io_npz};
 
 use crate::array::PyArray;
 use crate::convert::{like_call, other_like, sized, to_array, to_array_kept};
 use crate::dtype::{array_dtype, to_dtype};
-use crate::error::guard;
+use crate::error::{guard, guard_view};
 use crate::scalar::{coerce, element_of, infer};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -77,6 +75,13 @@ pub fn _file_kind(start: &[u8]) -> &'static str {
     }
 }
 
+/// How many bytes of elements follow the header `head` of a `.npy` file.
+#[pyfunction]
+pub fn _npy_data_len(head: &[u8]) -> PyResult<usize> {
+    numers::io::npy_data_len(&mut Cursor::new(head))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 #[pyfunction]
 pub fn _load_npy(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
     let a = numers::read_npy(&mut Cursor::new(data))
@@ -99,10 +104,28 @@ pub fn _save_npy<'py>(py: Python<'py>, arr: &Obj<'py>) -> PyResult<Bound<'py, Py
 /// The arrays of a `.npz` archive, as `[(name, array), ...]` in archive order.
 #[pyfunction]
 pub fn _load_npz<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyList>> {
-    let all = guard(py, "load", || io_npz::load_npz(Cursor::new(data)))?;
+    // An entry that is no array stays bytes.
+    let all = guard(py, "load", || {
+        let mut z = io_npz::NpzReader::new(Cursor::new(data))?;
+        z.entry_names()
+            .into_iter()
+            .map(|file| {
+                let bytes = z.bytes(&file)?;
+                let name = file.strip_suffix(".npy").map(str::to_string);
+                if name.is_none() && !bytes.starts_with(b"\x93NUMPY") {
+                    return Ok((file, Err(bytes)));
+                }
+                let a = z.get(&file)?;
+                Ok((name.unwrap_or(file), Ok(a)))
+            })
+            .collect::<numers::Result<Vec<_>>>()
+    })?;
     let items = all
         .into_iter()
-        .map(|(n, a)| Ok((n, new(py, a)?)))
+        .map(|(n, a)| match a {
+            Ok(a) => Ok((n, new(py, a)?)),
+            Err(b) => Ok((n, PyBytes::new(py, &b).into_any().unbind())),
+        })
         .collect::<PyResult<Vec<_>>>()?;
     PyList::new(py, items)
 }
@@ -136,14 +159,14 @@ pub fn _savez<'py>(
 type Raised = Mutex<Option<PyErr>>;
 
 /// `converters=`: a dict of callables by column, or one for every column. They get the field as `str`,
-/// or as `bytes` with `encoding='bytes'`. With `same_type` their results must have the dtype of the
-/// array (NumPy makes a structured array of other ones). For a dtype that is not numeric they give
-/// any element.
+/// or as `bytes` with `encoding='bytes'`. With `any_type`, for `genfromtxt`, they may give any element,
+/// and a `ValueError` of theirs is a field that does not read. For a dtype that is not numeric they
+/// give any element too.
 fn converters<'a>(
     obj: Option<&Obj<'_>>,
     dtype: Option<DType>,
     bytes: bool,
-    same_type: bool,
+    any_type: bool,
     raised: &'a Raised,
 ) -> PyResult<Vec<(Option<isize>, ElementConverter<'a>)>> {
     let Some(obj) = obj.filter(|o| !o.is_none()) else {
@@ -158,25 +181,24 @@ fn converters<'a>(
             } else {
                 f.bind(py).call1((s,))?
             };
+            if any_type {
+                if let (true, Some(d)) = (r.is_none(), dtype.filter(|d| d.is_numeric())) {
+                    let nan = f64::NAN.into_pyobject(py)?.into_any();
+                    return coerce(&nan, d).map(Element::Scalar);
+                }
+                return match infer(&r)? {
+                    Some(v) => Ok(Element::Scalar(v)),
+                    None => element_of(&r)?.ok_or_else(|| {
+                        PyTypeError::new_err("a converter gave a value that no element can hold")
+                    }),
+                };
+            }
             if dtype.is_some_and(|d| !d.is_numeric()) {
                 return element_of(&r)?.ok_or_else(|| {
                     PyTypeError::new_err("a converter gave a value that no element can hold")
                 });
             }
-            let Some(dtype) = dtype else {
-                return infer(&r)?.map(Element::Scalar).ok_or_else(|| {
-                    PyNotImplementedError::new_err(
-                        "numers: with dtype=None the converters must return numbers or booleans \
-                         (NumPy makes a structured array of other values, which numers does not have)",
-                    )
-                });
-            };
-            if same_type && infer(&r)?.map(Scalar::dtype) != Some(dtype) {
-                return Err(PyNotImplementedError::new_err(format!(
-                    "numers: the converters must return dtype={} (there are no structured arrays)",
-                    dtype.name()
-                )));
-            }
+            let dtype = dtype.unwrap_or(DType::F64);
             if r.is_none() && (dtype.is_float() || dtype.is_complex()) {
                 return coerce(&f64::NAN.into_pyobject(py)?.into_any(), dtype).map(Element::Scalar);
             }
@@ -184,7 +206,7 @@ fn converters<'a>(
         };
         Box::new(move |s| {
             Python::attach(|py| call(py, s)).map_err(|e| {
-                if Python::attach(|py| same_type && e.is_instance_of::<PyValueError>(py)) {
+                if Python::attach(|py| any_type && e.is_instance_of::<PyValueError>(py)) {
                     return Error::InvalidValue;
                 }
                 raised.lock().expect("no panic with it").get_or_insert(e);
@@ -203,7 +225,10 @@ fn converters<'a>(
         return d
             .iter()
             .map(|(k, f)| {
-                let column = k.extract::<isize>().map_err(|_| {
+                // `genfromtxt` takes names too, which its caller looks up.
+                let named = any_type && k.is_instance_of::<PyString>();
+                let column = if named { Ok(0) } else { k.extract::<isize>() };
+                let column = column.map_err(|_| {
                     PyTypeError::new_err(format!(
                         "keys of the converters dictionary must be integers; got {}",
                         crate::error::repr(&k)
@@ -308,6 +333,26 @@ pub fn _loadtxt(
     new(py, r)
 }
 
+/// How many rows of a table `data` holds, for `loadtxt` to read no more of a file than it needs.
+#[pyfunction]
+pub fn _loadtxt_rows(
+    py: Python<'_>,
+    data: &[u8],
+    #[pyo3(from_py_with = sized)] comments: Vec<String>,
+    delimiter: Option<String>,
+    skiprows: usize,
+    encoding_name: Option<&str>,
+) -> PyResult<usize> {
+    let o = LoadTxt {
+        comments,
+        delimiter,
+        skiprows,
+        encoding: encoding(encoding_name)?,
+        ..LoadTxt::default()
+    };
+    guard(py, "loadtxt", || io_text::count_rows(data, &o))
+}
+
 /// Text parse failures are `ValueError`s in NumPy, not `OSError`s.
 fn as_value_error(e: PyErr) -> PyErr {
     Python::attach(|py| {
@@ -319,109 +364,192 @@ fn as_value_error(e: PyErr) -> PyErr {
     })
 }
 
+/// A column of `genfromtxt` that Python names: by field, by number, or (`None`) all.
+fn column_of(key: &Bound<'_, PyAny>) -> PyResult<Column> {
+    Ok(match key.cast::<PyString>() {
+        _ if key.is_none() => Column::All,
+        Ok(name) => Column::Name(name.to_str()?.to_string()),
+        Err(_) => Column::At(key.extract()?),
+    })
+}
+
+/// The array, the mask of missing fields, the message about rows left out, and the number of lines read.
+type Table = (Py<PyAny>, Py<PyAny>, Option<String>, usize);
+
+/// `genfromtxt`, its options in a dict.
 #[pyfunction]
-#[pyo3(signature = (data, dtype, comments, delimiter, skip_header, skip_footer, usecols, missing_values, filling_values, ndmin, encoding_name, convert, names=None, unpack=false))]
-#[allow(clippy::too_many_arguments)]
 pub fn _genfromtxt(
     py: Python<'_>,
     data: &[u8],
     dtype: Option<&Obj<'_>>,
-    comments: String,
-    delimiter: Option<String>,
-    skip_header: usize,
-    skip_footer: usize,
-    #[pyo3(from_py_with = sized)] usecols: Option<Vec<Obj<'_>>>,
-    #[pyo3(from_py_with = sized)] missing_values: Vec<String>,
-    filling_values: Option<&Obj<'_>>,
-    ndmin: usize,
-    encoding_name: Option<&str>,
     convert: Option<&Obj<'_>>,
-    names: Option<&Obj<'_>>,
-    unpack: bool,
-) -> PyResult<Py<PyAny>> {
+    options: &Bound<'_, PyDict>,
+) -> PyResult<Table> {
+    let get = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
+        Ok(options.get_item(key)?.filter(|v| !v.is_none()))
+    };
+    let count = |key: &str| get(key)?.map_or(Ok(0), |v| v.extract::<usize>());
+    let flag = |key: &str| get(key)?.map_or(Ok(false), |v| v.is_truthy());
+    let text = |key: &str| get(key)?.map(|v| v.extract::<String>()).transpose();
     // `True` reads them from the file; a string has them between commas.
-    let flag = names.filter(|n| n.is_instance_of::<pyo3::types::PyBool>());
-    let from_header = flag.is_some_and(|n| n.is_truthy().unwrap_or(false));
-    let names = match names.filter(|n| !n.is_none() && flag.is_none()) {
+    let names = get("names")?;
+    let from_header = names.as_ref().is_some_and(|n| {
+        n.is_instance_of::<pyo3::types::PyBool>() && n.is_truthy().unwrap_or(false)
+    });
+    let names = match names.filter(|n| !n.is_instance_of::<pyo3::types::PyBool>()) {
         None => None,
         Some(n) => Some(match n.cast::<PyString>() {
             Ok(s) => s.to_str()?.split(',').map(str::to_string).collect(),
-            Err(_) => sized(n)?,
+            Err(_) => sized(&n)?,
         }),
     };
-    let fill = match filling_values.filter(|f| !f.is_none()) {
-        Some(f) => Some(
-            infer(f)?.ok_or_else(|| PyValueError::new_err("filling_values must be a number"))?,
-        ),
-        None => None,
-    };
+    let delimiter = get("delimiter")?;
+    let (mut separator, mut widths) = (None, None);
+    if let Some(d) = delimiter {
+        if let Ok(s) = d.cast::<PyString>() {
+            separator = Some(s.to_str()?.to_string());
+        } else if let Ok(n) = d.extract::<usize>() {
+            widths = (n > 0).then_some(Widths::Every(n));
+        } else {
+            widths = Some(Widths::Each(
+                d.try_iter()?
+                    .map(|w| w?.extract())
+                    .collect::<PyResult<_>>()?,
+            ));
+        }
+    }
     // Columns by number, or by the name of their field.
     let mut usecol_names = Vec::new();
-    let usecols = match usecols {
+    let usecols = match get("usecols")? {
         None => None,
         Some(cols) => Some(
-            cols.iter()
+            cols.try_iter()?
                 .enumerate()
-                .map(|(i, c)| match c.cast::<PyString>() {
-                    Ok(s) => {
+                .map(|(i, c)| {
+                    let c = c?;
+                    if let Ok(s) = c.cast::<PyString>() {
                         usecol_names.push((i, s.to_str()?.trim().to_string()));
-                        Ok(0)
+                        return Ok(0);
                     }
-                    Err(_) => c.extract::<isize>(),
+                    c.extract::<isize>()
                 })
                 .collect::<PyResult<Vec<isize>>>()?,
         ),
     };
+    // Pairs of a column and a value: those of a dict, or by place.
+    let pairs = |key: &str| -> PyResult<Vec<(Column, Bound<'_, PyAny>)>> {
+        let Some(v) = get(key)? else {
+            return Ok(Vec::new());
+        };
+        if let Ok(d) = v.cast::<PyDict>() {
+            return d.iter().map(|(k, v)| Ok((column_of(&k)?, v))).collect();
+        }
+        if v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>() {
+            let items = v.try_iter()?.enumerate();
+            return items.map(|(i, v)| Ok((Column::Place(i), v?))).collect();
+        }
+        Ok(vec![(Column::All, v)])
+    };
+    let mut column_missing = Vec::new();
+    for (column, v) in pairs("missing_values")? {
+        if v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>() {
+            for m in v.try_iter()? {
+                column_missing.push((column.clone(), m?.str()?.to_string()));
+            }
+        } else {
+            column_missing.push((column, v.str()?.to_string()));
+        }
+    }
+    let mut column_filling = Vec::new();
+    for (column, v) in pairs("filling_values")?
+        .into_iter()
+        .filter(|p| !p.1.is_none())
+    {
+        let e = match infer(&v)? {
+            Some(s) => Some(Element::Scalar(s)),
+            None => element_of(&v)?,
+        };
+        let e = e.ok_or_else(|| PyTypeError::new_err("filling_values must be elements"))?;
+        column_filling.push((column, e));
+    }
+    let mut converter_names = Vec::new();
+    if let Some(d) = convert.and_then(|c| c.cast::<PyDict>().ok()) {
+        for (i, k) in d.keys().iter().enumerate() {
+            if let Ok(s) = k.cast::<PyString>() {
+                converter_names.push((i, s.to_str()?.to_string()));
+            }
+        }
+    }
+    let name_case = match get("case_sensitive")? {
+        None => NameCase::Keep,
+        Some(c) => match c.cast::<PyString>() {
+            Ok(s) if s.to_str()?.starts_with('u') => NameCase::Upper,
+            Ok(s) if s.to_str()?.starts_with('l') => NameCase::Lower,
+            Ok(_) => {
+                return Err(PyValueError::new_err(format!(
+                    "unrecognized case_sensitive value {c}."
+                )));
+            }
+            Err(_) if c.is_truthy()? => NameCase::Keep,
+            Err(_) => NameCase::Upper,
+        },
+    };
+    let encoding_name = text("encoding")?;
     let o = GenFromTxt {
         dtype: dtype.filter(|d| !d.is_none()).map(to_dtype).transpose()?,
-        comments,
-        delimiter,
-        skip_header,
-        skip_footer,
+        comments: text("comments")?.unwrap_or_default(),
+        delimiter: separator,
+        widths,
+        autostrip: flag("autostrip")?,
+        skip_header: count("skip_header")?,
+        skip_footer: count("skip_footer")?,
+        max_rows: get("max_rows")?.map(|n| n.extract()).transpose()?,
         usecols,
-        missing_values,
-        filling_values: fill,
-        ndmin,
-        encoding: encoding(encoding_name)?,
+        column_missing,
+        column_filling,
+        strict: !flag("loose")?,
+        skip_invalid: !flag("invalid_raise")?,
+        ndmin: count("ndmin")?,
+        encoding: encoding(encoding_name.as_deref())?,
         names,
         names_from_header: from_header,
+        exclude_names: get("excludelist")?.map_or(Ok(Vec::new()), |v| sized(&v))?,
+        delete_chars: text("deletechars")?,
+        replace_space: text("replace_space")?.unwrap_or_default(),
+        name_case,
+        default_format: text("defaultfmt")?.unwrap_or_else(|| "f%i".into()),
         usecol_names,
-        unpack,
-        text_as_bytes: encoding_name == Some("bytes"),
+        converter_names,
+        unpack: flag("unpack")?,
+        text_as_bytes: encoding_name.as_deref() == Some("bytes"),
+        ..GenFromTxt::default()
     };
     let raised = Raised::default();
     let bytes = o.text_as_bytes;
-    // `genfromtxt` converts to numbers only.
-    let mut with: Vec<(Option<isize>, Converter<'_>)> =
-        converters(convert, o.dtype, bytes, true, &raised)?
-            .into_iter()
-            .map(|(column, mut f)| {
-                let f: Converter<'_> = Box::new(move |s| match f(s)? {
-                    Element::Scalar(v) => Ok(v),
-                    _ => Err(Error::Type("a converter gave no number".into())),
-                });
-                (column, f)
-            })
-            .collect();
+    let mut with = converters(convert, o.dtype, bytes, true, &raised)?;
     let r = guard(py, "genfromtxt", || {
-        io_text::genfromtxt_with(data, &o, &mut with)
+        io_text::genfromtxt_table(data, &o, &mut with)
     });
     drop(with);
-    match raised.into_inner().expect("no panic with it") {
-        Some(e) => Err(e),
-        None => {
-            let r = r.map_err(as_value_error)?;
-            if bytes && o.dtype.is_none() {
-                let category = py
-                    .import("numers.exceptions")?
-                    .getattr("VisibleDeprecationWarning")?;
-                let msg = c"Reading unicode strings without specifying the encoding argument is \
-                            deprecated. Set the encoding, use None for the system default.";
-                PyErr::warn(py, &category, msg, 2)?;
-            }
-            new(py, r)
-        }
+    if let Some(e) = raised.into_inner().expect("no panic with it") {
+        return Err(e);
     }
+    let t = r.map_err(as_value_error)?;
+    let text = |d: DType| matches!(d, DType::Str(_) | DType::Bytes(_));
+    let d = t.array.dtype();
+    let any_text = match d.fields() {
+        Some(l) => l.fields().iter().any(|f| text(f.dtype)),
+        None => text(d),
+    };
+    if bytes && o.dtype.is_none() && any_text {
+        let category = py
+            .import("numers.exceptions")?
+            .getattr("VisibleDeprecationWarning")?;
+        let msg = c"Reading unicode strings without specifying the encoding argument is \
+                    deprecated. Set the encoding, use None for the system default.";
+        PyErr::warn(py, &category, msg, 2)?;
+    }
+    Ok((new(py, t.array)?, new(py, t.mask)?, t.invalid, t.lines))
 }
 
 #[pyfunction]
@@ -590,7 +718,7 @@ pub fn frombuffer(
             "buffer is smaller than requested size",
         ));
     }
-    let inner = guard(py, "frombuffer", || {
+    let inner = guard_view(py, "frombuffer", || {
         raw.view_with_dtype(DType::U8, 0, &[nbytes], &[1])?
             .view_with_dtype(d, offset as isize, &[n * per], &[d.size() as isize])
     })?;
@@ -600,7 +728,6 @@ pub fn frombuffer(
         PyArray {
             inner,
             base: Some(buffer.clone().unbind()),
-            writeback: None,
         },
     )?
     .into_any())

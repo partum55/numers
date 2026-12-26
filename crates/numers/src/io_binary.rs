@@ -210,8 +210,14 @@ pub fn tofile(mut w: impl Write, a: &Array, sep: &str, format: &str) -> Result<(
     }
     let flat = a.try_copy(crate::layout::Order::C)?;
     // Text is written as it is; `format` can only say so again.
-    let text = matches!(a.dtype(), DType::Str(_)) && matches!(format, "" | "%s");
-    let mut strings = if text { flat.to_strings()? } else { Vec::new() }.into_iter();
+    let quad = a.dtype().native() == DType::F128;
+    let text = (matches!(a.dtype(), DType::Str(_)) || quad) && matches!(format, "" | "%s");
+    let mut strings = match (text, quad) {
+        (true, true) => flat.astype(DType::Str(48))?.to_strings()?,
+        (true, false) => flat.to_strings()?,
+        _ => Vec::new(),
+    }
+    .into_iter();
     if !text && !a.dtype().is_time() {
         a.dtype().numeric("writing as text")?;
     }

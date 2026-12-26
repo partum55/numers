@@ -16,29 +16,40 @@ def _opener(path):
     return __import__(module).open if module else open
 
 
-def _text(file, encoding):
-    """The bytes of a text file and the encoding they are in for the core, which reads utf-8 and latin1."""
+def _text(file, encoding, own=False):
+    """The bytes of a text file and the encoding they are in for the core, which reads utf-8 and latin1.
+
+    Without an ``encoding`` that is utf-8 for a path; bytes from elsewhere are latin1, or in the encoding that the
+    file names as its ``own``, as in NumPy."""
     import codecs
     if encoding in (None, "bytes"):
-        return _read(file, "utf-8", True), encoding
+        if isinstance(file, (str, bytes, _os.PathLike)):
+            return _read(file, "utf-8", True), encoding
+        return _read(file, "utf-8", decode=own and getattr(file, "encoding", None) or "latin1"), encoding
     core = {"utf-8": "utf-8", "iso8859-1": "latin1"}.get(codecs.lookup(encoding).name)
     if core:
         return _read(file, core, True), core
     return _read(file, "utf-8", True, decode=encoding), "utf-8"
 
 
+def _line(line, encoding):
+    if isinstance(line, bytes):
+        line = line.decode(encoding)
+    elif not isinstance(line, str):
+        raise TypeError("non-string returned while reading data")
+    return line.rstrip("\n")
+
+
 def _read(file, encoding="utf-8", unpack=False, decode=None):
     if hasattr(file, "read"):
         data = file.read()
-    elif isinstance(file, (list, tuple)) or (hasattr(file, "__iter__") and not isinstance(file, (str, bytes)) and
-                                             not hasattr(file, "__fspath__")):
-        data = "\n".join(line.rstrip("\n") if isinstance(line, str) else line.decode(decode or encoding).rstrip("\n")
-                         for line in file)
+    elif not isinstance(file, (str, bytes, _os.PathLike)):
+        data = "\n".join(line.rstrip("\n") if type(line) is str else _line(line, decode or encoding) for line in file)
     else:
         path = _os.fspath(file)
         with (_opener(path) if unpack else open)(path, "rb") as f:
             data = f.read()
-    if decode and isinstance(data, bytes):
+    if decode and isinstance(data, bytes) and not (decode in ("utf-8", "latin1") and data.isascii()):
         data = data.decode(decode)
     return data.encode(encoding if encoding not in (None, "bytes") else "utf-8") if isinstance(data, str) else data
 
@@ -90,6 +101,11 @@ class NpzFile(dict):
         """The arrays as attributes."""
         return _Bag(self)
 
+    def __missing__(self, key):
+        if isinstance(key, str) and key.endswith(".npy") and key[:-4] in self:
+            return self[key[:-4]]
+        raise KeyError(f"{key} is not a file in the archive")
+
     def __repr__(self):
         names = ", ".join(self.files[:5]) + ("..." if len(self) > 5 else "")
         return f"NpzFile {self._name!r} with keys: {names}"
@@ -108,17 +124,50 @@ class NpzFile(dict):
         self.close()
 
 
+def _exactly(file, n):
+    """The next ``n`` bytes of an open file, or fewer at its end."""
+    data = file.read(n)
+    while len(data) < n:
+        more = file.read(n - len(data))
+        if not more:
+            break
+        data += more
+    return data
+
+
+def _next_file(file):
+    """The bytes of what an open file holds next: one array of several that were saved to it, else all the rest."""
+    data = _exactly(file, 6)
+    if not data:
+        raise EOFError("No data left in file")
+    if _n._file_kind(data) != "npy":
+        return data + file.read()
+    data += _exactly(file, 2)
+    size = _exactly(file, 2 if data[6:7] == b"\1" else 4)
+    data += size + _exactly(file, int.from_bytes(size, "little"))
+    return data + _exactly(file, _n._npy_data_len(data))
+
+
+def _check_length(start, max_header_size):
+    from .lib.format import _check_length
+    _check_length(start, max_header_size)
+
+
 def load(file, mmap_mode=None, allow_pickle=False, fix_imports=True, encoding="ASCII", *, max_header_size=10000):
     if mmap_mode is not None:
         if hasattr(file, "read"):
-            start = file.read(6)
+            start = file.read(12)
             file.seek(-len(start), 1)
         else:
             with open(_os.fspath(file), "rb") as f:
-                start = f.read(6)
-        if _n._file_kind(start) == "npy":  # as NumPy, other files are read as usual
+                start = f.read(12)
+        if _n._file_kind(start[:6]) == "npy":  # as NumPy, other files are read as usual
+            if not allow_pickle:  # which says that the file is trusted
+                _check_length(start, max_header_size)
             return _n._open_memmap(file, mmap_mode, None, None, False, None)
-    data = _read(file)
+    data = _next_file(file) if hasattr(file, "read") else _read(file)
+    if not data:
+        raise EOFError("No data left in file")
     kind = _n._file_kind(data[:6])
     if kind == "npz":
         out = NpzFile(_n._load_npz(data))
@@ -127,6 +176,8 @@ def load(file, mmap_mode=None, allow_pickle=False, fix_imports=True, encoding="A
             out._name = name
         return out
     if kind == "npy":
+        if not allow_pickle:
+            _check_length(data[:12], max_header_size)
         return _n._load_npy(data)
     if not allow_pickle:
         raise ValueError("This file contains pickled (object) data. Use allow_pickle=True to load it.")
@@ -162,10 +213,33 @@ def savez_compressed(file, *args, allow_pickle=True, **kwds):
     _write(file, _n._savez(_names(args, kwds), True), ".npz")
 
 
+def _head(file, encoding, max_rows, skiprows, comments, delimiter):
+    """``_text`` of the lines of an open file up to its row ``max_rows``: what follows stays to be read."""
+    import io
+    lines, missing = [], skiprows + max_rows
+    while missing > 0:
+        more = [line for line in (file.readline() for _ in range(missing)) if line]
+        lines += more
+        text = lines[0][:0].join(lines) if lines else ""
+        data, core = _text(io.BytesIO(text) if isinstance(text, bytes) else io.StringIO(text), encoding)
+        if len(more) < missing:
+            return data, core
+        missing = max_rows - _n._loadtxt_rows(data, comments, delimiter, skiprows, core)
+    return (data, core) if lines else _text(io.StringIO(""), encoding)
+
+
 def _cols(usecols):
     if usecols is None:
         return None
-    return [usecols] if isinstance(usecols, int) else list(usecols)
+    try:
+        cols = list(usecols)
+    except TypeError:
+        cols = [usecols]
+    for c in cols:
+        if not hasattr(c, "__index__"):
+            raise TypeError("usecols must be an int or a sequence of ints but it contains at least one element of type "
+                            f"'{type(c).__name__}'")
+    return cols
 
 
 def loadtxt(fname, dtype=float, comments="#", delimiter=None, converters=None, skiprows=0, usecols=None,
@@ -180,7 +254,19 @@ def loadtxt(fname, dtype=float, comments="#", delimiter=None, converters=None, s
     if isinstance(delimiter, bytes):
         delimiter = delimiter.decode("latin1")
     _n._loadtxt_counts(ndmin, skiprows, max_rows)  # before the file is opened
-    data, encoding = _text(fname, encoding)
+    if quotechar is not None and (len(comments) > 1 or any(len(c) > 1 for c in comments)):
+        raise ValueError("when multiple comments or a multi-character comment is given, quotes are not supported.  In "
+                         "this case quotechar must be set to None.")
+    if quotechar is None and isinstance(fname, (list, tuple)):
+        for line in fname:
+            text = (line.decode("latin1") if isinstance(line, bytes) else str(line)).rstrip("\r\n")
+            if "\n" in text or "\r" in text:
+                raise ValueError("Found an unquoted embedded newline within a single line of the input.  This is "
+                                 "currently not supported.")
+    if max_rows is not None and quotechar is None and hasattr(fname, "readline"):
+        data, encoding = _head(fname, encoding, max_rows, skiprows, comments, delimiter)
+    else:
+        data, encoding = _text(fname, encoding, own=True)
     out = _n._loadtxt(data, dtype, comments, delimiter, skiprows, _cols(usecols),
                        unpack, ndmin, encoding, max_rows, quotechar, converters)
     if out.size == 0:
@@ -214,41 +300,79 @@ class ConverterError(Exception):
     """A converter of ``genfromtxt(dtype=None)`` failed on a field (NumPy's ``lib._iotools.ConverterError``)."""
 
 
+class ConversionWarning(UserWarning):
+    """Rows of a text that ``genfromtxt(invalid_raise=False)`` left out (NumPy's ``lib._iotools.ConversionWarning``)."""
+
+
+def _str(x):
+    return x.decode("latin1") if isinstance(x, bytes) else x
+
+
+def _bytes(x):
+    return x.encode("latin1") if isinstance(x, str) else bytes(x)
+
+
 def genfromtxt(fname, dtype=float, comments="#", delimiter=None, skip_header=0, skip_footer=0, converters=None,
-               missing_values=None, filling_values=None, usecols=None, names=None, ndmin=0, encoding=None,
-               unpack=None, *, like=None, **kw):
+               missing_values=None, filling_values=None, usecols=None, names=None, excludelist=None,
+               deletechars=" !#$%&'()*+,-./:;<=>?@[\\]^{|}~", replace_space="_", autostrip=False,
+               case_sensitive=True, defaultfmt="f%i", unpack=None, usemask=False, loose=True, invalid_raise=True,
+               max_rows=None, encoding=None, *, ndmin=0, like=None):
+    import warnings
+    options = {"comments": comments, "delimiter": delimiter, "skip_header": skip_header, "skip_footer": skip_footer,
+               "missing_values": missing_values, "filling_values": filling_values, "usecols": usecols, "names": names,
+               "excludelist": excludelist, "deletechars": deletechars, "replace_space": replace_space,
+               "autostrip": autostrip, "case_sensitive": case_sensitive, "defaultfmt": defaultfmt, "unpack": unpack,
+               "loose": loose, "invalid_raise": invalid_raise, "max_rows": max_rows, "encoding": encoding,
+               "ndmin": ndmin}
     if like is not None:
-        kwargs = {"dtype": dtype, "comments": comments, "delimiter": delimiter, "skip_header": skip_header,
-                  "skip_footer": skip_footer, "converters": converters, "missing_values": missing_values,
-                  "filling_values": filling_values, "usecols": usecols, "names": names, "ndmin": ndmin,
-                  "encoding": encoding, "unpack": unpack, **kw}
-        return _interop._like(genfromtxt, like, (fname,), kwargs)
-    if any(v not in (None, False) for v in kw.values()):
-        raise NotImplementedError(f"numers: genfromtxt takes none of {', '.join(kw)}")
+        return _interop._like(genfromtxt, like, (fname,),
+                              {"dtype": dtype, "converters": converters, "usemask": usemask, **options})
+    if max_rows is not None:
+        if skip_footer:
+            raise ValueError("The keywords 'skip_footer' and 'max_rows' can not be specified at the same time.")
+        if max_rows < 1:
+            raise ValueError("'max_rows' must be at least 1.")
     if not (converters is None or isinstance(converters, dict)):
         raise TypeError("The input argument 'converter' should be a valid dictionary "
                         f"(got '{type(converters)}' instead)")
-    if missing_values is None:
-        missing = []
-    elif isinstance(missing_values, str):
-        missing = missing_values.split(",")
-    else:
-        missing = [str(m) for m in missing_values]
-    comments = comments.decode("latin1") if isinstance(comments, bytes) else comments
-    delimiter = delimiter.decode("latin1") if isinstance(delimiter, bytes) else delimiter
-    data, encoding = _text(fname, encoding)
+    if not (isinstance(fname, (str, bytes, _os.PathLike)) or hasattr(fname, "read") or hasattr(fname, "__iter__")):
+        raise TypeError("fname must be a string, a filehandle, a sequence of strings,\n"
+                        f"or an iterator of strings. Got {type(fname)} instead.")
+    options["comments"] = _str(comments)
+    options["delimiter"] = _str(delimiter)
+    if isinstance(missing_values, (str, bytes)):
+        options["missing_values"] = {None: _str(missing_values).split(",")}
+    if isinstance(usecols, str):
+        options["usecols"] = usecols.split(",")
+    elif usecols is not None:
+        options["usecols"] = list(usecols) if hasattr(usecols, "__iter__") else [usecols]
+    if isinstance(dtype, (list, tuple)) and dtype and not any(isinstance(d, (list, tuple, str)) for d in dtype):
+        dtype = [(f"f{i}", d) for i, d in enumerate(dtype)]  # a type for each column
+    if converters:  # `bytes` stands for the bytes of the text
+        converters = {k: _bytes if f is bytes else f for k, f in converters.items()}
+    # With `max_rows` the lines after them stay to be read.
+    start = fname.tell() if max_rows is not None and hasattr(fname, "seek") else None
+    data, options["encoding"] = _text(fname, encoding)
     try:
-        out = _n._genfromtxt(data, dtype, comments or "", delimiter, skip_header, skip_footer, _cols(usecols),
-                             missing, filling_values, ndmin, encoding, converters, names, bool(unpack))
+        out, mask, invalid, lines = _n._genfromtxt(data, dtype, converters, options)
     except ValueError as e:
         if dtype is None and str(e).startswith("Converter #"):
             raise ConverterError(str(e)) from None
         raise
+    if start is not None:
+        fname.seek(start)
+        for _ in range(lines):
+            fname.readline()
+    if invalid is not None:
+        warnings.warn(invalid, ConversionWarning, stacklevel=2)
     if out.size == 0:
-        import warnings
         warnings.warn(f'genfromtxt: Empty input file: "{fname}"', UserWarning, stacklevel=2)
+    if usemask:
+        from . import ma
+        out = ma.array(out, mask=mask)
     if unpack and out.dtype.names is not None:
-        return [out[n] for n in out.dtype.names]
+        fields = [out[n] for n in out.dtype.names]
+        return fields[0] if len(fields) == 1 else fields
     return out
 
 

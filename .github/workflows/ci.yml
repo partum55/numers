@@ -14,7 +14,6 @@ on:
   pull_request:
     paths: *code
   workflow_dispatch:
-  workflow_call: # the release runs it first and publishes the wheels it built
 
 permissions:
   contents: read
@@ -106,7 +105,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --features numers/faer
 
-  # One abi3 wheel per platform serves Python 3.12 and every later version.
+  # One abi3 wheel per platform serves Python 3.12 and every later version. A release publishes those built on main.
   wheels:
     strategy:
       fail-fast: false
@@ -115,7 +114,7 @@ jobs:
           - { os: ubuntu-latest, target: x86_64 }
           - { os: ubuntu-24.04-arm, target: aarch64 }
           - { os: windows-latest, target: x64 }
-          - { os: macos-15-intel, target: x86_64 }
+          - { os: macos-latest, target: x86_64 } # built on arm: the Intel runners take twice as long
           - { os: macos-latest, target: aarch64 }
     runs-on: ${{ matrix.os }}
     steps:
@@ -128,10 +127,15 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist
           manylinux: "2_28"
-          sccache: ${{ !startsWith(github.ref, 'refs/tags/') && !startsWith(matrix.os, 'windows') }} # sccache fails now and then on Windows
+          sccache: ${{ github.event_name == 'pull_request' && !startsWith(matrix.os, 'windows') }} # not for what is published; it fails now and then on Windows
+      - uses: astral-sh/setup-uv@v7
+        if: matrix.os == 'macos-latest' && matrix.target == 'x86_64'
+      - name: The wheel for Intel Macs runs (under Rosetta)
+        if: matrix.os == 'macos-latest' && matrix.target == 'x86_64'
+        run: uv run --no-project --python cpython-3.12-macos-x86_64 --with dist/*.whl python -c "import platform, numers as np; assert platform.machine() == 'x86_64' and np.exp(np.arange(3.0)).sum() > 10 and (np.eye(300) @ np.ones((300, 300))).sum() == 90000"
       - uses: actions/upload-artifact@v7
         with:
-          name: dist-${{ matrix.os }}
+          name: dist-${{ matrix.os }}-${{ matrix.target }}
           path: dist
 
   sdist:

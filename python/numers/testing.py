@@ -57,7 +57,8 @@ def _is_array(x):
 
 def _check(msg, err_msg):
     if msg is not None:
-        raise AssertionError(msg if not err_msg else f"{msg}\n {err_msg}")
+        head, gap, rest = msg.partition("\n\n")  # NumPy puts its text between the header and the differences
+        raise AssertionError(msg if not err_msg else f"{head}\n{err_msg}\n{rest}" if gap else f"{msg}\n {err_msg}")
 
 
 def _assert_arrays(kind, actual, desired, *args, strict=False, **kwargs):
@@ -70,7 +71,12 @@ def _assert_arrays(kind, actual, desired, *args, strict=False, **kwargs):
         hidden = ma.getmaskarray(actual) | ma.getmaskarray(desired)
         actual, desired, hidden = broadcast_arrays(asarray(ma.getdata(actual)), asarray(ma.getdata(desired)), hidden)
         actual, desired = actual[~hidden], desired[~hidden]
-    return _n._assert(kind, actual, desired, *args, strict=strict, **kwargs)
+    msg = _n._assert(kind, actual, desired, *args, strict=strict, **kwargs)
+    if msg is not None:  # the core knows no subclasses
+        for name, x in (("ACTUAL", actual), ("DESIRED", desired)):
+            if isinstance(x, _n.Array) and type(x) is not _n.Array:
+                msg = msg.replace(f" {name}: array(", f" {name}: {type(x).__name__}(")
+    return msg
 
 
 def assert_array_equal(actual, desired, err_msg="", verbose=True, *, strict=False):
@@ -126,6 +132,12 @@ def assert_equal(actual, desired, err_msg="", verbose=True, *, strict=False):
 
 def assert_allclose(actual, desired, rtol=1e-07, atol=0, equal_nan=True, err_msg="", verbose=True, *, strict=False):
     """Raises ``AssertionError`` unless ``|actual - desired| <= atol + rtol * |desired|`` everywhere."""
+    if any(getattr(getattr(x, "dtype", None), "kind", None) == "m" for x in (atol, actual)):  # times
+        from . import isclose
+        if not isclose(actual, desired, rtol=rtol, atol=atol, equal_nan=equal_nan).all():
+            raise AssertionError(build_err_msg([actual, desired], err_msg, verbose=verbose, header=(
+                f"Not equal to tolerance rtol={rtol:g}, atol={atol}")))
+        return
     _check(_assert_arrays("allclose", actual, desired, rtol, atol, equal_nan, strict=strict), err_msg)
 
 

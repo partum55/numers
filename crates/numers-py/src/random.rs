@@ -779,6 +779,15 @@ pub fn bit_generator_of(obj: &Obj<'_>) -> PyResult<Py<PyBitGenerator>> {
             "Invalid bit generator. The bit generator must be instantized.",
         ));
     }
+    // The name of its class, as in NumPy's old pickles.
+    if let Ok(name) = obj.cast::<PyString>()
+        && let Ok(class) = obj.py().import("numers.random")?.getattr(name)
+        && class
+            .cast::<PyType>()
+            .is_ok_and(|c| c.is_subclass_of::<PyBitGenerator>().unwrap_or(false))
+    {
+        return Ok(class.call0()?.cast_into::<PyBitGenerator>()?.unbind());
+    }
     match obj.cast::<PyBitGenerator>() {
         Ok(b) => Ok(b.clone().unbind()),
         Err(_) => Err(PyAttributeError::new_err(format!(
@@ -977,6 +986,21 @@ pub fn shuffle_items(x: &Obj<'_>, perm: impl FnOnce(usize) -> PyResult<Array>) -
         x.set_item(i, item)?;
     }
     Ok(())
+}
+
+/// Shuffles a masked array along `axis`, its mask with it; `perm` as in [`shuffle_items`].
+pub fn shuffle_masked(
+    x: &Obj<'_>,
+    axis: isize,
+    perm: impl FnOnce(usize) -> PyResult<Array>,
+) -> PyResult<bool> {
+    if !x.is_instance_of::<PyArray>() || crate::ufunc::hook(x).is_none() {
+        return Ok(false);
+    }
+    let x = x.call_method1("swapaxes", (0, axis))?;
+    let mixed = x.get_item(PyArray::new(perm(x.len()?)?))?;
+    x.set_item(x.py().Ellipsis(), mixed)?;
+    Ok(true)
 }
 
 /// The array that `x` is or shares memory with, for shuffling in place.
@@ -1280,6 +1304,10 @@ impl PyGenerator {
     /// Shuffles an array in place along `axis`, or a mutable sequence (a list) along its items.
     #[pyo3(signature = (x, axis=0))]
     fn shuffle(&self, py: Python<'_>, x: &Obj<'_>, axis: isize) -> PyResult<()> {
+        let perm = |n| self.run(py, "shuffle", |g| g.permutation_range(n));
+        if shuffle_masked(x, axis, perm)? {
+            return Ok(());
+        }
         if let Some(a) = in_place(x)? {
             return self.run(py, "shuffle", |g| g.shuffle(shared_mut(&a), axis));
         }
@@ -1288,7 +1316,7 @@ impl PyGenerator {
                 "Axis argument is only supported on ndarray objects",
             ));
         }
-        shuffle_items(x, |n| self.run(py, "shuffle", |g| g.permutation_range(n)))
+        shuffle_items(x, perm)
     }
 
     /// The array with each slice along an axis shuffled independently.

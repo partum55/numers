@@ -5,8 +5,8 @@ import builtins as _b
 from . import _numers as _n
 from . import _scalars as _s
 
-typecodes = {"Character": "c", "Integer": "bhilqnp", "UnsignedInteger": "BHILQNP", "Float": "efd", "Complex": "FD",
-             "AllInteger": "bBhHiIlLqQnNpP", "AllFloat": "efdFD", "Datetime": "Mm", "All": "?bhilqnpBHILQNPefdFDSUVMm"}
+typecodes = {"Character": "c", "Integer": "bhilqnp", "UnsignedInteger": "BHILQNP", "Float": "efdg", "Complex": "FD",
+             "AllInteger": "bBhHiIlLqQnNpP", "AllFloat": "efdgFD", "Datetime": "Mm", "All": "?bhilqnpBHILQNPefdgFDSUVMm"}
 
 _concrete = [_s.bool, _s.complex64, _s.complex128, _s.float16, _s.float32, _s.float64, _s.float128, _s.int8, _s.int16, _s.int32,
              _s.int64, _s.uint8, _s.uint16, _s.uint32, _s.uint64, _s.bytes_, _s.str_, _s.void, _s.datetime64,

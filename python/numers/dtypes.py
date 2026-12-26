@@ -90,7 +90,7 @@ ByteDType, UByteDType, ShortDType, UShortDType, IntDType, UIntDType = (
     Int8DType, UInt8DType, Int16DType, UInt16DType, Int32DType, UInt32DType)
 LongLongDType, ULongLongDType = Int64DType, UInt64DType
 LongDType, ULongDType = (Int64DType, UInt64DType) if _dtype("long").itemsize == 8 else (Int32DType, UInt32DType)
-LongDoubleDType, CLongDoubleDType = Float64DType, Complex128DType
+LongDoubleDType, CLongDoubleDType = _number("LongDoubleDType", "The class of ``dtype('float128')``.", "g"), Complex128DType
 
 __all__ = [n for n in dir() if n.endswith("DType")]
 

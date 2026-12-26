@@ -65,8 +65,8 @@ intp, uintp = int64, uint64
 int_, uint = intp, uintp
 half, single, double = float16, float32, float64
 csingle, cdouble = complex64, complex128
-# numers has no extended precision: its long doubles are doubles. `float128` is binary128.
-longdouble = float64
+# `longdouble` is binary128 on every machine; there is no complex type of that precision.
+longdouble = float128
 clongdouble = complex256 = complex128
 
 globals().update(_numers._ufuncs())

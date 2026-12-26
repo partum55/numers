@@ -33,7 +33,7 @@ pub enum DType {
     C64,
     C128,
     /// IEEE quadruple precision, [`crate::f128`]: its own family, without the numeric kernels
-    /// (see [`crate::float128`]). `longdouble` stays `F64`.
+    /// (see [`crate::float128`]). NumPy's `longdouble` is this type.
     F128,
     /// Opaque fixed-size elements: NumPy's unstructured `void` (`V10`).
     Opaque {
@@ -204,7 +204,7 @@ impl DType {
             DType::C64 => 'F',
             DType::C128 => 'D',
             // NumPy has no code for binary128, and its `g` is `float64` here.
-            DType::F128 => 'r',
+            DType::F128 => 'g',
             DType::Swapped(d) => d.char_code(),
             _ => self.kind_char(),
         }
@@ -633,10 +633,8 @@ fn named(s: &str) -> Option<DType> {
         "ulong" => ULONG,
         "float16" | "half" => DType::F16,
         "float32" | "single" => DType::F32,
-        // numers has no extended precision: its long doubles are doubles. `float128` is a type of
-        // its own.
-        "float64" | "double" | "float" | "longdouble" => DType::F64,
-        "float128" => DType::F128,
+        "float64" | "double" | "float" => DType::F64,
+        "float128" | "longdouble" => DType::F128,
         "complex64" | "csingle" => DType::C64,
         "complex128" | "cdouble" | "complex" | "clongdouble" | "complex256" => DType::C128,
         "str" | "str_" | "unicode" => DType::Str(0),
@@ -671,8 +669,8 @@ fn coded(s: &str) -> Option<DType> {
             'N' | 'P' => UINTP,
             'e' => DType::F16,
             'f' => DType::F32,
-            'd' | 'g' => DType::F64,
-            'r' => DType::F128,
+            'd' => DType::F64,
+            'g' => DType::F128,
             'F' => DType::C64,
             'D' | 'G' => DType::C128,
             'U' => DType::Str(0),

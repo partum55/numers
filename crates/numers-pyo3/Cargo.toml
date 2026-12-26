@@ -10,5 +10,5 @@ keywords = ["numpy", "numers", "pyo3", "array", "ffi"]
 categories = ["api-bindings", "science"]
 
 [dependencies]
-numers = { path = "../numers", version = "2.0.0" }
+numers = { path = "../numers", version = "2.1.0" }
 pyo3 = "0.30"

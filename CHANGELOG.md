@@ -6,6 +6,14 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-26
+
+numers 2.1.0 is faster and closer to NumPy: every failure of NumPy's own test suite that had no explanation is fixed or
+listed with its reason, and `float128` has the elementary functions and the functions of whole arrays. On the README's
+benchmark numers runs at 1.44x NumPy's speed on average (geometric mean of 3,438 timings); on one and the same machine
+the code measured for 2.0.0 gave 1.12x and the speed work of 2.1.0 1.45x. The
+[README](https://github.com/partum55/numers/blob/main/README.md#benchmarks) has the details.
+
 ### Changed
 
 - Many functions that were slower than NumPy's are faster, on one thread and on several:
@@ -30,6 +38,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - On processors whose cores run two threads each, a matrix product, a decomposition and `a[indices]` take one thread
   per core instead of two, which slowed each other down. `NUMERS_NUM_THREADS` still sets the number for everything.
 - `argpartition` puts the elements on each side of `kth` in another order than before.
+- In Rust, two types grew, so code that names all of their parts has to be adapted: `io_text::GenFromTxt` has new
+  fields (end a literal with `..GenFromTxt::default()`; it is no longer `UnwindSafe`), and `MixedUfunc` has the variant
+  `Isnat`, which makes `MixedUfunc::ALL` longer.
 - `numers::layout::INLINE_NDIM` is 4 instead of 8: arrays of up to 4 dimensions keep their shape without an
   allocation, and an `Array` takes 128 bytes instead of 256.
 
@@ -694,7 +705,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/partum55/numers/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/partum55/numers/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/partum55/numers/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/partum55/numers/compare/v1.0.0-rc.4...v1.0.0

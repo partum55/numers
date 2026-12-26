@@ -381,15 +381,19 @@ impl Div for f128 {
             a <<= 1;
             ea -= 1;
         }
-        // ponytail: long division, a bit a step; a reciprocal by Newton's method if it matters.
+        // Long division, 15 bits a step: `rest` is below `b`, and so below 2^113.
         let (mut quot, mut rest) = (1u128, a - b);
-        for _ in 0..115 {
-            rest <<= 1;
-            quot <<= 1;
-            if rest >= b {
+        let top = (b >> 64) as u64 + 1;
+        for bits in [15, 15, 15, 15, 15, 15, 15, 10] {
+            rest <<= bits;
+            // From the leading bits, and never too much; short by two at most.
+            let mut digit = u128::from((rest >> 64) as u64 / top);
+            rest -= digit * b;
+            while rest >= b {
                 rest -= b;
-                quot |= 1;
+                digit += 1;
             }
+            quot = quot << bits | digit;
         }
         round(neg, quot, ea - eb - 115, rest != 0)
     }

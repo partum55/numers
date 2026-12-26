@@ -6,6 +6,13 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- The elementary functions, `power`, `fmod`, `divmod`, `frexp`, `clip` and the other ufuncs, `accumulate`, `reduceat` and
+  `at` of `float128`, and the functions of whole arrays in it: products, norms, `cumsum`, `linspace`, `arange`, `sort`
+  based functions, `nan*`, `median` and the other quantiles, `histogram`, `cov`, `convolve`, `gradient`,
+  `polyval`, `pad`, set operations and `numers.testing`. Python integers of any size go into it.
+
 ### Changed
 
 - Many functions that were slower than NumPy's are faster, on one thread and on several:

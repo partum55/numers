@@ -292,6 +292,7 @@ fn is_leaf(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<bool> {
         Some(DType::VString(_)) => return crate::vstring::is_leaf(obj),
         Some(DType::Struct(_)) => obj.is_instance_of::<PyTuple>(),
         Some(d) if d.is_time() => obj.is_none() || time_object(obj)?.is_some(),
+        Some(DType::F128) => obj.is_instance_of::<PyInt>(), // of any size
         _ => false,
     };
     Ok(special || element_of(obj)?.is_some())
@@ -378,6 +379,11 @@ pub fn write_value(obj: &Bound<'_, PyAny>, dtype: DType, out: &mut Vec<u8>) -> P
         return Element::Bytes(a.element_bytes().concat())
             .write(dtype, out)
             .map_err(err);
+    }
+    if dtype == DType::F128 && obj.is_instance_of::<PyInt>() {
+        // Of any size, every digit read.
+        let digits = obj.str()?.to_string_lossy().into_owned();
+        return Element::Str(digits).write(dtype, out).map_err(err);
     }
     let e = match element_of(obj)? {
         Some(e) => e,
@@ -1719,6 +1725,35 @@ pub fn arange(
         }
         None => None,
     };
+    // A float128 is no `Scalar`.
+    let given = [start, stop, step];
+    let mut quad = false;
+    for o in given.into_iter().flatten() {
+        quad |= crate::scalar::float128_array(o)?.is_some();
+    }
+    if quad && dtype.is_none_or(|d| d == DType::F128) {
+        let number = |o: Option<&Bound<'_, PyAny>>, default: u64| match o {
+            Some(o) => {
+                let a = to_array(o, Some(DType::F128))?.0;
+                let v = a.to_vec::<numers::f128>().unwrap_or_default();
+                v.first()
+                    .copied()
+                    .ok_or_else(|| PyTypeError::new_err("unsupported arange value"))
+            }
+            None => Ok(numers::f128::from(default)),
+        };
+        let (start, stop) = match (start, stop) {
+            (Some(start), None) => (None, Some(start)),
+            both => both,
+        };
+        let (first, last, gap) = (number(start, 0)?, number(stop, 0)?, number(step, 1)?);
+        return any_array(
+            py,
+            guard(py, "arange", || {
+                numers::create::arange_f128(first, last, gap)
+            })?,
+        );
+    }
     let number = |o: &Bound<'_, PyAny>, dated: bool| {
         // Dates as text, for a datetime dtype or after a datetime start.
         let dated = dated || matches!(dtype, Some(DType::Datetime(_)));

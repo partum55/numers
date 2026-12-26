@@ -259,7 +259,11 @@ pub fn _median(
         // NumPy's `nanmedian` warns once for every slice of NaN alone.
         let mut slices = 0;
         if nan && !lanes_empty {
-            r.for_each_scalar(|_, s| slices += usize::from(s.is_nan()))
+            let near = match r.dtype() {
+                numers::DType::F128 => r.astype(numers::DType::F64),
+                _ => Ok(r.clone()),
+            };
+            near.and_then(|r| r.for_each_scalar(|_, s| slices += usize::from(s.is_nan())))
                 .map_err(|e| crate::error::to_py(py, e, "divide"))?;
         }
         for _ in 0..slices.max(1) {
@@ -306,8 +310,12 @@ pub fn _quantile(
     let qa = to_array(q, None)?.0;
     let mut in_range = true;
     let top = if percent { 100.0 } else { 1.0 };
+    let near = match qa.dtype() {
+        numers::DType::F128 => guard(py, "quantile", || qa.astype(numers::DType::F64))?,
+        _ => qa.clone(),
+    };
     guard(py, "quantile", || {
-        qa.for_each_scalar(|_, s| {
+        near.for_each_scalar(|_, s| {
             in_range &= s.to_f64().is_some_and(|q| (0.0..=top).contains(&q));
         })
     })?;

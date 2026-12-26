@@ -228,7 +228,7 @@ pub fn _bincount(
         return Err(cast_error(a.dtype(), numers::INTP, "safe"));
     }
     if let Some(w) = &w {
-        if w.dtype().is_complex() {
+        if w.dtype().is_complex() || w.dtype() == DType::F128 {
             return Err(cast_error(w.dtype(), numers::DType::F64, "safe"));
         }
         if w.len() != a.len() {

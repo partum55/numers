@@ -4752,10 +4752,12 @@ impl Gufunc {
         }
         let (name, signature) = (self.name(), self.signature());
         let others = [opts.dtype, opts.out().map(Array::dtype)];
-        for d in [a.dtype(), b.dtype()] {
-            d.number(name)?;
+        let given = [Some(a.dtype()), Some(b.dtype())];
+        for d in given.into_iter().chain(others).flatten() {
+            if d != DType::F128 {
+                d.number(name)?;
+            }
         }
-        crate::element::numbers_only(name, others)?;
         let [ca, cb, mut co] = self.core_dims(a.ndim(), b.ndim());
         for (i, (x, need)) in [(a, ca), (b, cb)].into_iter().enumerate() {
             if x.ndim() < need {

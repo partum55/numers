@@ -311,6 +311,10 @@ pub(crate) fn fill_scalar_in_place(dst: &Array, value: Scalar) -> Result<()> {
     if dst.has_internal_overlap() {
         return Err(Error::InvalidValue);
     }
+    if dst.dtype() == DType::F128 {
+        let value = crate::float128::scalar_array(value)?;
+        return copy_same_dtype(dst, &value.broadcast_to(dst.shape())?);
+    }
     let val = value.cast_checked(dst.dtype())?;
     if dst.is_empty() {
         return Ok(());
@@ -652,6 +656,25 @@ pub fn arange_to(stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Arr
 /// Maximum number of elements allowed in [`arange`] to prevent accidental OOM.
 const MAX_ARANGE_LEN: usize = 1 << 30;
 
+/// [`arange`] between `float128`s.
+pub fn arange_f128(start: f128, stop: f128, step: f128) -> Result<Array> {
+    if step == f128::from(0u64) {
+        return Err(Error::ZeroStep);
+    }
+    let n = ((stop - start) / step).ceil().to_f64();
+    if n.is_nan() {
+        return Err(Error::value("arange: cannot compute length"));
+    }
+    if n > MAX_ARANGE_LEN as f64 {
+        return Err(Error::value("Maximum allowed size exceeded"));
+    }
+    let n = n.max(0.0) as usize;
+    let values: Vec<_> = (0..n as u64)
+        .map(|i| start + f128::from(i) * step)
+        .collect();
+    Array::from_vec(values, &[n])
+}
+
 /// Evenly spaced values within `[start, stop)` separated by `step` (`numpy.arange`).
 ///
 /// As in NumPy, the first two elements are `start` and `start + step` cast to the dtype, and the
@@ -659,11 +682,8 @@ const MAX_ARANGE_LEN: usize = 1 << 30;
 pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -> Result<Array> {
     if dtype == Some(DType::F128) {
         // As long doubles in NumPy, the values are computed in the type itself.
-        let n = arange(start, stop, step, Some(DType::F64))?.len();
         let quad = |s| crate::float128::values(&crate::float128::scalar_array(s)?).map(|v| v[0]);
-        let (first, gap) = (quad(start)?, quad(step)?);
-        let values: Vec<_> = (0..n as u64).map(|i| first + f128::from(i) * gap).collect();
-        return Array::from_vec(values, &[n]);
+        return arange_f128(quad(start)?, quad(stop)?, quad(step)?);
     }
     if let Some(d) = dtype.filter(|d| !d.is_native()) {
         return arange(start, stop, step, Some(d.native()))?.in_order_of(d);
@@ -844,6 +864,11 @@ pub fn linspace_with(
             }
         }
     };
+    if target == DType::F128 {
+        // NumPy computes in float64 what starts and stops there.
+        let (a, step) = linspace_with(start, stop, num, endpoint, None)?;
+        return Ok((a.astype(target)?, step));
+    }
     target.numeric("linspace")?;
     for s in [start, stop] {
         s.dtype().numeric("linspace")?;
@@ -926,6 +951,9 @@ pub fn logspace(
             }
         }
     };
+    if target == DType::F128 {
+        return logspace(start, stop, num, endpoint, base, None)?.astype(target);
+    }
     target.numeric("logspace")?;
     for s in [start, stop, base] {
         s.dtype().numeric("logspace")?;
@@ -1001,6 +1029,16 @@ pub fn geomspace(
             }
         }
     };
+    if target == DType::F128 {
+        let ends = [Array::from_scalar(start)?, Array::from_scalar(stop)?];
+        let space = Space {
+            num,
+            endpoint,
+            dtype,
+            axis: 0,
+        };
+        return geomspace_arrays(&ends[0], &ends[1], space);
+    }
     target.numeric("geomspace")?;
     for s in [start, stop] {
         s.dtype().numeric("geomspace")?;
@@ -1117,7 +1155,8 @@ fn unary(op: Ufunc, a: &Array) -> Result<Array> {
 
 fn has_zero(a: &Array) -> Result<bool> {
     let mut zero = false;
-    a.for_each_scalar(|_, s| zero |= !s.to_bool())?;
+    a.astype(DType::Bool)?
+        .for_each_scalar(|_, s| zero |= !s.to_bool())?;
     Ok(zero)
 }
 
@@ -1379,6 +1418,19 @@ fn tri_mask(a: &Array, k: isize, upper: bool) -> Result<Array> {
     }
     let cols = out.shape()[out.ndim() - 1];
     let row_ax = out.ndim() - 2;
+    if out.dtype() == DType::F128 {
+        let below = tri(
+            out.shape()[row_ax],
+            Some(cols),
+            k - isize::from(upper),
+            DType::Bool,
+        )?;
+        let zero = Array::zeros(DType::F128, &[], Order::C)?;
+        return match upper {
+            true => below.where_select(&zero, &out),
+            false => below.where_select(&out, &zero),
+        };
+    }
     let zero = Scalar::zero(out.dtype())?;
     with_item!(out.dtype(), T => {
         let zero_t = scalar_to_item::<T>(zero)?;
@@ -1489,6 +1541,7 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
     };
     let cols = n.unwrap_or(len);
     let dtype = match x.dtype() {
+        d if d == DType::F128 => d,
         DType::C64 | DType::C128 => DType::C128,
         DType::F32 | DType::F64 => DType::F64,
         d @ crate::dtype::not_numeric!() => {
@@ -1500,7 +1553,10 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
         _ => INTP,
     };
     crate::memory::check(len, cols.saturating_mul(dtype.size()))?;
-    let x_cast = cast_checked_array(x, dtype)?;
+    let x_cast = match dtype {
+        DType::F128 => x.clone(),
+        _ => cast_checked_array(x, dtype)?,
+    };
     let out = Array::zeros(dtype, &[len, cols], Order::C)?;
     if len == 0 || cols == 0 {
         return Ok(out);
@@ -1532,6 +1588,7 @@ pub fn vander(x: &Array, n: Option<usize>, increasing: bool) -> Result<Array> {
     match dtype {
         DType::C128 => fill_vander!(Complex<f64>, Complex::new(1.0, 0.0), |a, b| a * b),
         DType::F64 => fill_vander!(f64, 1.0, |a, b| a * b),
+        DType::F128 => fill_vander!(f128, f128::from(1i64), |a, b| a * b),
         DType::I32 => fill_vander!(i32, 1i32, i32::wrapping_mul),
         _ => fill_vander!(i64, 1i64, i64::wrapping_mul),
     }
@@ -1600,7 +1657,9 @@ pub fn indices(dims: &[usize], dtype: DType) -> Result<Array> {
     if ndim + 1 > MAX_NDIM {
         return Err(Error::TooManyDims(ndim + 1));
     }
-    dtype.numeric("indices")?;
+    if dtype != DType::F128 {
+        dtype.numeric("indices")?;
+    }
     let mut shape = Vec::with_capacity(ndim + 1);
     shape.push(ndim);
     shape.extend_from_slice(dims);
@@ -1635,7 +1694,9 @@ pub fn indices_sparse(dims: &[usize], dtype: DType) -> Result<Vec<Array>> {
     if ndim > MAX_NDIM {
         return Err(Error::TooManyDims(ndim));
     }
-    dtype.numeric("indices")?;
+    if dtype != DType::F128 {
+        dtype.numeric("indices")?;
+    }
     (0..ndim)
         .map(|axis| {
             let mut shape = vec![1usize; ndim];

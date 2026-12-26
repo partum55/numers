@@ -808,8 +808,13 @@ impl Digits {
         d
     }
 
+    /// How many digits there are after the point.
+    pub(crate) fn frac_len(&self) -> usize {
+        self.frac.len()
+    }
+
     /// Rust's formatting of a float, `-1.5` or `1.5e-7`.
-    fn parse(s: &str) -> Self {
+    pub(crate) fn parse(s: &str) -> Self {
         let negative = s.starts_with('-');
         let s = s.trim_start_matches('-');
         let (mant, exp) = match s.split_once('e') {

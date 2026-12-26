@@ -28,6 +28,7 @@ use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, INTP, Item, can_cast, promote_types};
 use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
+use crate::float128_fn;
 use crate::half::{f16, narrow, widen};
 use crate::kernels::complex::{Complex, ComplexFloat, cmp_complex};
 use crate::kernels::element::{Bits, Cast, Element, Float, Number, RawBool, Reduce};
@@ -2823,10 +2824,14 @@ pub fn nan_cumulate_with(
 /// `a` with `value` in place of every NaN.
 fn nan_replaced(a: &Array, value: Scalar) -> Result<Array> {
     use crate::ufunc::{Arg, Ufunc, call};
-    if !a.dtype().is_float() && !a.dtype().is_complex() {
+    let quad = a.dtype() == DType::F128;
+    if !quad && !a.dtype().is_float() && !a.dtype().is_complex() {
         return Ok(a.clone());
     }
     let isnan = call(Ufunc::Isnan, &[Arg::Array(a)], None)?.array;
+    if quad {
+        return isnan.where_select(value, a);
+    }
     isnan.where_select(value.cast_unsafe(a.dtype())?, a)
 }
 
@@ -2848,6 +2853,18 @@ fn cumulate_impl(
     if !a.dtype().is_native() {
         let a = a.to_native()?;
         return cumulate_impl(&a, axis, multiply, include_initial, dtype, out, skip_nan);
+    }
+    if a.dtype() == DType::F128 && (multiply || include_initial || skip_nan) {
+        let (a, axis) = float128_fn::along(a, axis)?;
+        let r = float128_fn::cumulate(&a, axis, multiply, include_initial, skip_nan)?;
+        let r = r.astype(dtype.unwrap_or(DType::F128))?;
+        return match out {
+            None => Ok(r),
+            Some(out) => {
+                crate::manip::copyto(ArrayMut::alias(out), &r, Casting::SameKind, None)?;
+                Ok(out.clone())
+            }
+        };
     }
     if !a.dtype().is_numeric() {
         if multiply || include_initial || skip_nan {
@@ -3121,19 +3138,29 @@ pub fn average(
     axes: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<(Array, Array)> {
-    a.dtype().numeric("average")?;
+    let quad = float128_fn::any(&[a]) || weights.is_some_and(|w| float128_fn::any(&[a, w]));
+    if !quad {
+        a.dtype().numeric("average")?;
+    }
     let Some(w) = weights else {
         let ReductionPlan {
             left_shape, count, ..
         } = plan_reduction(a, axes, keepdims)?;
         let avg = reduce(a, Mean, axes, keepdims, 0)?;
         let w_dt = avg.dtype();
-        let w_scalar = Scalar::F64(count as f64).cast_unsafe(w_dt)?;
-        let sow = Array::full(w_dt, &left_shape, w_scalar, Order::C)?;
+        let sow = if quad {
+            Array::full(DType::F64, &left_shape, Scalar::F64(count as f64), Order::C)?
+                .astype(w_dt)?
+        } else {
+            let w_scalar = Scalar::F64(count as f64).cast_unsafe(w_dt)?;
+            Array::full(w_dt, &left_shape, w_scalar, Order::C)?
+        };
         return Ok((avg, sow));
     };
 
-    w.dtype().numeric("average")?;
+    if !quad {
+        w.dtype().numeric("average")?;
+    }
     let ReductionPlan {
         lost,
         left_shape,
@@ -3171,6 +3198,9 @@ pub fn average(
         return Err(Error::ShapeMismatch);
     };
 
+    if quad {
+        return float128_fn::average(a, &w_aligned, axes, keepdims);
+    }
     let x_cast = a.astype(dtype)?;
     let w_cast = w_aligned.astype(dtype)?;
     let prod =
@@ -3255,6 +3285,9 @@ pub fn nan_reduce(
     let dtype = a.dtype();
     if dtype.is_time() {
         return nan_reduce_time(a, what, axes, keepdims);
+    }
+    if dtype == DType::F128 {
+        return float128_fn::nan_reduce(a, what, axes, keepdims, ddof);
     }
     dtype.numeric("nan functions")?;
     if dtype == DType::F16 {
@@ -3438,7 +3471,8 @@ fn nan_reduce_opts(
 ) -> Result<Array> {
     use crate::ufunc::Ufunc;
     let plain = opts.dtype.is_none() && opts.initial.is_none() && opts.where_.is_none();
-    let has_nan = a.dtype().is_float() || a.dtype().is_complex();
+    let d = a.dtype();
+    let has_nan = d.is_float() || d.is_complex() || d == DType::F128;
     let r = match what {
         _ if plain => nan_reduce(a, what, axes, opts.keepdims, opts.ddof)?,
         NanOp::Ptp => return Err(Error::InvalidValue),
@@ -3518,8 +3552,10 @@ pub fn var_about(
     skip_nan: bool,
 ) -> Result<(Array, bool)> {
     use crate::ufunc::{Arg, Ufunc, call};
-    a.dtype().numeric("var")?;
-    mean.dtype().numeric("var")?;
+    if !float128_fn::any(&[a, mean]) {
+        a.dtype().numeric("var")?;
+        mean.dtype().numeric("var")?;
+    }
     let inexact = |d: DType| d.is_float() || d.is_complex();
     let skip_nan = skip_nan && inexact(a.dtype());
     if skip_nan && opts.dtype.is_some_and(|d| !inexact(d)) {
@@ -3994,6 +4030,9 @@ where
 /// or over the flattened array when `axis` is `None`. Returns [`Error::Empty`] on empty axes or
 /// all-NaN slices.
 pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) -> Result<Array> {
+    if a.dtype() == DType::F128 {
+        return float128_fn::nan_arg(a, axis, keepdims, largest);
+    }
     if !a.dtype().is_time() {
         a.dtype().numeric("nanargmax and nanargmin")?;
     }

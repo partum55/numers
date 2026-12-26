@@ -444,15 +444,20 @@ class float128(floating):
         return float(self._a.astype("float64").item())
 
     def __int__(self):
-        # ponytail: the shortest digits, which are exact below 10**34 only.
-        return int(_decimal.Decimal(str(self)))
+        bits = int.from_bytes(self._a.tobytes(), "little")
+        power = (bits >> 112 & 0x7FFF) - 16383 - 112
+        if power == 16384 - 112:
+            return int(float(self))  # the error that Python has for inf and nan
+        whole = bits & (1 << 112) - 1 | 1 << 112
+        whole = whole << power if power >= 0 else whole >> -power
+        return -whole if bits >> 127 else whole
 
     __trunc__ = __int__
 
     def __round__(self, ndigits=None):
         if ndigits is not None:
-            raise NotImplementedError("numers does not support round for dtype float128 yet")
-        return round(_decimal.Decimal(str(self)))  # half to even, as float does
+            return self._a.round(ndigits)[()]
+        return int(self._a.round()[()])
 
     @property
     def imag(self):

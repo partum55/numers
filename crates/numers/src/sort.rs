@@ -10,6 +10,7 @@ use crate::datetime::NAT;
 use crate::dtype::{DType, INTP, Item, promote_types};
 use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
+use crate::float128_fn;
 use crate::kernels::complex::{Complex, cmp_complex};
 use crate::kernels::element::RawBool;
 use crate::kernels::quick;
@@ -977,7 +978,7 @@ pub fn searchsorted_with_sorter(
 }
 
 /// The axes of `a` that `axes` names (all of them when `None`).
-fn reduced_axes(axes: Option<&[isize]>, ndim: usize) -> Result<Vec<usize>> {
+pub(crate) fn reduced_axes(axes: Option<&[isize]>, ndim: usize) -> Result<Vec<usize>> {
     let Some(axes) = axes else {
         return Ok((0..ndim).collect());
     };
@@ -989,7 +990,7 @@ fn reduced_axes(axes: Option<&[isize]>, ndim: usize) -> Result<Vec<usize>> {
 }
 
 /// The shape of `a` without the axes `reduced`, or with them kept as 1.
-fn reduced_shape(a: &Array, reduced: &[usize], keepdims: bool) -> Vec<usize> {
+pub(crate) fn reduced_shape(a: &Array, reduced: &[usize], keepdims: bool) -> Vec<usize> {
     let sizes = a.shape().iter().enumerate();
     sizes
         .filter_map(|(i, &n)| match (reduced.contains(&i), keepdims) {
@@ -1037,6 +1038,15 @@ pub fn median_with(
     // NumPy takes the mean of the middle elements, which datetimes do not have.
     if matches!(dtype, DType::Timedelta(_)) {
         return median_times(a, axes, keepdims, ignore_nan);
+    }
+    if dtype == DType::F128 {
+        let half = Array::from_scalar(Scalar::F64(0.5))?;
+        let opts = QuantileOptions {
+            keepdims,
+            ignore_nan,
+            ..Default::default()
+        };
+        return float128_fn::quantile(a, &half, axes, opts);
     }
     let reduced = reduced_axes(axes, a.ndim())?;
     let out_shape = reduced_shape(a, &reduced, keepdims);
@@ -1276,7 +1286,7 @@ fn interpolate(a: f64, b: f64, part: f64) -> f64 {
 }
 
 /// `a` with the axes `reduced` joined into one last axis.
-fn lanes_last(a: &Array, reduced: &[usize]) -> Result<Array> {
+pub(crate) fn lanes_last(a: &Array, reduced: &[usize]) -> Result<Array> {
     let kept = (0..a.ndim()).filter(|i| !reduced.contains(i));
     let order: Vec<usize> = kept.chain(reduced.iter().copied()).collect();
     let moved = a.permute(&order)?;
@@ -1314,6 +1324,9 @@ pub fn quantile_with(
     // The values are sorted in a copy of them.
     crate::memory::fits::<f64>(a.len())?;
     let dtype = a.dtype();
+    if dtype == DType::F128 {
+        return float128_fn::quantile(a, q, axes, opts);
+    }
     let time = dtype.is_time() && opts.weights.is_none();
     // Whole quantiles (the minimum and the maximum) need no interpolation either.
     let whole = (q.dtype().is_integer() || q.dtype().is_bool()) && !opts.percent;

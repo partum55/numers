@@ -126,6 +126,12 @@ fn trim(t: &str) -> PyResult<Trim> {
     })
 }
 
+/// The value of a float128 scalar.
+fn quad(x: &Obj<'_>) -> PyResult<Option<numers::f128>> {
+    let a = crate::scalar::float128_array(x)?;
+    Ok(a.and_then(|a| a.to_vec()?.first().copied()))
+}
+
 /// The text of a float in positional notation.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.format_float_positional.html
@@ -144,7 +150,6 @@ pub fn format_float_positional(
     pad_right: Option<usize>,
     min_digits: Option<usize>,
 ) -> PyResult<String> {
-    let s = infer(x)?.ok_or_else(|| PyValueError::new_err("x must be a number"))?;
     let o = FloatPos {
         precision,
         unique,
@@ -155,6 +160,12 @@ pub fn format_float_positional(
         pad_right,
         min_digits,
     };
+    if let Some(x) = quad(x)? {
+        return guard(py, "format_float", || {
+            misc::format_float128(x, false, &o, 0)
+        });
+    }
+    let s = infer(x)?.ok_or_else(|| PyValueError::new_err("x must be a number"))?;
     crate::error::guard(py, "format_float_positional", || {
         misc::format_float_positional(s, &o)
     })
@@ -177,6 +188,21 @@ pub fn format_float_scientific(
     exp_digits: Option<usize>,
     min_digits: Option<usize>,
 ) -> PyResult<String> {
+    if let Some(x) = quad(x)? {
+        let o = FloatPos {
+            precision,
+            unique,
+            trim: self::trim(trim)?,
+            sign,
+            pad_left,
+            min_digits,
+            ..Default::default()
+        };
+        let exp = exp_digits.unwrap_or(0);
+        return guard(py, "format_float", || {
+            misc::format_float128(x, true, &o, exp)
+        });
+    }
     let s = infer(x)?.ok_or_else(|| PyValueError::new_err("x must be a number"))?;
     let o = FloatSci {
         precision,

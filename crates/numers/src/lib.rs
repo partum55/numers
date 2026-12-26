@@ -63,6 +63,7 @@ pub mod busday;
 pub mod complex;
 pub mod fft;
 pub mod float128;
+mod float128_fn;
 pub mod half;
 pub mod linalg;
 pub mod quad;

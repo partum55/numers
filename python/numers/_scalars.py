@@ -485,7 +485,7 @@ class float128(floating):
 
     __trunc__ = __int__
 
-    def as_integer_ratio(self):
+    def as_integer_ratio(self, /):
         whole, power = self._parts(_b.float.as_integer_ratio)
         if not whole:
             return 0, 1
@@ -493,7 +493,7 @@ class float128(floating):
         whole >>= low
         return (whole << power, 1) if power >= 0 else (whole, 1 << -power)
 
-    def is_integer(self):
+    def is_integer(self, /):
         return _b.bool(_n._ufunc("isfinite", self)) and self.as_integer_ratio()[1] == 1
 
     def __round__(self, ndigits=None):

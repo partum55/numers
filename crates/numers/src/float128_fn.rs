@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::create::{Space, linspace_arrays};
+use crate::create::{Space, Window, linspace_arrays};
 use crate::dtype::DType;
 use crate::err_state::{FpFlags, report};
 use crate::error::{Error, Result};
@@ -390,6 +390,34 @@ pub(crate) fn nan_arg(
     // Where the numbers are all the worst there is, a NaN before them is not the answer.
     let filled = map(a, |x| if x.is_nan() { worst } else { x })?;
     reduce_with(&filled, what, axis, opts())
+}
+
+/// `numpy.bartlett` and the other windows, by NumPy's formulas.
+pub(crate) fn window(w: Window, m: usize) -> Result<Array> {
+    crate::memory::fits::<f128>(m)?;
+    let one = f128::from(1i64);
+    if m < 2 {
+        return Array::from_vec(vec![one; m], &[m]);
+    }
+    let (last, pi) = (count(m - 1), (-one).acos());
+    // From -1 to 1.
+    let x = (0..m).map(|i| f128::from(2 * i as i64 - (m as i64 - 1)) / last);
+    let cosine = |x: f128| (pi * x).cos();
+    let x: Vec<f128> = match w {
+        Window::Bartlett => x.map(|x| one - x.abs()).collect(),
+        Window::Blackman => x
+            .map(|x| num(0.42) + num(0.5) * cosine(x) + num(0.08) * cosine(x + x))
+            .collect(),
+        Window::Hamming => x.map(|x| num(0.54) + num(0.46) * cosine(x)).collect(),
+        Window::Hanning => x.map(|x| num(0.5) + num(0.5) * cosine(x)).collect(),
+        Window::Kaiser(beta) => {
+            let beta = num(beta);
+            let x = x.map(|x| beta * (one - x * x).sqrt()).collect();
+            let whole = values(&i0(&Array::from_vec(vec![beta], &[])?)?)?[0];
+            return map(&i0(&Array::from_vec(x, &[m])?)?, |v| v / whole);
+        }
+    };
+    Array::from_vec(x, &[m])
 }
 
 /// `numpy.angle` of real numbers: 0 or pi.

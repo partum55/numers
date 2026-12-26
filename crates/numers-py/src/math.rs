@@ -744,6 +744,42 @@ fn estimator_takes_no_weights(bins: Option<&Obj<'_>>, weights: Option<&Obj<'_>>)
     Ok(())
 }
 
+/// The edges of `bins` equal bins over a range with `float128` ends, which [`range_of`] would round;
+/// `None` for another range, or for bins that are given.
+fn quad_edges(
+    py: Python<'_>,
+    x: &Array,
+    bins: Bins<'_>,
+    range: Option<&Obj<'_>>,
+) -> PyResult<Option<Array>> {
+    let Some(r) = range.filter(|r| !r.is_none()) else {
+        return Ok(None);
+    };
+    if x.dtype() != numers::DType::F128 || matches!(bins, Bins::Array(_)) {
+        return Ok(None);
+    }
+    let near = range_of(Some(r))?;
+    let mut ends = Vec::with_capacity(2);
+    for end in r.try_iter()? {
+        ends.push(to_array(&end?, Some(numers::DType::F128))?.0);
+    }
+    binned(py, "histogram", || {
+        // The other floats' edges for the checks, and for the number of bins.
+        let edges = math_fn::histogram_bin_edges(x, bins, near)?;
+        if ends[0].element_bytes() == ends[1].element_bytes() {
+            return Ok(edges); // widened about the one point
+        }
+        let space = numers::create::Space {
+            num: edges.len(),
+            endpoint: true,
+            dtype: None,
+            axis: 0,
+        };
+        Ok(numers::create::linspace_arrays(&ends[0], &ends[1], space)?.0)
+    })
+    .map(Some)
+}
+
 fn range_of(r: Option<&Obj<'_>>) -> PyResult<Option<(f64, f64)>> {
     let Some(r) = r.filter(|r| !r.is_none()) else {
         return Ok(None);
@@ -784,6 +820,8 @@ pub fn histogram(
         Some(b) => bins_of(b, &mut held)?,
         None => Bins::Count(10),
     };
+    let quad = quad_edges(py, &x, bins, range)?;
+    let bins = quad.as_ref().map_or(bins, Bins::Array);
     let (range, w) = (range_of(range)?, opt(weights)?);
     let (h, e) = binned(py, "histogram", || {
         math_fn::histogram(&x, bins, range, density.unwrap_or(false), w.as_ref())
@@ -811,6 +849,9 @@ pub fn histogram_bin_edges(
         Some(b) => bins_of(b, &mut held)?,
         None => Bins::Count(10),
     };
+    if let Some(edges) = quad_edges(py, &x, bins, range)? {
+        return new(py, edges);
+    }
     let range = range_of(range)?;
     new(
         py,

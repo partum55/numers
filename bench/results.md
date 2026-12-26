@@ -1,6 +1,6 @@
 # numers against NumPy
 
-Machine: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 threads (both on all of them, virtual machine) · Python 3.13.18 · NumPy 2.5.5 · numers 2.0.0 · 2026-12-26, 16 GiB RAM, Linux-6.18.44-fc-v5705-x86_64-with-glibc2.39, Rust rustc 1.97.0 (2d8144b78 2026-07-07), numers built with `maturin develop --release`.
+Machine: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 threads (both on all of them, virtual machine) · Python 3.13.18 · NumPy 2.5.5 · numers 2.1.0 · 2026-12-26, 16 GiB RAM, Linux-6.18.44-fc-v5705-x86_64-with-glibc2.39, Rust rustc 1.97.0 (2d8144b78 2026-07-07), numers built with `maturin develop --release`.
 
 3 full runs, each in a fresh process; the one whose geometric-mean speedup is the median was kept. Geometric means: 1.433, 1.457, 1.449 (kept).
 

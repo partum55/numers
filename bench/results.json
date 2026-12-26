@@ -10,7 +10,7 @@
 "numpy": "2.5.5",
 "numpy_blas": "scipy-openblas 0.3.34.237.2",
 "numpy_blas_threads": "default",
-"numers": "2.0.0",
+"numers": "2.1.0",
 "numers_threads": 4,
 "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)",
 "build": "maturin develop --release",

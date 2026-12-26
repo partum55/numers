@@ -423,6 +423,22 @@ pub fn ufunc_with(
         {
             deprecated(py, numers::GENERIC_TIMEDELTA)?;
         }
+        let quad = |o: &Operand| matches!(o, Operand::Array(a) if a.dtype() == DType::F128);
+        if ops.iter().any(quad) {
+            // Such a number is a float128 next to one.
+            // ponytail: past 128 bits it went through float64; carry its digits if they matter.
+            for o in &mut ops {
+                let digits = match *o {
+                    Operand::Int(v) if i64::try_from(v).is_err() => v.to_string(),
+                    Operand::BigInt(v) => v.to_string(),
+                    _ => continue,
+                };
+                let a = guard(py, name, || {
+                    Array::from_strs(&[digits], &[])?.astype(DType::F128)
+                })?;
+                *o = Operand::Array(a);
+            }
+        }
         for o in &ops {
             if let Operand::BigInt(_) = *o {
                 return Err(crate::scalar::too_big());
@@ -1765,7 +1781,8 @@ impl PyArray {
         })?;
         let a = slf.borrow().inner.clone();
         // Only numbers have values to compare.
-        let numbers = a.dtype().is_numeric() && to.is_numeric();
+        let number = |d: DType| d.is_numeric() || d.native() == DType::F128;
+        let numbers = number(a.dtype()) && number(to);
         if !numers::can_cast(a.dtype(), to, rule) || same_value && to != a.dtype() && !numbers {
             return Err(crate::error::cast_error(a.dtype(), to, casting));
         }
@@ -1789,7 +1806,11 @@ impl PyArray {
             let c = if to == a.dtype() {
                 a.clone()
             } else {
-                a.astype(to)?
+                // What does not fit is found below.
+                match same_value {
+                    true => numers::with_errstate(numers::ErrState::default(), || a.astype(to))?,
+                    false => a.astype(to)?,
+                }
             };
             if same_value {
                 numers::check_same_value(&a, &c)?;

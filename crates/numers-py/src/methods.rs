@@ -72,6 +72,17 @@ pub fn dtype_opt(d: Option<&Obj<'_>>) -> PyResult<Option<DType>> {
     d.filter(|d| !d.is_none()).map(to_dtype).transpose()
 }
 
+/// The number `initial=`: a scalar, or a float128, which is none.
+pub fn initial_of(o: &Obj<'_>) -> PyResult<(Option<numers::Scalar>, Option<numers::f128>)> {
+    if let Some(a) = crate::scalar::float128_array(o)? {
+        return Ok((None, a.to_vec::<numers::f128>().map(|v| v[0])));
+    }
+    match infer(o)? {
+        Some(s) => Ok((Some(s), None)),
+        None => Err(PyTypeError::new_err("initial must be a number")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reduce(
     slf: &Bound<'_, PyArray>,
@@ -89,9 +100,9 @@ fn reduce(
     let a = values(slf)?;
     let strict = matches!(what, Reduction::Mean | Reduction::Var | Reduction::Std);
     let axes = reduction_axes(py, axis, a.ndim(), strict)?;
-    let initial = match initial.filter(|i| !i.is_none()) {
-        Some(i) => Some(infer(i)?.ok_or_else(|| PyTypeError::new_err("initial must be a number"))?),
-        None => None,
+    let (initial, quad) = match initial.filter(|i| !i.is_none()) {
+        Some(i) => initial_of(i)?,
+        None => (None, None),
     };
     let mask = match where_.filter(|w| !w.is_none()) {
         Some(w) => Some(to_array(w, Some(DType::Bool))?.0),
@@ -110,8 +121,9 @@ fn reduce(
         check_imaginary(py, a.dtype(), d)?;
     }
     let r = guard_sized(py, op, a.len(), || {
-        numers::reporting_casts("reduce", || {
-            numers::reduce::reduce_with(&a, what, axes.as_deref(), opts)
+        numers::reporting_casts("reduce", || match quad {
+            Some(x) => numers::reduce::reduce_from(&a, what, axes.as_deref(), opts, x),
+            None => numers::reduce::reduce_with(&a, what, axes.as_deref(), opts),
         })
     })
     .map_err(|e| no_identity(py, e, op))?;

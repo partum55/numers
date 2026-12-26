@@ -419,6 +419,10 @@ pub fn reduce_with(
     if !a.dtype().is_numeric() {
         return crate::element::reduce(a, what, axes, opts.dup());
     }
+    let arithmetic = !matches!(what, Any | All | Argmax | Argmin);
+    if arithmetic && float128_fn::wanted(a.dtype(), opts.dtype, opts.out()) {
+        return crate::element::reduce(&a.astype(DType::F128)?, what, axes, opts.dup());
+    }
     crate::element::numbers_only("dtype=", [opts.dtype])?;
     crate::element::numbers_only("out=", [opts.out().map(Array::dtype)])?;
     let to_f16 = opts.dtype == Some(DType::F16)
@@ -2854,6 +2858,10 @@ fn cumulate_impl(
         let a = a.to_native()?;
         return cumulate_impl(&a, axis, multiply, include_initial, dtype, out, skip_nan);
     }
+    if a.dtype() != DType::F128 && float128_fn::wanted(a.dtype(), dtype, out) {
+        let a = a.astype(DType::F128)?;
+        return cumulate_impl(&a, axis, multiply, include_initial, dtype, out, skip_nan);
+    }
     if a.dtype() == DType::F128 && (multiply || include_initial || skip_nan) {
         let (a, axis) = float128_fn::along(a, axis)?;
         let r = float128_fn::cumulate(&a, axis, multiply, include_initial, skip_nan)?;
@@ -3463,6 +3471,32 @@ pub fn nan_reduce_with(
     }
 }
 
+/// [`reduce_with`] with a `float128` as `initial`, which no [`Scalar`] is; that of `opts` is not
+/// used.
+pub fn reduce_from(
+    a: &Array,
+    what: Reduction,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+    initial: crate::f128,
+) -> Result<Array> {
+    let a = a.to_native()?;
+    if a.dtype() == DType::F128 || float128_fn::wanted(a.dtype(), opts.dtype, opts.out()) {
+        let a = a.astype(DType::F128)?;
+        return crate::float128::reduce_from(&a, what, axes, opts, Some(initial));
+    }
+    let initial = Some(Scalar::F64(initial.to_f64()));
+    reduce_with(
+        &a,
+        what,
+        axes,
+        ReduceOptions {
+            initial,
+            ..opts.dup()
+        },
+    )
+}
+
 fn nan_reduce_opts(
     a: &Array,
     what: NanOp,
@@ -3472,6 +3506,9 @@ fn nan_reduce_opts(
     use crate::ufunc::Ufunc;
     let plain = opts.dtype.is_none() && opts.initial.is_none() && opts.where_.is_none();
     let d = a.dtype();
+    if d.is_numeric() && float128_fn::wanted(d, opts.dtype, opts.out()) {
+        return nan_reduce_opts(&a.astype(DType::F128)?, what, axes, opts);
+    }
     let has_nan = d.is_float() || d.is_complex() || d == DType::F128;
     let r = match what {
         _ if plain => nan_reduce(a, what, axes, opts.keepdims, opts.ddof)?,
@@ -3488,7 +3525,11 @@ fn nan_reduce_opts(
             };
             let r = op.reduce(a, axes, opts.dup())?;
             let mut all_nan = false;
-            r.for_each_scalar(|_, s| all_nan |= s.is_nan())?;
+            let near = match r.dtype() {
+                DType::F128 => r.astype(DType::F64)?,
+                _ => r.clone(),
+            };
+            near.for_each_scalar(|_, s| all_nan |= s.is_nan())?;
             if all_nan {
                 report(FpFlags::INVALID, nan_op_name(what))?;
             }
@@ -3506,7 +3547,7 @@ fn nan_reduce_opts(
                 x = m.where_select(a, Scalar::from_nan_of(a.dtype())?)?;
             }
             if let Some(d) = opts.dtype {
-                if !d.is_float() && !d.is_complex() {
+                if !d.is_float() && !d.is_complex() && d != DType::F128 {
                     return Err(Error::UnsupportedDType {
                         op: nan_op_name(what),
                         dtype: d,
@@ -3556,7 +3597,7 @@ pub fn var_about(
         a.dtype().numeric("var")?;
         mean.dtype().numeric("var")?;
     }
-    let inexact = |d: DType| d.is_float() || d.is_complex();
+    let inexact = |d: DType| d.is_float() || d.is_complex() || d == DType::F128;
     let skip_nan = skip_nan && inexact(a.dtype());
     if skip_nan && opts.dtype.is_some_and(|d| !inexact(d)) {
         return Err(Error::Type(

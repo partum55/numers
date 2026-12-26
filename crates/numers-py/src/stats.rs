@@ -17,7 +17,6 @@ use crate::convert::to_array;
 use crate::error::{capture, check_imaginary, guard, signal};
 use crate::ffi::shared_mut;
 use crate::methods::{dtype_opt, into_out, no_numbers_in_text, write_out};
-use crate::scalar::infer;
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -51,7 +50,11 @@ pub fn _nan(
     let axes = reduction_axes(py, axis, x.ndim(), false)?;
     let initial = initial
         .filter(|i| !i.is_none())
-        .map(|i| infer(i)?.ok_or_else(|| PyTypeError::new_err("initial must be a number")))
+        .map(|i| match crate::methods::initial_of(i)? {
+            // ponytail: a float128 as the nearest float64 here; `reduce_from` if its digits matter.
+            (_, Some(x)) => Ok(numers::Scalar::F64(x.to_f64())),
+            (s, _) => s.ok_or_else(|| PyTypeError::new_err("initial must be a number")),
+        })
         .transpose()?;
     let mask = crate::ufunc::mask_of(r#where)?;
     let out = crate::ufunc::out_of(out)?;
@@ -329,7 +332,12 @@ pub fn _quantile(
     let axes = axes_of(axis)?;
     let weights = weights
         .filter(|w| !w.is_none())
-        .map(|w| to_array(w, None).map(|w| w.0))
+        .map(|w| match to_array(w, None)?.0 {
+            w if w.dtype() == numers::DType::F128 => {
+                guard(py, "quantile", || w.astype(numers::DType::F64))
+            }
+            w => Ok(w),
+        })
         .transpose()?;
     if let Some(w) = &weights {
         if method != "inverted_cdf" {

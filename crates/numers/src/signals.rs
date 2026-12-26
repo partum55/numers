@@ -15,7 +15,8 @@ use crate::ufunc::Ufunc;
 
 /// Whether a cast from `from` to `to` drops imaginary parts (NumPy's `ComplexWarning`).
 pub fn discards_imaginary(from: DType, to: DType) -> bool {
-    from.is_complex() && to.is_numeric() && !to.is_complex() && to != DType::Bool
+    let real = to.is_numeric() && !to.is_complex() && to != DType::Bool;
+    from.is_complex() && (real || to.native() == DType::F128)
 }
 
 /// Bits of the float parts of `d`, 0 for other dtypes.
@@ -272,6 +273,7 @@ fn c_name(d: DType) -> &'static str {
         DType::F16 => "half",
         DType::F32 => "float",
         DType::F64 => "double",
+        DType::F128 => "longdouble",
         DType::C64 => "cfloat",
         _ => "cdouble",
     }
@@ -291,6 +293,23 @@ pub fn check_same_value(src: &Array, cast: &Array) -> Result<()> {
             c_name(to)
         ))
     };
+    if from == DType::F128 || to == DType::F128 {
+        // Every other number is a float128, but for the imaginary part of a complex one.
+        let as_quad = |a: &Array| crate::float128::values(&a.astype(DType::F128)?);
+        let (was, is) = (as_quad(src)?, as_quad(cast)?);
+        let same = |(x, y): (&crate::f128, &crate::f128)| x == y || x.is_nan() && y.is_nan();
+        if from.is_complex() {
+            let mut imaginary = false;
+            src.for_each_scalar(|_, s| imaginary |= s.to_c128().is_some_and(|z| z.im != 0.0))?;
+            if imaginary {
+                return Err(error(": imag is not 0"));
+            }
+        }
+        return match was.iter().zip(&is).all(same) {
+            true => Ok(()),
+            false => Err(error("")),
+        };
+    }
     // ponytail: all values of `src` are held at once; walk the two arrays together if it matters.
     let mut values = Vec::with_capacity(src.len());
     src.for_each_scalar(|_, s| values.push(Exact::parts(s)))?;

@@ -13,7 +13,9 @@ use crate::linalg::MatrixNormOrd;
 use crate::math_fn::{Bins, ConvolveMode, Spacing};
 use crate::quad::f128;
 use crate::reduce::{NanOp, ReduceOptions, Reduction, reduce_with};
-use crate::sort::{QuantileMethod, QuantileOptions, lanes_last, reduced_axes, reduced_shape};
+use crate::sort::{
+    QuantileMethod, QuantileOptions, lanes_last, quantile_with, reduced_axes, reduced_shape,
+};
 use crate::ufunc::{Arg, Ufunc, call};
 use crate::{Array, RawBool, Scalar};
 
@@ -32,6 +34,11 @@ fn count(n: usize) -> f128 {
 pub(crate) fn any(arrays: &[&Array]) -> bool {
     let dtypes = || arrays.iter().map(|a| a.dtype().native());
     dtypes().any(|d| d == DType::F128) && !dtypes().any(DType::is_complex)
+}
+
+/// Whether a reduction of numbers of `a` with these `dtype=` and `out=` runs in `float128`.
+pub(crate) fn wanted(a: DType, dtype: Option<DType>, out: Option<&Array>) -> bool {
+    dtype.or(out.map(Array::dtype).filter(|_| !a.is_complex())) == Some(DType::F128)
 }
 
 fn map(a: &Array, f: impl Fn(f128) -> f128 + Sync) -> Result<Array> {
@@ -525,8 +532,26 @@ pub(crate) fn quantile(
     axes: Option<&[isize]>,
     opts: QuantileOptions<'_>,
 ) -> Result<Array> {
-    if q.dtype().is_complex() || q.ndim() > 2 || opts.weights.is_some() {
+    if q.dtype().is_complex() || q.ndim() > 2 {
         return Err(Error::InvalidValue);
+    }
+    if opts.weights.is_some() {
+        // The one method with weights gives an element, so their ranks do as well.
+        let v = values(&a.ravel(Order::C)?)?;
+        let ranks = crate::element::ranks(&[a])?.remove(0).ravel(Order::C)?;
+        let ranks = ranks.to_vec::<u64>().ok_or(Error::InvalidValue)?;
+        let of: std::collections::HashMap<u64, f128> =
+            ranks.iter().copied().zip(v.iter().copied()).collect();
+        let near = v.iter().zip(&ranks).map(|(x, &r)| match x.is_nan() {
+            true => f64::NAN,
+            false => r as f64,
+        });
+        let near = Array::from_vec(near.collect(), a.shape())?;
+        let found = quantile_with(&near, &q.astype(DType::F64)?, axes, opts)?;
+        return found.map_unary::<f64, f128>(|r| match r.is_nan() {
+            true => f128::NAN,
+            false => of[&(r as u64)],
+        });
     }
     let mut qs = values(&cast(q, DType::F128)?)?;
     let one = f128::from(1i64);

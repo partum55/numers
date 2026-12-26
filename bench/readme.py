@@ -137,6 +137,13 @@ def check(kind, x, y):
         if kind == "eig":  # unit vectors, defined up to a complex factor of modulus 1
             return compare(numpy.asarray(v)[:, ox], numpy.asarray(ys[1])[:, oy], 1e-6, 1e-8, absolute=True)
         return None
+    if kind == "float128":  # 80 bits in NumPy on x86, 128 in numers: compared as float64
+        if x.dtype == numpy.longdouble:
+            y = numers.asarray(y)
+            if str(y.dtype) != "float128":
+                return f"dtype {x.dtype} in NumPy, {y.dtype} in numers"
+            x, y = x.astype("f8"), y.astype("float64")
+        return compare(x, y, 1e-14, 1e-16)
     if kind == "partition":  # only the k-th element has a fixed place; the rest only its side of it
         k = len(x) // 2
         y = numpy.asarray(plain(y))
@@ -308,7 +315,9 @@ def one_run(out_path):
 
 
 def geomean(run):
-    xs = [r["numpy"]["median"] / r["numers"]["median"] for r in run["results"]]
+    # float128 is left out: numers computes more bits than NumPy, so its cases are not the same work.
+    rows = [r for r in run["results"] if r["group"] != cases.F128] or run["results"]
+    xs = [r["numpy"]["median"] / r["numers"]["median"] for r in rows]
     return math.exp(sum(map(math.log, xs)) / len(xs)) if xs else float("nan")
 
 

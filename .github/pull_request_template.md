@@ -8,6 +8,6 @@
 
 ## Checklist
 
-- [ ] Checks pass locally (see README → Development)
+- [ ] Checks pass locally (see CONTRIBUTING → Development)
 - [ ] Tests added or updated
 - [ ] `CHANGELOG.md` updated under `Unreleased` (if users notice the change)

@@ -206,6 +206,8 @@ def test_what_is_refused():
         nr.less.accumulate(nr.array([1, 2], F))
     with pytest.raises(TypeError, match="'remainder' not supported"):
         F(7) % (2 + 0j)
+    with pytest.raises(TypeError, match="Cannot cast ufunc 'divide'"):
+        nr.divide(nr.array([1j]), nr.array([1j]), dtype=F)
     with pytest.raises(OverflowError, match="cannot convert Infinity to integer ratio"):
         F("inf").as_integer_ratio()
     with pytest.warns(nr.exceptions.ComplexWarning):

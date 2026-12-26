@@ -411,6 +411,13 @@ fn is_complex(a: &Input) -> bool {
 
 /// `op` on operands of which one is `float128`.
 pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<Array> {
+    if dtype == Some(DType::F128) && args.iter().any(is_complex) {
+        return Err(Error::Type(format!(
+            "Cannot cast ufunc '{}' input from a complex dtype to dtype('float128') with casting \
+             rule 'same_kind'",
+            op.name().to_str().unwrap_or("ufunc")
+        )));
+    }
     // A narrower loop, or a complex one, that `dtype=` asks for.
     let other = dtype.filter(|d| *d != DType::F128 && (d.is_float() || d.is_complex()));
     if args.iter().any(is_complex) || other.is_some() {

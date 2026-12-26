@@ -35,6 +35,10 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Added
 
+- The elementary functions, `power`, `fmod`, `divmod`, `frexp`, `clip` and the other ufuncs, `accumulate`, `reduceat` and
+  `at` of `float128`, and the functions of whole arrays in it: products, norms, `cumsum`, `linspace`, `arange`, `sort`
+  based functions, `nan*`, `median` and the other quantiles, `histogram`, `cov`, `convolve`, `gradient`,
+  `polyval`, `pad`, set operations and `numers.testing`. Python integers of any size go into it.
 - `genfromtxt` takes `usemask`, `defaultfmt`, `autostrip`, `replace_space`, `deletechars`, `max_rows`, columns of fixed
   widths, and converters with structured dtypes and by name.
 - `usemask=True` in `numers.lib.recfunctions`: `merge_arrays`, `append_fields`, `stack_arrays`, `join_by`.

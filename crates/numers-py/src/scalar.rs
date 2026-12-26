@@ -315,7 +315,7 @@ fn scalar_of(obj: &Bound<'_, PyAny>) -> PyResult<Option<Scalar>> {
 }
 
 /// The 0-d array of a float128 scalar.
-fn float128_array(obj: &Bound<'_, PyAny>) -> PyResult<Option<numers::Array>> {
+pub(crate) fn float128_array(obj: &Bound<'_, PyAny>) -> PyResult<Option<numers::Array>> {
     if !is_scalar(obj)? || obj.getattr("dtype")?.cast_into::<PyDType>()?.get().0 != DType::F128 {
         return Ok(None);
     }

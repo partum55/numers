@@ -64,9 +64,11 @@ pub mod busday;
 pub mod complex;
 pub mod fft;
 pub mod float128;
+mod float128_fn;
 pub mod half;
 pub mod linalg;
 pub mod quad;
+mod quad_math;
 #[cfg(feature = "random")]
 pub mod random;
 #[cfg(feature = "random")]

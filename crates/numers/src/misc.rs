@@ -7,6 +7,7 @@ use crate::array::Array;
 use crate::array::ArrayMut;
 use crate::dtype::{Casting, DType, Item};
 use crate::error::{Error, Result};
+use crate::f128;
 use crate::layout::{Order, contiguous_strides, resolve_axis};
 use crate::manip::copyto;
 use crate::print::{self, Digits, MAX_FLOAT_TEXT, Real, exact_fixed, too_long};
@@ -229,6 +230,36 @@ pub fn format_float_positional(x: Scalar, o: &FloatPos) -> Result<String> {
         Scalar::F64(v) => positional(v, o),
         _ => unreachable!("checked"),
     }
+}
+
+/// `numpy.format_float_positional` (or, with `scientific`, `format_float_scientific`) of a
+/// `float128`: its shortest digits.
+// ponytail: no rounding to fewer digits; needs the exact digits of an f128, `Digits::new` has the rule.
+pub fn format_float128(
+    x: f128,
+    scientific: bool,
+    o: &FloatPos,
+    exp_digits: usize,
+) -> Result<String> {
+    if let Some(s) = special(x.to_f64(), o.sign).filter(|_| !x.is_finite()) {
+        return Ok(s);
+    }
+    let digits = Digits::parse(&match (scientific, x.is_zero()) {
+        (true, false) => format!("{x:e}"),
+        (true, true) => format!("{x}e0"),
+        (false, _) => x.to_string(),
+    });
+    let longest = o.precision.unwrap_or(usize::MAX);
+    if !o.unique || digits.frac_len() > longest || o.min_digits.unwrap_or(0) > digits.frac_len() {
+        return Err(Error::NotYet {
+            op: "rounding text",
+            dtype: DType::F128,
+        });
+    }
+    let (left, right) = (o.pad_left.unwrap_or(0), o.pad_right.unwrap_or(0));
+    let mut text = digits.render(o.trim.into(), o.sign, left, right, exp_digits);
+    text.truncate(MAX_FLOAT_TEXT + 1);
+    Ok(text)
 }
 
 /// `numpy.format_float_scientific` of a `float16`, `float32` or `float64` scalar, by Dragon4.

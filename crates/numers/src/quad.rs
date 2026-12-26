@@ -34,7 +34,7 @@ pub struct f128(u128);
 
 /// The number nearest to `(sig + something below one) * 2^exp`, where `sticky` says the something
 /// is not zero. `sig` is below `2^126`, and holds at least 115 bits when `sticky` is set.
-fn round(neg: bool, sig: u128, exp: i32, sticky: bool) -> f128 {
+pub(crate) fn round(neg: bool, sig: u128, exp: i32, sticky: bool) -> f128 {
     let sign = if neg { SIGN } else { 0 };
     if sig == 0 {
         return f128(sign);
@@ -130,7 +130,7 @@ impl f128 {
     }
 
     /// `(sig, exp)` with a magnitude of `sig * 2^exp`, for a finite number.
-    fn parts(self) -> (u128, i32) {
+    pub(crate) fn parts(self) -> (u128, i32) {
         let field = (self.0 >> 112 & 0x7fff) as i32;
         match field {
             0 => (self.0 & MAN, MIN_EXP),

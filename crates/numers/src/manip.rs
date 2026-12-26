@@ -434,7 +434,9 @@ pub fn pad_with(
     if !dt.is_native() {
         return pad_with(&a.to_native()?, pad_width, mode, opts)?.in_order_of(dt);
     }
-    dt.numeric("pad")?;
+    if dt != DType::F128 {
+        dt.numeric("pad")?;
+    }
     let fits = |len: usize| len == ndim || len == 0;
     if pad_width.len() != ndim || !fits(opts.values.len()) || !fits(opts.stat_length.len()) {
         return Err(Error::InvalidValue);
@@ -515,6 +517,9 @@ pub fn pad_with(
             }
             _ => {
                 let fill = match opts.values.get(ax) {
+                    // Cast where they are written: no scalar holds a float128.
+                    Some(&ends) if dt == DType::F128 => ends,
+                    None if dt == DType::F128 => (Scalar::F64(0.0), Scalar::F64(0.0)),
                     Some(&(c0, c1)) => (c0.cast_unsafe(dt)?, c1.cast_unsafe(dt)?),
                     None => (Scalar::zero(dt)?, Scalar::zero(dt)?),
                 };
@@ -1062,7 +1067,10 @@ fn any_truthy(a: &Array) -> Result<bool> {
     if a.is_empty() {
         return Ok(false);
     }
-    let a = &a.to_native()?;
+    let mut a = a.to_native()?;
+    if a.dtype() == DType::F128 {
+        a = a.astype(DType::Bool)?;
+    }
     let mut found = false;
     match a.dtype() {
         DType::Bool => a.for_each_strided::<RawBool>(|v| found |= bool::from(v))?,
@@ -1100,7 +1108,9 @@ pub fn trim_zeros(a: &Array, axes: &[usize], front: bool, back: bool) -> Result<
     if ndim == 0 || axes.iter().any(|&ax| ax >= ndim) {
         return Err(Error::InvalidValue);
     }
-    a.dtype().native().numeric("trim_zeros")?;
+    if a.dtype().native() != DType::F128 {
+        a.dtype().native().numeric("trim_zeros")?;
+    }
     let mut cur = a.view(0, a.shape(), a.strides())?;
     if cur.is_empty() {
         return Ok(cur);

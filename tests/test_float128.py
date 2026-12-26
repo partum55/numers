@@ -57,8 +57,7 @@ def test_arrays():
     assert nr.concatenate([a, a]).shape == (4,)
     assert nr.full(2, 7, dtype=F).tolist() == [F(7), F(7)]
     assert nr.ones(2, dtype=F).mean() == 1
-    with pytest.raises(NotImplementedError, match="float128"):
-        nr.sin(a)
+    assert nr.sin(a)[0] == nr.sin(F("0.1"))
 
 
 def test_against_numpy_where_float64_is_exact():

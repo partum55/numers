@@ -1037,7 +1037,10 @@ pub fn _matmul(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>
         return Ok(py.NotImplemented());
     };
     let (x, y) = (x.to_array()?, y.to_array()?);
-    if !(x.dtype().is_numeric() && y.dtype().is_numeric()) {
+    if [&x, &y]
+        .iter()
+        .any(|v| !v.dtype().is_numeric() && v.dtype() != DType::F128)
+    {
         return Err(PyTypeError::new_err(format!(
             "ufunc 'matmul' did not contain a loop with signature matching types ({}, {}) -> None",
             x.dtype(),

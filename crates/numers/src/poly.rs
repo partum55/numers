@@ -314,6 +314,9 @@ pub fn roots(p: &Array) -> Result<Array> {
 
 /// `numpy.polyval`: `p` at every element of `x`, in the shape of `x`.
 pub fn polyval(p: &Array, x: &Array) -> Result<Array> {
+    if crate::float128_fn::any(&[p, x]) {
+        return crate::float128_fn::polyval(p, x);
+    }
     eval_on(load(p)?, x, horner, horner)
 }
 

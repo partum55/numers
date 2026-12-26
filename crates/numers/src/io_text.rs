@@ -748,7 +748,9 @@ pub fn fromstring(text: &str, dtype: DType, count: Option<usize>, sep: &str) -> 
     if let DType::Swapped(&native) = dtype {
         return fromstring(text, native, count, sep)?.in_order_of(dtype);
     }
-    dtype.numeric("reading text")?;
+    if dtype != DType::F128 {
+        dtype.numeric("reading text")?;
+    }
     let sep = sep.trim();
     let mut tokens: Vec<&str> = if sep.is_empty() {
         text.split_whitespace().collect()
@@ -766,6 +768,10 @@ pub fn fromstring(text: &str, dtype: DType, count: Option<usize>, sep: &str) -> 
             });
         }
         tokens.truncate(n);
+    }
+    if dtype == DType::F128 {
+        let words = tokens.iter().map(|t| Element::Str(t.to_string())).collect();
+        return text_table(words, dtype, &[tokens.len()]);
     }
     let values = tokens
         .iter()
@@ -1123,6 +1129,10 @@ impl Default for SaveTxt {
 /// `numpy.savetxt`: a 1-d array as one column, a 2-d array as rows. Complex elements are written as
 /// ` (re+imj)` with the format applied to each part.
 pub fn savetxt(mut w: impl Write, a: &Array, o: &SaveTxt) -> Result<()> {
+    if a.dtype() == DType::F128 {
+        // As in NumPy, `%` formats Python's float.
+        return savetxt(w, &a.astype(DType::F64)?, o);
+    }
     // All the text is made before it is written.
     crate::memory::fits::<[u8; 32]>(a.len())?;
     // Records are rows of their fields, each a number.

@@ -1877,7 +1877,10 @@ impl Ufunc {
             );
         }
         let out_dtype = out.map(Array::dtype);
-        crate::element::numbers_only("reduceat", [Some(a.dtype()), dtype, out_dtype])?;
+        let quad = dtype.unwrap_or(a.dtype()) == DType::F128;
+        if !quad {
+            crate::element::numbers_only("reduceat", [Some(a.dtype()), dtype, out_dtype])?;
+        }
         let ax = resolve_axis(axis, a.ndim())?;
         if indices.ndim() != 1 {
             let wrong = if indices.ndim() == 0 { "small" } else { "deep" };
@@ -1899,6 +1902,9 @@ impl Ufunc {
                 }),
             })
             .collect::<Result<Vec<usize>>>()?;
+        if quad {
+            return store(crate::float128::reduceat(self, a, &at, ax)?, out);
+        }
         let dtype = self.reduction_dtype(a.dtype(), dtype, out.map(Array::dtype))?;
         if self == Ufunc::Add && dtype == DType::F16 {
             // NumPy's float16 sums accumulate in float32 and round once.
@@ -2202,8 +2208,11 @@ impl Ufunc {
             return crate::reduce::cumsum(a, Some(axis), dtype, out.map(ArrayMut::alias));
         }
         let out_dtype = out.map(Array::dtype);
-        crate::element::numbers_only("accumulate", [Some(a.dtype()), dtype, out_dtype])?;
         let ax = resolve_axis(axis, a.ndim())?;
+        if dtype.unwrap_or(a.dtype()) == DType::F128 {
+            return store(crate::float128::accumulate(self, a, ax)?, out);
+        }
+        crate::element::numbers_only("accumulate", [Some(a.dtype()), dtype, out_dtype])?;
         let dtype = self.reduction_dtype(a.dtype(), dtype, out.map(Array::dtype))?;
         let dst = match out {
             Some(o) if o.dtype() == dtype && o.shape() == a.shape() => o.clone(),
@@ -2309,6 +2318,13 @@ impl Ufunc {
             _ => {}
         }
         let dtype = a.dtype();
+        if dtype == DType::F128 {
+            let (shape, slots) = selected(a, key)?;
+            let b = b
+                .map(|b| materialize_input(b, dtype)?.broadcast_to(&shape))
+                .transpose()?;
+            return crate::float128::at(self, ArrayMut::alias(a), &slots, b.as_ref());
+        }
         dtype.numeric("ufunc.at")?;
         if let Some(d) = b.and_then(|b| match b {
             Input::Array(x) => Some(x.dtype()),
@@ -3156,13 +3172,13 @@ fn clip_impl(
         return Ok(o.clone());
     }
     // Times have no clipping loop of their own: the bounds are `maximum` and `minimum`.
-    if a.dtype().is_time() {
+    let bounds = [low, high].map(crate::element::dtype_of);
+    if a.dtype().is_time() || bounds.contains(&Some(DType::F128)) || a.dtype() == DType::F128 {
         if let (Some(lo), Some(hi)) = (low, high) {
             let raised = clip_impl(a, Some(lo), None, None)?;
             return clip_impl(&raised, None, Some(hi), out);
         }
     } else {
-        let bounds = [low, high].map(crate::element::dtype_of);
         crate::element::numbers_only("clip", [Some(a.dtype()), out.map(Array::dtype)])?;
         crate::element::numbers_only("clip", bounds)?;
     }
@@ -3326,7 +3342,10 @@ fn clip_impl(
 fn materialize_input(inp: Input<'_>, dtype: DType) -> Result<Array> {
     match inp {
         Input::Array(a) => a.astype(dtype),
-        number if dtype == DType::F16 => materialize_input(number, DType::F64)?.astype(dtype),
+        Input::Int(i) if dtype == DType::F128 => Array::from_scalar(Scalar::I64(i))?.astype(dtype),
+        number if matches!(dtype, DType::F16 | DType::F128) => {
+            materialize_input(number, DType::F64)?.astype(dtype)
+        }
         other => {
             let mut slot = [0u64; 2];
             write_input_scalar(other, dtype, &mut slot)?;
@@ -4093,6 +4112,12 @@ pub fn ldexp(args: &[Arg], out: Option<ArrayMut<'_>>) -> Result<Array> {
     if args.len() != 2 {
         return Err(Error::InvalidValue);
     }
+    if let [Arg::Array(x), n] = *args
+        && x.dtype() == DType::F128
+        && out.is_none()
+    {
+        return crate::float128::ldexp(x, &materialize_input(n.into(), DType::I64)?);
+    }
     for a in args {
         if let Arg::Array(x) = a {
             x.dtype().number("ldexp")?;
@@ -4256,6 +4281,15 @@ pub fn divmod(args: &[Arg], out: Option<(&Array, &Array)>) -> Result<(Array, Arr
     {
         let inputs: Vec<Input<'_>> = args.iter().map(|&a| Input::from(a)).collect();
         let (q, r) = crate::datetime::divmod(&inputs)?;
+        return Ok((q, r, false));
+    }
+    if out.is_none()
+        && args
+            .iter()
+            .any(|a| matches!(a, Arg::Array(x) if x.dtype() == DType::F128))
+    {
+        let one = |a: Arg<'_>| materialize_input(a.into(), DType::F128);
+        let (q, r) = crate::float128::divmod(&one(args[0])?, &one(args[1])?)?;
         return Ok((q, r, false));
     }
     for a in args {
@@ -4839,10 +4873,12 @@ impl Gufunc {
         }
         let (name, signature) = (self.name(), self.signature());
         let others = [opts.dtype, opts.out().map(Array::dtype)];
-        for d in [a.dtype(), b.dtype()] {
-            d.number(name)?;
+        let given = [Some(a.dtype()), Some(b.dtype())];
+        for d in given.into_iter().chain(others).flatten() {
+            if d != DType::F128 {
+                d.number(name)?;
+            }
         }
-        crate::element::numbers_only(name, others)?;
         let [ca, cb, mut co] = self.core_dims(a.ndim(), b.ndim());
         for (i, (x, need)) in [(a, ca), (b, cb)].into_iter().enumerate() {
             if x.ndim() < need {
@@ -4956,6 +4992,12 @@ fn two_out_unary(
     is_frexp: bool,
 ) -> Result<(Array, Array)> {
     let d = a.dtype();
+    if d == DType::F128 && out.is_none() {
+        return match is_frexp {
+            true => crate::float128::frexp(a),
+            false => crate::float128::modf(a),
+        };
+    }
     d.number(if is_frexp { "frexp" } else { "modf" })?;
     if let Some((x, y)) = out {
         crate::element::numbers_only("out=", [Some(x.dtype()), Some(y.dtype())])?;

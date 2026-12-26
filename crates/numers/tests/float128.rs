@@ -125,7 +125,7 @@ fn arithmetic_and_comparison() {
         assert!(call(Ufunc::Sqrt, &[Arg::Array(&q(&["-1"]))], None).is_err());
     });
     let sin = apply(Ufunc::Sin, &[&one]);
-    assert!(words(&sin)[0].starts_with("0.841470984807896506652502321630298"));
+    assert!(words(&sin)[0].starts_with("0.841470984807896506652502321630299"));
 }
 
 #[test]

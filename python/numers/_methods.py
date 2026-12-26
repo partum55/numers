@@ -36,7 +36,9 @@ def _kw(**kw):
 
 
 def _reduce(a, name, axis, dtype, out, *rest, **given):
-    """The method ``name`` of ``a``. One that a subclass wrote gets only what the caller gave, as in NumPy."""
+    """The method ``name`` of ``a``, which is no plain array: the functions call those themselves, to be fast.
+
+    One that a subclass wrote gets only what the caller gave, as in NumPy."""
     a, args = _a(a), (axis, out) if name in ("max", "min", "any", "all") else (axis, dtype, out)
     kind = type(a)
     if kind is _n.Array or not isinstance(a, _n.Array) or getattr(kind, name) is getattr(_n.Array, name):
@@ -48,18 +50,26 @@ def _reduce(a, name, axis, dtype, out, *rest, **given):
 
 
 def sum(a, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=None):
+    if type(a) is _n.Array:
+        return a.sum(axis, dtype, out, keepdims, initial, where)
     return _reduce(a, "sum", axis, dtype, out, keepdims, initial=initial, where=where)
 
 
 def prod(a, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=None):
+    if type(a) is _n.Array:
+        return a.prod(axis, dtype, out, keepdims, initial, where)
     return _reduce(a, "prod", axis, dtype, out, keepdims, initial=initial, where=where)
 
 
 def max(a, axis=None, out=None, keepdims=False, initial=None, where=None):
+    if type(a) is _n.Array:
+        return a.max(axis, out, keepdims, initial, where)
     return _reduce(a, "max", axis, None, out, keepdims, initial=initial, where=where)
 
 
 def min(a, axis=None, out=None, keepdims=False, initial=None, where=None):
+    if type(a) is _n.Array:
+        return a.min(axis, out, keepdims, initial, where)
     return _reduce(a, "min", axis, None, out, keepdims, initial=initial, where=where)
 
 
@@ -67,6 +77,8 @@ amax, amin = max, min
 
 
 def mean(a, axis=None, dtype=None, out=None, keepdims=False, *, where=None):
+    if type(a) is _n.Array:
+        return a.mean(axis, dtype, out, keepdims, where=where)
     return _reduce(a, "mean", axis, dtype, out, keepdims, where=where)
 
 
@@ -88,20 +100,28 @@ def _about(kind, a, mean, axis, keepdims, ddof, dtype, out, where):
 def var(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
     ddof = _ddof(ddof, correction)
     given = {} if mean is None else {"mean": mean}  # subclasses such as `matrix` take no `mean=`
+    if type(a) is _n.Array:
+        return a.var(axis, dtype, out, ddof, keepdims, where=where, **given)
     return _reduce(a, "var", axis, dtype, out, ddof, keepdims, where=where, **given)
 
 
 def std(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
     ddof = _ddof(ddof, correction)
     given = {} if mean is None else {"mean": mean}  # subclasses such as `matrix` take no `mean=`
+    if type(a) is _n.Array:
+        return a.std(axis, dtype, out, ddof, keepdims, where=where, **given)
     return _reduce(a, "std", axis, dtype, out, ddof, keepdims, where=where, **given)
 
 
 def any(a, axis=None, out=None, keepdims=False, *, where=None):
+    if type(a) is _n.Array:
+        return a.any(axis, out, keepdims, where=where)
     return _reduce(a, "any", axis, None, out, keepdims, where=where)
 
 
 def all(a, axis=None, out=None, keepdims=False, *, where=None):
+    if type(a) is _n.Array:
+        return a.all(axis, out, keepdims, where=where)
     return _reduce(a, "all", axis, None, out, keepdims, where=where)
 
 
@@ -123,6 +143,9 @@ def cumprod(a, axis=None, dtype=None, out=None):
 
 def sort(a, axis=-1, kind=None, order=None, *, stable=None, descending=None):
     a = _a(a).flatten() if axis is None else _a(a).copy()
+    if type(a) is _n.Array:
+        a.sort(-1 if axis is None else axis, kind, order, stable=stable, descending=descending)
+        return a
     # By name, and `descending` only if it is given: a subclass may have a `sort` of its own.
     more = {} if descending is None else {"descending": descending}
     a.sort(axis=-1 if axis is None else axis, kind=kind, order=order, stable=stable, **more)
@@ -130,6 +153,8 @@ def sort(a, axis=-1, kind=None, order=None, *, stable=None, descending=None):
 
 
 def argsort(a, axis=-1, kind=None, order=None, *, stable=None, descending=None):
+    if type(a) is _n.Array:
+        return a.argsort(axis, kind, order, stable=stable, descending=descending)
     more = {} if descending is None else {"descending": descending}
     return _a(a).argsort(axis=axis, kind=kind, order=order, stable=stable, **more)
 

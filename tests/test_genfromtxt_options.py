@@ -69,3 +69,10 @@ def test_max_rows_leaves_the_rest_of_the_file():
     f = io.StringIO("1 2\n3 4\n5 6\n")
     assert nm.genfromtxt(f, max_rows=2).tolist() == [[1, 2], [3, 4]]
     assert nm.genfromtxt(f).tolist() == [5, 6]
+
+
+@pytest.mark.parametrize("column", [2, -3])
+def test_a_converter_of_no_column(column):
+    for xp in (nm, np):
+        with pytest.raises(IndexError):
+            xp.genfromtxt(["1,2"], delimiter=",", converters={column: float})

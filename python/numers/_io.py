@@ -44,7 +44,7 @@ def _read(file, encoding="utf-8", unpack=False, decode=None):
     if hasattr(file, "read"):
         data = file.read()
     elif not isinstance(file, (str, bytes, _os.PathLike)):
-        data = "\n".join(_line(line, decode or encoding) for line in file)
+        data = "\n".join(line.rstrip("\n") if type(line) is str else _line(line, decode or encoding) for line in file)
     else:
         path = _os.fspath(file)
         with (_opener(path) if unpack else open)(path, "rb") as f:

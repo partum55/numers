@@ -20,12 +20,6 @@ fn arr(o: &Obj<'_>) -> PyResult<Array> {
 }
 
 #[pyfunction]
-pub fn _isnat(py: Python<'_>, x: &Obj<'_>) -> PyResult<Py<PyAny>> {
-    let a = arr(x)?;
-    result(py, guard(py, "isnat", || datetime::isnat(&a))?, None)
-}
-
-#[pyfunction]
 #[pyo3(signature = (arr_, unit=None, timezone="naive", casting="same_kind"))]
 pub fn _datetime_as_string(
     py: Python<'_>,

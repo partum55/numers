@@ -37,6 +37,7 @@ pub struct ArrayMut<'a>(&'a Array);
 impl<'a> ArrayMut<'a> {
     /// For arrays the library made itself.
     pub(crate) fn alias(a: &'a Array) -> Self {
+        a.storage.note_write();
         ArrayMut(a)
     }
 
@@ -113,6 +114,7 @@ impl MaskedArray {
         key: &[IndexItem],
         value: Option<&MaskedArray>,
     ) -> Result<()> {
+        self.note_write();
         self.set_unchecked(key, value)
     }
 
@@ -125,6 +127,7 @@ impl MaskedArray {
         key: &[IndexItem],
         value: &MaskedArray,
     ) -> Result<()> {
+        self.note_write();
         self.set_by_masked_key_unchecked(key, value)
     }
 
@@ -137,6 +140,7 @@ impl MaskedArray {
         cond: &MaskedArray,
         values: &MaskedArray,
     ) -> Result<()> {
+        self.note_write();
         self.putmask_unchecked(cond, values)
     }
 
@@ -145,7 +149,15 @@ impl MaskedArray {
     /// # Safety
     /// As for [`Array::writer_shared`].
     pub unsafe fn apply_inplace_shared(&mut self, op: Ufunc, b: Operand<'_>) -> Result<()> {
+        self.note_write();
         self.apply_inplace_unchecked(op, b)
+    }
+
+    fn note_write(&self) {
+        self.data.storage.note_write();
+        if let Some(mask) = &self.mask {
+            mask.storage.note_write();
+        }
     }
 }
 
@@ -192,6 +204,7 @@ impl Array {
     /// [`Array::as_slice`], [`Array::element_bytes`] or anything else that borrows elements), and
     /// no other thread may read or write the elements that are written.
     pub unsafe fn writer_shared(&self) -> ArrayMut<'_> {
+        self.storage.note_write();
         ArrayMut(self)
     }
 
@@ -972,6 +985,14 @@ impl Array {
         Ok(unsafe { std::slice::from_raw_parts(copy.as_ptr().cast::<T>(), n).to_vec() })
     }
 
+    /// Text without width as its copies hold it, one character wide; any other array as it is.
+    pub(crate) fn with_width(&self) -> Result<Array> {
+        match self.dtype.allocated() == self.dtype {
+            true => Ok(self.clone()),
+            false => Array::zeros(self.dtype, self.shape(), Order::C),
+        }
+    }
+
     /// Copies elements into a fresh storage laid out in `order`.
     ///
     /// # Panics
@@ -984,6 +1005,9 @@ impl Array {
     pub fn try_copy(&self, order: Order) -> Result<Self> {
         // SAFETY: the loop below writes every element.
         let out = unsafe { Self::uninit(self.dtype, self.shape(), order)? };
+        if self.itemsize() == 0 {
+            return Ok(out); // text without width becomes one character wide, all zeros
+        }
         crate::vstring::adopt(&out, self);
         let whole = match order {
             Order::C => self.is_c_contiguous(),

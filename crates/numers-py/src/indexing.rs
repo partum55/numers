@@ -51,7 +51,7 @@ fn target(a: &Bound<'_, PyArray>) -> Array {
 
 /// `unique` with the requested extras; `(values, index, inverse, counts)` with `None` gaps.
 #[pyfunction]
-#[pyo3(signature = (ar, index, inverse, counts, equal_nan=true, axis=None))]
+#[pyo3(signature = (ar, index, inverse, counts, equal_nan=true, axis=None, sorted=true))]
 #[allow(clippy::too_many_arguments)]
 pub fn _unique(
     py: Python<'_>,
@@ -61,8 +61,19 @@ pub fn _unique(
     counts: bool,
     equal_nan: bool,
     axis: Option<isize>,
+    sorted: bool,
 ) -> PyResult<Py<PyAny>> {
     let a = arr(ar)?;
+    if !sorted && !(index || inverse || counts) && axis.is_none() {
+        let values = guard(py, "unique", || {
+            numers::sort::unique_unsorted(&a, equal_nan)
+        })?;
+        let none = || py.None();
+        return Ok((new(py, values)?, none(), none(), none())
+            .into_pyobject(py)?
+            .into_any()
+            .unbind());
+    }
     let opts = UniqueOptions {
         index,
         inverse,
@@ -97,7 +108,11 @@ pub fn _unique(
 #[pyo3(signature = (keys, axis=-1))]
 pub fn lexsort(py: Python<'_>, keys: &Obj<'_>, axis: isize) -> PyResult<Py<PyAny>> {
     let k = arrays(keys)?;
-    new(py, guard(py, "lexsort", || math_fn::lexsort(&k, axis))?)
+    result(
+        py,
+        guard(py, "lexsort", || math_fn::lexsort(&k, axis))?,
+        None,
+    )
 }
 
 /// Whether each element is in the test elements.
@@ -491,8 +506,18 @@ pub fn copyto(
     };
     // A Python number takes the dtype it is copied to, as in a ufunc.
     let weak = src.is_exact_instance_of::<PyFloat>() || src.is_exact_instance_of::<PyInt>();
-    let s = match d.dtype() {
-        DType::F16 | DType::F32 | DType::C64 if weak => {
+    let own = match src.is_exact_instance_of::<PyInt>() {
+        true => DType::I64,
+        false => DType::F64,
+    };
+    let to = d.dtype();
+    let fits = to.is_float() || to.is_complex() || to.is_integer() && own == DType::I64;
+    let s = match to {
+        // An equivalent dtype is asked for, and a Python number has its default one.
+        _ if weak && fits && to != own && matches!(rule, Casting::No | Casting::Equiv) => {
+            return Err(crate::error::cast_error(own, to, casting));
+        }
+        _ if weak && fits => {
             let v = crate::scalar::coerce(src, d.dtype())?;
             guard(py, "copyto", || numers::Array::from_scalar(v))?
         }

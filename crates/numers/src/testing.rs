@@ -432,7 +432,14 @@ impl Check<'_> {
         let held = if records && op == Ufunc::Equal {
             crate::structured::compare(self.x, self.y, false).map_err(invalid)?
         } else {
-            crate::ufunc::call(op, &args, None).map_err(invalid)?.array
+            match crate::ufunc::call(op, &args, None) {
+                // No loop for text and numbers: `==` says all unequal, nothing where there is nothing.
+                Err(Error::Type(_)) if op == Ufunc::Equal => {
+                    crate::ufunc::unequal_operands(op, self.x.shape(), self.y.shape())
+                        .map_err(invalid)?
+                }
+                r => r.map_err(invalid)?.array,
+            }
         };
         let mut held: Vec<RawBool> = held.to_vec().ok_or_else(|| invalid(Error::InvalidValue))?;
         // As NumPy does, NaT equals NaT.
@@ -509,9 +516,7 @@ impl Check<'_> {
             _ => Mode::Float,
         };
         if complex && matches!(self.test, Test::Less) {
-            return Err(self.fail(Reason::Invalid(Error::NotImplemented(
-                "ordering complex numbers",
-            ))));
+            return self.run_elements(); // in NumPy's order, the real part first
         }
         let (_, pairs) = pairs(x, y, mode).map_err(|e| self.fail(Reason::Invalid(e)))?;
         let n = pairs.len();

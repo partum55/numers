@@ -65,6 +65,8 @@ enum ExpandedItem<'a> {
         step: Option<isize>,
     },
     NewAxis,
+    /// An ellipsis for no axes, which still parts the index arrays around it.
+    Gap,
     BoolMask(&'a Array),
     IntArray(&'a Array),
 }
@@ -77,6 +79,7 @@ enum NormItem {
         len: usize,
     },
     NewAxis,
+    Gap,
     Fancy(Array),
     Bool0D(bool),
 }
@@ -202,6 +205,9 @@ fn expand_ellipsis<'a>(ndim: usize, key: &'a [IndexItem]) -> Result<Vec<Expanded
             IndexItem::Ellipsis => {
                 for _ in 0..fill {
                     out.push(full_slice());
+                }
+                if fill == 0 {
+                    out.push(ExpandedItem::Gap);
                 }
             }
             IndexItem::BoolMask(m) => out.push(ExpandedItem::BoolMask(m)),
@@ -447,6 +453,7 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
                 src_ax += 1;
             }
             ExpandedItem::NewAxis => norm.push(NormItem::NewAxis),
+            ExpandedItem::Gap => norm.push(NormItem::Gap),
             ExpandedItem::BoolMask(mask) => {
                 if mask.ndim() == 0 {
                     let hit = mask.get_scalar(&[])?.to_bool();
@@ -478,9 +485,14 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
         }
     }
 
+    // Beside an index array, an integer is an index array too: `a[0, :, [1, 2]]` has two of them
+    // with a slice between.
     let mut adv_positions = Vec::new();
     for (p, item) in norm.iter().enumerate() {
-        if matches!(item, NormItem::Fancy(_) | NormItem::Bool0D(_)) {
+        if !matches!(
+            item,
+            NormItem::Slice { .. } | NormItem::NewAxis | NormItem::Gap
+        ) {
             adv_positions.push(p);
         }
     }
@@ -531,6 +543,7 @@ fn prepare_advanced(a: &Array, expanded: &[ExpandedItem<'_>]) -> Result<Advanced
                 adv_shapes.push(arr.shape().to_vec());
                 ax_cursor += 1;
             }
+            NormItem::Gap => {}
             NormItem::Bool0D(hit) => {
                 adv_shapes.push(vec![usize::from(*hit)]);
             }

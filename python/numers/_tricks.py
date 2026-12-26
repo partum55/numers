@@ -154,7 +154,7 @@ class broadcast:
         self._iters = None
         self.index = 0
 
-    def reset(self):
+    def reset(self, /):
         """Starts the iteration again."""
         self._iters = None
         self.index = 0
@@ -163,7 +163,7 @@ class broadcast:
     def iters(self):
         """The flat iterators over each array broadcast to the shape, made when first needed."""
         if self._iters is None:
-            self._iters = tuple(_n.broadcast_to(a, self.shape).flat for a in self._arrays)
+            self._iters = tuple(_n._flat_over(a, self.shape) for a in self._arrays)
         return self._iters
 
     def __iter__(self):

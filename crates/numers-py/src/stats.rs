@@ -157,6 +157,12 @@ pub fn _nanarg(
     .map_err(
         |e| match e.is_instance_of::<PyValueError>(py) && !x.is_empty() {
             true => PyValueError::new_err("All-NaN slice encountered"),
+            false if e.value(py).to_string() == "nothing is given" => {
+                PyValueError::new_err(format!(
+                    "attempt to get {} of an empty sequence",
+                    if largest { "argmax" } else { "argmin" }
+                ))
+            }
             false => e,
         },
     )?;

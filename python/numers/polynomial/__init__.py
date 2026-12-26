@@ -79,7 +79,9 @@ def _functions(p, make_line):
     def val(x, c, tensor=True):
         if isinstance(x, _Base):
             return x._like(_n._series_convert(p, c, x._prefix, x.coef))
-        return _n._series_val(p, x, c, tensor)
+        r = _n._series_val(p, x, c, tensor)
+        wrap = getattr(x, "_numers_wrap", None)  # a masked array: its mask covers the values too
+        return wrap(r) if wrap is not None and getattr(r, "shape", None) == x.shape else r
 
     def valnd(pts, c):
         return _n._series_val_nd(p, _points(pts), c, False)

@@ -95,7 +95,11 @@ pub fn _compare(
         let t = t.cast_exact::<PyFloat>().ok()?.value();
         t.is_finite().then_some(t)
     };
-    if let (Some(rt), Some(at)) = (plain(rtol), plain(atol)) {
+    // The tolerances of times are times, and NumPy refuses others.
+    let times = x.dtype().is_time() || y.dtype().is_time();
+    if let (Some(rt), Some(at)) = (plain(rtol), plain(atol))
+        && !times
+    {
         return match kind {
             "isclose" => new(
                 py,
@@ -105,13 +109,26 @@ pub fn _compare(
         };
     }
     let (rt, at) = (arr(rtol)?, arr(atol)?);
+    // A typed tolerance widens the elements, Python's numbers do not.
+    let mut x = x;
+    for (given, t) in [(rtol, &rt), (atol, &at)] {
+        if given.cast_exact::<PyFloat>().is_err()
+            && given.cast_exact::<PyInt>().is_err()
+            && t.dtype().is_float()
+            && x.dtype().is_numeric()
+        {
+            let to = numers::promote_types(x.dtype(), t.dtype())
+                .map_err(|e| crate::error::to_py(py, e, kind))?;
+            x = guard(py, kind, || x.astype(to))?;
+        }
+    }
     if !(numers::manip::all_finite(&rt) && numers::manip::all_finite(&at)) {
         let msg = format!("One of rtol or atol is not valid, atol: {atol}, rtol: {rtol}");
         let msg = std::ffi::CString::new(msg)?;
         PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 1)?;
     }
     let close = guard(py, kind, || match (rt.ndim(), at.ndim()) {
-        (0, 0) if !rt.dtype().is_time() && !at.dtype().is_time() => {
+        (0, 0) if !times && !rt.dtype().is_time() && !at.dtype().is_time() => {
             let number = |t: &Array| {
                 t.astype(DType::F64)?
                     .get_scalar(&[])?
@@ -327,6 +344,10 @@ pub(crate) fn gradient_args(
         Some(v) => v,
         None => (0..a.ndim() as isize).collect(),
     };
+    let one = varargs.len() == 1 && arr(&varargs.get_item(0)?)?.ndim() == 0;
+    if !matches!(varargs.len(), n if n == 0 || one || n == axes.len()) {
+        return Err(PyTypeError::new_err("invalid number of arguments"));
+    }
     let mut spacing = Vec::new();
     for v in varargs.iter() {
         spacing.push(match v.extract::<f64>() {
@@ -412,9 +433,9 @@ pub(crate) fn conv_mode(m: &Obj<'_>) -> PyResult<ConvolveMode> {
         .extract()
         .map_err(|_| PyTypeError::new_err("convolve/correlate mode not understood"))?;
     Ok(match m.as_str() {
-        "full" | "f" => ConvolveMode::Full,
-        "same" | "s" => ConvolveMode::Same,
-        "valid" | "v" => ConvolveMode::Valid,
+        "full" => ConvolveMode::Full,
+        "same" => ConvolveMode::Same,
+        "valid" => ConvolveMode::Valid,
         _ => {
             return Err(PyValueError::new_err(format!(
                 "mode must be one of 'valid', 'same', or 'full' (got '{m}')"
@@ -636,6 +657,28 @@ pub fn digitize(py: Python<'_>, x: &Obj<'_>, bins: &Obj<'_>, right: bool) -> PyR
     )
 }
 
+/// [`guard`] that gives NumPy's warning if the estimator "stone" stopped at its limit.
+fn binned<T: Send>(
+    py: Python<'_>,
+    op: &str,
+    f: impl FnOnce() -> numers::Result<T> + Send,
+) -> PyResult<T> {
+    let (r, mut events) = crate::error::capture(py, 0, f);
+    let all = events.len();
+    events.retain(|e| e.op != "stone");
+    if events.len() < all {
+        let msg = c"The number of bins estimated may be suboptimal.";
+        PyErr::warn(
+            py,
+            &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(),
+            msg,
+            2,
+        )?;
+    }
+    crate::error::signal(py, op, events)?;
+    r.map_err(|e| crate::error::to_py(py, e, op))
+}
+
 /// The `bins=` argument: a count, an estimator name or the edges (held in `edges`).
 fn bins_of<'a>(b: &Obj<'_>, edges: &'a mut Option<Array>) -> PyResult<Bins<'a>> {
     if let Ok(s) = b.cast::<PyString>() {
@@ -670,6 +713,25 @@ fn bins_of<'a>(b: &Obj<'_>, edges: &'a mut Option<Array>) -> PyResult<Bins<'a>> 
     }
     *edges = Some(a);
     Ok(Bins::Array(edges.as_ref().expect("just set")))
+}
+
+/// `a` in the dtype of the edges: a typed `range` counts, Python's numbers do not.
+fn as_wide_as_range(py: Python<'_>, a: Array, range: Option<&Obj<'_>>) -> PyResult<Array> {
+    let Some(r) = range.filter(|r| !r.is_none() && a.dtype().is_float()) else {
+        return Ok(a);
+    };
+    let mut to = a.dtype();
+    for end in r.try_iter()? {
+        let end = end?;
+        if !end.is_exact_instance_of::<PyFloat>() && !end.is_exact_instance_of::<PyInt>() {
+            to = numers::promote_types(to, arr(&end)?.dtype())
+                .map_err(|e| crate::error::to_py(py, e, "histogram"))?;
+        }
+    }
+    match to == a.dtype() {
+        true => Ok(a),
+        false => guard(py, "histogram", || a.astype(to)),
+    }
 }
 
 fn estimator_takes_no_weights(bins: Option<&Obj<'_>>, weights: Option<&Obj<'_>>) -> PyResult<()> {
@@ -716,14 +778,14 @@ pub fn histogram(
     weights: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
     estimator_takes_no_weights(bins, weights)?;
-    let x = bool_input(py, arr(a)?)?;
+    let x = as_wide_as_range(py, bool_input(py, arr(a)?)?, range)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {
         Some(b) => bins_of(b, &mut held)?,
         None => Bins::Count(10),
     };
     let (range, w) = (range_of(range)?, opt(weights)?);
-    let (h, e) = guard(py, "histogram", || {
+    let (h, e) = binned(py, "histogram", || {
         math_fn::histogram(&x, bins, range, density.unwrap_or(false), w.as_ref())
     })?;
     tuple(py, vec![new(py, h)?, new(py, e)?])
@@ -743,7 +805,7 @@ pub fn histogram_bin_edges(
 ) -> PyResult<Py<PyAny>> {
     // Weights do not move the edges; only the estimators cannot take them.
     estimator_takes_no_weights(bins, weights)?;
-    let x = bool_input(py, arr(a)?)?;
+    let x = as_wide_as_range(py, bool_input(py, arr(a)?)?, range)?;
     let mut held = None;
     let bins = match bins.filter(|b| !b.is_none()) {
         Some(b) => bins_of(b, &mut held)?,
@@ -752,7 +814,7 @@ pub fn histogram_bin_edges(
     let range = range_of(range)?;
     new(
         py,
-        guard(py, "histogram_bin_edges", || {
+        binned(py, "histogram_bin_edges", || {
             math_fn::histogram_bin_edges(&x, bins, range)
         })?,
     )
@@ -825,7 +887,7 @@ pub fn _histogramdd(
         specs.push(bins_of(b, slot)?);
     }
     let w = opt(weights)?;
-    let (h, edges) = guard(py, "histogramdd", || {
+    let (h, edges) = binned(py, "histogramdd", || {
         math_fn::histogramdd(&xs, &specs, range.as_deref(), density, w.as_ref())
     })?;
     let edges = edges

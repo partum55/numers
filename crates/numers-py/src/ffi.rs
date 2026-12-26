@@ -44,7 +44,9 @@ impl PyArray {
         let array = slf.borrow().inner.clone();
         let has = |want: c_int| flags & want == want;
         let (c, f) = (array.is_c_contiguous(), array.is_f_contiguous());
-        if has(ffi::PyBUF_WRITABLE) && !array.is_writeable() {
+        // What another library writes into the copy of a field would be lost.
+        let writeable = array.is_writeable() && !array.storage().is_linked();
+        if has(ffi::PyBUF_WRITABLE) && !writeable {
             return Err(PyBufferError::new_err("buffer source array is read-only"));
         }
         if (has(ffi::PyBUF_C_CONTIGUOUS) || !has(ffi::PyBUF_STRIDES)) && !c {
@@ -73,7 +75,20 @@ impl PyArray {
                 .iter()
                 .map(|&n| n as ffi::Py_ssize_t)
                 .collect(),
-            strides: array.strides().to_vec(),
+            strides: match () {
+                // Along an axis of one element any stride is right; NumPy shows the usual one.
+                _ if c || f => {
+                    let order = if c && !has(ffi::PyBUF_F_CONTIGUOUS) || !f {
+                        numers::Order::C
+                    } else {
+                        numers::Order::F
+                    };
+                    numers::contiguous_strides(array.shape(), array.itemsize(), order)
+                        .map_err(|e| crate::error::to_py(slf.py(), e, "buffer"))?
+                        .to_vec()
+                }
+                _ => array.strides().to_vec(),
+            },
             format,
             array,
         });
@@ -86,7 +101,7 @@ impl PyArray {
             v.buf = a.as_ptr().cast();
             v.len = a.nbytes() as ffi::Py_ssize_t;
             v.itemsize = a.itemsize() as ffi::Py_ssize_t;
-            v.readonly = c_int::from(!a.is_writeable());
+            v.readonly = c_int::from(!writeable);
             // Without a shape there are no axes: `hashlib` refuses a buffer that has two.
             v.ndim = if has(ffi::PyBUF_ND) {
                 a.ndim() as c_int
@@ -130,14 +145,18 @@ impl PyArray {
         stream: Option<&Bound<'py, PyAny>>,
         max_version: Option<&Bound<'py, PyAny>>,
         dl_device: Option<(i32, i32)>,
-        copy: Option<bool>,
+        copy: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
+        let copy = match copy.filter(|c| !c.is_none()) {
+            Some(c) => Some(c.is_truthy()?),
+            None => None,
+        };
         let versioned = match max_version.filter(|v| !v.is_none()) {
             Some(v) => v.extract::<(u32, u32)>()?.0 >= 1,
             None => false,
         };
         if stream.is_some_and(|s| !s.is_none()) {
-            return Err(PyValueError::new_err("stream must be None for CPU arrays"));
+            return Err(PyValueError::new_err("NumPy only supports stream=None."));
         }
         if dl_device.is_some_and(|d| d != (KDL_CPU, 0)) {
             return Err(PyBufferError::new_err("numers arrays live on the CPU"));
@@ -166,7 +185,9 @@ impl PyArray {
             }
         };
         let item = array.itemsize() as isize;
-        if array.strides().iter().any(|s| s % item != 0) {
+        let mut axes = array.shape().iter().zip(array.strides());
+        // Such are the strides of the field that a linked copy is of.
+        if array.storage().is_linked() || axes.any(|(&n, s)| n > 1 && s % item != 0) {
             return Err(PyBufferError::new_err(
                 "DLPack only supports strides which are a multiple of itemsize.",
             ));
@@ -609,7 +630,11 @@ pub fn from_buffer(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
         Err(_) => return Ok(None),
     };
     if buf.suboffsets().is_some() {
-        return Err(unsupported("indirect buffers"));
+        return Err(PyBufferError::new_err(
+            "NumPy currently does not support importing buffers which include suboffsets as they \
+             are not compatible with the NumPy memory layout without a copy.  Consider copying the \
+             original before trying to convert it to a NumPy array.",
+        ));
     }
     let (format, itemsize) = match &scalar {
         Some((format, size)) => (format.as_str(), *size),
@@ -642,7 +667,19 @@ pub fn from_interface(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
     let Ok(iface) = obj.getattr("__array_interface__") else {
         return Ok(None);
     };
-    let iface = iface.cast_into::<PyDict>()?;
+    let iface = iface
+        .cast_into::<PyDict>()
+        .map_err(|_| PyValueError::new_err("Invalid __array_interface__ value, must be a dict"))?;
+    if iface.get_item("typestr")?.is_none() {
+        return Err(PyValueError::new_err("Missing __array_interface__ typestr"));
+    }
+    if iface.get_item("shape")?.is_none() {
+        // NumPy then looks for another way to read the object, unless there is data.
+        return match iface.get_item("data")? {
+            Some(_) => Err(PyValueError::new_err("Missing __array_interface__ shape")),
+            None => Ok(None),
+        };
+    }
     let get = |key: &str| -> PyResult<Bound<'_, PyAny>> {
         iface
             .get_item(key)?
@@ -664,6 +701,11 @@ pub fn from_interface(obj: &Bound<'_, PyAny>) -> PyResult<Option<Array>> {
         },
     };
     let shape: Vec<usize> = sized(&get("shape")?)?;
+    if shape.len() > 64 {
+        return Err(PyValueError::new_err(
+            "number of dimensions must be within [0, 64]",
+        ));
+    }
     let strides: Vec<isize> = match iface.get_item("strides")?.filter(|s| !s.is_none()) {
         Some(s) => sized(&s)?,
         None => numers::contiguous_strides(&shape, dtype.size(), Order::C)
@@ -750,7 +792,7 @@ fn on_memory(
             "numers cannot read NumPy's long double: convert with astype('float64')",
         ));
     }
-    if shape.contains(&0) {
+    if shape.contains(&0) || dtype.size() == 0 {
         return Array::zeros(dtype, shape, Order::C).map_err(err);
     }
     let (mut lo, mut hi) = (0isize, 0isize);
@@ -760,7 +802,7 @@ fn on_memory(
     }
     let len = (hi - lo) as usize + dtype.size();
     let start = NonNull::new(ptr.wrapping_offset(lo))
-        .ok_or_else(|| PyValueError::new_err("the buffer has a null pointer"))?;
+        .ok_or_else(|| PyValueError::new_err("data is NULL but array contains data"))?;
     // SAFETY: the exporter promises `len` initialized bytes from `start` (the lowest address
     // any element reaches), writable unless it said read-only, for as long as `owner` (its
     // buffer view, or the object itself) lives, which the storage guarantees.

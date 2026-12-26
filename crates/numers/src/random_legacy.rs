@@ -40,7 +40,7 @@ pub struct RandomState {
 }
 
 /// `cumsum(p) / sum(p)`.
-fn cdf(p: &[f64]) -> Vec<f64> {
+pub(crate) fn cdf(p: &[f64]) -> Vec<f64> {
     let mut acc = 0.0;
     let mut cdf: Vec<f64> = p
         .iter()

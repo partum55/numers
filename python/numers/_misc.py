@@ -1,6 +1,7 @@
 """Small utilities: callables over arrays (``vectorize``, ``apply_along_axis``), dtype queries."""
 
 import builtins as _b
+import enum
 import numbers as _numbers
 from types import GenericAlias as _GenericAlias
 
@@ -16,6 +17,16 @@ def _asarray(a):
 
 def isfortran(a):
     return _n.isfortran(_asarray(a))
+
+
+class _CopyMode(enum.Enum):
+    """The values of ``copy=``: always, only when needed, never."""
+
+    ALWAYS, NEVER, IF_NEEDED = True, False, 2
+
+
+# NumPy's marker for an argument that was not given.
+_NoValue = type("_NoValueType", (), {"__repr__": lambda self: "<no value>"})()
 
 
 def isscalar(element):
@@ -138,14 +149,20 @@ def ndenumerate(arr):
 
 def apply_along_axis(func1d, axis, arr, *args, **kwargs):
     """``func1d`` on every 1-d slice of ``arr`` along ``axis``."""
-    from . import array, moveaxis
-    a = moveaxis(_asarray(arr), axis, -1)
+    from . import asanyarray, empty, matrix, moveaxis
+    a = moveaxis(_asarray(arr) if isinstance(arr, matrix) else asanyarray(arr), axis, -1)
     outer = a.shape[:-1]
-    results = [_asarray(func1d(a[idx], *args, **kwargs)) for idx in ndindex(outer)]
-    if not results:
+    out = None
+    for idx in ndindex(outer):
+        r = asanyarray(func1d(a[idx], *args, **kwargs))
+        if out is None:
+            nd, first = r.ndim, r
+            out = empty(outer + r.shape, dtype=r.dtype)
+        out[idx] = r
+    if out is None:
         raise ValueError("Cannot apply_along_axis when any iteration dimensions are 0")
-    out = array([r.tolist() for r in results], dtype=results[0].dtype).reshape(outer + results[0].shape)
-    nd = len(results[0].shape)
+    if type(first) is not _n.Array and not isinstance(first, matrix):
+        out = first.__array_wrap__(out)
     ax = axis % arr.ndim if hasattr(arr, "ndim") else axis % _asarray(arr).ndim
     return moveaxis(out, list(_b.range(len(outer), len(outer) + nd)), list(_b.range(ax, ax + nd))) if nd else out
 
@@ -186,6 +203,8 @@ class vectorize:
     """``pyfunc`` applied elementwise over broadcast arguments (a Python loop, as in NumPy)."""
 
     def __init__(self, pyfunc=None, otypes=None, doc=None, excluded=None, cache=False, signature=None):
+        if pyfunc is not None and not callable(pyfunc):
+            raise TypeError("When used as a decorator, only accepts keyword arguments.")
         self.cache, self.signature, self._doc = cache, signature, doc
         self.excluded = set(excluded or ())
         if isinstance(otypes, str):
@@ -194,7 +213,9 @@ class vectorize:
                     raise ValueError(f"Invalid otype specified: {char}")
         elif otypes is not None and not iterable(otypes):
             raise ValueError("Invalid otype specification")
-        self.otypes = None if otypes is None else [_n.dtype(t) for t in otypes]
+        dtypes = [] if otypes is None else [_n.dtype(t) for t in otypes]
+        # Of a text dtype only the kind counts: the results decide the length.
+        self.otypes = None if otypes is None else [_n.dtype(t.kind) if t.kind in "SU" else t for t in dtypes]
         self._dims = None if signature is None else _parse_signature(signature)
         self.pyfunc = None
         self.__doc__ = doc
@@ -281,14 +302,76 @@ class vectorize:
         return out[0] if nout == 1 else tuple(out)
 
 
-def frompyfunc(func, /, nin, nout, *, identity=None):
-    """``func`` as a callable over broadcast arrays (results keep NumPy's dtype discovery, no object dtype)."""
-    def call(*args):
+class _PyUfunc:
+    """What :func:`frompyfunc` makes: a Python function called on each element of broadcast arrays."""
+
+    ntypes, types, signature = 1, property(lambda self: ["O" * self.nin + "->" + "O" * self.nout]), None
+
+    def __init__(self, func, nin, nout, identity):
+        if nin + nout > 64:
+            raise ValueError("Cannot construct a ufunc with more than 64 operands (requested number were: "
+                             f"inputs = {nin} and outputs = {nout})")
+        self._func, self.nin, self.nout, self.nargs = func, nin, nout, nin + nout
+        self._identity = identity
+        self.identity = identity[0] if identity else None
+        self.__name__ = f"{getattr(func, '__name__', '?')} (vectorized)"
+
+    def __repr__(self):
+        return f"<ufunc '{self.__name__}'>"
+
+    def __call__(self, *args):
         from . import array, broadcast_arrays
+        if len(args) != self.nin:
+            raise TypeError(f"{self.__name__}() takes from {self.nin} to {self.nargs} positional arguments but "
+                            f"{len(args)} were given")
         arrays = broadcast_arrays(*[_asarray(a) for a in args])
-        shape = arrays[0].shape
-        out = [func(*(a[idx] for a in arrays)) for idx in ndindex(shape)]
-        if out and isinstance(out[0], tuple):
-            return tuple(array([o[k] for o in out]).reshape(shape) for k in _b.range(len(out[0])))
+        shape = arrays[0].shape if arrays else ()
+        out = [self._func(*(a[idx] for a in arrays)) for idx in ndindex(shape)]
+        if self.nout == 0:
+            return ()
+        if self.nout > 1:
+            return tuple(array([o[k] for o in out]).reshape(shape) for k in _b.range(self.nout))
         return array(out).reshape(shape)[() if not shape else ...]
-    return call
+
+    def reduce(self, array, axis=0, *, keepdims=False):
+        """The function between all elements along ``axis``, starting from the identity if there is one."""
+        if self.nin != 2 or self.nout != 1:
+            raise ValueError("reduce only supported for binary functions returning a single value")
+        a = _asarray(array)
+        axes = _b.range(a.ndim) if axis is None else axis if isinstance(axis, tuple) else (axis,)
+        axes = sorted(i + a.ndim if i < 0 else i for i in axes)
+        if len(axes) > 1 and self._identity is None:
+            raise ValueError(f"reduction operation '{self.__name__}' is not reorderable, so at most one axis may be "
+                             "specified")
+        kept = [i for i in _b.range(a.ndim) if i not in axes]
+        columns = a.transpose(axes + kept).reshape((-1, *[a.shape[i] for i in kept]))
+        if len(columns):
+            out = columns[0]
+            for row in columns[1:]:
+                out = self(out, row)
+        elif self.identity is None:
+            raise ValueError(f"zero-size array to reduction operation {self.__name__} which has no identity")
+        else:
+            from . import full
+            out = full(columns.shape[1:], self.identity)[()]
+        return _asarray(out).reshape([1 if i in axes else n for i, n in enumerate(a.shape)]) if keepdims else out
+
+    def at(self, a, indices, b=None):
+        """``a[indices] = func(a[indices], b)`` in place, once for every time an element is selected."""
+        if self.nin not in (1, 2):
+            raise ValueError("Only unary and binary ufuncs supported at this time")
+        if self.nout != 1:
+            raise ValueError("Only single output ufuncs supported at this time")
+        from . import arange, broadcast_to
+        places = arange(a.size).reshape(a.shape)[indices]
+        more = [] if self.nin == 1 else [broadcast_to(b, places.shape).ravel()]
+        for i, *rest in zip(places.ravel(), *more):
+            a.flat[i] = self._func(a.flat[i], *rest)
+
+
+def frompyfunc(func, /, nin, nout, **kwargs):
+    """``func`` as a callable over broadcast arrays (results keep NumPy's dtype discovery, no object dtype)."""
+    if kwargs.keys() - {"identity"}:
+        raise TypeError(f"frompyfunc() got an unexpected keyword argument {min(kwargs.keys() - {'identity'})!r}")
+    return _PyUfunc(func, nin, nout, tuple(kwargs.values()) or None)
+

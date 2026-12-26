@@ -213,7 +213,7 @@ fn float_arg(
         return Err(Error::InvalidValue);
     }
     match x {
-        Scalar::F32(_) | Scalar::F64(_) => Ok(()),
+        Scalar::F16(_) | Scalar::F32(_) | Scalar::F64(_) => Ok(()),
         other => Err(Error::IncompatibleDType {
             expected: DType::F64,
             got: other.dtype(),
@@ -221,10 +221,11 @@ fn float_arg(
     }
 }
 
-/// `numpy.format_float_positional` of a `float32` or `float64` scalar, by Dragon4.
+/// `numpy.format_float_positional` of a `float16`, `float32` or `float64` scalar, by Dragon4.
 pub fn format_float_positional(x: Scalar, o: &FloatPos) -> Result<String> {
     float_arg(x, o.unique, o.precision, o.min_digits)?;
     match x {
+        Scalar::F16(v) => positional(v, o),
         Scalar::F32(v) => positional(v, o),
         Scalar::F64(v) => positional(v, o),
         _ => unreachable!("checked"),
@@ -261,10 +262,11 @@ pub fn format_float128(
     Ok(text)
 }
 
-/// `numpy.format_float_scientific` of a `float32` or `float64` scalar, by Dragon4.
+/// `numpy.format_float_scientific` of a `float16`, `float32` or `float64` scalar, by Dragon4.
 pub fn format_float_scientific(x: Scalar, o: &FloatSci) -> Result<String> {
     float_arg(x, o.unique, o.precision, o.min_digits)?;
     match x {
+        Scalar::F16(v) => scientific(v, o),
         Scalar::F32(v) => scientific(v, o),
         Scalar::F64(v) => scientific(v, o),
         _ => unreachable!("checked"),

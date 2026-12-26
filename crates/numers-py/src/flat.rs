@@ -21,7 +21,27 @@ type Obj<'py> = Bound<'py, PyAny>;
 #[pyclass(name = "flatiter", module = "numers")]
 pub struct FlatIter {
     array: Py<PyArray>,
+    /// The array that `array` is broadcast from (the iterators of `numers.broadcast`).
+    source: Option<Py<PyArray>>,
     index: usize,
+}
+
+/// The flat iterator over `a` broadcast to `shape`, with `a` as its `base`.
+#[pyfunction]
+pub fn _flat_over(
+    py: Python<'_>,
+    a: &Bound<'_, PyArray>,
+    #[pyo3(from_py_with = crate::convert::sized)] shape: Vec<usize>,
+) -> PyResult<FlatIter> {
+    let inner = a.borrow().inner.clone();
+    if inner.shape() == shape {
+        return Ok(FlatIter::new(a));
+    }
+    let wide = guard(py, "broadcast", || inner.broadcast_to(&shape))?;
+    Ok(FlatIter {
+        source: Some(a.clone().unbind()),
+        ..FlatIter::new(&Bound::new(py, PyArray::new(wide))?)
+    })
 }
 
 const INVALID: &str = "only integers, slices (`:`), ellipsis (`...`) and integer or boolean arrays \
@@ -103,6 +123,7 @@ impl FlatIter {
     pub fn new(array: &Bound<'_, PyArray>) -> Self {
         FlatIter {
             array: array.clone().unbind(),
+            source: None,
             index: 0,
         }
     }
@@ -125,14 +146,7 @@ impl FlatIter {
 
     fn array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray>> {
         let (inner, base) = self.ravel(py)?;
-        Bound::new(
-            py,
-            PyArray {
-                inner,
-                base,
-                writeback: None,
-            },
-        )
+        Bound::new(py, PyArray { inner, base })
     }
 }
 
@@ -140,7 +154,7 @@ impl FlatIter {
 impl FlatIter {
     #[getter]
     fn base(&self, py: Python<'_>) -> Py<PyArray> {
-        self.array.clone_ref(py)
+        self.source.as_ref().unwrap_or(&self.array).clone_ref(py)
     }
 
     #[getter]

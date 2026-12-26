@@ -386,8 +386,15 @@ pub fn isclose_with(
         Ok(call(op, &[Arg::Array(x), Arg::Array(y)], None)?.array)
     };
     let one = |op, x: &Array| -> Result<Array> { Ok(call(op, &[Arg::Array(x)], None)?.array) };
-    let dt = promote_types(b.dtype(), DType::F64)?;
-    let b = cast_checked_array(b, dt)?;
+    let time = b.dtype().is_time();
+    let b = match time {
+        true => b.clone(),
+        false => cast_checked_array(b, promote_types(b.dtype(), DType::F64)?)?,
+    };
+    let nan = |x: &Array| match time {
+        true => crate::datetime::isnat(x),
+        false => one(Ufunc::Isnan, x),
+    };
     let far = one(Ufunc::Absolute, &op(Ufunc::Subtract, a, &b)?)?;
     let limit = op(
         Ufunc::Add,
@@ -403,11 +410,7 @@ pub fn isclose_with(
     if !equal_nan {
         return Ok(close);
     }
-    let nans = op(
-        Ufunc::LogicalAnd,
-        &one(Ufunc::Isnan, a)?,
-        &one(Ufunc::Isnan, &b)?,
-    )?;
+    let nans = op(Ufunc::LogicalAnd, &nan(a)?, &nan(&b)?)?;
     op(Ufunc::LogicalOr, &close, &nans)
 }
 
@@ -552,6 +555,9 @@ pub fn array_equiv(a: &Array, b: &Array) -> Result<bool> {
 
 /// Whether `a == b` everywhere, for dtypes that are not numeric; `false` if they do not compare.
 fn all_equal(a: &Array, b: &Array) -> Result<bool> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(true);
+    }
     let eq = match call(Ufunc::Equal, &[Arg::Array(a), Arg::Array(b)], None) {
         Ok(eq) => eq.array,
         Err(Error::UnsupportedDType { .. } | Error::Type(_) | Error::Promotion(_)) => {
@@ -578,17 +584,31 @@ fn all_equal_nan(a: &Array, b: &Array) -> Result<bool> {
         .all(|(&h, (&x, &y))| h || (x && y)))
 }
 
-/// The numeric set routine `f` run on the ranks of `a` and `b`, of which one is not numeric
-/// (see [`crate::element::ranks`]), with the ranks it returns turned back into elements.
+/// The ranks of the elements of `a` and `b` (see [`crate::element::ranks`]), where a NaT of one is
+/// no NaT of the other.
+fn ranks_of_two(a: &Array, b: &Array) -> Result<[Array; 2]> {
+    let mut r = crate::element::ranks(&[a, b])?;
+    let (mut y, x) = (r.remove(1), r.remove(0));
+    if y.dtype() == DType::U64 && b.dtype().native().is_time() {
+        y = y.map_unary::<u64, u64>(|k| k.min(u64::MAX - 1))?;
+    }
+    Ok([x, y])
+}
+
+/// The numeric set routine `f` run on `r`, the ranks of `a` and `b`, of which one is not numeric,
+/// with the ranks it returns turned back into elements.
 fn by_ranks(
     a: &Array,
     b: &Array,
+    r: &[Array],
     f: impl FnOnce(&Array, &Array) -> Result<Array>,
 ) -> Result<Array> {
-    let r = crate::element::ranks(&[a, b])?;
     let both = crate::shape::concatenate(&[a, b], None)?;
-    let keys = crate::shape::concatenate(&[&r[0], &r[1]], None)?.astype(DType::I64)?;
-    let keys: Vec<i64> = keys.to_vec().ok_or(Error::InvalidValue)?;
+    let keys = crate::shape::concatenate(&[&r[0], &r[1]], None)?;
+    let keys: Vec<i64> = keys
+        .astype(DType::I64)?
+        .to_vec()
+        .ok_or(Error::InvalidValue)?;
     let at: std::collections::HashMap<i64, i64> = keys.into_iter().zip(0..).collect();
     let out = f(&r[0], &r[1])?.astype(DType::I64)?;
     let out: Vec<i64> = out.to_vec().ok_or(Error::InvalidValue)?;
@@ -2159,7 +2179,7 @@ fn estimate_bin_count(
         Bins::Count(_) | Bins::Edges(_) | Bins::Array(_) => unreachable!(),
     };
     if stone_suboptimal {
-        return Err(Error::InvalidValue);
+        report(FpFlags::INVALID, "stone")?; // not an error: a warning of its own in NumPy
     }
     if width == 0.0 || !width.is_finite() {
         return Ok(1);
@@ -2226,14 +2246,9 @@ fn bin_edges(
                     estimate_bin_count(flat, other, first, last, range.is_some(), integral)?
                 }
             };
-            let out_dt = if a.dtype() == DType::F32 {
-                DType::F32
-            } else {
-                DType::F64
-            };
-            let edges = if out_dt == DType::F32 {
-                // NumPy's edges come from float32 ends for float32 data, so are computed in it.
-                let end = |x: f64| Array::from_vec(vec![x as f32], &[]);
+            let edges = if matches!(a.dtype(), DType::F16 | DType::F32) {
+                // The edges of narrow data come from ends of its dtype, so are computed in it.
+                let end = |x: f64| Array::from_vec(vec![x], &[])?.astype(a.dtype());
                 let space = crate::create::Space {
                     num: n_bins + 1,
                     endpoint: true,
@@ -2247,7 +2262,7 @@ fn bin_edges(
                     Scalar::F64(last),
                     n_bins + 1,
                     true,
-                    Some(out_dt),
+                    Some(DType::F64),
                 )?
             };
             let ef = to_f64_vec(&edges)?;
@@ -2261,7 +2276,7 @@ fn bin_edges(
     }
 }
 
-fn find_bin(edges: &[f64], val: f64) -> Option<usize> {
+fn find_bin<T: PartialOrd + Copy>(edges: &[T], val: T) -> Option<usize> {
     let nb = edges.len().checked_sub(1)?;
     if nb == 0 || !(val >= edges[0] && val <= edges[nb]) {
         return None;
@@ -2282,6 +2297,35 @@ fn find_bin(edges: &[f64], val: f64) -> Option<usize> {
     Some(lo)
 }
 
+/// The histogram of times over given edges, counted in the ticks of their common unit.
+fn histogram_time(a: &Array, bins: Bins<'_>) -> Result<(Array, Array)> {
+    let Bins::Array(e) = bins else {
+        return Err(Error::InvalidValue);
+    };
+    if e.ndim() != 1 {
+        return Err(Error::value("`bins` must be 1d, when an array"));
+    }
+    let unit = crate::dtype::promote_types(a.dtype(), e.dtype())?;
+    let ticks = |x: &Array| -> Result<Vec<i64>> {
+        let ticks = x.astype(unit)?.astype(DType::I64)?;
+        ticks.to_vec().ok_or(Error::InvalidValue)
+    };
+    let edges = ticks(e)?;
+    if edges.windows(2).any(|w| w[0] > w[1]) {
+        return Err(Error::value(
+            "`bins` must increase monotonically, when an array",
+        ));
+    }
+    let mut counts = vec![0isize; edges.len().checked_sub(1).ok_or(Error::InvalidValue)?];
+    for t in ticks(a)? {
+        if let Some(b) = find_bin(&edges, t) {
+            counts[b] += 1;
+        }
+    }
+    let n = counts.len();
+    Ok((intp_from_isize(counts, &[n])?, e.try_copy(Order::C)?))
+}
+
 /// Computes a 1-D histogram `(hist, bin_edges)` (`numpy.histogram`). With `weights` and without
 /// `density` the histogram has their dtype.
 pub fn histogram(
@@ -2291,6 +2335,9 @@ pub fn histogram(
     density: bool,
     weights: Option<&Array>,
 ) -> Result<(Array, Array)> {
+    if a.dtype().is_time() && weights.is_none() && !density {
+        return histogram_time(a, bins);
+    }
     let quad = |x: &Array| float128_fn::any(&[a, x]);
     if quad(a) || weights.is_some_and(quad) || matches!(bins, Bins::Array(e) if quad(e)) {
         return float128_fn::histogram(a, bins, range, density, weights);
@@ -2729,7 +2776,11 @@ pub fn lexsort(keys: &[Array], axis: isize) -> Result<Array> {
         return Err(Error::value("all keys need to be the same shape"));
     }
     if shape.is_empty() {
-        return Err(Error::InvalidValue);
+        // The order of one element, for the axis 0 that an array of numbers has not.
+        return match axis {
+            0 | -1 => Array::zeros(INTP, shape, Order::C),
+            _ => resolve_axis(axis, 0).and_then(|_| Err(Error::InvalidValue)),
+        };
     }
     let ax = resolve_axis(axis, shape.len())?;
     let n_keys = keys.len();
@@ -2765,7 +2816,16 @@ pub fn isin(
     invert: bool,
     table: bool,
 ) -> Result<Array> {
+    let no_table = || {
+        Err(Error::value(
+            "The 'table' method is only supported for boolean or integer arrays. Please select \
+             'sort' or None for kind.",
+        ))
+    };
     if !(element.dtype().is_numeric() && test_elements.dtype().is_numeric()) {
+        if table {
+            return no_table();
+        }
         let r = crate::element::ranks(&[element, test_elements])?;
         let found = isin(&r[0], &r[1], assume_unique, invert, false)?;
         if element.dtype().is_time() {
@@ -2774,11 +2834,25 @@ pub fn isin(
         return Ok(found);
     }
     let dt = promote_types(element.dtype(), test_elements.dtype())?;
+    let whole = |a: &Array| a.dtype().is_integer();
+    if dt.is_float() && whole(element) && whole(test_elements) {
+        // Signed ones and uint64 have no integer dtype in common; no negative one is in the other.
+        let signed = |a: &Array| -> Result<Vec<i64>> { a.astype(DType::I64)?.values() };
+        if test_elements.dtype() != DType::U64 {
+            let mut test = signed(test_elements)?;
+            test.retain(|&v| v >= 0);
+            let n = test.len();
+            let test = Array::from_vec(test, &[n])?.astype(DType::U64)?;
+            return isin(element, &test, assume_unique, invert, table);
+        }
+        let bits = element.astype(DType::U64)?;
+        let found = isin(&bits, test_elements, assume_unique, false, table)?;
+        let hits = found.values::<RawBool>()?.into_iter().zip(signed(element)?);
+        let flags = hits.map(|(f, v)| RawBool::from((f.truthy() && v >= 0) ^ invert));
+        return Array::from_vec(flags.collect(), element.shape());
+    }
     if table && (dt.is_float() || dt.is_complex()) {
-        return Err(Error::value(
-            "The 'table' method is only supported for boolean or integer arrays. Please select \
-             'sort' or None for kind.",
-        ));
+        return no_table();
     }
     let el = cast_checked_array(element, dt)?;
     let test = cast_checked_array(test_elements, dt)?;
@@ -2930,9 +3004,11 @@ pub fn intersect1d(
     return_indices: bool,
 ) -> Result<(Array, Option<(Array, Array)>)> {
     if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
-        let r = crate::element::ranks(&[a, b])?;
+        let r = ranks_of_two(a, b)?;
         let found = intersect1d(&r[0], &r[1], assume_unique, return_indices)?.1;
-        let values = by_ranks(a, b, |x, y| Ok(intersect1d(x, y, assume_unique, false)?.0))?;
+        let values = by_ranks(a, b, &r, |x, y| {
+            Ok(intersect1d(x, y, assume_unique, false)?.0)
+        })?;
         return Ok((values, found));
     }
     let dt = promote_types(a.dtype(), b.dtype())?;
@@ -2996,7 +3072,7 @@ pub fn intersect1d(
 /// Sorted union of unique elements from `a` and `b` (`numpy.union1d`).
 pub fn union1d(a: &Array, b: &Array) -> Result<Array> {
     if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
-        return by_ranks(a, b, union1d);
+        return by_ranks(a, b, &crate::element::ranks(&[a, b])?, union1d);
     }
     let dt = promote_types(a.dtype(), b.dtype())?;
     let ac = cast_checked_array(a, dt)?;
@@ -3067,7 +3143,9 @@ pub fn setdiff1d(a: &Array, b: &Array, assume_unique: bool) -> Result<Array> {
 /// Sorted exclusive-or of unique elements in `a` and `b` (`numpy.setxor1d`).
 pub fn setxor1d(a: &Array, b: &Array, assume_unique: bool) -> Result<Array> {
     if !(a.dtype().is_numeric() && b.dtype().is_numeric()) {
-        return by_ranks(a, b, |x, y| setxor1d(x, y, assume_unique));
+        return by_ranks(a, b, &ranks_of_two(a, b)?, |x, y| {
+            setxor1d(x, y, assume_unique)
+        });
     }
     let dt = promote_types(a.dtype(), b.dtype())?;
     let ac = cast_checked_array(a, dt)?;

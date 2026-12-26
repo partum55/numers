@@ -15,6 +15,7 @@ const BATCH: usize = 512;
 /// `src.take(at, axis)` of this shape in one pass over the indices, negative ones counted from the
 /// end; `None` if one of them is out of range. For numbers in C order or 1-d.
 pub(crate) fn pick(src: &Array, axis: usize, at: &[i64], shape: &[usize]) -> Result<Option<Array>> {
+    let src = &src.with_width()?;
     // SAFETY: `pick_into` writes every element, or fails and the array is dropped unread.
     let out = unsafe { Array::uninit(src.dtype(), shape, Order::C)? };
     Ok(pick_into(src, axis, at, &out).then_some(out))
@@ -481,6 +482,7 @@ pub(crate) fn gathered(
     block: &[usize],
     insert: usize,
 ) -> Result<Array> {
+    let src = &src.with_width()?;
     // SAFETY: `gather` writes every element, or fails and the array is dropped unread.
     let out = unsafe { Array::uninit(src.dtype(), shape, Order::C)? };
     gather(src, coords, &out, block, insert)?;

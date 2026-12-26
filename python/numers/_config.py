@@ -127,15 +127,13 @@ def get_printoptions():
 
 def set_printoptions(precision=None, threshold=None, edgeitems=None, linewidth=None, suppress=None, nanstr=None,
                      infstr=None, formatter=None, sign=None, floatmode=None, *, legacy=None, override_repr=None):
-    """Sets how arrays print on this thread (NumPy 2 printing; ``legacy`` and ``override_repr`` are not ported)."""
+    """Sets how arrays print on this thread (NumPy 2 printing; ``legacy`` is not ported)."""
     if legacy not in (None, False):
         raise ValueError("numers: legacy printing modes are not supported")
-    if override_repr is not None:
-        raise NotImplementedError("numers: override_repr= is not supported")
     if threshold is not None and threshold != threshold:  # noqa: PLR0124 (NaN)
         raise ValueError("threshold must be non-NAN, try sys.maxsize for untruncated representation")
     _n._set_printoptions(precision, threshold, edgeitems, linewidth, suppress, nanstr, infstr, sign, floatmode,
-                         formatter)
+                         formatter, override_repr)
 
 
 @_contextlib.contextmanager
@@ -147,11 +145,12 @@ def printoptions(*args, **kwargs):
         yield get_printoptions()
     finally:
         _n._set_printoptions(*(old[k] for k in ("precision", "threshold", "edgeitems", "linewidth", "suppress",
-                                                "nanstr", "infstr", "sign", "floatmode", "formatter")))
+                                                "nanstr", "infstr", "sign", "floatmode", "formatter", "override_repr")))
 
 
 def _options(**options):
-    """``printoptions`` that keeps the formatter in use unless another is given."""
+    """``printoptions`` that keeps the formatter and ``override_repr`` in use unless others are given."""
+    options.setdefault("override_repr", get_printoptions()["override_repr"])
     if options.get("formatter") is None:
         options["formatter"] = get_printoptions()["formatter"]
     return printoptions(**options)

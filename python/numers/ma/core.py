@@ -400,8 +400,13 @@ def _apply_data(f, x):
 # Reductions -------------------------------------------------------------------------------------------
 
 
+def _stays_2d(x, axis, keepdims):
+    """``keepdims`` of a reduction: those of a matrix along an axis stay 2-D."""
+    return _flag(keepdims) or axis is not None and issubclass(x._baseclass, np.matrix)
+
+
 def _reduce(kind, x, axis=None, dtype=None, out=None, keepdims=False, ddof=0):
-    d, m = _n._ma_reduce(kind, x._data, _rm(x._mask), axis, _flag(keepdims), ddof, dtype)
+    d, m = _n._ma_reduce(kind, x._data, _rm(x._mask), axis, _stays_2d(x, axis, keepdims), ddof, dtype)
     if kind in ("argmin", "argmax"):
         if out is not None:
             out[...] = d
@@ -487,6 +492,9 @@ class MaskedIterator:
         d = self.dataiter[key]
         m = nomask if self.maskiter is None else self.maskiter[key]
         if isinstance(d, np.Array):
+            if issubclass(self.ma._baseclass, np.matrix):
+                d = d.view(np.matrix)
+                m = m if m is nomask else m.reshape(d.shape)
             return _new(d, _rm(m), self.ma)
         return self._element(d, m)
 
@@ -518,6 +526,7 @@ class MaskedArray(np.Array):
     _sharedmask = False
     _isfield = False
     _baseclass = np.Array
+    _numers_own = True  # makes its results itself: see `derived_class` in Rust
     # A view of an array as a masked one has its data; ``_new`` puts it there itself.
     _data = _functools.cached_property(lambda self: _view(self))
 
@@ -850,7 +859,7 @@ class MaskedArray(np.Array):
             return 0
         if self.ndim == 0 and axis == 0:
             axis = None
-        n = _n._ma_count(self._data, _rm(self._mask), axis, _flag(keepdims))
+        n = _n._ma_count(self._data, _rm(self._mask), axis, _stays_2d(self, axis, keepdims))
         # NumPy counts without a mask in arrays it fills, which stay arrays without axes.
         return np.asarray(n) if self._mask is nomask and axis is not None else n
 
@@ -935,10 +944,20 @@ class MaskedArray(np.Array):
         key = _key(key)
         if self.dtype.names is not None:
             return self._get_records(key)
+        if issubclass(self._baseclass, np.matrix):
+            return self._get_matrix(key)
         d, m, item = _n._ma_getitem(self._data, _rm(self._mask), key)
         if item:
             return masked if m is not None and _b.bool(m) else d[()]
         r = _new(d, m, self)
+        r._sharedmask = True
+        return r
+
+    def _get_matrix(self, key):
+        d, m = self._data[key], getmaskarray(self)[key]  # the data stays 2-D, and the mask with it
+        if not isinstance(d, np.Array):
+            return masked if m else d
+        r = _new(d, None if self._mask is nomask else m.reshape(d.shape), self)
         r._sharedmask = True
         return r
 
@@ -1764,7 +1783,7 @@ class mvoid(MaskedArray):
     def view(self, dtype=None, type=None, fill_value=None):
         """The record as another dtype or class of array."""
         r = self._plain().view(dtype, type, fill_value)
-        if type(r) is MaskedArray and MaskedArray not in (dtype, type) and r.dtype.names is not None:
+        if _b.type(r) is MaskedArray and MaskedArray not in (dtype, type) and r.dtype.names is not None:
             return mvoid(r._data[()], mask=r._mask[()], hardmask=self._hardmask)
         return r
 

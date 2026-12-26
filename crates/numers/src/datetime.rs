@@ -23,6 +23,15 @@ use crate::{Array, Scalar};
 /// "Not a time", the NaN of both dtypes.
 pub const NAT: i64 = i64::MIN;
 
+static LOCAL_OFFSET: std::sync::OnceLock<fn() -> i64> = std::sync::OnceLock::new();
+
+/// Sets what gives the seconds that local time is ahead of UTC, for the text `today`: Rust's
+/// standard library knows no time zones, and without this the date is that in UTC. The first call
+/// counts.
+pub fn set_local_offset(offset: fn() -> i64) {
+    let _ = LOCAL_OFFSET.set(offset);
+}
+
 /// What datetimes count, from years to attoseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TimeBase {
@@ -600,10 +609,10 @@ pub fn parse_iso(text: &str, unit: Option<TimeUnit>) -> Result<(i64, TimeUnit)> 
     if now || s.eq_ignore_ascii_case("today") {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let seconds = since.map_or(0, |d| i128::from(d.as_secs()));
-        // ponytail: "today" is the date in UTC; NumPy takes the local one.
         let (moment, base) = if now {
             (Moment { seconds, attos: 0 }, Second)
         } else {
+            let seconds = seconds + LOCAL_OFFSET.get().map_or(0, |f| i128::from(f()));
             let seconds = seconds - seconds.rem_euclid(DAY);
             (Moment { seconds, attos: 0 }, Day)
         };
@@ -741,7 +750,11 @@ pub fn format_iso(value: i64, unit: TimeUnit) -> String {
         // NumPy raises here; printing checks for it first (`printable`).
         return format!("<{value} generic units>");
     }
-    let m = Moment::new(value, unit);
+    moment_text(Moment::new(value, unit), unit)
+}
+
+/// `m` as [`format_iso`] writes it, down to `unit`.
+fn moment_text(m: Moment, unit: TimeUnit) -> String {
     let (y, mo, d) = m.date();
     let mut s = format!("{y:04}");
     if unit.base >= Month {
@@ -892,11 +905,6 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
                 .to_vec()
                 .ok_or(Error::InvalidValue)?
         };
-        if matches!(to, DType::Datetime(u) if u.is_generic()) && v.iter().any(|&x| x != NAT) {
-            return Err(Error::value(
-                "Cannot convert a NumPy datetime value other than NaT with generic units",
-            ));
-        }
         return Array::from_vec(v, src.shape())?.view_as(to);
     }
     let convert = match (from, to) {
@@ -1399,8 +1407,14 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
         Ufunc::Multiply => match (ka, kb) {
             (Delta(u), Int) | (Int, Delta(u)) => {
                 let (x, y) = joined(u)?;
-                let fits = |p: i64, q: i64, _| p.checked_mul(q).is_some();
-                checked_pairs(&x, &y, i64::wrapping_mul, fits)?.view_as(DType::Timedelta(u))
+                let (t, n) = if ka == Int { (y, x) } else { (x, y) };
+                // The smallest integer is no NaT here.
+                let r = t.map_binary_checked(
+                    &n,
+                    |p: i64, q: i64| if p == NAT { NAT } else { p.wrapping_mul(q) },
+                    |p, q, v| p == NAT || (p.checked_mul(q).is_some() && v != NAT),
+                )?;
+                r.ok_or(Error::Overflow)?.view_as(DType::Timedelta(u))
             }
             (Delta(u), Float) | (Float, Delta(u)) => {
                 let (t, f) = if matches!(ka, Delta(_)) {
@@ -1410,9 +1424,19 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                 };
                 let x = ints(t, Some(t.dtype()), &shape)?;
                 let y = floats(f, &shape)?;
+                let mut lost = false;
                 let v = x.iter().zip(&y);
-                let v = v.map(|(&p, &q)| if p == NAT { NAT } else { time_of(p as f64 * q) });
-                done(v.collect(), DType::Timedelta(u))
+                let v = v.map(|(&p, &q)| {
+                    let r = p as f64 * q;
+                    let t = if p == NAT { NAT } else { time_of(r) };
+                    lost |= t == NAT && p != NAT && r.is_finite();
+                    t
+                });
+                let v = v.collect();
+                if lost {
+                    report(FpFlags::INVALID, "multiply")?;
+                }
+                done(v, DType::Timedelta(u))
             }
             _ => Err(refuse()),
         },
@@ -1898,7 +1922,9 @@ fn plain_texts(a: &Array, unit: TimeUnit, utc: bool, width: u32) -> Result<Optio
     let (size, z) = (to.size(), utc && unit.base >= Hour);
     let total = a.len().saturating_mul(size);
     crate::memory::fits::<u8>(total)?;
-    let values = ints(a, Some(DType::Datetime(unit)), a.shape())?;
+    let Ok(values) = ints(a, Some(DType::Datetime(unit)), a.shape()) else {
+        return Ok(None); // past 64 bits in `unit`
+    };
     let mut bytes = vec![0u8; total];
     let two = |at: &mut [u8], n: i64| {
         at[0] = b'0' + (n / 10) as u8;
@@ -2023,7 +2049,6 @@ pub fn datetime_as_string(
         return Ok(texts);
     }
     let mut texts = Vec::with_capacity(a.len());
-    let mut done = Ok(());
     a.for_each_scalar(|_, s| {
         let Scalar::Datetime(v, _) = s else { return };
         if v == NAT {
@@ -2043,15 +2068,10 @@ pub fn datetime_as_string(
             Some(u) => u,
             None => own,
         };
-        match convert_datetime(v, own, unit) {
-            Ok(w) => {
-                let z = if utc && unit.base >= Hour { "Z" } else { "" };
-                texts.push(format_iso(w, unit) + z);
-            }
-            Err(e) => done = Err(e),
-        }
+        // Not through a count of `unit`, which may not fit 64 bits.
+        let z = if utc && unit.base >= Hour { "Z" } else { "" };
+        texts.push(moment_text(Moment::new(v, own), unit) + z);
     })?;
-    done?;
     let to = DType::Str(width);
     let mut bytes = Vec::with_capacity(a.len() * to.size());
     for t in texts {

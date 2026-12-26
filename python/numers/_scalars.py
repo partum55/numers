@@ -62,18 +62,27 @@ def _defers(b):
     return ufunc is False and getattr(b, "__array_priority__", generic.__array_priority__) > generic.__array_priority__
 
 
+_REPEATED = (list, _b.tuple, str, _b.bytes, bytearray)
+
+
 def _binary(name):
-    def repeats(a, b):
-        # An integer times text repeats the text, as in NumPy.
-        return name == "multiply" and isinstance(b, (str, _b.bytes)) and isinstance(a, integer)
+    if name == "multiply":  # an integer repeats a list or a text: Python does it when this declines
+        def op(a, b):
+            return NotImplemented if isinstance(b, _REPEATED) or _defers(b) else _n._ufunc(name, a, b)
 
-    def op(a, b):
-        if repeats(a, b):
-            return b * a.__index__()
-        return NotImplemented if _defers(b) else _n._ufunc(name, a, b)
+        def rop(a, b):
+            return NotImplemented if isinstance(b, _REPEATED) else _n._ufunc(name, b, a)
+    else:
+        def op(a, b):
+            return NotImplemented if _defers(b) else _n._ufunc(name, a, b)
 
-    def rop(a, b):
-        return b * a.__index__() if repeats(a, b) else _n._ufunc(name, b, a)
+        def rop(a, b):
+            try:
+                return _n._ufunc(name, b, a)
+            except TypeError:
+                if type(a).dtype is generic.dtype:  # a class derived from `generic` itself: see `_frozen`
+                    return NotImplemented
+                raise
 
     return op, rop
 
@@ -82,9 +91,18 @@ def _equality(name):
     ufunc = _binary(name)[0]
 
     def op(a, b):
-        if b is None or isinstance(b, (str, _b.bytes)) and not isinstance(a, (str, _b.bytes)):
-            return bool(name == "not_equal")  # text and None never equal a number, as in NumPy
-        return ufunc(a, b)
+        if b is None:
+            return name == "not_equal"
+        if isinstance(b, (str, _b.bytes)) and not isinstance(a, (str, _b.bytes)):
+            return bool(name == "not_equal")  # text never equals a number, as in NumPy
+        if isinstance(b, _n.Array) and type(b) is not _n.Array:  # which may compare in its own way
+            return (_operator.eq if name == "equal" else _operator.ne)(_n._asarray(a), b)
+        try:
+            return ufunc(a, b)
+        except TypeError:
+            if isinstance(b, generic):  # no loop for the two, a number and a date say: never equal
+                return bool(name == "not_equal")
+            raise
 
     return op
 
@@ -101,6 +119,8 @@ def _scalar(r):
 
 def _frozen(x):
     """``x`` as a read-only 0-d array."""
+    if type(x).dtype is generic.dtype:  # a class derived from `generic` itself, which has no data
+        raise TypeError(f"'{type(x).__name__}' object has no dtype")
     a = _n._asarray(x)
     a.setflags(write=False)
     return a
@@ -144,10 +164,14 @@ class generic:
     """Base of the numers scalar types."""
 
     __slots__ = ()
+    _numers_own = True  # no class to give results of a ufunc: see `wrapping_type` in Rust
     __numpy_dtype__ = _NumpyDType()
     ndim = 0
     shape = ()
     size = 1
+
+    def __array_wrap__(self, array, context=None, return_scalar=True):
+        return array[()] if return_scalar is not False and not array.ndim else array
 
     def __new__(cls, value=0):
         if not isinstance(getattr(cls, "dtype", None), _n.dtype):  # an abstract class
@@ -195,6 +219,7 @@ class generic:
     def __buffer__(self, flags):
         if flags & 1:  # PyBUF_WRITABLE
             raise BufferError("scalar buffer is readonly")
+        # Times have no format and are refused, so that NumPy reads them by ``__array_interface__``.
         return memoryview(_frozen(self))
 
     @property
@@ -536,8 +561,27 @@ uint64 = _concrete("uint64", unsignedinteger)
 float16 = _concrete("float16", floating)
 float32 = _concrete("float32", floating)
 float64 = _concrete("float64", floating, float)
+_MISSING = object()
+
+
+def _of_parts(new):
+    """The ``__new__`` of a complex type: of a value or text, or of two parts as ``complex`` takes them."""
+    def __new__(cls, real=0, imag=_MISSING):
+        if imag is not _MISSING:
+            if any(x is None or type(x) is complex for x in (real, imag)):
+                raise TypeError(f"Could not convert arguments into a complex scalar. '({real!r}, {imag!r})' given.")
+            real = complex(real, imag)
+        elif isinstance(real, bytes):
+            real = real.decode("ascii")
+        return new(cls, real)
+
+    return staticmethod(__new__)
+
+
 complex64 = _concrete("complex64", complexfloating)
+complex64.__new__ = _of_parts(generic.__new__)
 complex128 = _concrete("complex128", complexfloating, complex)
+complex128.__new__ = _of_parts(complex128.__new__)
 
 class flexible(generic):
     """Base of the scalar types of flexible length (str_, bytes_, void)."""
@@ -551,6 +595,14 @@ class character(flexible):
     __slots__ = ()
 
 
+def _joined(kind):
+    """``+`` of a text scalar: Python's own, which gives Python's ``kind``, except with an array."""
+    def add(self, other):
+        return NotImplemented if isinstance(other, _n.Array) else kind.__add__(self, other)
+
+    return add, lambda self, other: NotImplemented
+
+
 class str_(str, character):
     """A string; its dtype is as wide as it is long."""
 
@@ -561,6 +613,8 @@ class str_(str, character):
 
     def __new__(cls, *args, **kwargs):  # `str` has no signature for `inspect`; NumPy's `str_` has one
         return str.__new__(cls, *args, **kwargs)
+
+    __add__, __radd__ = _joined(str)
 
     def __repr__(self):
         return f"numers.str_({str.__repr__(self)})"
@@ -579,14 +633,18 @@ class bytes_(bytes, character):
             args = (args[0].encode("ascii"),)
         try:
             return bytes.__new__(cls, *args, **kwargs)
-        except (TypeError, ValueError):  # not what `bytes` takes: an array of a sequence, as in NumPy
-            if len(args) != 1 or not _is_sequence(args[0]):
+        except (TypeError, ValueError):  # not what `bytes` takes: an array of a sequence, or the text of the value
+            if len(args) != 1:
                 raise
-            return _n._asarray(args[0], cls._dtype, True)
+            if _is_sequence(args[0]):
+                return _n._asarray(args[0], cls._dtype, True)
+            return bytes.__new__(cls, str(args[0]).encode("ascii"))
 
     _dtype = _n.dtype("S")
     _v = property(lambda self: bytes(memoryview(self)))
     dtype = property(lambda self: _n.dtype(f"S{len(self)}"))
+
+    __add__, __radd__ = _joined(bytes)
 
     def __repr__(self):
         return f"numers.bytes_({bytes.__repr__(self)})"
@@ -597,9 +655,13 @@ class bytes_(bytes, character):
 
 def _unit(unit):
     """The text between the brackets of ``M8[...]`` for a unit given as ``'s'`` or ``('s', 25)``."""
+    if isinstance(unit, bytes):
+        unit = unit.decode()
     if unit is None or isinstance(unit, str):
         return unit[1:-1] if unit and unit[0] == "[" and unit[-1] == "]" else unit
     name, count = unit[:2]
+    if isinstance(name, bytes):
+        name = name.decode()
     return f"{count}{name}"
 
 
@@ -683,8 +745,17 @@ class void(flexible):
     dtype = property(lambda self: self._a.dtype)
 
     def __new__(cls, length_or_data, /, dtype=None):
-        if dtype is None and isinstance(length_or_data, int):
-            return cls._of(_n.zeros((), f"V{int(length_or_data)}"))
+        if dtype is None:
+            whole = isinstance(length_or_data, (int, integer)) or (
+                isinstance(length_or_data, _n.Array) and not length_or_data.ndim and length_or_data.dtype.kind in "iu")
+            if whole:
+                size = _operator.index(length_or_data)
+                if not 0 <= size < 2**31:
+                    raise OverflowError("size must be non-negative and not greater than 2147483647")
+                return cls._of(_n.zeros((), f"V{size}"))
+        elif (d := _n.dtype(dtype)).kind != "V" or d.shape:
+            raise TypeError("void: descr must be a `void` dtype that is not a subarray dtype (structured or "
+                            f"unstructured). Got '{d!r}'.")
         a = _n._asarray(length_or_data, "V" if dtype is None else dtype, True)
         return a if a.ndim else cls._of(a)  # an array of a sequence, as in NumPy
 
@@ -729,6 +800,8 @@ class void(flexible):
         return names[i]
 
     def __getitem__(self, key):
+        if key is Ellipsis or isinstance(key, tuple) and key in ((), (Ellipsis,)):
+            return self._a if key else self._a[()]
         v = self._a[self._name(key)]
         if isinstance(key, list):
             return v[()]
@@ -743,17 +816,21 @@ class void(flexible):
         self._a[self._name(key)] = value
 
     def __eq__(self, other):
+        if other is None:
+            return False
         same = _n._same_element(self, other)
         if same is None:
             raise TypeError("Cannot compare structured or void to non-void arrays.")
         return bool(same)
 
     def __ne__(self, other):
-        return bool(not self == other)
+        return other is None or bool(not self == other)
 
     def __hash__(self):
         if self.dtype.names is not None:
-            raise TypeError("unhashable type: 'writeable void-scalar'")
+            if self._a.flags.writeable:
+                raise TypeError("unhashable type: 'writeable void-scalar'")
+            return hash(self.item())
         return hash(self._v)
 
     def __bool__(self):

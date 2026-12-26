@@ -3,6 +3,7 @@
 import functools as _functools
 
 from . import _numers as _n
+from ._misc import _NoValue
 
 
 def _a(a):
@@ -34,27 +35,51 @@ def _kw(**kw):
     return {k: v for k, v in kw.items() if v is not None}
 
 
+def _reduce(a, name, axis, dtype, out, *rest, **given):
+    """The method ``name`` of ``a``, which is no plain array: the functions call those themselves, to be fast.
+
+    One that a subclass wrote gets only what the caller gave, as in NumPy."""
+    a, args = _a(a), (axis, out) if name in ("max", "min", "any", "all") else (axis, dtype, out)
+    kind = type(a)
+    if kind is _n.Array or not isinstance(a, _n.Array) or getattr(kind, name) is getattr(_n.Array, name):
+        return getattr(a, name)(*args, *rest, **given)
+    given |= {"keepdims": rest[-1] or None}
+    if len(rest) > 1:
+        given["ddof"] = rest[0]
+    return getattr(a, name)(axis=axis, **_kw(dtype=dtype), out=out, **_kw(**given))
+
+
 def sum(a, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=None):
-    return _a(a).sum(axis, dtype, out, keepdims, initial, where)
+    if type(a) is _n.Array:
+        return a.sum(axis, dtype, out, keepdims, initial, where)
+    return _reduce(a, "sum", axis, dtype, out, keepdims, initial=initial, where=where)
 
 
 def prod(a, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=None):
-    return _a(a).prod(axis, dtype, out, keepdims, initial, where)
+    if type(a) is _n.Array:
+        return a.prod(axis, dtype, out, keepdims, initial, where)
+    return _reduce(a, "prod", axis, dtype, out, keepdims, initial=initial, where=where)
 
 
 def max(a, axis=None, out=None, keepdims=False, initial=None, where=None):
-    return _a(a).max(axis, out, keepdims, initial, where)
+    if type(a) is _n.Array:
+        return a.max(axis, out, keepdims, initial, where)
+    return _reduce(a, "max", axis, None, out, keepdims, initial=initial, where=where)
 
 
 def min(a, axis=None, out=None, keepdims=False, initial=None, where=None):
-    return _a(a).min(axis, out, keepdims, initial, where)
+    if type(a) is _n.Array:
+        return a.min(axis, out, keepdims, initial, where)
+    return _reduce(a, "min", axis, None, out, keepdims, initial=initial, where=where)
 
 
 amax, amin = max, min
 
 
 def mean(a, axis=None, dtype=None, out=None, keepdims=False, *, where=None):
-    return _a(a).mean(axis, dtype, out, keepdims, where=where)
+    if type(a) is _n.Array:
+        return a.mean(axis, dtype, out, keepdims, where=where)
+    return _reduce(a, "mean", axis, dtype, out, keepdims, where=where)
 
 
 def _ddof(ddof, correction):
@@ -75,21 +100,29 @@ def _about(kind, a, mean, axis, keepdims, ddof, dtype, out, where):
 def var(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
     ddof = _ddof(ddof, correction)
     given = {} if mean is None else {"mean": mean}  # subclasses such as `matrix` take no `mean=`
-    return _a(a).var(axis, dtype, out, ddof, keepdims, where=where, **given)
+    if type(a) is _n.Array:
+        return a.var(axis, dtype, out, ddof, keepdims, where=where, **given)
+    return _reduce(a, "var", axis, dtype, out, ddof, keepdims, where=where, **given)
 
 
 def std(a, axis=None, dtype=None, out=None, ddof=0, keepdims=False, *, where=None, mean=None, correction=None):
     ddof = _ddof(ddof, correction)
     given = {} if mean is None else {"mean": mean}  # subclasses such as `matrix` take no `mean=`
-    return _a(a).std(axis, dtype, out, ddof, keepdims, where=where, **given)
+    if type(a) is _n.Array:
+        return a.std(axis, dtype, out, ddof, keepdims, where=where, **given)
+    return _reduce(a, "std", axis, dtype, out, ddof, keepdims, where=where, **given)
 
 
 def any(a, axis=None, out=None, keepdims=False, *, where=None):
-    return _a(a).any(axis, out, keepdims, where=where)
+    if type(a) is _n.Array:
+        return a.any(axis, out, keepdims, where=where)
+    return _reduce(a, "any", axis, None, out, keepdims, where=where)
 
 
 def all(a, axis=None, out=None, keepdims=False, *, where=None):
-    return _a(a).all(axis, out, keepdims, where=where)
+    if type(a) is _n.Array:
+        return a.all(axis, out, keepdims, where=where)
+    return _reduce(a, "all", axis, None, out, keepdims, where=where)
 
 
 def argmax(a, axis=None, out=None, *, keepdims=False):
@@ -110,12 +143,20 @@ def cumprod(a, axis=None, dtype=None, out=None):
 
 def sort(a, axis=-1, kind=None, order=None, *, stable=None, descending=None):
     a = _a(a).flatten() if axis is None else _a(a).copy()
-    a.sort(-1 if axis is None else axis, kind, order, stable=stable, descending=descending)
+    if type(a) is _n.Array:
+        a.sort(-1 if axis is None else axis, kind, order, stable=stable, descending=descending)
+        return a
+    # By name, and `descending` only if it is given: a subclass may have a `sort` of its own.
+    more = {} if descending is None else {"descending": descending}
+    a.sort(axis=-1 if axis is None else axis, kind=kind, order=order, stable=stable, **more)
     return a
 
 
 def argsort(a, axis=-1, kind=None, order=None, *, stable=None, descending=None):
-    return _a(a).argsort(axis, kind, order, stable=stable, descending=descending)
+    if type(a) is _n.Array:
+        return a.argsort(axis, kind, order, stable=stable, descending=descending)
+    more = {} if descending is None else {"descending": descending}
+    return _a(a).argsort(axis=axis, kind=kind, order=order, stable=stable, **more)
 
 
 def partition(a, kth, axis=-1, kind="introselect", order=None):
@@ -132,8 +173,15 @@ def searchsorted(a, v, side="left", sorter=None):
     return _a(a).searchsorted(v, side, sorter)
 
 
-def clip(a, a_min=None, a_max=None, out=None, *, min=None, max=None, casting=None):
-    return _a(a).clip(a_min if min is None else min, a_max if max is None else max, out, casting=casting)
+def clip(a, a_min=_NoValue, a_max=_NoValue, out=None, *, min=_NoValue, max=_NoValue, casting=None):
+    if a_min is _NoValue and a_max is _NoValue:
+        a_min, a_max = (None if x is _NoValue else x for x in (min, max))
+    elif a_min is _NoValue or a_max is _NoValue:
+        missing = "a_min" if a_min is _NoValue else "a_max"
+        raise TypeError(f"clip() missing 1 required positional argument: '{missing}'")
+    elif min is not _NoValue or max is not _NoValue:
+        raise ValueError("Passing `min` or `max` keyword argument when `a_min` and `a_max` are provided is forbidden.")
+    return _a(a).clip(a_min, a_max, out, casting=casting)
 
 
 def round(a, decimals=0, out=None):
@@ -157,7 +205,7 @@ def ravel(a, order="C"):
 
 
 def squeeze(a, axis=None):
-    return _a(a).squeeze(axis)
+    return _a(a).squeeze() if axis is None else _a(a).squeeze(axis)  # a subclass may take no `axis=`
 
 
 def swapaxes(a, axis1, axis2):
@@ -203,6 +251,8 @@ def repeat(a, repeats, axis=None):
 
 
 def choose(a, choices, out=None, mode="raise"):
+    if isinstance(choices, (list, tuple)) and (dtype := _n._weak_dtype(choices)) is not None:
+        choices = [_n._asarray(c, dtype) for c in choices]
     return _a(a).choose(choices, out=out, mode=mode)
 
 

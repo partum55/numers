@@ -842,6 +842,7 @@ pub fn join_with(
             }
             JoinMode::Stack(_) => a.clone(),
             JoinMode::Vstack => atleast_2d(a)?,
+            JoinMode::Hstack if a.ndim() == 0 => a.view(0, &[1], &[0])?,
             JoinMode::Hstack => a.clone(),
             JoinMode::Dstack => atleast_3d(a)?,
             JoinMode::ColumnStack => match a.ndim() {
@@ -882,29 +883,17 @@ pub fn join_with(
         }
         JoinMode::Hstack => {
             let ndim = shaped[0].ndim();
-            if ndim == 0 {
-                axis = 0;
-                if shaped.iter().any(|a| a.ndim() != 0) {
+            axis = usize::from(ndim > 1);
+            out_shape = shaped[0].shape().to_vec();
+            out_shape[axis] = 0;
+            for a in &shaped {
+                if a.ndim() != ndim || (0..ndim).any(|i| i != axis && a.shape()[i] != out_shape[i])
+                {
                     return Err(Error::ShapeMismatch);
                 }
-                for a in &mut shaped {
-                    *a = a.view(0, &[1], &[0])?;
-                }
-                out_shape = vec![shaped.len()];
-            } else {
-                axis = usize::from(ndim > 1);
-                out_shape = shaped[0].shape().to_vec();
-                out_shape[axis] = 0;
-                for a in &shaped {
-                    if a.ndim() != ndim
-                        || (0..ndim).any(|i| i != axis && a.shape()[i] != out_shape[i])
-                    {
-                        return Err(Error::ShapeMismatch);
-                    }
-                    out_shape[axis] = out_shape[axis]
-                        .checked_add(a.shape()[axis])
-                        .ok_or_else(crate::memory::too_big)?;
-                }
+                out_shape[axis] = out_shape[axis]
+                    .checked_add(a.shape()[axis])
+                    .ok_or_else(crate::memory::too_big)?;
             }
         }
         JoinMode::Concatenate(ax_opt) => {

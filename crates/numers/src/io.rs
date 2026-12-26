@@ -238,6 +238,14 @@ pub fn write_npy(w: &mut impl Write, a: &Array) -> io::Result<()> {
     Ok(())
 }
 
+/// How many bytes of elements follow the header `r` of a `.npy` file, magic string included.
+pub fn npy_data_len(r: &mut impl Read) -> Result<usize, NpyError> {
+    let h = read_header(r)?;
+    let mut sizes = h.shape.iter().copied();
+    let n = sizes.try_fold(h.dtype.size(), usize::checked_mul);
+    n.ok_or_else(|| NpyError::BadHeader("too large a shape".into()))
+}
+
 /// Reads a `.npy` file up to the elements.
 pub(crate) fn read_header(r: &mut impl Read) -> Result<NpyHeader, NpyError> {
     let mut magic = [0; 8];

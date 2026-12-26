@@ -7,15 +7,18 @@
 
 use std::alloc::{self, Layout};
 use std::any::Any;
+use std::cell::RefCell;
 use std::fmt;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use memmap2::MmapRaw;
 
+use crate::array::Array;
 use crate::error::Result;
 use crate::memory::out_of_memory;
+use crate::structured::Field;
 use crate::vstring::Heap;
 
 /// Alignment of the storage that numers allocates: a cache line, enough for every SIMD load.
@@ -66,6 +69,19 @@ pub struct Storage {
     exports: AtomicUsize,
     /// The strings of `StringDType` elements; see [`crate::vstring`].
     heap: OnceLock<Box<Heap>>,
+    /// Of a copy of a field, the records it stands for; see [`crate::structured::linked_field`].
+    home: OnceLock<Box<Home>>,
+}
+
+/// Where writes to the copy of a field belong.
+pub(crate) struct Home {
+    pub records: Array,
+    pub field: Field,
+}
+
+thread_local! {
+    /// Copies of fields that this thread wrote to since [`crate::structured::settle`].
+    static WRITTEN: RefCell<Vec<Arc<Storage>>> = const { RefCell::new(Vec::new()) };
 }
 
 enum Owner {
@@ -131,6 +147,7 @@ impl Storage {
             owner: Owner::Own,
             exports: AtomicUsize::new(0),
             heap: OnceLock::new(),
+            home: OnceLock::new(),
         })
     }
 
@@ -155,6 +172,7 @@ impl Storage {
             owner: Owner::Own,
             exports: AtomicUsize::new(0),
             heap: OnceLock::new(),
+            home: OnceLock::new(),
         })
     }
 
@@ -197,6 +215,7 @@ impl Storage {
                 owner: Owner::System,
                 exports: AtomicUsize::new(0),
                 heap: OnceLock::new(),
+                home: OnceLock::new(),
             });
         }
         Self::try_zeroed(len)
@@ -227,6 +246,7 @@ impl Storage {
             owner: Owner::Calloc(base),
             exports: AtomicUsize::new(0),
             heap: OnceLock::new(),
+            home: OnceLock::new(),
         })
     }
 
@@ -240,6 +260,7 @@ impl Storage {
             owner: Owner::Foreign(Box::new(v)),
             exports: AtomicUsize::new(0),
             heap: OnceLock::new(),
+            home: OnceLock::new(),
         }
     }
 
@@ -255,6 +276,7 @@ impl Storage {
             owner: Owner::Foreign(owner),
             exports: AtomicUsize::new(0),
             heap: OnceLock::new(),
+            home: OnceLock::new(),
         }
     }
 
@@ -270,6 +292,7 @@ impl Storage {
             owner: Owner::Mapped(map, access),
             exports: AtomicUsize::new(0),
             heap: OnceLock::new(),
+            home: OnceLock::new(),
         }
     }
 
@@ -289,6 +312,37 @@ impl Storage {
             Owner::Mapped(map, MapAccess::Shared) => map.flush().map_err(crate::io_binary::io_err),
             _ => Ok(()),
         }
+    }
+
+    /// Whether this is an aligned copy of a field of records, whose writes only this library
+    /// brings back to them.
+    pub fn is_linked(&self) -> bool {
+        self.home.get().is_some()
+    }
+
+    pub(crate) fn home(&self) -> Option<&Home> {
+        self.home.get().map(Box::as_ref)
+    }
+
+    pub(crate) fn set_home(&self, home: Home) {
+        let _ = self.home.set(Box::new(home));
+    }
+
+    /// Says that someone is about to write here.
+    #[inline]
+    pub(crate) fn note_write(self: &Arc<Self>) {
+        if self.home.get().is_some() {
+            WRITTEN.with_borrow_mut(|all| {
+                if !all.iter().any(|s| Arc::ptr_eq(s, self)) {
+                    all.push(self.clone());
+                }
+            });
+        }
+    }
+
+    /// One of the copies of fields written to, which is then no longer among them.
+    pub(crate) fn take_written() -> Option<Arc<Storage>> {
+        WRITTEN.with_borrow_mut(Vec::pop)
     }
 
     pub(crate) fn heap(&self) -> &Heap {

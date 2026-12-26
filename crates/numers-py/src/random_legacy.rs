@@ -18,7 +18,8 @@ use crate::dtype::to_dtype;
 use crate::ffi::shared_mut;
 use crate::random::{
     F, I, PyBitGenerator, PyMt19937, Size, arr, bit_generator_of, bound, in_place, int_like,
-    legacy_state, lock, restore, rng_name, sample, shuffle_items, state_dict, weights,
+    legacy_state, lock, restore, rng_name, sample, shuffle_items, shuffle_masked, state_dict,
+    weights,
 };
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -123,6 +124,10 @@ impl PyRandomState {
     fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
         let (py, s) = (slf.py(), slf.get());
         (slf.get_type(), (s.bits(py),), s.get_state(py, false)?).into_pyobject(py)
+    }
+
+    fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Obj<'py>> {
+        self.get_state(py, false)
     }
 
     fn __setstate__(&self, state: &Obj<'_>) -> PyResult<()> {
@@ -236,6 +241,15 @@ impl PyRandomState {
     ) -> Draw {
         let (lo, hi) = (bound(low)?, high.map(bound).transpose()?);
         let dt = dtype.map(to_dtype).transpose()?.unwrap_or(DType::I64);
+        if !dt.is_native() {
+            crate::error::deprecated(
+                py,
+                "Providing a dtype with a non-native byteorder is not supported. If you require \
+                 platform-independent byteorder, call byteswap when required.\nIn future version, \
+                 providing byteorder will raise ValueError",
+            )?;
+        }
+        let dt = dt.native();
         let sz = size.map(|s| s.0);
         let a = self.run(py, "randint", |r| {
             r.randint(lo.p(), hi.as_ref().map(I::p), sz.as_deref(), dt)
@@ -316,10 +330,14 @@ impl PyRandomState {
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.random.RandomState.shuffle.html
     fn shuffle(&self, py: Python<'_>, x: &Obj<'_>) -> PyResult<()> {
+        let perm = |n| self.run(py, "shuffle", |r| r.permutation_range(n));
+        if shuffle_masked(x, 0, perm)? {
+            return Ok(());
+        }
         if let Some(a) = in_place(x)? {
             return self.run(py, "shuffle", |r| r.shuffle(shared_mut(&a)));
         }
-        shuffle_items(x, |n| self.run(py, "shuffle", |r| r.permutation_range(n)))
+        shuffle_items(x, perm)
     }
 
     /// A randomly permuted sequence or range.

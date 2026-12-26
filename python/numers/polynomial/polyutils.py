@@ -47,7 +47,8 @@ def mapdomain(x, old, new):
     """The points ``x`` (or a polynomial) after the linear map from the domain ``old`` to ``new``."""
     from ._polybase import ABCPolyBase
     if type(x) not in (int, float, complex) and not isinstance(x, (generic, ABCPolyBase)):
-        x = _n._asarray(x)
+        from .. import asanyarray
+        x = asanyarray(x)
     off, scl = mapparms(old, new)
     return off + scl * x
 

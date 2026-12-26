@@ -561,6 +561,12 @@ impl Operand {
             return Ok(Some(Operand::Array(to_array(obj, None)?.0)));
         }
         if obj.is_instance_of::<PyInt>() {
+            // Of a subclass, an `IntEnum` say, NumPy makes an array: it is not weak.
+            if !obj.is_exact_instance_of::<PyInt>()
+                && let Some(s @ (Scalar::I64(_) | Scalar::U64(_))) = infer(obj)?
+            {
+                return Ok(Some(Operand::Scalar(s)));
+            }
             return Ok(Some(match obj.extract::<i128>() {
                 Ok(v) => Operand::Int(v),
                 Err(_) => Operand::BigInt(match obj.extract::<f64>() {

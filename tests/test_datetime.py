@@ -1,6 +1,7 @@
 """datetime64 and timedelta64 against NumPy: casts, arithmetic, reductions, sorting and the
 datetime and business day functions."""
 
+import datetime
 import warnings
 
 import numers
@@ -213,7 +214,10 @@ def test_out_and_timezones():
     out = numers.zeros(2, "i8")
     assert numers.busday_count("2020-01-01", ["2020-01-08", "2020-01-01"], out=out) is out
     assert out.tolist() == [5, 0]
-    with pytest.raises(NotImplementedError):
-        numers.datetime_as_string(numers.array(["2020"], "M8[h]"), timezone="local")
+    hours = numpy.array(["2020-01-01T12", "2020-07-01T12"], "M8[h]")
+    for zone in ("local", datetime.UTC, datetime.timezone(datetime.timedelta(hours=-3, minutes=-30))):
+        got = numers.datetime_as_string(numers.array(hours), timezone=zone)
+        want = numpy.datetime_as_string(hours, timezone=zone)
+        assert got.tolist() == want.tolist() and got.dtype.str == want.dtype.str
     with pytest.raises(NotImplementedError):
         numers.array(["2020-01-01T00+01"], "M8[h]")

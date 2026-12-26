@@ -85,8 +85,17 @@ def _ported(value):
     elif isinstance(value, type):
         if issubclass(value, numpy.generic) and value.__module__ == "numpy":
             return getattr(numers, value.__name__, value)
+        if value.__module__ == "numpy.lib._iotools" and issubclass(value, Exception):  # those of `genfromtxt`
+            return getattr(numers._io, value.__name__, value)
     elif isinstance(value, numpy.ufunc):
         return getattr(numers, value.__name__, value)
+    elif isinstance(getattr(value, "__self__", None), numpy.ufunc):  # `np.add.reduce`
+        return getattr(_ported(value.__self__), value.__name__)
+    elif type(value) is numpy.ndarray and value.dtype.kind in "?biufcSU" and value.dtype.char not in "gG":
+        return numers.array(value)
+    elif callable(value) and getattr(value, "__module__", None) == "numpy":  # `array` out of numpy._core
+        name = getattr(value, "__name__", "")
+        return getattr(numers, name, value) if getattr(numpy, name, None) is value else value
     elif isinstance(value, numpy.dtype):
         if value.isnative and value.fields is None and value.kind in "?biufcSUmM" and value.char not in "gG":
             return numers.dtype(value.str)
@@ -194,6 +203,13 @@ class _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
 
 __path__ = []
 __getattr__ = _lookup(numers, "numpy", lenient=True)
+
+
+
+def __dir__():  # some tests are parametrized by the ufuncs in `dir(np)`; pytest looks for its hooks here
+    return [*globals(), *dir(numpy if _collecting and _lenient else numers)]
+
+
 # numpy imports its submodules lazily on attribute access; numers (so far) does not. Import the ones that
 # exist so `np.random.rand` in a test measures numers.random instead of failing on the attribute.
 for _sub in ("linalg", "random", "fft", "polynomial", "testing", "exceptions"):
@@ -214,14 +230,46 @@ def swap(text):
     return re.sub(r"^(\s*)from numpy((?:\.(?!_)\w+)+) import", r"\1from _numers_shim\2 import", text, flags=re.MULTILINE)
 
 
+def environment(root, lenient):
+    # A fixed hash seed: NumPy parametrizes some tests from a set, so ids would name other cases each run.
+    return dict(os.environ, PYTHONHASHSEED="0", PYTHONPATH=os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")]),
+                NUMERS_SHIM_LOG=str(root / "borrowed.txt"), NUMERS_SHIM_LENIENT=str(int(lenient)))
+
+
+def collected(root, path, plugin, lenient=False):
+    """The ids of the cases of each test, in order: ``{(classes, test): [id, ...]}``."""
+    done = subprocess.run([sys.executable, "-m", "pytest", *plugin, "-q", "--collect-only", "--continue-on-collection-errors",
+                           "-p", "no:cacheprovider", "-p", "no:randomly", str(path)],
+                          check=False, cwd=root, capture_output=True, text=True, env=environment(root, lenient))
+    cases = {}
+    for line in done.stdout.splitlines():
+        if match := re.match(r"\S+?\.py::([^\[]*?)(\w+)\[(.*)\]$", line):
+            cases.setdefault(match.group(1, 2), []).append(match[3])
+    return cases
+
+
+def renamed(theirs, ours):
+    """``{numers' name: NumPy's name}`` of the cases whose id differs, as where NumPy has two dtypes and numers one.
+
+    The cases of a test come in the same order from both, so they pair up if there are as many.
+    """
+    names = {}
+    for (classes, test), ids in theirs.items():
+        found = ours.get((classes, test), [])
+        if len(found) == len(ids):
+            place = f"{classes.replace('::', '.').strip('.')}::{test}"
+            place = place if classes else f"::{test}"
+            for old, new in zip(ids, found):
+                if old != new:
+                    names[f"{place}[{new}]"] = f"{place}[{old}]"
+    return names
+
+
 def run(root, path, plugin, lenient=False):
     report = root / f"{path.stem}-{path.parent.parent.name}.xml"
-    # A fixed hash seed: NumPy parametrizes some tests from a set, so ids would name other cases each run.
-    env = dict(os.environ, PYTHONHASHSEED="0", PYTHONPATH=os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")]),
-               NUMERS_SHIM_LOG=str(root / "borrowed.txt"), NUMERS_SHIM_LENIENT=str(int(lenient)))
     done = subprocess.run([sys.executable, "-m", "pytest", *plugin, "-q", "-n", os.environ.get("NUMERS_SUITE_JOBS", "8"), "--timeout=60", "--tb=native", "--continue-on-collection-errors",
                            "-p", "no:cacheprovider", "-p", "no:randomly", f"--junitxml={report}", "-o", "junit_family=xunit1",
-                           str(path)], check=False, cwd=root, capture_output=True, text=True, env=env)
+                           str(path)], check=False, cwd=root, capture_output=True, text=True, env=environment(root, lenient))
     if not report.exists():
         return {f"{path.stem}::<collection>": f"pytest left no report (exit {done.returncode}): {done.stdout[-500:]}"}
     results = {}
@@ -271,6 +319,16 @@ def main():
             lenient = any(v.startswith("collection failure") for v in ours.values())
             if lenient:
                 ours = run(roots["numers"], path, ["-p", "_numers_shim"], lenient=True)
+            if any(v == "ok" and k not in ours for k, v in base.items()):
+                pairs = renamed(collected(roots["numpy"], roots["numpy"] / path.relative_to(roots["numers"]), []),
+                                collected(roots["numers"], path, ["-p", "_numers_shim"], lenient))
+                module = f"suite.{f.parent.parent.name}.tests.{f.stem}"
+
+                def theirs(name):
+                    rest = name.removeprefix(module)
+                    new = pairs.get(rest.removeprefix(".") if not rest.startswith("::") else rest)
+                    return name if new is None else module + ("" if new.startswith("::") else ".") + new
+                ours = {theirs(k): v for k, v in ours.items()}
             broken = {k: v for k, v in ours.items() if v not in ("ok", "skip") and base.get(k) == "ok"}
             unrun = [k for k, v in base.items() if v == "ok" and k not in ours]
             label = f"{f.parent.parent.name}/{f.stem}" + " (lenient)" * lenient
@@ -295,9 +353,12 @@ def main():
     print("\n| module | NumPy passes | numers passes | broken | not run |\n|---|---|---|---|---|")
     for row in table:
         print("| " + " | ".join(map(str, row)) + " |")
-    missing = sum(len(d["unrun"]) for d in details.values() if isinstance(d, dict))
+    lost = [k for d in details.values() if isinstance(d, dict) for k in d["unrun"] if k not in known]
+    missing = len(lost)
+    for k in lost:
+        print(f"{k}\n    did not run")
     print(f"NumPy itself passes {sum(r[1] for r in table)} tests. With numers {len(broken)} of them fail: "
-          f"{len(broken) - len(new)} known, {len(new)} new. {missing} did not run.")
+          f"{len(broken) - len(new)} known, {len(new)} new. {missing} did not run, for no known reason.")
     sys.exit(bool(new or missing))
 
 

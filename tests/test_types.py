@@ -187,7 +187,7 @@ def test_dlpack_deleter_runs_once():
     unaligned = Producer(byte_offset=1, shape=(1, 1))
     assert nr.from_dlpack(unaligned).shape == (1, 1) and unaligned.deleted == 1  # copied
     null = Producer(data=None, byte_offset=0)
-    with pytest.raises(ValueError, match="null"):
+    with pytest.raises(ValueError, match="(?i)null"):
         nr.from_dlpack(null)
     assert null.deleted == 1
 

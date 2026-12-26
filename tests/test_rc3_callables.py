@@ -164,5 +164,6 @@ def test_genfromtxt_converters(call):
 
 
 def test_genfromtxt_converter_of_another_type():
-    with pytest.raises(NotImplementedError, match="structured"):  # NumPy makes a structured array
-        nr.genfromtxt(io.StringIO("1,2"), delimiter=",", converters={0: lambda s: 9})
+    """The columns differ then, so both make records."""
+    got, want = (m.genfromtxt(io.StringIO("1,2"), delimiter=",", converters={0: lambda s: 9}) for m in (nr, np))
+    assert (str(got.dtype), got.tolist()) == (str(want.dtype), want.tolist())

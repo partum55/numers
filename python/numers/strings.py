@@ -212,15 +212,27 @@ def translate(a, table, deletechars=None):
     return _n._strings("translate", a, table, deletechars)
 
 
-def encode(a, encoding=None, errors=None):
-    """``str_`` to ``bytes_``: utf-8 (the default), ascii or latin-1."""
+def _coded(how, a, encoding, errors):
+    """``encode`` or ``decode``: the core for utf-8, ascii and latin-1, Python's codecs for the rest."""
     # NumPy passes ``errors`` only with an ``encoding``.
-    return _n._strings("encode", a, encoding or "utf-8", (errors if encoding else None) or "strict")
+    encoding, errors = encoding or "utf-8", (errors if encoding else None) or "strict"
+    try:
+        return _n._strings(how, a, encoding, errors)
+    except NotImplementedError:
+        from . import array, asarray
+        a = asarray(a)
+        done = [getattr(x, how)(encoding, errors) for x in a.ravel().tolist()]
+        return array(done, "S" if how == "encode" else "U").reshape(a.shape)
+
+
+def encode(a, encoding=None, errors=None):
+    """``str_`` to ``bytes_`` in an encoding of Python, utf-8 by default."""
+    return _coded("encode", a, encoding, errors)
 
 
 def decode(a, encoding=None, errors=None):
-    """``bytes_`` to ``str_``: utf-8 (the default), ascii or latin-1."""
-    return _n._strings("decode", a, encoding or "utf-8", (errors if encoding else None) or "strict")
+    """``bytes_`` to ``str_`` from an encoding of Python, utf-8 by default."""
+    return _coded("decode", a, encoding, errors)
 
 
 def mod(a, values):

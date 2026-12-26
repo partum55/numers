@@ -10,8 +10,8 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBytes, PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySequence, PySlice, PyString,
-    PyTuple, PyType,
+    PyBool, PyBytes, PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySequence, PySlice,
+    PyString, PyTuple, PyType,
 };
 
 use numers::index::IndexItem;
@@ -52,6 +52,69 @@ pub fn native(py: Python<'_>, a: Array) -> PyResult<Array> {
 pub fn to_array_kept(
     obj: &Bound<'_, PyAny>,
     dtype: Option<DType>,
+) -> PyResult<(Array, Option<Py<PyAny>>)> {
+    to_array_asked(obj, dtype, None)
+}
+
+/// NumPy's error where `copy=False` cannot be had.
+pub const NO_COPY: &str = "Unable to avoid copy while creating an array as requested.\nIf using \
+    `np.array(obj, copy=False)` replace it with `np.asarray(obj)` to allow a copy when needed (no \
+    behavior change in NumPy 1.x).\nFor more details, see https://numpy.org/devdocs/\
+    numpy_2_0_migration_guide.html#adapting-to-changes-in-the-copy-keyword.";
+
+/// What the `__array__` of an object gives; it is told of `copy=`, if there is one. A method from
+/// before NumPy 2 does not take that: then the copy (and not the array it gave) comes back.
+fn array_method(
+    obj: &Bound<'_, PyAny>,
+    method: &Bound<'_, PyAny>,
+    copy: Option<bool>,
+) -> PyResult<(Array, Option<Py<PyAny>>)> {
+    let py = obj.py();
+    let mut old = false;
+    let made = match copy {
+        None => method.call0()?,
+        Some(copy) => {
+            let kw = PyDict::new(py);
+            kw.set_item("copy", copy)?;
+            match method.call((), Some(&kw)) {
+                Err(e)
+                    if e.is_instance_of::<PyTypeError>(py)
+                        && e.to_string().contains("unexpected keyword argument 'copy'") =>
+                {
+                    old = true;
+                    crate::error::deprecated(
+                        py,
+                        "__array__ implementation doesn't accept a copy keyword, so passing \
+                         copy=False failed. __array__ must implement 'dtype' and 'copy' keyword \
+                         arguments. To learn more, see the migration guide \
+                         https://numpy.org/devdocs/numpy_2_0_migration_guide.html\
+                         #adapting-to-changes-in-the-copy-keyword",
+                    )?;
+                    if !copy {
+                        return Err(PyValueError::new_err(NO_COPY));
+                    }
+                    method.call0()?
+                }
+                r => r?,
+            }
+        }
+    };
+    // A class of NumPy's arrays may have an `__array__` that gives the array itself.
+    let a = foreign(&made)?
+        .ok_or_else(|| PyValueError::new_err("object __array__ method not producing an array"))?;
+    if old {
+        let a = guard(py, "array", || a.try_copy_with(CopyOrder::K))?;
+        return Ok((a, None));
+    }
+    Ok((a, Some(made.unbind())))
+}
+
+/// [`to_array_kept`] for a call with `copy=`, which only an `__array__` method needs to know: what
+/// that gives is not copied again.
+fn to_array_asked(
+    obj: &Bound<'_, PyAny>,
+    dtype: Option<DType>,
+    copy: Option<bool>,
 ) -> PyResult<(Array, Option<Py<PyAny>>)> {
     let py = obj.py();
     let dtype = dtype.map(DType::native);
@@ -113,7 +176,7 @@ pub fn to_array_kept(
                 let s = coerce(obj, d)?;
                 guard(py, "array", || Array::from_scalar(s))?
             }
-            (_, Element::Record(r)) => r,
+            (_, Element::Record(r)) => return Ok((r, Some(obj.clone().unbind()))),
             (Some(d), e @ Element::Float128(_)) => {
                 guard(py, "array", || e.to_array(DType::F128)?.astype(d))?
             }
@@ -142,9 +205,7 @@ pub fn to_array_kept(
     if !obj.is_instance_of::<PyType>()
         && let Some(method) = obj.getattr_opt("__array__")?
     {
-        let made = method.call0()?;
-        let a = foreign(&made)?.ok_or_else(|| unsupported(crate::error::repr(&made)))?;
-        return Ok((a, Some(made.unbind())));
+        return array_method(obj, &method, copy);
     }
     // A sequence, as NumPy sees one: registered as such, or with `__len__` and `__getitem__`.
     let kind = obj.get_type();
@@ -238,7 +299,7 @@ fn gather(
     let Some((&n, inner)) = shape.split_first() else {
         let (k, b) = if obj.is_exact_instance_of::<PyFloat>() {
             (Plain::Float, obj.cast::<PyFloat>()?.value().to_bits())
-        } else if obj.is_exact_instance_of::<pyo3::types::PyBool>() {
+        } else if obj.is_exact_instance_of::<PyBool>() {
             (Plain::Bool, u64::from(obj.is_truthy()?))
         } else if obj.is_exact_instance_of::<PyInt>() {
             match obj.extract::<i64>() {
@@ -794,6 +855,13 @@ pub fn sized<'py, T: FromPyObjectOwned<'py>>(obj: &Bound<'py, PyAny>) -> PyResul
 
 fn from_sequence(obj: &Bound<'_, PyAny>, dtype: Option<DType>, ndmax: usize) -> PyResult<Array> {
     let py = obj.py();
+    // `dtype="V"` of records is their common dtype with fields.
+    if let Some(DType::Opaque { size: 0, .. }) = dtype
+        && let Ok(a) = from_sequence(obj, None, ndmax)
+        && matches!(a.dtype(), DType::Struct(_))
+    {
+        return Ok(a);
+    }
     if let Some(a) = stacked_arrays(obj, dtype, ndmax)? {
         return Ok(a);
     }
@@ -1023,6 +1091,28 @@ pub fn parse_order(order: Option<&str>) -> PyResult<CopyOrder> {
     })
 }
 
+/// Any object as the truth value it has.
+pub fn truth(o: &Bound<'_, PyAny>) -> PyResult<bool> {
+    o.is_truthy()
+}
+
+/// `copy=`: `None` (or `_CopyMode.IF_NEEDED`, whose value is 2) copies only when needed.
+pub fn copy_arg(o: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
+    if o.is_none() {
+        return Ok(None);
+    }
+    if o.is_instance_of::<PyString>() {
+        return Err(PyValueError::new_err(
+            "strings are not allowed for 'copy' keyword. Use True/False/None instead.",
+        ));
+    }
+    if o.get_type().name()? == "_CopyMode" {
+        let mode: i64 = o.getattr("value")?.extract()?;
+        return Ok((mode != 2).then_some(mode != 0));
+    }
+    truth(o).map(Some)
+}
+
 /// `numers.array` and `numers.asarray`: `copy=None` copies only when needed, `False` never.
 /// Without `subok` a subclass of `Array` (a `memmap`, a masked array) comes back as a plain view.
 #[pyfunction]
@@ -1031,11 +1121,11 @@ pub fn parse_order(order: Option<&str>) -> PyResult<CopyOrder> {
 pub fn _asarray<'py>(
     obj: &Bound<'py, PyAny>,
     dtype: Option<&Bound<'py, PyAny>>,
-    copy: Option<bool>,
+    #[pyo3(from_py_with = copy_arg)] copy: Option<bool>,
     order: Option<&str>,
     ndmin: usize,
     ndmax: isize,
-    subok: bool,
+    #[pyo3(from_py_with = truth)] subok: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = obj.py();
     // An array that is wanted as it is.
@@ -1089,7 +1179,18 @@ pub fn _asarray<'py>(
     } else if nested && ndmax < MAX_NDIM {
         (from_sequence(obj, want.map(DType::native), ndmax)?, None)
     } else {
-        to_array_kept(obj, want)?
+        to_array_asked(obj, want, copy)?
+    };
+    // An array that `__array__` gave: whether it had to be a copy was for that to see to.
+    let made = base
+        .as_ref()
+        .map(|b| b.bind(py).clone())
+        .filter(|b| !b.is(obj) && !obj.is_instance_of::<crate::flat::FlatIter>())
+        .filter(|_| obj.cast::<PyArray>().is_err());
+    let copy = if made.is_some() && copy == Some(true) {
+        None
+    } else {
+        copy
     };
     // `U`, `S`, `V` and `M8` ask for a kind of dtype and take any width or unit.
     let open = |d: DType| match d {
@@ -1098,18 +1199,18 @@ pub fn _asarray<'py>(
         _ => false,
     };
     let cast = want.is_some_and(|d| {
-        let same_kind = d.kind_char() == a.dtype().kind_char() && a.dtype().fields().is_none();
-        d != a.dtype() && !(open(d) && same_kind)
+        let same_kind = d.kind_char() == a.dtype().kind_char();
+        let raw = a.dtype().fields().is_some() && !matches!(d, DType::Opaque { size: 0, .. });
+        d != a.dtype() && !(open(d) && same_kind && !raw)
     });
     let reorder = match order {
         CopyOrder::C => !a.is_c_contiguous(),
         CopyOrder::F => !a.is_f_contiguous(),
         _ => false,
     };
-    if copy == Some(false) && (cast || reorder || !sub.is_empty()) {
-        return Err(PyValueError::new_err(
-            "Unable to avoid copy while creating an array as requested.",
-        ));
+    let new = base.is_none() && obj.cast::<PyArray>().is_err();
+    if copy == Some(false) && (cast || reorder || new || !sub.is_empty()) {
+        return Err(PyValueError::new_err(NO_COPY));
     }
     // Numbers and text made into timedeltas without a unit.
     if matches!(a.dtype(), DType::Timedelta(u) if u.is_generic())
@@ -1147,16 +1248,11 @@ pub fn _asarray<'py>(
         Ok(_) if !changed && (subok || obj.is_exact_instance_of::<PyArray>()) => Ok(obj.clone()),
         Ok(arr) => Ok(Bound::new(py, PyArray::derived(arr, out))?.into_any()),
         Err(_) => {
+            if let Some(made) = made.filter(|m| !changed && m.is_exact_instance_of::<PyArray>()) {
+                return Ok(made);
+            }
             let base = base.filter(|_| out.shares_storage(&a));
-            Ok(Bound::new(
-                py,
-                PyArray {
-                    inner: out,
-                    base,
-                    writeback: None,
-                },
-            )?
-            .into_any())
+            Ok(Bound::new(py, PyArray { inner: out, base })?.into_any())
         }
     }
 }
@@ -1267,7 +1363,14 @@ fn plain_lists<'py>(py: Python<'py>, a: &Array) -> PyResult<Option<Bound<'py, Py
 /// An index key (`a[1, ::2, None, ..., mask]`) as core index items.
 pub fn index_key(key: &Bound<'_, PyAny>) -> PyResult<Vec<IndexItem>> {
     match key.cast::<PyTuple>() {
-        Ok(t) => t.iter().map(|k| index_item(&k)).collect(),
+        Ok(t) => {
+            let items: PyResult<_> = t.iter().map(|k| index_item(&k)).collect();
+            // NumPy looks at what stands in each place before it reads the slices.
+            items.map_err(|e| match t.iter().find(|k| k.is_instance_of::<PyFloat>()) {
+                Some(k) => index_item(&k).err().unwrap_or(e),
+                None => e,
+            })
+        }
         Err(_) => Ok(vec![index_item(key)?]),
     }
 }
@@ -1296,7 +1399,7 @@ pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
     }
     let integral = !k.is_instance_of::<PyFloat>()
         && !k.is_instance_of::<PyComplex>()
-        && !k.is_instance_of::<pyo3::types::PyBool>()
+        && !k.is_instance_of::<PyBool>()
         && (k.is_instance_of::<PyInt>() || k.hasattr("__index__")?);
     if integral && let Ok(i) = k.extract::<isize>() {
         return Ok(IndexItem::Int(i));
@@ -1310,6 +1413,14 @@ pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
     let a = to_array(k, None).map_err(|_| invalid())?.0;
     match a.dtype() {
         DType::Bool => Ok(IndexItem::BoolMask(a)),
+        // As a 0-d array itself, one that an object gives picks a single element.
+        d if d.is_integer() && a.ndim() == 0 => {
+            let i = a.astype(INTP).and_then(|a| a.element(&[]));
+            match i.map_err(|_| invalid())? {
+                Element::Scalar(Scalar::I64(i)) => Ok(IndexItem::Int(i as isize)),
+                _ => Err(invalid()),
+            }
+        }
         d if d.is_integer() => Ok(IndexItem::IntArray(a)),
         _ if a.is_empty() && !is_scalar(k)? => {
             Ok(IndexItem::IntArray(guard(k.py(), "index", || {
@@ -1320,24 +1431,56 @@ pub fn index_item(k: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
     }
 }
 
+fn is_bool(n: &Bound<'_, PyAny>) -> bool {
+    n.is_instance_of::<PyBool>()
+}
+
+/// An integer for a size or an axis, which NumPy does not take from a `bool`.
+pub fn whole<'py, T: FromPyObjectOwned<'py>>(n: &Bound<'py, PyAny>) -> PyResult<T> {
+    if is_bool(n) {
+        return Err(PyTypeError::new_err("an integer is required"));
+    }
+    n.extract().map_err(Into::into)
+}
+
+/// A sequence of [`whole`] numbers.
+pub fn whole_list<'py, T: FromPyObjectOwned<'py>>(obj: &Bound<'py, PyAny>) -> PyResult<Vec<T>> {
+    sized::<Vec<Bound<'py, PyAny>>>(obj)?
+        .iter()
+        .map(whole)
+        .collect()
+}
+
+/// `axis=` of the functions that NumPy has in C, where a `bool` is no axis.
+pub fn c_axis(axis: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
+    if is_bool(axis) {
+        return Err(PyTypeError::new_err("an integer is required for the axis"));
+    }
+    axis.extract()
+}
+
 pub fn shape_of(shape: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     // A tuple first: a failed `extract::<i64>` makes an exception, which costs more than the rest.
+    let size = |n: Bound<'_, PyAny>| {
+        whole::<i64>(&n).map_err(|e| match n.is_instance_of::<PyInt>() && !is_bool(&n) {
+            true => PyValueError::new_err("Maximum allowed dimension exceeded"),
+            false => e,
+        })
+    };
     let dims: Vec<i64> = match shape.cast::<PyTuple>() {
-        Ok(t) => t
-            .iter()
-            .map(|n| {
-                n.extract().map_err(|e| match n.is_instance_of::<PyInt>() {
-                    true => PyValueError::new_err("Maximum allowed dimension exceeded"),
-                    false => e,
-                })
-            })
-            .collect::<PyResult<_>>()?,
+        Ok(t) => t.iter().map(size).collect::<PyResult<_>>()?,
+        Err(_) if is_bool(shape) => {
+            return Err(PyTypeError::new_err(format!(
+                "expected a sequence of integers or a single integer, got '{}'",
+                shape.repr()?
+            )));
+        }
         Err(_) => match shape.extract::<i64>() {
             Ok(n) => vec![n],
             Err(_) if shape.is_instance_of::<PyInt>() => {
-                return Err(PyValueError::new_err("Maximum allowed dimension exceeded"));
+                return Err(size(shape.clone()).unwrap_err());
             }
-            Err(_) => sized(shape)?,
+            Err(_) => whole_list(shape)?,
         },
     };
     dims.into_iter()
@@ -1698,16 +1841,29 @@ pub fn axis_index(py: Python<'_>, axis: isize, ndim: usize) -> PyResult<usize> {
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.arange.html
 #[pyfunction]
-#[pyo3(signature = (start=None, stop=None, step=None, dtype=None, *, device=None, like=None))]
+#[pyo3(signature = (start_or_stop=None, /, stop=None, step=None, dtype=None, *, start=None, device=None, like=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn arange(
     py: Python<'_>,
-    start: Option<&Bound<'_, PyAny>>,
+    start_or_stop: Option<&Bound<'_, PyAny>>,
     stop: Option<&Bound<'_, PyAny>>,
     step: Option<&Bound<'_, PyAny>>,
     dtype: Option<&Bound<'_, PyAny>>,
+    start: Option<&Bound<'_, PyAny>>,
     device: Option<Cpu>,
     like: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    if start.is_some() && start_or_stop.is_some() {
+        return Err(PyTypeError::new_err(
+            "argument for arange() given by name ('start') and position (position 0)",
+        ));
+    }
+    if start.is_some() && stop.is_none() {
+        return Err(PyTypeError::new_err(
+            "arange() requires stop to be specified.",
+        ));
+    }
+    let start = start_or_stop.or(start);
     if let Some(like) = other_like(like) {
         // `arange(stop)` is passed on as it was called.
         let args = PyTuple::new(
@@ -1791,10 +1947,11 @@ pub fn arange(
                     "arange() not supported for inputs with DType <class 'numers.dtype'>",
                 );
             }
-            PyTypeError::new_err(format!(
-                "unsupported arange value {}",
-                crate::error::repr(o)
-            ))
+            let text = format!("unsupported arange value {}", crate::error::repr(o));
+            match o.is_instance_of::<PyList>() || o.is_instance_of::<PyArray>() {
+                true => PyValueError::new_err(text),
+                false => PyTypeError::new_err(text),
+            }
         })
     };
     let (start, stop) = match (start, stop) {

@@ -4,7 +4,6 @@ import warnings
 
 from . import _numers as _n
 from ._misc import isscalar
-from ._numers import polyder, polyint
 from .exceptions import RankWarning
 
 
@@ -16,24 +15,48 @@ def roots(p):
     return _n._legacy("roots", p)
 
 
+def _as_given(out, *given):
+    """``out`` as a poly1d if one of the arguments was."""
+    return poly1d(out) if any(isinstance(p, poly1d) for p in given) else out
+
+
 def polyval(p, x):
+    if isinstance(x, poly1d):
+        out = poly1d(0)
+        for c in _n._atleast(p, 1):
+            out = out * x + c
+        return out
+    if isinstance(x, _n.Array) and type(x) is not _n.Array:  # with the arithmetic of the class: a mask, say
+        out = x * 0
+        for c in _n._atleast(p, 1):
+            out = out * x + c
+        return out
     return _n._legacy("polyval", p, x)
 
 
 def polyadd(a1, a2):
-    return _n._legacy("polyadd", a1, a2)
+    return _as_given(_n._legacy("polyadd", a1, a2), a1, a2)
 
 
 def polysub(a1, a2):
-    return _n._legacy("polysub", a1, a2)
+    return _as_given(_n._legacy("polysub", a1, a2), a1, a2)
 
 
 def polymul(a1, a2):
-    return _n._legacy("polymul", a1, a2)
+    return _as_given(_n._legacy("polymul", a1, a2), a1, a2)
 
 
 def polydiv(u, v):
-    return _n._legacy("polydiv", u, v)
+    q, r = _n._legacy("polydiv", u, v)
+    return _as_given(q, u, v), _as_given(r, u, v)
+
+
+def polyder(p, m=1):
+    return _as_given(_n.polyder(p, m), p)
+
+
+def polyint(p, m=1, k=None):
+    return _as_given(_n.polyint(p, m, k), p)
 
 
 def polyfit(x, y, deg, rcond=None, full=False, w=None, cov=False):
@@ -104,11 +127,6 @@ class poly1d:
         return _raise_power(terms[0] + "".join(f" - {t[1:]}" if t[0] == "-" else f" + {t}" for t in terms[1:]))
 
     def __call__(self, val):
-        if isinstance(val, poly1d):
-            out = poly1d(0)
-            for c in self.coeffs:
-                out = out * val + c
-            return out
         return polyval(self.coeffs, val)
 
     def __neg__(self):

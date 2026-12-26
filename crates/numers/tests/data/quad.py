@@ -432,8 +432,14 @@ for _ in range(150):
     angle = arctan_(abs(v / w))
     row("arctan2", h(a), h(b), h(rnd(v < 0, fr((PI >> 18000 - BITS) - angle if w < 0 else angle))))
     row("hypot", h(a), h(b), h(rnd(False, root(v * v + w * w))))
-    row("logaddexp", h(a), h(b), h(rnd(*(lambda t: (t < 0, abs(t)))(
-        max(v, w) + (fr(ln_(1 + (lambda e, k: Fraction(e, 2**BITS) * Fraction(2) ** k)(*exp_(fixed(-abs(v - w)))))) if abs(v - w) < 400 else Fraction(1, 2**400))))))
+    gap = abs(v - w)
+    if gap < 400:
+        e, k = exp_(fixed(-gap))
+        tail = fr(ln_(1 + Fraction(e, 2**BITS) * Fraction(2) ** k))
+    else:
+        tail = Fraction(1, 2**400)
+    total = max(v, w) + tail
+    row("logaddexp", h(a), h(b), h(rnd(total < 0, abs(total))))
     x, y = a & ~SIGN, field(0x3FFF + rng.randrange(-10, 14 - max(0, abs((a >> 112 & 0x7FFF) - 0x3FFF).bit_length() - 1)), mantissa())
     row("power", h(x), h(y), h(out(*exp_(math.floor(ln_(value(x)) * signed(y))))))
     n = rng.randrange(-30, 30)

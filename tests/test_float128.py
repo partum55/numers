@@ -19,8 +19,7 @@ def test_dtype_and_names():
     assert (d.itemsize, d.kind, d.name, str(d)) == (16, "f", "float128", "float128")
     assert repr(d) == "dtype('float128')"
     assert d.type is F and nr.dtype(F) == d and nr.issubdtype(d, nr.floating)
-    # longdouble stays float64: NumPy code that asks for it keeps every function.
-    assert nr.longdouble is nr.float64 and nr.float128 is not nr.float64
+    assert nr.longdouble is nr.float128 and nr.float128 is not nr.float64
 
 
 def test_scalars_keep_every_digit():

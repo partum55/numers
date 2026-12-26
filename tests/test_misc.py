@@ -167,14 +167,14 @@ def test_random_submodules():
     assert len(SeedlessSeedSequence().spawn(3)) == 3
 
 
-def test_long_doubles_are_doubles():
-    # float128 is a type of its own (tests/test_float128.py), not a name of longdouble.
-    assert nr.longdouble is nr.float64 and nr.clongdouble is nr.complex256 is nr.complex128
-    for name, want in (("g", "f8"), ("G", "c16"), ("longdouble", "f8"), ("clongdouble", "c16"),
-                       ("complex256", "c16"), (np.longdouble, "f8"), (np.clongdouble, "c16")):
+def test_long_doubles_are_binary128():
+    # There is no complex dtype of it: clongdouble is complex128.
+    assert nr.longdouble is nr.float128 and nr.clongdouble is nr.complex256 is nr.complex128
+    for name, want in (("g", "float128"), ("G", "c16"), ("longdouble", "float128"), ("clongdouble", "c16"),
+                       ("complex256", "c16"), (np.longdouble, "float128"), (np.clongdouble, "c16")):
         assert nr.dtype(name) == nr.dtype(want)
-    assert nr.finfo(nr.longdouble) is nr.finfo("g") is nr.finfo(nr.float64)
-    assert nr.zeros(2, "g").dtype == nr.float64
+    assert nr.finfo(nr.longdouble) is nr.finfo("g") is nr.finfo(nr.float128)
+    assert nr.zeros(2, "g").dtype == nr.float128
     with pytest.raises(TypeError):
         nr.dtype("c32")  # a file's 32 bytes an element are no two doubles
 

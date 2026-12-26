@@ -33,9 +33,9 @@ fn the_dtype() {
     assert_eq!(d.to_string(), "float128");
     assert_eq!(DType::parse(&d.typestr()).unwrap(), d);
     assert_eq!(DType::parse(&d.char_code().to_string()).unwrap(), d);
-    // longdouble is still a double, as on Windows.
-    assert_eq!(DType::parse("longdouble").unwrap(), DType::F64);
-    assert_eq!(DType::parse("g").unwrap(), DType::F64);
+    // longdouble is binary128 on every machine.
+    assert_eq!(DType::parse("longdouble").unwrap(), DType::F128);
+    assert_eq!(DType::parse("g").unwrap(), DType::F128);
 }
 
 #[test]

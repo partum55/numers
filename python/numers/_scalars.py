@@ -77,7 +77,12 @@ def _binary(name):
             return NotImplemented if _defers(b) else _n._ufunc(name, a, b)
 
         def rop(a, b):
-            return _n._ufunc(name, b, a)
+            try:
+                return _n._ufunc(name, b, a)
+            except TypeError:
+                if type(a).dtype is generic.dtype:  # a class derived from `generic` itself: see `_frozen`
+                    return NotImplemented
+                raise
 
     return op, rop
 
@@ -114,6 +119,8 @@ def _scalar(r):
 
 def _frozen(x):
     """``x`` as a read-only 0-d array."""
+    if type(x).dtype is generic.dtype:  # a class derived from `generic` itself, which has no data
+        raise TypeError(f"'{type(x).__name__}' object has no dtype")
     a = _n._asarray(x)
     a.setflags(write=False)
     return a

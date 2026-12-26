@@ -857,7 +857,7 @@ impl PyUfunc {
             .map(|o| o.as_ref().map(|o| o.borrow().inner.clone()))
             .collect();
         let refs: Vec<Option<&Array>> = inner.iter().map(Option::as_ref).collect();
-        let what = crate::array::called(name, &ops);
+        let what = crate::array::called(name, ops);
         let r = run(py, &what, || {
             let into = refs.iter().map(|o| o.map(shared_mut)).collect();
             op.call(&args, dtype, into, mask, casting)

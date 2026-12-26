@@ -373,8 +373,10 @@ fn column_of(key: &Bound<'_, PyAny>) -> PyResult<Column> {
     })
 }
 
-/// `genfromtxt`, its options in a dict: the array, the mask of missing fields, the message about
-/// rows left out, and the number of lines read.
+/// The array, the mask of missing fields, the message about rows left out, and the number of lines read.
+type Table = (Py<PyAny>, Py<PyAny>, Option<String>, usize);
+
+/// `genfromtxt`, its options in a dict.
 #[pyfunction]
 pub fn _genfromtxt(
     py: Python<'_>,
@@ -382,7 +384,7 @@ pub fn _genfromtxt(
     dtype: Option<&Obj<'_>>,
     convert: Option<&Obj<'_>>,
     options: &Bound<'_, PyDict>,
-) -> PyResult<(Py<PyAny>, Py<PyAny>, Option<String>, usize)> {
+) -> PyResult<Table> {
     let get = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
         Ok(options.get_item(key)?.filter(|v| !v.is_none()))
     };

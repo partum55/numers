@@ -379,3 +379,12 @@ def test_the_cast_of_an_output_is_checked_before_its_shape():
         a = xp.array("1")
         with pytest.raises(TypeError):
             xp.logical_and(a, xp.array([1.0, 2.0]), out=a.copy(), casting="equiv")
+
+
+def test_a_class_of_generic_without_a_dtype():
+    class Text(str, nr.generic):
+        pass
+
+    with pytest.raises(TypeError):
+        b"def" + Text("abc")
+    assert "def" + Text("abc") == "defabc"

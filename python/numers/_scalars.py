@@ -468,16 +468,33 @@ class float128(floating):
     def __float__(self):
         return float(self._a.astype("float64").item())
 
-    def __int__(self):
+    def _parts(self, refuse):
+        """The integers m and e with the value m * 2**e; ``refuse`` raises Python's error for inf and nan."""
         bits = int.from_bytes(self._a.tobytes(), "little")
-        power = (bits >> 112 & 0x7FFF) - 16383 - 112
-        if power == 16384 - 112:
-            return int(float(self))  # the error that Python has for inf and nan
-        whole = bits & (1 << 112) - 1 | 1 << 112
-        whole = whole << power if power >= 0 else whole >> -power
-        return -whole if bits >> 127 else whole
+        power, whole = bits >> 112 & 0x7FFF, bits & (1 << 112) - 1
+        if power == 0x7FFF:
+            refuse(float(self))
+        if power:
+            whole |= 1 << 112
+        return -whole if bits >> 127 else whole, max(power, 1) - 16383 - 112
+
+    def __int__(self):
+        whole, power = self._parts(int)
+        size = abs(whole) << power if power >= 0 else abs(whole) >> -power
+        return -size if whole < 0 else size
 
     __trunc__ = __int__
+
+    def as_integer_ratio(self):
+        whole, power = self._parts(_b.float.as_integer_ratio)
+        if not whole:
+            return 0, 1
+        power += (low := (whole & -whole).bit_length() - 1)
+        whole >>= low
+        return (whole << power, 1) if power >= 0 else (whole, 1 << -power)
+
+    def is_integer(self):
+        return _b.bool(_n._ufunc("isfinite", self)) and self.as_integer_ratio()[1] == 1
 
     def __round__(self, ndigits=None):
         if ndigits is not None:

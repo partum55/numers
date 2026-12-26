@@ -254,7 +254,7 @@ pub fn default_fill_value(dtype: DType) -> Result<Element> {
         DType::Datetime(u) => Element::Scalar(Scalar::Datetime(i64::MIN, u)),
         DType::Timedelta(u) => Element::Scalar(Scalar::Timedelta(i64::MIN, u)),
         d if d.is_integer() => Element::Scalar(Scalar::I64(999_999)),
-        d if d.is_float() => Element::Scalar(Scalar::F64(1e20)),
+        d if d.is_float() || d == DType::F128 => Element::Scalar(Scalar::F64(1e20)),
         d if d.is_complex() => Element::Scalar(Scalar::C128(crate::Complex::new(1e20, 0.0))),
         d if d.fields().is_some() => Element::Record(record_of(d, &|f| {
             let e = default_fill_value(f)?;
@@ -289,6 +289,9 @@ pub fn extreme_fill_value(dtype: DType, largest: bool) -> Result<Array> {
         DType::Str(_) | DType::Bytes(_) | DType::VString(_) => {
             let e = default_fill_value(d)?;
             e.to_array(e.dtype())
+        }
+        d if d.native() == DType::F128 => {
+            Array::from_scalar(extreme_fill(DType::F64, largest)?)?.astype(DType::F128)
         }
         d => Array::from_scalar(extreme_fill(d, largest)?),
     })

@@ -87,9 +87,8 @@ and `expm1` of complex infinities is not NaN throughout.
   Ufuncs, reductions, products, norms, sorting, `nan*` functions, quantiles, histograms, `cov`, `polyval` and `testing`
   compute in it, with errors of at most 2 units in the last place for the elementary functions. `linalg` decompositions, `fft`,
   `interp` and `bincount(weights=)` raise `TypeError`, as NumPy's have loops for `float32` and `float64` only or refuse the
-  cast. Not there yet: `numers.polynomial`, `polyfit` and `roots` in `float128`, `format_float_*` with fewer digits than the
-  shortest, and Python integers past 64 bits as operands (they do go into arrays and `float128(...)`). There is no complex
-  dtype of it: with complex numbers it gives `complex128`.
+  cast. Not there yet: `numers.polynomial`, `polyfit` and `roots` in `float128` and `format_float_*` with fewer digits than the
+  shortest. There is no complex dtype of it: with complex numbers it gives `complex128`.
 - **`numers.dtypes` classes** take part in `isinstance` and `issubclass`, but `type(dtype)` is always `numers.dtype`. The C types are other names of the sized ones: `LongLongDType` is `Int64DType`.
 - **`lib.stride_tricks.as_strided` never leaves the memory of its array**: shapes and strides that would raise `ValueError`, whatever `check_bounds` is.
 - **`__array_ufunc__`** of other classes gets the calls of numers ufuncs and of their methods if it is written in Python. Of the functions that are not ufuncs, only those of `numers.strings` and `like=` look for `__array_function__`.

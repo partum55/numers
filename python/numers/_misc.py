@@ -71,10 +71,10 @@ def _limits_dtype(x):
 def _float128_limits():
     """What ``finfo`` says of float128, whose limits no Python float holds."""
     q = _s.float128
-    eps, huge = q("1.925929944387235853055977942584927e-34"), q("1.189731495357231765085759326628007e+4932")
-    tiny = q("3.362103143112093506262677817321753e-4932")
+    eps, tiny = q(2) ** -112, q(2) ** -16382
+    huge = (2 - eps) * q(2) ** 16383
     return {"dtype": _n.dtype("float128"), "_str": "Machine parameters for float128 (IEEE binary128)",
-            "eps": eps, "epsneg": q("9.629649721936179265279889712924637e-35"), "max": huge, "min": -huge,
+            "eps": eps, "epsneg": eps / 2, "max": huge, "min": -huge,
             "tiny": tiny, "smallest_normal": tiny, "smallest_subnormal": q("6e-4966"), "resolution": q("1e-33"),
             "bits": 128, "precision": 33, "nmant": 112, "machep": -112, "negep": -113, "minexp": -16382,
             "maxexp": 16384, "nexp": 15, "iexp": 15}

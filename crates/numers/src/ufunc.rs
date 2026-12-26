@@ -1547,6 +1547,9 @@ impl Ufunc {
     /// The loop that NumPy's `dtype=dtype` (the dtype of the result) selects: the loop dtype, or
     /// `None` if the result has this dtype whatever the loop.
     pub fn loop_of_result(self, dtype: DType) -> Result<Option<DType>> {
+        if dtype == DType::F128 && crate::float128::has_loop(self) {
+            return Ok(Some(dtype));
+        }
         let loops = self.loops();
         if loops.iter().all(|&(_, res)| res == dtype) {
             return Ok(None);
@@ -1589,6 +1592,27 @@ impl Ufunc {
     }
 
     /// The core reduction that computes `self.reduce`, if there is one.
+    fn is_logical(self) -> bool {
+        matches!(
+            self,
+            Ufunc::LogicalAnd | Ufunc::LogicalOr | Ufunc::LogicalXor
+        )
+    }
+
+    /// [`Ufunc::reduce`] with a `float128` as `initial`, which no [`Scalar`] is.
+    pub fn reduce_from(
+        self,
+        a: &Array,
+        axes: Option<&[isize]>,
+        opts: ReduceOptions<'_>,
+        initial: crate::f128,
+    ) -> Result<Array> {
+        let what = self
+            .reduction()
+            .ok_or_else(|| self.unsupported(DType::F128))?;
+        crate::reduce::reduce_from(a, what, axes, opts, initial)
+    }
+
     fn reduction(self) -> Option<Reduction> {
         Some(match self {
             Ufunc::Add => Reduction::Sum,
@@ -1676,8 +1700,10 @@ impl Ufunc {
         if !a.dtype().is_native() {
             return self.reduce(&a.to_native()?, axes, opts.dup());
         }
+        let wide = crate::float128::has_loop(self)
+            && crate::float128_fn::wanted(a.dtype(), opts.dtype, opts.out());
         // The reductions of variable-width strings write into `out` themselves.
-        if !a.dtype().is_vstring() {
+        if !a.dtype().is_vstring() && !wide {
             crate::element::numbers_only("out=", [opts.out().map(Array::dtype)])?;
         }
         // Raw bytes are true when one of them is not zero.
@@ -1688,6 +1714,9 @@ impl Ufunc {
             )
         {
             return self.reduce(&a.astype(DType::Bool)?, axes, opts.dup());
+        }
+        if a.dtype().is_numeric() && wide {
+            return self.reduce(&a.astype(DType::F128)?, axes, opts.dup());
         }
         if !a.dtype().is_numeric() {
             return match self.reduction() {
@@ -1902,6 +1931,10 @@ impl Ufunc {
                 }),
             })
             .collect::<Result<Vec<usize>>>()?;
+        if quad && dtype.is_none() && self.is_logical() {
+            let a = a.astype(DType::Bool)?;
+            return self.reduceat(&a, indices, axis, None, out.map(ArrayMut::alias));
+        }
         if quad {
             return store(crate::float128::reduceat(self, a, &at, ax)?, out);
         }
@@ -2209,6 +2242,14 @@ impl Ufunc {
         }
         let out_dtype = out.map(Array::dtype);
         let ax = resolve_axis(axis, a.ndim())?;
+        if dtype.is_none_or(|d| d.is_bool()) && a.dtype() == DType::F128 && self.is_logical() {
+            return self.accumulate(
+                &a.astype(DType::Bool)?,
+                axis,
+                dtype,
+                out.map(ArrayMut::alias),
+            );
+        }
         if dtype.unwrap_or(a.dtype()) == DType::F128 {
             return store(crate::float128::accumulate(self, a, ax)?, out);
         }

@@ -117,10 +117,7 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
                 .to_vec::<i64>()
                 .ok_or(Error::InvalidValue)?
                 .into_iter()
-                .map(|v| match v {
-                    i64::MIN => f128::NAN,
-                    v => f128::from(v),
-                })
+                .map(f128::from)
                 .collect(),
             DType::Swapped(_) => return cast(&src.to_native()?, to),
             _ => {
@@ -148,14 +145,24 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         // ponytail: through f64, so float32 and float16 round twice; a direct rounding in
         // `crate::quad` if the last bit matters.
         DType::F16 | DType::F32 | DType::F64 | DType::C64 | DType::C128 => {
-            Array::from_vec(v.iter().map(|x| x.to_f64()).collect(), shape)?.astype(to)
+            let near: Vec<f64> = v.iter().map(|x| x.to_f64()).collect();
+            if v.iter()
+                .zip(&near)
+                .any(|(x, y)| x.is_finite() && y.is_infinite())
+            {
+                report(FpFlags::OVER, "cast")?;
+            }
+            Array::from_vec(near, shape)?.astype(to)
         }
         DType::Str(_) | DType::Bytes(_) => {
             let words: Vec<String> = v.iter().map(|&x| text(x)).collect();
             Array::from_strs(&words, shape)?.astype(to)
         }
+        // What no count of units is becomes NaT, without a report.
         DType::Datetime(_) | DType::Timedelta(_) => {
-            whole(&v, shape, |n| i64::try_from(n).ok())?.view_as(to)
+            let count = |x: &f128| x.to_i128().and_then(|n| i64::try_from(n).ok());
+            let counts = v.iter().map(|x| count(x).unwrap_or(i64::MIN));
+            Array::from_vec(counts.collect(), shape)?.view_as(to)
         }
         DType::Swapped(_) => cast(src, to.native())?.in_order_of(to),
         _ => Err(Error::Type(format!("cannot cast float128 to {to}"))),
@@ -205,7 +212,8 @@ pub(crate) fn cast_safety(from: DType, to: DType) -> Casting {
         _ if from == to => Casting::No,
         (f, DType::F128) if f.is_numeric() && !f.is_complex() => Casting::Safe,
         (DType::F128, t) if t.is_float() || t.is_complex() => Casting::SameKind,
-        (DType::F128, DType::Str(n) | DType::Bytes(n)) if n >= 48 => Casting::Safe,
+        // A width of 0 is one still to be found.
+        (DType::F128, DType::Str(n) | DType::Bytes(n)) if n == 0 || n >= 48 => Casting::Safe,
         _ => Casting::Unsafe,
     }
 }
@@ -359,6 +367,38 @@ fn errors(r: f128, a: f128, b: f128, divides: bool) -> FpFlags {
     }
 }
 
+/// Whether an exact result of `op` other than zero rounds to it.
+// ponytail: subnormal results that lost bits are not reported; `quad::round` knows them.
+fn vanishes(op: Ufunc, r: f128, a: f128, b: f128) -> bool {
+    use Ufunc::{Divide, Exp, Exp2, FloatPower, Multiply, Power, Reciprocal, Square, TrueDivide};
+    let there = |x: f128| x.is_finite() && !x.is_zero();
+    r.is_zero()
+        && match op {
+            Multiply | Divide | TrueDivide | Power | FloatPower => there(a) && there(b),
+            Exp | Exp2 | Reciprocal | Square => a.is_finite(),
+            _ => false,
+        }
+}
+
+/// Reports what the sums `out` of products or numbers of `from` show: infinity from finite
+/// numbers, NaN from others.
+pub(crate) fn report_sums(out: &[f128], from: [&[f128]; 2], name: &'static str) -> Result<()> {
+    let mut flags = FpFlags::NONE;
+    let every = |f: fn(f128) -> bool| from.iter().all(|v| v.iter().all(|&x| f(x)));
+    if out.iter().any(|x| x.is_infinite()) && every(f128::is_finite) {
+        flags.insert(FpFlags::OVER);
+    }
+    if out.iter().any(|x| x.is_nan()) && every(|x| !x.is_nan()) {
+        flags.insert(FpFlags::INVALID);
+    }
+    report(flags, name)
+}
+
+/// Whether `op` has a loop of float128s that gives float128.
+pub(crate) fn has_loop(op: Ufunc) -> bool {
+    matches!(loop_of(op), Some(Loop::Unary(_) | Loop::Binary(_)))
+}
+
 fn is_complex(a: &Input) -> bool {
     matches!(a, Input::Complex(_))
         || crate::element::dtype_of(Some(*a)).is_some_and(DType::is_complex)
@@ -383,8 +423,15 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
         let done = match dtype.filter(|&d| d != DType::F128) {
             Some(d) => crate::ufunc::call_dtype(op, &args, d, None, None, Casting::SameKind),
             None => crate::ufunc::call_inputs(op, &args, None, None, Casting::SameKind),
-        }?;
-        return Ok(done.array);
+        };
+        return match done {
+            Err(Error::InvalidValue) => Err(Error::Type(format!(
+                "ufunc '{}' not supported for the input types, and the inputs could not be safely \
+                 coerced to any supported types according to the casting rule ''safe''",
+                op.name().to_str().unwrap_or("ufunc")
+            ))),
+            done => Ok(done?.array),
+        };
     }
     let run = loop_of(op).filter(|_| dtype.is_none_or(|d| d == DType::F128));
     let Some(run) = run else {
@@ -431,6 +478,9 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                     _ => f128::from(1u64),
                 };
                 flags.insert(errors(r, x, other, divides || pole));
+                if vanishes(op, r, x, x) {
+                    flags.insert(FpFlags::UNDER);
+                }
                 r
             });
             Array::from_vec(r.collect(), &shape)
@@ -438,6 +488,9 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
         Loop::Binary(f) => {
             let r = v[0].iter().zip(&v[1]).map(|(&a, &b)| {
                 let r = f(a, b);
+                if vanishes(op, r, a, b) {
+                    flags.insert(FpFlags::UNDER);
+                }
                 let raised = matches!(op, Ufunc::Power | Ufunc::FloatPower) && a.is_zero();
                 let b = if raised { zero } else { b };
                 flags.insert(errors(r, a, b, divides || raised));
@@ -463,6 +516,11 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
 fn binary(op: Ufunc, what: &'static str) -> Result<fn(f128, f128) -> f128> {
     match loop_of(op) {
         Some(Loop::Binary(f)) => Ok(f),
+        // Its results are no operands of the next step.
+        Some(Loop::Compare(_)) => Err(Error::UnsupportedDType {
+            op: what,
+            dtype: DType::F128,
+        }),
         _ => Err(Error::NotYet {
             op: what,
             dtype: DType::F128,
@@ -524,9 +582,14 @@ pub(crate) fn at(op: Ufunc, a: ArrayMut<'_>, slots: &[usize], b: Option<&Array>)
     match (loop_of(op), b) {
         (Some(Loop::Unary(f)), None) => slots.iter().for_each(|&i| v[i] = f(v[i])),
         (Some(Loop::Binary(f)), Some(b)) => {
+            let divides = matches!(op, Ufunc::Divide | Ufunc::TrueDivide | Ufunc::FloorDivide);
+            let mut flags = FpFlags::NONE;
             for (&i, y) in slots.iter().zip(values(&cast(b, DType::F128)?)?) {
-                v[i] = f(v[i], y);
+                let r = f(v[i], y);
+                flags.insert(errors(r, v[i], y, divides));
+                v[i] = r;
             }
+            report(flags, op.name().to_str().unwrap_or("float128"))?;
         }
         _ => {
             return Err(Error::NotYet {
@@ -618,6 +681,21 @@ pub(crate) fn reduce(
     axes: Option<&[isize]>,
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
+    let initial = match opts.initial {
+        Some(s) => Some(values(&scalar_array(s)?)?[0]),
+        None => None,
+    };
+    reduce_from(a, what, axes, opts, initial)
+}
+
+/// [`reduce`] with an `initial` that no [`Scalar`] is.
+pub(crate) fn reduce_from(
+    a: &Array,
+    what: Reduction,
+    axes: Option<&[isize]>,
+    opts: ReduceOptions<'_>,
+    initial: Option<f128>,
+) -> Result<Array> {
     use Reduction::*;
     if let Some(d) = opts.dtype.filter(|&d| d != DType::F128) {
         return crate::reduce::reduce_with(&cast(a, d)?, what, axes, opts);
@@ -670,10 +748,6 @@ pub(crate) fn reduce(
         .filter(|&(_, &r)| !r || opts.keepdims)
         .map(|(&n, &r)| if r { 1 } else { n })
         .collect();
-    let initial = match opts.initial {
-        Some(s) => Some(values(&cast(&Array::from_scalar(s)?, DType::F128)?)?[0]),
-        None => None,
-    };
     let zero = f128::from_bits(0);
     let fold = |lane: &[f128], start: Option<f128>, f: fn(f128, f128) -> f128| {
         lane.iter().copied().fold(start, |acc, x| {
@@ -704,9 +778,10 @@ pub(crate) fn reduce(
             };
             let find = |lane: &Vec<f128>| -> Result<i64> {
                 if lane.is_empty() {
-                    return Err(Error::Value(
-                        "attempt to get argmax of an empty sequence".into(),
-                    ));
+                    let name = if what == Argmax { "argmax" } else { "argmin" };
+                    return Err(Error::Value(format!(
+                        "attempt to get {name} of an empty sequence"
+                    )));
                 }
                 let mut best = 0;
                 for (i, &x) in lane.iter().enumerate() {
@@ -723,13 +798,7 @@ pub(crate) fn reduce(
         _ => {
             let each = |lane: &Vec<f128>| -> Result<f128> {
                 let count = f128::from(lane.len() as u64);
-                let extremum = |f| {
-                    fold(lane, initial, f).ok_or_else(|| {
-                        Error::Value(
-                            "zero-size array to reduction operation which has no identity".into(),
-                        )
-                    })
-                };
+                let extremum = |f| fold(lane, initial, f).ok_or(Error::Empty);
                 Ok(match what {
                     Sum => sum(lane),
                     Prod => lane
@@ -751,6 +820,15 @@ pub(crate) fn reduce(
                 })
             };
             let found = lanes.iter().map(each).collect::<Result<Vec<_>>>()?;
+            if matches!(what, Sum | Prod | Mean) {
+                for (lane, r) in lanes
+                    .iter()
+                    .zip(&found)
+                    .filter(|(lane, _)| !lane.is_empty())
+                {
+                    report_sums(&[*r], [lane, &[]], "reduce")?;
+                }
+            }
             Array::from_vec(found, &out_shape)?
         }
     };

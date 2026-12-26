@@ -374,6 +374,9 @@ pub fn isrealobj(a: &Array) -> bool {
 /// `uint16`; `complex128` for all other numeric types (`bool`, 32/64-bit ints, floats, `complex128`).
 pub fn sort_complex(a: &Array) -> Result<Array> {
     let d = a.dtype();
+    if d == DType::F128 {
+        return sort_complex(&a.astype(DType::C128)?);
+    }
     d.numeric("sort_complex")?;
     if a.ndim() == 0 {
         return Err(Error::AxisOutOfRange { axis: 0, ndim: 0 });

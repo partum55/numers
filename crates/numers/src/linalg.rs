@@ -656,6 +656,7 @@ pub fn matmul(a: &Array, b: &Array) -> Result<Array> {
             let (x, y) = (c_slice::<f128>(&a_c)?, c_slice::<f128>(&b_c)?);
             let mul_add = |o: f128, x: f128, y: f128| o + x * y;
             let v = matmul_loop(x, y, &starts, dims, f128::from_bits(0), mul_add);
+            crate::float128::report_sums(&v, [x, y], "matmul")?;
             Array::from_vec(v, &out_shape)
         }
         d => Err(Error::UnsupportedDType {
@@ -723,8 +724,10 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
             Array::from_vec(vec![acc], &[])
         }
         DType::F128 => {
-            let pairs = c_slice::<f128>(a_c)?.iter().zip(c_slice::<f128>(b_c)?);
+            let (x, y) = (c_slice::<f128>(a_c)?, c_slice::<f128>(b_c)?);
+            let pairs = x.iter().zip(y);
             let sum = pairs.fold(f128::from_bits(0), |s, (&x, &y)| s + x * y);
+            crate::float128::report_sums(&[sum], [x, y], "dot")?;
             Array::from_vec(vec![sum], &[])
         }
         _ => unreachable!(),

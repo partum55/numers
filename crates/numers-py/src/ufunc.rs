@@ -23,7 +23,7 @@ use crate::convert::{check_len, foreign, index_key, parse_order, sized, to_array
 use crate::dtype::{PyDType, to_dtype};
 use crate::error::{check_imaginary, deprecated, guard, run, shape_text, to_py};
 use crate::ffi::shared_mut;
-use crate::scalar::{Operand, infer};
+use crate::scalar::Operand;
 
 type Obj<'py> = Bound<'py, PyAny>;
 
@@ -662,6 +662,7 @@ pub enum Initial {
     Missing,
     None,
     Value(Scalar),
+    Quad(numers::f128),
 }
 
 impl<'a, 'py> FromPyObject<'a, 'py> for Initial {
@@ -671,8 +672,11 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Initial {
         if obj.is_none() {
             return Ok(Initial::None);
         }
-        let s = infer(&obj)?.ok_or_else(|| PyTypeError::new_err("initial must be a number"))?;
-        Ok(Initial::Value(s))
+        Ok(match crate::methods::initial_of(&obj)? {
+            (Some(s), _) => Initial::Value(s),
+            (None, Some(x)) => Initial::Quad(x),
+            (None, None) => Initial::None,
+        })
     }
 }
 
@@ -809,7 +813,7 @@ impl PyUfunc {
         }
         // There is no list of time loops: the operands choose among them.
         if let Some(&first) = wanted.iter().flatten().next()
-            && first.is_time()
+            && (first.is_time() || first == DType::F128)
             && wanted.iter().flatten().all(|d| *d == first)
         {
             return Ok(None);
@@ -1552,6 +1556,10 @@ impl PyUfunc {
             }));
         }
         let o = out.as_ref().map(|o| o.borrow().inner.clone());
+        let quad = match initial {
+            Initial::Quad(x) => Some(x),
+            _ => None,
+        };
         let opts = ReduceOptions {
             keepdims,
             dtype,
@@ -1567,7 +1575,10 @@ impl PyUfunc {
             check_imaginary(py, a.dtype(), d)?;
         }
         let r = run(py, "reduce", || {
-            numers::reporting_casts("reduce", || op.reduce(&a, axes.as_deref(), opts))
+            numers::reporting_casts("reduce", || match quad {
+                Some(x) => op.reduce_from(&a, axes.as_deref(), opts, x),
+                None => op.reduce(&a, axes.as_deref(), opts),
+            })
         })?
         .map_err(|e| reduction_error(py, op, e, "reduce", dtype.is_some()))?;
         wrapped(

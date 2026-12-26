@@ -443,6 +443,11 @@ pub(crate) fn argsort(
     kind: SortKind,
     descending: bool,
 ) -> Result<Array> {
+    if descending && a.dtype() == DType::F128 {
+        // The least of the negated numbers first, and NaN last all the same.
+        let turned = float128::ufunc(Ufunc::Negative, &[Input::Array(a)], None)?;
+        return argsort(&turned, axis, kind, false);
+    }
     let rank = ranks(&[a])?.remove(0);
     if descending && a.dtype().is_time() {
         // NaT, the greatest rank, stays last when the others turn around.

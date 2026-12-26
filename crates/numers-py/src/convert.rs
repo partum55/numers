@@ -353,7 +353,10 @@ fn is_leaf(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<bool> {
         Some(DType::VString(_)) => return crate::vstring::is_leaf(obj),
         Some(DType::Struct(_)) => obj.is_instance_of::<PyTuple>(),
         Some(d) if d.is_time() => obj.is_none() || time_object(obj)?.is_some(),
-        Some(DType::F128) => obj.is_instance_of::<PyInt>(), // of any size
+        // An int of any size.
+        Some(DType::F128) => {
+            obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<pyo3::types::PyBool>()
+        }
         _ => false,
     };
     Ok(special || element_of(obj)?.is_some())
@@ -441,12 +444,18 @@ pub fn write_value(obj: &Bound<'_, PyAny>, dtype: DType, out: &mut Vec<u8>) -> P
             .write(dtype, out)
             .map_err(err);
     }
-    if dtype == DType::F128 && obj.is_instance_of::<PyInt>() {
+    if dtype == DType::F128
+        && obj.is_instance_of::<PyInt>()
+        && !obj.is_instance_of::<pyo3::types::PyBool>()
+    {
         // Of any size, every digit read.
         let digits = obj.str()?.to_string_lossy().into_owned();
         return Element::Str(digits).write(dtype, out).map_err(err);
     }
     let e = match element_of(obj)? {
+        Some(e @ Element::Float128(_)) if dtype.is_time() => guard(py, "array", || {
+            e.to_array(DType::F128)?.astype(dtype)?.element(&[])
+        })?,
         Some(e) => e,
         None if dtype.is_time() && obj.is_none() => Element::Str("NaT".into()),
         None => {

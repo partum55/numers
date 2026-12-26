@@ -778,7 +778,7 @@ impl<'a> Table<'a> {
                 }
             }
         }
-        from_leaves(crate::ma::mask_dtype(dtype)?, &masks)
+        from_leaves(crate::structured::mask_dtype(dtype)?, &masks)
     }
 
     /// The table and its mask for `dtype: None`, on all rows: NumPy reads the type off the rows

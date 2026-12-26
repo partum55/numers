@@ -1645,6 +1645,27 @@ pub(crate) fn text(record: &Array) -> Result<String> {
     Ok(format!("({}{comma})", parts.join(", ")))
 }
 
+/// The dtype of the mask of an array of `dtype` (`numpy.ma.make_mask_descr`): `bool`, and for
+/// records a `bool` in place of every element of every field.
+///
+/// ```
+/// use numers::{DType, structured::mask_dtype};
+///
+/// let d = mask_dtype(DType::parse("i4,(2,)f8")?)?;
+/// assert_eq!(d.to_string(), "[('f0', '?'), ('f1', '?', (2,))]");
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn mask_dtype(dtype: DType) -> Result<DType> {
+    let Some(layout) = dtype.fields() else {
+        return Ok(DType::Bool);
+    };
+    let mut fields = layout.fields().to_vec();
+    for f in &mut fields {
+        f.dtype = mask_dtype(f.dtype)?;
+    }
+    StructLayout::packed(fields, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -477,6 +477,7 @@ impl std::ops::Add for Wide {
 
 impl std::ops::Sub for Wide {
     type Output = Wide;
+    #[allow(clippy::suspicious_arithmetic_impl)] // the sum with the sign of `other` turned
     fn sub(self, other: Wide) -> Wide {
         self + other.signed(true)
     }

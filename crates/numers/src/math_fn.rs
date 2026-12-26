@@ -1820,7 +1820,7 @@ pub fn cov(
     aweights: Option<&[f64]>,
     dtype: Option<DType>,
 ) -> Result<Array> {
-    let quad = |d: Option<DType>| d.map_or(true, |d| d == DType::F128);
+    let quad = |d: Option<DType>| d.is_none_or(|d| d == DType::F128);
     if quad(dtype) && (dtype.is_some() || float128_fn::any(&[m, y.unwrap_or(m)])) {
         return float128_fn::cov(m, y, rowvar, ddof, fweights, aweights);
     }
@@ -1843,7 +1843,7 @@ pub fn cov(
 
 /// Pearson product-moment correlation coefficients (`numpy.corrcoef`).
 pub fn corrcoef(x: &Array, y: Option<&Array>, rowvar: bool, dtype: Option<DType>) -> Result<Array> {
-    let quad = |d: Option<DType>| d.map_or(true, |d| d == DType::F128);
+    let quad = |d: Option<DType>| d.is_none_or(|d| d == DType::F128);
     if quad(dtype) && (dtype.is_some() || float128_fn::any(&[x, y.unwrap_or(x)])) {
         return float128_fn::corrcoef(x, y, rowvar);
     }

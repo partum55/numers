@@ -97,7 +97,7 @@ def two(gen):
 INT_UFUNCS = {"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_count", "invert", "gcd", "lcm", "left_shift",
               "right_shift"}
 BOOL_UFUNCS = {"logical_and", "logical_or", "logical_xor", "logical_not"}
-OWN_INPUTS = {"ldexp", "matvec", "vecmat"}  # ufuncs that take no two float arrays alike: timed with their own cases
+OWN_INPUTS = {"isnat", "ldexp", "matvec", "vecmat"}  # ufuncs that take no float arrays alike: timed with their own cases
 
 
 def ufunc_inputs(name, nin):

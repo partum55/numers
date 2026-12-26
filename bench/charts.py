@@ -160,6 +160,8 @@ def bars_chart(results, t, machine):
     W, row_h, left, right, top = 820, 26, 230, 760, 100
     H = top + row_h * len(rows) + 58
     lo, hi = log2_domain([v for _, v in rows if v])
+    if math.log2(min(v for _, v in rows if v)) - lo < 0.5:  # room for the number left of the longest bar
+        lo -= 1
     x = lambda v: left + (math.log2(v) - lo) / (hi - lo) * (right - left)
     bottom = top + row_h * len(rows)
     timed = [v for _, v in rows if v]
@@ -221,7 +223,7 @@ def tables(results):
                 f"median was kept. Geometric means of all but the float128 group: {scores}."), ""]
     out += [("Each cell is NumPy's median time divided by numers' on the same data; above 1× numers is faster. "
             "Each result was checked against NumPy before it was timed. Inputs are float64 in [0.05, 0.95) "
-            "unless the name says otherwise (`i` int64, `m` bool, `z` complex128, `s` and `t` strings of up to 8 digits, `q` and `p` in the float128 group float128, `A` a square matrix)."), ""]
+            "unless the name says otherwise (`i` int64, `m` bool, `z` complex128, `s` and `t` strings of up to 8 digits, `A` a square matrix; `q`, `p`, `Q` and `P` in the float128 group are float128)."), ""]
     rows = results["results"]
     for group in dict.fromkeys(r["group"] for r in rows):
         g = [r for r in rows if r["group"] == group]

@@ -5,3 +5,5 @@ __pycache__/
 .hypothesis/
 .pytest_cache/
 tests/example_run/
+.claude/worktrees/
+.claude/settings.local.json

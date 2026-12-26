@@ -1,10 +1,11 @@
 name: CI
 
-# Only for changes that can break something: not for the README, docs or benchmarks.
+# Only for changes that can break something: not for the README, docs or benchmarks. A pull request always starts
+# the workflow, because "CI passed" is a required check of main, and `changes` skips the work when there is none.
 on:
   push:
     branches: [main]
-    paths: &code
+    paths: # the same list as in `changes`
       - "crates/**"
       - "python/**"
       - "tests/**"
@@ -12,7 +13,6 @@ on:
       - "pyproject.toml"
       - ".github/workflows/**"
   pull_request:
-    paths: *code
   workflow_dispatch:
 
 permissions:
@@ -23,7 +23,28 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }} # every commit on main gets checked
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      code: ${{ steps.code.outputs.code }}
+    steps:
+      - id: code
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          code=true
+          if [ -n "$PR" ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)')
+            grep -qE '^(crates/|python/|tests/|Cargo\.|pyproject\.toml$|\.github/workflows/)' <<< "$files" || code=false
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   rust:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +79,8 @@ jobs:
   # A program with Cargo's default release profile (ThinLTO over 16 code units) must build on an
   # ordinary machine: with rustc 1.101 one change of the radix sorts made it need more than 13 GB.
   downstream-memory:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -78,6 +101,8 @@ jobs:
 
   # Undefined behaviour in the storage that arrays share, which views and exports lean on.
   miri:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -88,6 +113,8 @@ jobs:
 
   # THIRD_PARTY_DEPENDENCIES.md, which ships in the wheels, follows Cargo.lock.
   licenses:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -98,6 +125,8 @@ jobs:
       - run: python3 tools/third_party.py --dependencies && git diff --exit-code THIRD_PARTY_DEPENDENCIES.md
 
   msrv:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -107,6 +136,8 @@ jobs:
 
   # One abi3 wheel per platform serves Python 3.12 and every later version. A release publishes those built on main.
   wheels:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -139,6 +170,8 @@ jobs:
           path: dist
 
   sdist:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -166,6 +199,8 @@ jobs:
 
   # The Python layer, built in place and tested against NumPy.
   python:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -189,3 +224,15 @@ jobs:
       - run: .venv/bin/maturin develop --release -m crates/numers-pyo3-test/Cargo.toml
       - name: Tests
         run: .venv/bin/python -m pytest -q -p no:cacheprovider tests
+
+  # The one check that main requires. A skipped job counts as passed on GitHub, so this looks at every result itself.
+  passed:
+    name: CI passed
+    needs: [changes, rust, downstream-memory, miri, licenses, msrv, wheels, sdist, sdist-install, python]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '.changes.outputs.code as $code | all(.[]; .result == "success" or (.result == "skipped" and $code == "false"))' <<< "$NEEDS"

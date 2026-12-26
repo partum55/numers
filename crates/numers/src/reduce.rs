@@ -684,6 +684,16 @@ fn reduce_cast_dtype(
                 dtype,
             )
         }
+        // Computed as complex numbers, and the real result given as one.
+        Var | Std if dtype.is_complex() => {
+            let bare = ReduceOptions {
+                dtype: None,
+                out: None,
+                ..opts.dup()
+            };
+            let r = reduce_inner(&a.astype(dtype)?, what, axes, bare, real_of(dtype))?;
+            write_out_or_return(r.astype(dtype)?, opts.out(), what)
+        }
         Var | Std | Norm if matches!(dtype, DType::F32 | DType::F64) => {
             let target_in = if a.dtype().is_complex() {
                 if dtype == DType::F32 {
@@ -3439,6 +3449,15 @@ fn nan_reduce_opts(
     use crate::ufunc::Ufunc;
     let plain = opts.dtype.is_none() && opts.initial.is_none() && opts.where_.is_none();
     let has_nan = a.dtype().is_float() || a.dtype().is_complex();
+    let inexact = |d: DType| d.is_float() || d.is_complex();
+    if matches!(what, NanOp::Mean | NanOp::Var | NanOp::Std)
+        && has_nan
+        && opts.out().is_some_and(|o| !inexact(o.dtype()))
+    {
+        return Err(Error::Type(
+            "If a is inexact, then out must be inexact".into(),
+        ));
+    }
     let r = match what {
         _ if plain => nan_reduce(a, what, axes, opts.keepdims, opts.ddof)?,
         NanOp::Ptp => return Err(Error::InvalidValue),

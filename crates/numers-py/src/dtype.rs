@@ -383,6 +383,16 @@ fn from_ctypes(t: &Bound<'_, PyType>) -> PyResult<Option<(DType, Vec<usize>)>> {
 }
 
 fn not_understood(obj: &Bound<'_, PyAny>) -> PyErr {
+    // The attribute of an instance, not the property of a class that makes one.
+    if let Ok(d) = obj.getattr("dtype")
+        && !d.hasattr("__get__").unwrap_or(false)
+    {
+        return PyValueError::new_err(format!(
+            "Could not convert {} to a NumPy dtype (via `.dtype` value {}).",
+            repr(obj),
+            repr(&d)
+        ));
+    }
     PyTypeError::new_err(format!("data type {} not understood", repr(obj)))
 }
 

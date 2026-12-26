@@ -25,6 +25,22 @@ pub enum EinsumOptimize {
     Optimal,
 }
 
+/// How `einsum` orders its contractions: by a method, or as the caller says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EinsumPlan {
+    /// The method, and how many elements an intermediate may have (`None`: as many as the largest
+    /// operand or the output).
+    Method(EinsumOptimize, Option<u128>),
+    /// Which operands each step contracts; the result goes to the end of the operands.
+    Steps(Vec<Vec<usize>>),
+}
+
+impl From<EinsumOptimize> for EinsumPlan {
+    fn from(method: EinsumOptimize) -> Self {
+        EinsumPlan::Method(method, None)
+    }
+}
+
 /// Contraction path and formatted report from [`einsum_path`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EinsumPath {
@@ -305,38 +321,64 @@ fn intern_char_label(
 }
 
 /// Computes a contraction path and summary report for `spec`, as NumPy's `einsum_path` does.
-pub fn einsum_path(spec: &EinsumSpec, optimize: EinsumOptimize) -> EinsumPath {
+pub fn einsum_path(spec: &EinsumSpec, plan: &EinsumPlan) -> Result<EinsumPath> {
+    let (sets, output) = label_sets(spec);
+    let steps = einsum_steps(spec, plan)?;
+    let report = path_report(spec, &sets, &output, &steps);
+    Ok(EinsumPath { steps, report })
+}
+
+fn label_sets(spec: &EinsumSpec) -> (Vec<Labels>, Labels) {
+    let set = |x: &Vec<usize>| x.iter().copied().collect();
+    (spec.inputs.iter().map(set).collect(), set(&spec.output))
+}
+
+/// The steps of [`einsum_path`].
+pub fn einsum_steps(spec: &EinsumSpec, plan: &EinsumPlan) -> Result<Vec<Vec<usize>>> {
     let n = spec.inputs.len();
-    let sets: Vec<Labels> = spec
-        .inputs
-        .iter()
-        .map(|x| x.iter().copied().collect())
-        .collect();
-    let output: Labels = spec.output.iter().copied().collect();
+    let (method, limit) = match plan {
+        EinsumPlan::Method(method, limit) => (*method, *limit),
+        EinsumPlan::Steps(steps) => {
+            let mut left = n;
+            for step in steps {
+                let distinct: BTreeSet<_> = step.iter().collect();
+                if step.is_empty() || distinct.len() < step.len() || step.iter().any(|&i| i >= left)
+                {
+                    return Err(Error::Value(format!(
+                        "Invalid einsum_path is specified: {step:?} does not name operands of the \
+                         {left} that are left."
+                    )));
+                }
+                left = left + 1 - step.len();
+            }
+            if left != 1 {
+                return Err(Error::Runtime(format!(
+                    "Invalid einsum_path is specified: {} more operands has to be contracted.",
+                    left - 1
+                )));
+            }
+            return Ok(steps.clone());
+        }
+    };
+    // The case of nearly every call needs no sets of labels.
+    if method == EinsumOptimize::None || n <= 2 {
+        return Ok(vec![(0..n).collect()]);
+    }
+    let (sets, output) = label_sets(spec);
     let all: Labels = sets.iter().flatten().copied().collect();
+    if all == output {
+        return Ok(vec![(0..n).collect()]);
+    }
     // The largest operand or output, counting a repeated label each time, bounds intermediates.
-    let limit = spec
-        .inputs
-        .iter()
-        .chain([&spec.output])
-        .map(|x| size_of_labels(x, &spec.dim_sizes))
-        .max()
-        .unwrap_or(1);
-    let steps = if optimize == EinsumOptimize::None || n <= 2 || all == output {
-        vec![(0..n).collect()]
-    } else if optimize == EinsumOptimize::Optimal {
-        optimal_path(sets, &output, &spec.dim_sizes, limit)
-    } else {
-        greedy_path(sets, &output, &spec.dim_sizes, limit)
-    };
-    let naive_flops = estimate_total_flops(&spec.inputs, &spec.dim_sizes);
-    let (opt_flops, largest) = if steps.len() == 1 {
-        (naive_flops, 1)
-    } else {
-        eval_path_cost(spec, &steps)
-    };
-    let report = format_path_report(spec, &steps, naive_flops, opt_flops, largest);
-    EinsumPath { steps, report }
+    let limit = limit.unwrap_or_else(|| {
+        let terms = spec.inputs.iter().chain([&spec.output]);
+        let sizes = terms.map(|x| size_of_labels(x, &spec.dim_sizes));
+        sizes.max().unwrap_or(1)
+    });
+    Ok(match method {
+        EinsumOptimize::Optimal => optimal_path(sets, &output, &spec.dim_sizes, limit),
+        _ => greedy_path(sets, &output, &spec.dim_sizes, limit),
+    })
 }
 
 type Labels = BTreeSet<usize>;
@@ -375,56 +417,6 @@ fn find_contraction(
     let removed = result.len() < contracted.len();
     rest.push(result.clone());
     (result, rest, removed, contracted)
-}
-
-fn estimate_total_flops(inputs: &[Vec<usize>], dim_sizes: &[usize]) -> f64 {
-    let mut all = BTreeSet::new();
-    for inp in inputs {
-        for &id in inp {
-            all.insert(id);
-        }
-    }
-    let prod: f64 = all.into_iter().map(|id| dim_sizes[id] as f64).product();
-    let mult = if inputs.len() > 1 {
-        inputs.len() as f64 - 1.0
-    } else {
-        1.0
-    };
-    prod * mult
-}
-
-fn pair_result_indices(active: &[Vec<usize>], output: &[usize], i: usize, j: usize) -> Vec<usize> {
-    let mut keep: BTreeSet<usize> = BTreeSet::new();
-    for (k, inp) in active.iter().enumerate() {
-        if k != i && k != j {
-            keep.extend(inp.iter().copied());
-        }
-    }
-    keep.extend(output.iter().copied());
-    let mut res = Vec::new();
-    let mut seen = BTreeSet::new();
-    for &id in active[i].iter().chain(active[j].iter()) {
-        if keep.contains(&id) && seen.insert(id) {
-            res.push(id);
-        }
-    }
-    res
-}
-
-fn pair_cost(
-    active: &[Vec<usize>],
-    output: &[usize],
-    dim_sizes: &[usize],
-    i: usize,
-    j: usize,
-) -> (f64, usize, Vec<usize>) {
-    let res = pair_result_indices(active, output, i, j);
-    let mut union: BTreeSet<usize> = BTreeSet::new();
-    union.extend(active[i].iter().copied());
-    union.extend(active[j].iter().copied());
-    let flops: f64 = union.into_iter().map(|id| dim_sizes[id] as f64).product();
-    let size: usize = res.iter().map(|&id| dim_sizes[id]).product();
-    (flops, size, res)
 }
 
 /// A pair that `greedy_path` may contract: its sort key, positions and the operands after it.
@@ -536,43 +528,69 @@ fn optimal_path(
     full.into_iter().min_by_key(|r| r.0).expect("not empty").1
 }
 
-fn eval_path_cost(spec: &EinsumSpec, steps: &[Vec<usize>]) -> (f64, usize) {
-    let mut active = spec.inputs.clone();
-    let mut total = 0.0;
-    let mut largest = 1usize;
-    for step in steps {
-        if step.len() == 2 {
-            let (i, j) = (step[0].min(step[1]), step[0].max(step[1]));
-            let (flops, size, res) = pair_cost(&active, &spec.output, &spec.dim_sizes, i, j);
-            total += flops;
-            largest = largest.max(size);
-            active.remove(j);
-            active.remove(i);
-            active.push(res);
-        }
-    }
-    (total, largest)
+/// A number as Python's `format(x, ".3e")` writes it.
+fn sci(x: f64) -> String {
+    let text = format!("{x:.3e}");
+    let (digits, exp) = text.split_once('e').unwrap_or((&text, "0"));
+    let (sign, exp) = match exp.strip_prefix('-') {
+        Some(e) => ('-', e),
+        None => ('+', exp),
+    };
+    format!("{digits}e{sign}{exp:0>2}")
 }
 
-fn format_path_report(
+/// NumPy's report on a path, word for word. An axis that `...` stands for is a `.`.
+fn path_report(
     spec: &EinsumSpec,
+    sets: &[Labels],
+    output: &Labels,
     steps: &[Vec<usize>],
-    naive_flops: f64,
-    opt_flops: f64,
-    largest: usize,
 ) -> String {
-    let full = format!("{}->{}", spec.input_strs.join(","), spec.output_str);
-    let speedup = if opt_flops > 0.0 {
-        naive_flops / opt_flops
-    } else {
-        1.0
-    };
-    let mut out = format!(
-        "  Complete contraction:  {full}\n     Optimized FLOP count:  {opt_flops:.3e}\n   Theoretical speedup:  {speedup:.3}\n  Largest intermediate:  {:.3e} elements",
-        largest as f64
-    );
-    for (k, step) in steps.iter().enumerate() {
-        out.push_str(&format!("\n  step {k}: {step:?}"));
+    let dims = &spec.dim_sizes;
+    let (mut sets, mut terms) = (sets.to_vec(), spec.input_strs.clone());
+    let all: Labels = sets.iter().flatten().copied().collect();
+    let inner = sets.iter().map(BTreeSet::len).sum::<usize>() > all.len();
+    let naive = flop_count(&all, inner, sets.len(), dims);
+    let (mut cost, mut scaling, mut largest, mut rows) = (1u128, 0, 1, String::new());
+    for (n, step) in steps.iter().enumerate() {
+        let (result, rest, removed, contracted) = find_contraction(step, &sets, output);
+        cost = cost.saturating_add(flop_count(&contracted, removed, step.len(), dims));
+        scaling = scaling.max(contracted.len());
+        largest = largest.max(size_of_labels(&result, dims));
+        sets = rest;
+        let mut at = step.clone();
+        at.sort_unstable_by(|a, b| b.cmp(a));
+        let taken: Vec<String> = at.iter().map(|&i| terms.remove(i)).collect();
+        let made = if n + 1 == steps.len() {
+            spec.output_str.clone()
+        } else {
+            let mut by_size: Vec<_> = result
+                .iter()
+                .map(|&l| (dims[l], spec.label_chars[l]))
+                .collect();
+            by_size.sort_unstable();
+            by_size.into_iter().map(|x| x.1).collect()
+        };
+        let current = format!("{}->{made}", taken.join(","));
+        terms.push(made);
+        let left = format!("{}->{}", terms.join(","), spec.output_str);
+        rows += &format!("\n{:4}    {current:>24} {left:>40}", contracted.len());
     }
-    out
+    let line = "-".repeat(74);
+    format!(
+        "  Complete contraction:  {}->{}\n         Naive scaling:  {}\n     Optimized scaling:  \
+         {scaling}\n      Naive FLOP count:  {}\n  Optimized FLOP count:  {}\n   Theoretical \
+         speedup:  {:.3}\n  Largest intermediate:  {} elements\n{line}\n{:>6} {:>24} \
+         {:>40}\n{line}{rows}",
+        spec.input_strs.join(","),
+        spec.output_str,
+        all.len(),
+        sci(naive as f64),
+        sci(cost as f64),
+        naive as f64 / cost as f64,
+        sci(largest as f64),
+        "scaling",
+        "current",
+        "remaining",
+    )
 }

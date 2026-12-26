@@ -1,9 +1,5 @@
 """Helpers for records (NumPy's ``numpy.lib.recfunctions``), made of the field views, casts, sorts and
-comparisons of the core.
-
-These functions do not make masked arrays yet: where NumPy would mask missing fields (``usemask=True`` and
-arrays of different lengths or fields) this raises ``NotImplementedError``; pass ``usemask=False`` to get NumPy's
-fill values. Where nothing is missing the result is a plain array."""
+comparisons of the core. With ``usemask`` the missing fields are masked, else they hold the fill values."""
 
 import itertools as _itertools
 
@@ -20,38 +16,30 @@ __all__ = ["append_fields", "apply_along_fields", "assign_fields_by_name", "drop
            "repack_fields", "require_fields", "stack_arrays", "structured_to_unstructured",
            "unstructured_to_structured"]
 
-# What NumPy's masked arrays put in masked fields when filled.
-_FILL = {"b": True, "i": 999999, "u": 999999, "f": 1.0e20, "c": 1.0e20 + 0j, "S": b"N/A", "U": "N/A",
-         "M": "NaT", "m": "NaT"}
-
-
 def _asarray(a):
     return a if isinstance(a, _n.Array) else _n._asarray(a, None, None)
 
 
-def _masked_all(shape, dtype):
-    """An array with NumPy's fill value in every field: ``ma.filled(ma.masked_all(shape, dtype))``."""
-    out = _n.empty(shape, dtype)
-    _fill(out)
-    return out
+def _ma():
+    from .. import ma  # loaded with the first call that needs it
+    return ma
 
 
-def _fill(a):
-    if a.dtype.names is None:
-        a[...] = _n._asarray(_FILL.get(a.dtype.kind, b"???"), None, None).astype(a.dtype)
-        return
-    for name in a.dtype.names:
-        sub = a[name]
-        _fill(sub)
-        a[name] = sub
-
-
-def _no_mask(what):
-    raise NotImplementedError(f"{what} does not make masked arrays yet: call it with usemask=False")
-
-
-def _fix_output(output, asrecarray=False):
+def _fix_output(output, usemask=True, asrecarray=False):
+    ma = _ma()
+    if usemask and isinstance(output, ma.MaskedArray):
+        return output.view(ma.mrecords.MaskedRecords) if asrecarray else output
+    output = ma.filled(output)
     return _rec._wrap(_rec.recarray, output) if asrecarray else output
+
+
+def _fix_defaults(output, defaults=None):
+    """Puts ``defaults``, by field, under the mask and among the fill values."""
+    for name, v in (defaults or {}).items():
+        if name in output.dtype.names:
+            output.fill_value[name] = v
+            output.data[name][output.mask[name]] = v
+    return output
 
 
 def recursive_fill_fields(input, output):
@@ -147,7 +135,9 @@ def get_fieldstructure(adtype, lastname=None, parents=None):
 
 
 def merge_arrays(seqarrays, fill_value=-1, flatten=False, usemask=False, asrecarray=False):
-    """The records of several arrays side by side, the shorter ones padded with ``fill_value``."""
+    """The records of several arrays side by side, the shorter ones padded with ``fill_value`` (and masked there
+    with ``usemask``)."""
+    ma = _ma()
     if isinstance(seqarrays, (_n.Array, _void)):
         seqarrays = (seqarrays,)
     seqarrays = [_asarray(a).ravel() for a in seqarrays]
@@ -155,23 +145,26 @@ def merge_arrays(seqarrays, fill_value=-1, flatten=False, usemask=False, asrecar
         a = seqarrays[0]
         dtype = a.dtype if a.dtype.names is not None else _n.dtype([("", a.dtype)])
         if not flatten or _zip_dtype((a,), flatten=True) == dtype:
-            return _fix_output(a.view(dtype), asrecarray)
-    sizes = [a.size for a in seqarrays]
-    longest = max(sizes)
-    if usemask and min(sizes) < longest:
-        _no_mask("merge_arrays")
+            out = a.view(dtype, ma.MaskedArray) if usemask else ma.getdata(a).view(dtype)
+            return _fix_output(out, usemask, asrecarray)
+    longest = max(a.size for a in seqarrays)
     newdtype = _zip_dtype(seqarrays, flatten=flatten)
     out = _n.empty(longest, newdtype)
+    mask = _n.ones(longest, ma.make_mask_descr(newdtype)) if usemask else None
     names = iter(newdtype.names)
-    for a, size in zip(seqarrays, sizes):
-        for value in _zip_parts(a, flatten)[1]:
+    for a in seqarrays:
+        size = a.size
+        masks = _zip_parts(ma.getmaskarray(a), flatten)[1] if usemask else None
+        for k, value in enumerate(_zip_parts(ma.getdata(a), flatten)[1]):
             name = next(names)
             out[name][:size] = value
+            if usemask:
+                mask[name][:size] = masks[k]
             if size < longest:
                 rest = out[name][size:]
                 rest[...] = _n._asarray(fill_value, None, None).astype(rest.dtype)
                 out[name][size:] = rest
-    return _fix_output(out, asrecarray)
+    return _fix_output(ma.array(out, mask=mask) if usemask else out, usemask, asrecarray)
 
 
 def drop_fields(base, drop_names, usemask=True, asrecarray=False):
@@ -194,7 +187,7 @@ def drop_fields(base, drop_names, usemask=True, asrecarray=False):
 
     newdtype = _drop_descr(base.dtype)
     output = recursive_fill_fields(base, _n.empty(base.shape, newdtype))
-    return _fix_output(output, asrecarray)
+    return _fix_output(output, usemask, asrecarray)
 
 
 def _keep_fields(base, keep_names):
@@ -236,16 +229,18 @@ def append_fields(base, names, data, dtypes=None, fill_value=-1, usemask=True, a
             if len(dtypes) != 1:
                 raise ValueError("The dtypes argument must be None, a dtype, or a list.")
             dtypes = dtypes * len(data)
-        data = [_n._asarray(a, d, None) for a, d in zip(data, dtypes)]
-    base = merge_arrays(base, fill_value=fill_value)
-    sizes = [len(base)] + [a.size for a in data]
-    if usemask and min(sizes) < max(sizes):
-        _no_mask("append_fields")
-    output = _masked_all(max(sizes), _get_fieldspec(base.dtype) + list(zip(names, dtypes)))
-    output = recursive_fill_fields(base, output)
+        data = [_asarray(a).astype(d, copy=False) for a, d in zip(data, dtypes)]
+    base = merge_arrays(base, usemask=usemask, fill_value=fill_value)
+    sizes = [a.size for a in data]
+    fields = _get_fieldspec(base.dtype) + list(zip(names, dtypes))
+    output = recursive_fill_fields(base, _ma().masked_all(max(len(base), *sizes), fields))
     for n, a in zip(names, data):
         output[n][:a.size] = a.ravel()
-    return _fix_output(output, asrecarray)
+        if a.size < max(sizes):  # the new fields are merged first, which pads them
+            output.data[n][a.size:max(sizes)] = fill_value
+            if not usemask:
+                output.mask[n][a.size:max(sizes)] = False
+    return _fix_output(output, usemask, asrecarray)
 
 
 def rec_append_fields(base, names, data, dtypes=None):
@@ -300,14 +295,18 @@ def structured_to_unstructured(arr, dtype=None, copy=False, casting="unsafe"):
         raise ValueError("arr must be a structured array")
     view = None if copy else arr._unstructured_view()
     if view is not None and (dtype is None or _n.dtype(dtype) == view.dtype):
-        return view
+        return _as_records(arr, view)
     fields = _leaf_dtypes(arr.dtype)
     if not fields:
         if dtype is None:
             raise ValueError("arr has no fields. Unable to guess dtype")
         raise NotImplementedError("arr with no fields is not supported")
     out_dtype = _result_type(*[d for d, _ in fields]) if dtype is None else _n.dtype(dtype)
-    return _concatenate([c.astype(out_dtype, casting=casting) for c in _leaf_columns(arr)], axis=-1)
+    return _as_records(arr, _concatenate([c.astype(out_dtype, casting=casting) for c in _leaf_columns(arr)], axis=-1))
+
+
+def _as_records(arr, out):
+    return _rec._wrap(type(arr), out) if isinstance(arr, _rec.recarray) else out
 
 
 def unstructured_to_structured(arr, dtype=None, names=None, align=False, copy=False, casting="unsafe"):
@@ -406,28 +405,25 @@ def stack_arrays(arrays, defaults=None, usemask=True, asrecarray=False, autoconv
             elif fdtype != cdtype:
                 raise TypeError(f"Incompatible type '{cdtype}' <> '{fdtype}'")
     if len(newdescr) == 1:
-        return _fix_output(_concatenate(seqarrays), asrecarray)
-    output = _masked_all((sum(nrecords),), newdescr)
-    starts = list(_itertools.accumulate([0] + nrecords))
-    missing = False
-    for k, (a, i, j) in enumerate(zip(seqarrays, starts[:-1], starts[1:])):
-        if a.dtype.names is None:
-            output[f"f{k}"][i:j] = a
-            missing = True
-            continue
-        for name in a.dtype.names:
-            output[name][i:j] = a[name]
-        missing |= len(a.dtype.names) < len(output.dtype.names)
-        for name, v in (defaults or {}).items():
-            if name in output.dtype.names and name not in a.dtype.names:
-                output[name][i:j] = v
-    if usemask and missing:
-        _no_mask("stack_arrays")
-    return _fix_output(output, asrecarray)
+        output = _ma().concatenate(seqarrays)
+    else:
+        output = _ma().masked_all((sum(nrecords),), newdescr)
+        starts = list(_itertools.accumulate([0] + nrecords))
+        seen = set()
+        for a, i, j in zip(seqarrays, starts[:-1], starts[1:]):
+            if a.dtype.names is None:
+                output[f"f{len(seen)}"][i:j] = a
+                continue
+            for name in a.dtype.names:
+                output[name][i:j] = a[name]
+                seen.add(name)
+    return _fix_output(_fix_defaults(output, defaults), usemask, asrecarray)
 
 
 def find_duplicates(a, key=None, ignoremask=True, return_index=False):
-    """The records of ``a`` that occur more than once (by the field ``key`` if given), sorted."""
+    """The records of ``a`` that occur more than once (by the field ``key`` if given), sorted.
+
+    Masked ones do not count, unless ``ignoremask`` is false."""
     a = _asarray(a).ravel()
     fields = get_fieldstructure(a.dtype)
     base = a
@@ -437,7 +433,12 @@ def find_duplicates(a, key=None, ignoremask=True, return_index=False):
         base = base[key]
     sortidx = base.argsort()
     sortedbase = base[sortidx]
-    flag = _concatenate(([False], sortedbase[:-1] == sortedbase[1:]))
+    ma = _ma()
+    values = ma.filled(sortedbase)
+    flag = values[:-1] == values[1:]
+    if ignoremask and isinstance(sortedbase, ma.MaskedArray):
+        flag[sortedbase.recordmask[1:]] = False
+    flag = _concatenate(([False], flag))
     flag[:-1] = flag[:-1] | flag[1:]
     duplicates = a[sortidx][flag]
     if return_index:
@@ -468,10 +469,11 @@ def join_by(key, r1, r2, jointype="inner", r1postfix="1", r2postfix="2", default
         raise ValueError("r1 and r2 contain common names, r1postfix and r2postfix can't both be empty")
     key1 = [n for n in r1names if n in key]
     r1k, r2k = _keep_fields(r1, key1), _keep_fields(r2, key1)
-    aux = _concatenate((r1k, r2k))
+    ma = _ma()
+    aux = ma.concatenate((r1k, r2k))
     idx_sort = aux.argsort(order=key)
     aux = aux[idx_sort]
-    flag_in = _concatenate(([False], aux[1:] == aux[:-1]))
+    flag_in = ma.filled(ma.concatenate(([False], aux[1:] == aux[:-1])), False)
     flag_in[:-1] = flag_in[1:] | flag_in[:-1]
     idx_in = idx_sort[flag_in]
     idx_1 = idx_in[idx_in < nb1]
@@ -485,8 +487,6 @@ def join_by(key, r1, r2, jointype="inner", r1postfix="1", r2postfix="2", default
         if jointype == "outer":
             idx_2 = _concatenate((idx_2, idx_out[idx_out >= nb1] - nb1))
             r2spc = len(idx_2) - r2cmn
-    if usemask and (r1spc or r2spc or r1cmn != r2cmn):
-        _no_mask("join_by")
     s1, s2 = r1[idx_1], r2[idx_2]
     ndtype = _get_fieldspec(r1k.dtype)
     for fname, fdtype in _get_fieldspec(r1.dtype):
@@ -505,9 +505,8 @@ def join_by(key, r1, r2, jointype="inner", r1postfix="1", r2postfix="2", default
             ndtype[i:i + 1] = [(fname + r1postfix, cdtype), (fname + r2postfix, fdtype)]
     ndtype = _n.dtype(ndtype)
     cmn = max(r1cmn, r2cmn)
-    output = _masked_all((cmn + r1spc + r2spc,), ndtype)
+    output = ma.masked_all((cmn + r1spc + r2spc,), ndtype)
     names = output.dtype.names
-    filled = {}
     for f in r1names:
         selected = s1[f]
         if f not in names or (f in r2names and not r2postfix and f not in key):
@@ -516,26 +515,16 @@ def join_by(key, r1, r2, jointype="inner", r1postfix="1", r2postfix="2", default
         current[:r1cmn] = selected[:r1cmn]
         if jointype in ("outer", "leftouter"):
             current[cmn:cmn + r1spc] = selected[r1cmn:]
-        filled.setdefault(f, []).append((0, r1cmn))
-        filled[f].append((cmn, cmn + r1spc))
     for f in r2names:
         selected = s2[f]
         if f not in names or (f in r1names and not r1postfix and f not in key):
             f += r2postfix
         current = output[f]
         current[:r2cmn] = selected[:r2cmn]
-        filled.setdefault(f, []).append((0, r2cmn))
         if jointype == "outer" and r2spc:
             current[len(output) - r2spc:] = selected[r2cmn:]
-            filled[f].append((len(output) - r2spc, len(output)))
-    for name, v in (defaults or {}).items():
-        if name in names:
-            hole = _n.ones(len(output), "?")
-            for i, j in filled.get(name, []):
-                hole[i:j] = False
-            output[name][hole] = v
     output.sort(order=key)
-    return _fix_output(output, asrecarray)
+    return _fix_output(_fix_defaults(output, defaults), usemask, asrecarray)
 
 
 def rec_join(key, r1, r2, jointype="inner", r1postfix="1", r2postfix="2", defaults=None):

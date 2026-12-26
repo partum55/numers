@@ -131,10 +131,10 @@ pub(crate) fn ravel_c(a: &Array) -> Result<Array> {
 }
 
 fn read_indices_i64(a: &Array) -> Result<Vec<i64>> {
-    if !is_index_dtype(a.dtype()) {
+    if !a.dtype().is_integer() {
         return Err(Error::dtype("only int indices permitted"));
     }
-    // Every index dtype casts to int64 exactly: one cast and copy, not a scalar per element.
+    // An uint64 past int64 turns negative, out of bounds as it was. Else one exact cast and copy, not a scalar per element.
     a.astype(DType::I64)?
         .to_vec::<i64>()
         .ok_or(Error::InvalidValue)
@@ -982,6 +982,7 @@ fn number_bytes(a: &Array) -> Result<Array> {
 /// # Ok::<(), numers::Error>(())
 /// ```
 pub fn byteswap(a: &Array) -> Result<Array> {
+    let a = &a.with_width()?;
     if matches!(a.dtype(), DType::Bytes(_) | DType::Opaque { .. }) {
         return a.try_copy_with(CopyOrder::K); // single bytes have no order
     }

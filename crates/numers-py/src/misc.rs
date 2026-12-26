@@ -2,9 +2,9 @@
 //! (`result_type`, `can_cast`, `promote_types`, `isdtype`).
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt, PyType};
+use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt, PyString, PyType};
 
 use numers::misc::{self, FloatPos, FloatSci, Kind, Trim};
 use numers::{Array, Casting, DType, testing};
@@ -63,7 +63,12 @@ pub fn _assert(
             }
         }
     };
-    Ok(r.err().map(|e| e.to_string()))
+    let Err(d) = r else { return Ok(None) };
+    let why = d.reason.to_string();
+    if why.starts_with("Cannot compare structured") {
+        return Err(PyTypeError::new_err(why)); // as NumPy: they do not compare at all
+    }
+    Ok(Some(d.to_string()))
 }
 
 /// The places of `assert_array_compare` that pass any comparison (matching NaNs and infinities), or
@@ -126,6 +131,40 @@ fn trim(t: &str) -> PyResult<Trim> {
     })
 }
 
+/// Refuses the numbers of digits that NumPy, which reads them as C ints, does.
+fn fits(digits: [Option<usize>; 4]) -> PyResult<()> {
+    match digits.into_iter().flatten().max() {
+        Some(n) if i32::try_from(n).is_err() => Err(PyOverflowError::new_err(
+            "Python int too large to convert to C int",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The number that `format_float_*` writes: a real one, or a 0-d array of it.
+fn real_number(x: &Obj<'_>) -> PyResult<numers::Scalar> {
+    let element = match x.cast::<PyArray>() {
+        Ok(a) => {
+            let a = a.borrow();
+            if a.inner.ndim() > 0 {
+                return Err(PyTypeError::new_err(
+                    "only 0-dimensional arrays can be converted to Python scalars",
+                ));
+            }
+            a.inner.get_scalar(&[]).ok()
+        }
+        Err(_) => infer(x)?,
+    };
+    let s = element.ok_or_else(|| {
+        let kind = x.get_type();
+        PyTypeError::new_err(format!("must be real number, not {kind}"))
+    })?;
+    Ok(match s.dtype() {
+        d if d.is_integer() || d == DType::Bool => numers::Scalar::F64(s.to_f64().unwrap_or(0.0)),
+        _ => s,
+    })
+}
+
 /// The text of a float in positional notation.
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.format_float_positional.html
@@ -144,7 +183,8 @@ pub fn format_float_positional(
     pad_right: Option<usize>,
     min_digits: Option<usize>,
 ) -> PyResult<String> {
-    let s = infer(x)?.ok_or_else(|| PyValueError::new_err("x must be a number"))?;
+    let s = real_number(x)?;
+    fits([precision, pad_left, pad_right, min_digits])?;
     let o = FloatPos {
         precision,
         unique,
@@ -177,7 +217,8 @@ pub fn format_float_scientific(
     exp_digits: Option<usize>,
     min_digits: Option<usize>,
 ) -> PyResult<String> {
-    let s = infer(x)?.ok_or_else(|| PyValueError::new_err("x must be a number"))?;
+    let s = real_number(x)?;
+    fits([precision, pad_left, exp_digits, min_digits])?;
     let o = FloatSci {
         precision,
         unique,
@@ -218,9 +259,22 @@ pub fn _isdtype(
     dtype: &Obj<'_>,
     #[pyo3(from_py_with = sized)] kinds: Vec<Bound<'_, PyAny>>,
 ) -> PyResult<bool> {
+    let is_dtype = |o: &Obj<'_>| o.is_instance_of::<PyDType>() || o.is_instance_of::<PyType>();
+    if !is_dtype(dtype) {
+        return Err(PyTypeError::new_err(format!(
+            "dtype argument must be a NumPy dtype, but it is a {}.",
+            dtype.get_type().str()?
+        )));
+    }
     let d = dtype_arg(dtype)?;
     let mut ks = Vec::with_capacity(kinds.len());
     for k in &kinds {
+        if !is_dtype(k) && !k.is_instance_of::<PyString>() {
+            return Err(PyTypeError::new_err(format!(
+                "kind argument must be comprised of NumPy dtypes or strings only, but is a {}.",
+                k.get_type().str()?
+            )));
+        }
         ks.push(match k.extract::<String>().as_deref() {
             Ok("bool") => Kind::Bool,
             Ok("signed integer") => Kind::SignedInteger,
@@ -229,6 +283,12 @@ pub fn _isdtype(
             Ok("real floating") => Kind::RealFloating,
             Ok("complex floating") => Kind::ComplexFloating,
             Ok("numeric") => Kind::Numeric,
+            Ok(_) => {
+                return Err(PyValueError::new_err(format!(
+                    "kind argument is a string, but {} is not a known kind name.",
+                    k.repr()?
+                )));
+            }
             _ => Kind::Exact(to_dtype(k)?),
         });
     }
@@ -241,7 +301,9 @@ pub fn promote_types<'py>(type1: &Obj<'py>, type2: &Obj<'py>) -> PyResult<Bound<
     if type1.is(type2)
         && let Ok(d) = type1.cast::<PyDType>()
     {
-        if d.get().0.is_native() {
+        // Records come out packed, so only a packed one stays itself.
+        let packed = |a: DType| numers::promote_types(a, a).is_ok_and(|p| p == a);
+        if d.get().0.is_native() && (d.get().0.fields().is_none() || packed(d.get().0)) {
             return Ok(d.clone());
         }
         // NumPy keeps the metadata of byte-swapped strings only.
@@ -352,7 +414,6 @@ pub fn from_dlpack<'py>(
     Ok(PyArray {
         inner: crate::ffi::from_dlpack_capsule(&capsule)?,
         base: Some(capsule.unbind()),
-        writeback: None,
     })
 }
 

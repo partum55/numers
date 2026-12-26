@@ -49,7 +49,7 @@ def test_not_zeroed(dtype, like):
     """The point of it: the memory is taken as it is."""
     found, like_that = 0, nr.zeros(5000, dtype)
     for _ in range(50):
-        dirty(40_000)
+        dirty(like_that.nbytes)
         x = nr.empty_like(like_that) if like else nr.empty(5000, dtype)
         found += any(x.tobytes())
         del x

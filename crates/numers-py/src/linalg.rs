@@ -1,11 +1,11 @@
 //! Products (`dot`, `einsum`, `tensordot`, ...) and `numers.linalg` on the core.
 #![forbid(unsafe_code)]
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyFloat, PyInt, PyList, PyString, PyTuple};
 
-use numers::linalg::{self as la, EinsumOptimize, MatrixNormOrd, NormOrd, Tolerance};
+use numers::linalg::{self as la, EinsumOptimize, EinsumPlan, MatrixNormOrd, NormOrd, Tolerance};
 use numers::{Array, Casting};
 
 use crate::array::{PyArray, axes_of, result};
@@ -65,6 +65,18 @@ pub fn _product(
         "matmul" => la::matmul(&x, &y),
         _ => la::solve(&x, &y),
     })?;
+    if let ("dot", Some(o)) = (kind, &out) {
+        let o = &o.borrow().inner;
+        if o.dtype() != r.dtype() || o.ndim() != r.ndim() || !o.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "output array is not acceptable (must have the right datatype, number of \
+                 dimensions, and be a C-Array)",
+            ));
+        }
+        if o.shape() != r.shape() {
+            return Err(PyValueError::new_err("output array has wrong dimensions"));
+        }
+    }
     into_out(py, r, out)
 }
 
@@ -139,21 +151,48 @@ pub fn tensordot(
     Ok(Py::new(py, PyArray::new(r))?.into_any())
 }
 
-fn optimize_of(o: Option<&Obj<'_>>) -> PyResult<EinsumOptimize> {
-    Ok(match o {
-        None => EinsumOptimize::None,
-        Some(o) if o.cast::<PyString>().is_ok() => match o.extract::<String>()?.as_str() {
-            "greedy" => EinsumOptimize::Greedy,
-            "optimal" => EinsumOptimize::Optimal,
-            _ => {
-                return Err(PyValueError::new_err(
-                    "einsum: optimize must be 'greedy', 'optimal' or a bool",
-                ));
-            }
+/// `optimize=`: a bool, the name of a method, `(name, limit)`, or `["einsum_path", (0, 1), ...]`.
+fn optimize_of(o: Option<&Obj<'_>>, usual: EinsumOptimize) -> PyResult<EinsumPlan> {
+    let method = |o: &Obj<'_>| match &*o.cast::<PyString>()?.to_cow()? {
+        "greedy" => Ok(EinsumOptimize::Greedy),
+        "optimal" => Ok(EinsumOptimize::Optimal),
+        other => Err(PyKeyError::new_err((
+            "Path name %s not found",
+            other.to_string(),
+        ))),
+    };
+    let Some(o) = o else {
+        return Ok(usual.into());
+    };
+    if o.is_instance_of::<PyString>() {
+        return Ok(method(o)?.into());
+    }
+    let parts: Vec<Obj<'_>> = match o.cast::<PyTuple>() {
+        Ok(t) => t.iter().collect(),
+        Err(_) => match o.cast::<PyList>() {
+            Ok(l) => l.iter().collect(),
+            Err(_) if o.is_truthy()? => return Ok(EinsumOptimize::Greedy.into()),
+            Err(_) => return Ok(EinsumOptimize::None.into()),
         },
-        Some(o) if o.is_truthy()? => EinsumOptimize::Greedy,
-        Some(_) => EinsumOptimize::None,
-    })
+    };
+    match parts.as_slice() {
+        [first, steps @ ..] if first.eq("einsum_path")? => {
+            let steps = steps.iter().map(sized::<Vec<usize>>);
+            Ok(EinsumPlan::Steps(steps.collect::<PyResult<_>>()?))
+        }
+        [name, limit]
+            if name.is_instance_of::<PyString>()
+                && (limit.is_instance_of::<PyInt>() || limit.is_instance_of::<PyFloat>()) =>
+        {
+            // A limit below 0 keeps everything out, as 0 does.
+            let limit = limit.extract::<f64>()?.max(0.0) as u128;
+            Ok(EinsumPlan::Method(method(name)?, Some(limit)))
+        }
+        _ => Err(PyTypeError::new_err(format!(
+            "Did not understand the path: {}",
+            o.str()?
+        ))),
+    }
 }
 
 /// The subscripts and operands of `einsum`: a string and the operands, or operands that are each
@@ -178,9 +217,10 @@ fn einsum_args<'py>(args: &Bound<'py, PyTuple>) -> PyResult<(String, Vec<Array>)
                 s.push_str("...");
                 continue;
             }
-            let i: usize = l.extract().map_err(|_| {
+            let i: isize = l.extract().map_err(|_| {
                 PyTypeError::new_err("each subscript must be either an integer or an ellipsis")
             })?;
+            let i = usize::try_from(i).unwrap_or(usize::MAX);
             let letters = (b'A'..=b'Z').chain(b'a'..=b'z');
             s.push(letters.map(char::from).nth(i).ok_or_else(|| {
                 PyValueError::new_err("subscript is not within the valid range [0, 52)")
@@ -220,7 +260,7 @@ pub fn einsum(
     let (dtype, order, opt) = (
         dtype_opt(dtype)?,
         parse_order(Some(order))?,
-        optimize_of(optimize)?,
+        optimize_of(optimize, EinsumOptimize::None)?,
     );
     let rule = Casting::parse(casting).map_err(|_| {
         PyValueError::new_err(
@@ -230,6 +270,15 @@ pub fn einsum(
     let r = guard(py, "einsum", || {
         la::einsum(&subscripts, &refs, opt, order, dtype, rule)
     })?;
+    // A view of the only operand has it for its base.
+    if let ([a], None) = (&refs[..], &out)
+        && a.shares_storage(&r)
+    {
+        let given = operands.iter().find_map(|o| o.cast_into::<PyArray>().ok());
+        if let Some(given) = given {
+            return Ok(PyArray::wrap_view(&given, r)?.into_any());
+        }
+    }
     into_out(py, r, out)
 }
 
@@ -243,10 +292,7 @@ pub fn einsum_path(
 ) -> PyResult<Py<PyAny>> {
     let (subscripts, ops) = einsum_args(operands)?;
     let shapes: Vec<&[usize]> = ops.iter().map(Array::shape).collect();
-    let opt = match optimize {
-        None => EinsumOptimize::Greedy,
-        o => optimize_of(o)?,
-    };
+    let opt = optimize_of(optimize, EinsumOptimize::Greedy)?;
     let p = guard(py, "einsum_path", || {
         la::einsum_path(&subscripts, &shapes, opt)
     })?;

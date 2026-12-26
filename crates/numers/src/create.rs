@@ -332,7 +332,7 @@ pub(crate) fn fill_scalar_in_place(dst: &Array, value: Scalar) -> Result<()> {
 
 /// Safely copies `src` into `dst` (which must have the same dtype and broadcastable shape).
 pub(crate) fn copy_same_dtype(dst: &Array, src: &Array) -> Result<()> {
-    if dst.dtype() != src.dtype() {
+    if dst.dtype().allocated() != src.dtype().allocated() {
         return Err(Error::IncompatibleDType {
             expected: dst.dtype(),
             got: src.dtype(),
@@ -1379,6 +1379,19 @@ fn tri_mask(a: &Array, k: isize, upper: bool) -> Result<Array> {
     }
     let cols = out.shape()[out.ndim() - 1];
     let row_ax = out.ndim() - 2;
+    if !out.dtype().is_numeric() {
+        // Strings, times, records and float128 come from an array of their zeros.
+        let lower = tri(
+            out.shape()[row_ax],
+            Some(cols),
+            k - isize::from(upper),
+            DType::Bool,
+        )?;
+        let zeros = Array::zeros(out.dtype(), out.shape(), Order::C)?;
+        let (to, from) = if upper { (out, zeros) } else { (zeros, out) };
+        crate::manip::copyto(ArrayMut::alias(&to), &from, Casting::No, Some(&lower))?;
+        return Ok(to);
+    }
     let zero = Scalar::zero(out.dtype())?;
     with_item!(out.dtype(), T => {
         let zero_t = scalar_to_item::<T>(zero)?;

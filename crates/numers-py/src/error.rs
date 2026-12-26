@@ -98,7 +98,12 @@ fn capture_as<T: Send>(
     action: ErrAction,
     f: impl FnOnce() -> numers::Result<T> + Send,
 ) -> (numers::Result<T>, Vec<FpEvent>) {
-    let all = || with_errstate(ErrState::all(action), f);
+    let all = || {
+        let out = with_errstate(ErrState::all(action), f);
+        // What was written to the copy of an unaligned field belongs into its records.
+        let settled = numers::structured::settle();
+        out.and_then(|out| settled.map(|()| out))
+    };
     match work < RELEASE_GIL {
         true => capture_events(all),
         false => py.detach(|| capture_events(all)),

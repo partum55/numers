@@ -777,6 +777,15 @@ fn repeat(a: &Array, n: &Input, refuse: &dyn Fn() -> Error) -> Result<Array> {
     from_values(spec, &shape, &found)
 }
 
+/// The different strings of `a` in no promised order, for which a missing one needs no place among
+/// the others: `numpy.unique(a, sorted=False)`.
+pub(crate) fn unique_unsorted(a: &Array) -> Result<Array> {
+    let mut found = values(a)?;
+    found.sort_unstable_by(|x, y| (x.is_none(), x).cmp(&(y.is_none(), y)));
+    found.dedup();
+    from_values(spec_of(a)?, &[found.len()], &found)
+}
+
 fn uncomparable() -> Error {
     Error::value("Cannot compare null that is not a nan-like value")
 }

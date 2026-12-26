@@ -12,7 +12,8 @@ argwhere = _masked_aware(_n.argwhere)
 @_masked_aware
 def unique(ar, return_index=False, return_inverse=False, return_counts=False, axis=None, *, equal_nan=True,
            sorted=True):
-    values, index, inverse, counts = _n._unique(ar, return_index, return_inverse, return_counts, equal_nan, axis)
+    values, index, inverse, counts = _n._unique(ar, return_index, return_inverse, return_counts, equal_nan, axis,
+                                                sorted)
     extra = [x for x, want in ((index, return_index), (inverse, return_inverse), (counts, return_counts)) if want]
     return (values, *extra) if extra else values
 
@@ -79,7 +80,7 @@ def place(arr, mask, vals):
     _n.place(arr, mask, vals)
 
 
-def putmask(a, mask, values):
+def putmask(a, /, mask, values):
     _n.putmask(a, mask, values)
 
 

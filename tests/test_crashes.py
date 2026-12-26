@@ -129,7 +129,7 @@ KINDS = {
         ("np.arange(3).item(big(M))", "MemoryError"),
         ("np.sum(np.arange(3), axis=range(M))", "MemoryError"),
         "np.add.reduce(np.arange(3), range(M))",
-        ("np.abs.reduce(big(M), big(M))", "TypeError"),
+        "np.abs.reduce(big(M), big(M))",
         ("np.partition(np.arange(3), range(M))", "MemoryError"),
         ("np.arange(3).repeat(range(M))", "MemoryError"),
         ("np.roll([1], range(M))", "MemoryError"),

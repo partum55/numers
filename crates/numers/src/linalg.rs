@@ -16,10 +16,10 @@ use crate::half::{f16, narrow, widen};
 use crate::kernels::blocked;
 use crate::kernels::decomp::{self, Lu, Qr, Vectors};
 use crate::kernels::element::{Cast, Element, Number, RawBool};
-use crate::kernels::linalg_extra::einsum_path as kernel_einsum_path;
 pub use crate::kernels::linalg_extra::{
-    EinsumOptimize, EinsumPath, EinsumSpec, MatrixNormOrd, parse_subscripts,
+    EinsumOptimize, EinsumPath, EinsumPlan, EinsumSpec, MatrixNormOrd, parse_subscripts,
 };
+use crate::kernels::linalg_extra::{einsum_path as kernel_einsum_path, einsum_steps};
 use crate::kernels::manip::diagonal_layout;
 use crate::kernels::par;
 use crate::layout::shape_text;
@@ -1249,10 +1249,10 @@ pub fn multi_dot(arrays: &[&Array]) -> Result<Array> {
 pub fn einsum_path(
     subscripts: &str,
     shapes: &[&[usize]],
-    optimize: EinsumOptimize,
+    optimize: impl Into<EinsumPlan>,
 ) -> Result<EinsumPath> {
     let spec = parse_subscripts(subscripts, shapes)?;
-    Ok(kernel_einsum_path(&spec, optimize))
+    kernel_einsum_path(&spec, &optimize.into())
 }
 
 fn einsum_keep_order(spec: &EinsumSpec, ops: &[&Array]) -> Vec<usize> {
@@ -1349,8 +1349,10 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
     if axes_to_sum.is_empty() {
         return Ok(a.clone());
     }
-    if a.dtype() == DType::F16 {
-        return sum_axes(&a.astype(DType::F32)?, axes_to_sum)?.astype(DType::F16);
+    if a.dtype().is_float() || a.dtype().is_complex() {
+        // Pairwise, as `sum`: one running total would lose digits.
+        let axes: Vec<isize> = axes_to_sum.iter().map(|&i| i as isize).collect();
+        return Ufunc::Add.reduce(a, Some(&axes), ReduceOptions::default());
     }
     let nd = a.ndim();
     let mut is_sum = vec![false; nd];
@@ -1396,12 +1398,7 @@ fn sum_axes(a: &Array, axes_to_sum: &[usize]) -> Result<Array> {
         DType::U32 => sum_t!(u32, |a: u32, b: u32| a.add(b)),
         DType::I64 => sum_t!(i64, |a: i64, b: i64| a.add(b)),
         DType::U64 => sum_t!(u64, |a: u64, b: u64| a.add(b)),
-        DType::F32 => sum_t!(f32, |a: f32, b: f32| a + b),
-        DType::F64 => sum_t!(f64, |a: f64, b: f64| a + b),
-        DType::C64 => sum_t!(Complex<f32>, |a: Complex<f32>, b: Complex<f32>| a + b),
-        DType::C128 => sum_t!(Complex<f64>, |a: Complex<f64>, b: Complex<f64>| a + b),
-        DType::F16 => unreachable!("summed as f32"),
-        d @ crate::dtype::not_numeric!() => Err(Error::UnsupportedDType {
+        d => Err(Error::UnsupportedDType {
             op: "sum",
             dtype: d,
         }),
@@ -1519,7 +1516,7 @@ fn contract_pair_arrays(
 pub fn einsum_with_spec(
     spec: &EinsumSpec,
     operands: &[&Array],
-    optimize: EinsumOptimize,
+    optimize: &EinsumPlan,
     order: CopyOrder,
     dtype_override: Option<DType>,
     casting: Casting,
@@ -1531,7 +1528,7 @@ pub fn einsum_with_spec(
 fn contract(
     spec: &EinsumSpec,
     operands: &[&Array],
-    optimize: EinsumOptimize,
+    optimize: &EinsumPlan,
     order: CopyOrder,
     dtype_override: Option<DType>,
     casting: Casting,
@@ -1560,7 +1557,7 @@ fn contract(
         None => common_dtype,
     };
 
-    let path = kernel_einsum_path(spec, optimize);
+    let steps = einsum_steps(spec, optimize)?;
     let mut active: Vec<(Array, Vec<usize>)> = Vec::with_capacity(operands.len());
     for (&op, labels) in operands.iter().zip(&spec.inputs) {
         // `casting='unsafe'` may drop imaginary parts.
@@ -1572,7 +1569,7 @@ fn contract(
         active.push(collapse_single_operand(&casted, labels, &spec.dim_sizes)?);
     }
 
-    for step in &path.steps {
+    for step in &steps {
         let mut at = step.clone();
         at.sort_unstable_by(|a, b| b.cmp(a));
         let mut group: Vec<_> = at.iter().map(|&i| active.remove(i)).collect();
@@ -1634,15 +1631,47 @@ fn contract(
     Ok(out)
 }
 
+/// The view of `a` that the subscripts ask for if they sum nothing: its axes reordered, or diagonals.
+fn einsum_view(spec: &EinsumSpec, a: &Array) -> Result<Option<Array>> {
+    let [labels] = &spec.inputs[..] else {
+        return Ok(None);
+    };
+    let mut strides = vec![0isize; spec.output.len()];
+    let mut shape = vec![0usize; spec.output.len()];
+    for (l, (&n, &stride)) in labels.iter().zip(a.shape().iter().zip(a.strides())) {
+        let Some(at) = spec.output.iter().position(|o| o == l) else {
+            return Ok(None);
+        };
+        if n != spec.dim_sizes[*l] {
+            return Ok(None);
+        }
+        shape[at] = n;
+        strides[at] += stride;
+    }
+    if spec.output.iter().any(|l| !labels.contains(l)) {
+        return Ok(None);
+    }
+    a.view(0, &shape, &strides).map(Some)
+}
+
 /// `numpy.einsum`: evaluates Einstein summation from a subscript string over `operands`.
 pub fn einsum(
     subscripts: &str,
     operands: &[&Array],
-    optimize: EinsumOptimize,
+    optimize: impl Into<EinsumPlan>,
     order: CopyOrder,
     dtype_override: Option<DType>,
     casting: Casting,
 ) -> Result<Array> {
+    if let [a] = operands
+        && order == CopyOrder::K
+        && a.dtype().is_numeric()
+        && a.dtype().is_native()
+        && dtype_override.is_none_or(|d| d == a.dtype())
+        && let Some(view) = einsum_view(&parse_subscripts(subscripts, &[a.shape()])?, a)?
+    {
+        return Ok(view);
+    }
     let common = operands
         .iter()
         .try_fold(DType::Bool, |d, a| promote_types(d, a.dtype()));
@@ -1657,7 +1686,14 @@ pub fn einsum(
     }
     let shapes: Vec<&[usize]> = operands.iter().map(|a| a.shape()).collect();
     let spec = parse_subscripts(subscripts, &shapes)?;
-    einsum_with_spec(&spec, operands, optimize, order, dtype_override, casting)
+    einsum_with_spec(
+        &spec,
+        operands,
+        &optimize.into(),
+        order,
+        dtype_override,
+        casting,
+    )
 }
 
 // Norms, Rank, Powers, Diagonal, Trace
@@ -2231,9 +2267,9 @@ fn identity_stack(dtype: DType, batch: &[usize], m: usize) -> Result<Array> {
 /// `numpy.linalg.matrix_power`: raises a square matrix (or stack) to integer power `n`.
 pub fn matrix_power(a: &Array, n: impl Into<i128>) -> Result<Array> {
     let n: i128 = n.into();
-    ensure_numeric(a.dtype())?;
     let nd = a.ndim();
     check_square(a)?;
+    ensure_numeric(a.dtype())?;
     let m = a.shape()[nd - 1];
     let batch = &a.shape()[..nd - 2];
 

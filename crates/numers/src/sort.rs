@@ -1623,6 +1623,19 @@ pub fn unique(
     unique_with(a, opts)
 }
 
+/// `numpy.unique(a, sorted=False)`: the different elements in no promised order. Unlike [`unique`],
+/// it takes `StringDType` arrays with missing strings that have no order.
+pub fn unique_unsorted(a: &Array, equal_nan: bool) -> Result<Array> {
+    if a.dtype().is_vstring() {
+        return crate::vstring::unique_unsorted(a);
+    }
+    let opts = UniqueOptions {
+        equal_nan,
+        ..Default::default()
+    };
+    unique_with(a, opts).map(|r| r.values)
+}
+
 /// `numpy.unique` with all its options. With `axis`, slices are ordered element by element and the
 /// inverse is 1-d; without it, the inverse has the shape of `a`.
 ///

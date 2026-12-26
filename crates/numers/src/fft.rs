@@ -99,7 +99,7 @@ fn resolve_nd_axes_and_s(
         *last = last.saturating_sub(1) * 2;
     }
     if s_resolved.contains(&0) {
-        return Err(Error::InvalidValue);
+        return Err(no_points());
     }
     Ok((s_resolved, axes_resolved))
 }
@@ -248,7 +248,7 @@ fn fft_1d_impl(
     let ax = resolve_axis(axis, a.ndim())?;
     let n = n.unwrap_or(a.shape()[ax]);
     if n == 0 {
-        return Err(Error::InvalidValue);
+        return Err(no_points());
     }
     let x = fft_input(a)?;
     let mut out_shape = a.shape().to_vec();
@@ -284,7 +284,7 @@ fn rfft_1d_impl(
     let ax = resolve_axis(axis, a.ndim())?;
     let n = n.unwrap_or(a.shape()[ax]);
     if n == 0 {
-        return Err(Error::InvalidValue);
+        return Err(no_points());
     }
     let norm = if hermitian { norm.swap() } else { norm };
     let x = fft_input(a)?;
@@ -312,11 +312,11 @@ fn irfft_1d_impl(
     a.dtype().number("irfft")?;
     let ax = resolve_axis(axis, a.ndim())?;
     if a.shape()[ax] == 0 {
-        return Err(Error::InvalidValue);
+        return Err(no_points());
     }
     let n = n.unwrap_or_else(|| a.shape()[ax].saturating_sub(1) * 2);
     if n == 0 {
-        return Err(Error::InvalidValue);
+        return Err(no_points());
     }
     let norm = if hermitian { norm.swap() } else { norm };
     let x = fft_input(a)?;
@@ -460,6 +460,11 @@ pub fn rfftn(a: &Array, s: Option<&[usize]>, axes: Option<&[isize]>, norm: Norm)
 /// `numpy.fft.irfftn`: N-D inverse discrete Fourier transform of a real signal.
 pub fn irfftn(a: &Array, s: Option<&[usize]>, axes: Option<&[isize]>, norm: Norm) -> Result<Array> {
     fftn_impl(a, s, axes, false, FftKind::Irfft, norm)
+}
+
+/// The error for a transform of no points.
+fn no_points() -> Error {
+    Error::value("Invalid number of FFT data points (0) specified.")
 }
 
 /// `numpy.fft.fftfreq(n, d)`: Discrete Fourier Transform sample frequencies.

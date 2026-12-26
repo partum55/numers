@@ -6,14 +6,14 @@ use pyo3::exceptions::{
     PyIndexError, PyOverflowError, PyRecursionError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyInt, PyList, PyTuple, PyType};
+use pyo3::types::{PyComplex, PyDict, PyFloat, PyInt, PyList, PyTuple, PyType};
 
 use numers::shape::{Block, JoinMode};
-use numers::{Array, Casting, Error};
+use numers::{Array, Casting, DType, Error};
 
-use crate::array::{PyArray, axes_of, result};
-use crate::convert::{check_len, sized, to_array, to_array_kept};
-use crate::dtype::shaped_dtype;
+use crate::array::{PyArray, axes_of, kept, result};
+use crate::convert::{c_axis, check_len, sized, to_array, to_array_kept};
+use crate::dtype::{PyDType, shaped_dtype};
 use crate::error::{
     broadcast_error, cast_error, check_imaginary, deprecated, guard, guard_view, run_sized,
 };
@@ -105,46 +105,76 @@ fn join_mismatch(shapes: &[Vec<usize>], axis: Option<usize>) -> PyErr {
     PyValueError::new_err("the arrays cannot be joined")
 }
 
-/// Whether an instance of `kind` is among the arguments of a call, positional then by name, from
-/// `first` up to `last`, or, if it `joins`, in a list or tuple there. Nearly always there is none.
+/// The array among the arguments of a call, positional then by name, from `first` up to `last`,
+/// whose class the result takes: an instance of `matrix` or of a class that a program derived from
+/// `Array`. As in NumPy it has the highest `__array_priority__`, and the first one wins a tie; a
+/// plain array has 0 and wins none. If the function `joins`, also one in a list or tuple there, and only a
+/// priority above 0 counts. Nearly always there is none.
 #[pyfunction]
-pub fn _holds(
-    kind: &Bound<'_, PyType>,
-    args: &Bound<'_, PyTuple>,
-    kwargs: &Bound<'_, PyDict>,
+pub fn _holder<'py>(
+    matrix: &Bound<'py, PyType>,
+    args: &Bound<'py, PyTuple>,
+    kwargs: &Bound<'py, PyDict>,
     first: usize,
     last: usize,
     joins: bool,
-) -> PyResult<bool> {
-    let is = |a: &Obj<'_>| {
-        // Not one of its subclasses, as `kind` is.
+) -> PyResult<Option<Obj<'py>>> {
+    let mut best: (f64, Option<Obj<'py>>) = (if joins { 0.0 } else { f64::NEG_INFINITY }, None);
+    let mut look = |a: Obj<'py>| -> PyResult<()> {
         if a.is_exact_instance_of::<PyArray>() {
-            return Ok(false);
+            if best.0 < 0.0 {
+                best = (0.0, None);
+            }
+        } else if a.is_instance_of::<PyArray>()
+            && (a.is_instance(matrix)? || crate::array::derived_class(&a))
+        {
+            let priority = a.getattr("__array_priority__")?.extract::<f64>()?;
+            if priority > best.0 || !joins && best.1.is_none() && priority == best.0 {
+                best = (priority, Some(a));
+            }
         }
-        a.is_instance(kind)
+        Ok(())
     };
     let named = kwargs.iter().map(|(_, a)| a);
     for a in args.iter().chain(named).take(last).skip(first) {
-        let any = if !joins {
-            is(&a)?
-        } else if let Ok(t) = a.cast_exact::<PyTuple>() {
-            t.iter()
-                .map(|a| is(&a))
-                .find(|r| !matches!(r, Ok(false)))
-                .unwrap_or(Ok(false))?
-        } else if let Ok(l) = a.cast_exact::<PyList>() {
-            l.iter()
-                .map(|a| is(&a))
-                .find(|r| !matches!(r, Ok(false)))
-                .unwrap_or(Ok(false))?
+        if joins && let Ok(t) = a.cast_exact::<PyTuple>() {
+            t.iter().try_for_each(&mut look)?;
+        } else if joins && let Ok(l) = a.cast_exact::<PyList>() {
+            l.iter().try_for_each(&mut look)?;
         } else {
-            is(&a)?
-        };
-        if any {
-            return Ok(true);
+            look(a)?;
         }
     }
-    Ok(false)
+    Ok(best.1)
+}
+
+/// The common dtype of the items of `seq` if Python numbers, which only count for their kind,
+/// stand next to others.
+fn weak_dtype(py: Python<'_>, seq: &Obj<'_>) -> PyResult<Option<DType>> {
+    let python = |x: &Obj<'_>| {
+        x.is_exact_instance_of::<PyFloat>()
+            || x.is_exact_instance_of::<PyInt>()
+            || x.is_exact_instance_of::<PyComplex>()
+    };
+    let items = seq.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+    let weak = items.iter().filter(|x| python(x)).count();
+    if weak == 0 || weak == items.len() {
+        return Ok(None);
+    }
+    let args = items.into_iter().map(|x| match python(&x) {
+        true => Ok(x),
+        false => Ok(PyArray::new(to_array(&x, None)?.0)
+            .into_pyobject(py)?
+            .into_any()),
+    });
+    let d = crate::misc::result_type(py, args.collect::<PyResult<_>>()?)?;
+    Ok(Some(d.get().0))
+}
+
+/// [`weak_dtype`] for `choose`.
+#[pyfunction]
+pub fn _weak_dtype(py: Python<'_>, seq: &Obj<'_>) -> PyResult<Option<PyDType>> {
+    Ok(weak_dtype(py, seq)?.map(PyDType::from))
 }
 
 /// `concatenate`/`stack`/`vstack`/`hstack`/`dstack`/`column_stack` of a sequence of arrays.
@@ -154,11 +184,16 @@ pub fn _join(
     py: Python<'_>,
     seq: &Obj<'_>,
     mode: &str,
-    axis: Option<isize>,
+    axis: Option<&Obj<'_>>,
     out: Option<&Obj<'_>>,
     dtype: Option<&Obj<'_>>,
     casting: &str,
 ) -> PyResult<Py<PyAny>> {
+    let axis = match axis {
+        None => None,
+        Some(a) if mode == "concatenate" => c_axis(a)?,
+        Some(a) => a.extract()?,
+    };
     let usual = seq.is_instance_of::<PyTuple>() || seq.is_instance_of::<PyList>();
     if !usual && !seq.hasattr("__getitem__")? {
         return Err(PyTypeError::new_err(match mode {
@@ -176,7 +211,12 @@ pub fn _join(
             d.repr()?
         )));
     }
-    let dtype = dtype_opt(dtype)?;
+    let mut dtype = dtype_opt(dtype)?;
+    // Along no axis scalars may stand among the arrays, and Python's give way to the others.
+    if axis.is_none() && mode == "concatenate" && dtype.is_none() && out.is_none_or(|o| o.is_none())
+    {
+        dtype = weak_dtype(py, seq)?;
+    }
     let out = out
         .filter(|o| !o.is_none())
         .map(|o| o.cast::<PyArray>().cloned())
@@ -435,14 +475,26 @@ pub fn rot90(
     view(&p, guard(m.py(), "rot90", || x.rot90(k, axes))?)
 }
 
+/// `r`, made from `p`, as an array of the class of `p` if `subok`.
+fn of_class(p: &Bound<'_, PyArray>, r: Array, subok: bool) -> PyResult<Py<PyAny>> {
+    match subok {
+        true => view(p, r),
+        false => plain_view(p, r),
+    }
+}
+
 /// A read-only view of `array` broadcast to `shape`.
 #[pyfunction]
-pub fn broadcast_to(array: &Obj<'_>, shape: &Obj<'_>) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (array, shape, subok=false))]
+pub fn broadcast_to(array: &Obj<'_>, shape: &Obj<'_>, subok: bool) -> PyResult<Py<PyAny>> {
     let p = arr(array)?;
+    if !shape.is_instance_of::<pyo3::types::PyInt>() {
+        crate::convert::whole_list::<isize>(shape)?; // which refuses a bool
+    }
     let (x, shape) = (p.borrow().inner.clone(), sizes(shape)?);
     let mut r = guard(array.py(), "broadcast_to", || x.broadcast_to(&shape))?;
     r.set_read_only();
-    plain_view(&p, r)
+    of_class(&p, r, subok)
 }
 
 /// The shape that `shapes` (ints or sequences of ints) broadcast to.
@@ -540,8 +592,11 @@ pub fn block(arrays: &Obj<'_>) -> PyResult<Py<PyArray>> {
 ///
 /// See https://numpy.org/doc/stable/reference/generated/numpy.broadcast_arrays.html
 #[pyfunction]
-#[pyo3(signature = (*args))]
-pub fn broadcast_arrays<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyTuple>> {
+#[pyo3(signature = (*args, subok=false))]
+pub fn broadcast_arrays<'py>(
+    args: &Bound<'py, PyTuple>,
+    subok: bool,
+) -> PyResult<Bound<'py, PyTuple>> {
     let py = args.py();
     let parents = args.iter().map(|a| arr(&a)).collect::<PyResult<Vec<_>>>()?;
     let all: Vec<Array> = parents.iter().map(|p| p.borrow().inner.clone()).collect();
@@ -556,7 +611,7 @@ pub fn broadcast_arrays<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, 
     let items = parents
         .iter()
         .zip(out)
-        .map(|(p, a)| plain_view(p, a))
+        .map(|(p, a)| of_class(p, a, subok))
         .collect::<PyResult<Vec<_>>>()?;
     PyTuple::new(py, items)
 }
@@ -758,7 +813,10 @@ pub fn insert(
 pub fn resize(a: &Obj<'_>, new_shape: &Obj<'_>) -> PyResult<Py<PyAny>> {
     let (x, shape) = (to_array(a, None)?.0, sizes(new_shape)?);
     let r = guard(a.py(), "resize", || numers::manip::resize(&x, &shape))?;
-    result(a.py(), r, None)
+    match a.cast::<PyArray>() {
+        Ok(a) if x.is_empty() => kept(a, result(a.py(), r, None)?), // as NumPy, by `zeros_like`
+        _ => result(a.py(), r, None),
+    }
 }
 
 #[pyfunction]

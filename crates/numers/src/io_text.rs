@@ -2,7 +2,6 @@
 //! printf-style formatting that `savetxt` and `tofile` share.
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use crate::array::Array;
@@ -14,13 +13,16 @@ use crate::kernels::complex::Complex;
 use crate::layout::Order;
 use crate::print::{Trim, complex_str, exact_fixed, exact_sci, float_str};
 use crate::scalar::Scalar;
-use crate::structured::{Field, StructLayout};
+
+pub use crate::io_genfromtxt::{
+    Column, GenFromTxt, GenTable, NameCase, Widths, genfromtxt, genfromtxt_table, genfromtxt_with,
+};
 
 // Parsing
 
 /// A float, written as NumPy's text readers accept it: `1`, `-2.5e3`, `.5`, `inf`, `NaN`, and C's
 /// `nan(chars)`.
-fn real(t: &str) -> Option<f64> {
+pub(crate) fn real(t: &str) -> Option<f64> {
     t.parse().ok().or_else(|| {
         let (number, rest) = t.strip_suffix(')')?.split_once('(')?;
         let payload = rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
@@ -101,7 +103,7 @@ pub fn parse_token(token: &str, dtype: DType) -> Option<Scalar> {
 }
 
 /// An array of `shape` holding `values` (already of `dtype`) in C order.
-fn from_scalars(values: &[Scalar], dtype: DType, shape: &[usize]) -> Result<Array> {
+pub(crate) fn from_scalars(values: &[Scalar], dtype: DType, shape: &[usize]) -> Result<Array> {
     let a = Array::zeros(dtype, &[values.len()], Order::C)?;
     for (i, &v) in values.iter().enumerate() {
         a.write_scalar(&[i], v)?;
@@ -111,7 +113,7 @@ fn from_scalars(values: &[Scalar], dtype: DType, shape: &[usize]) -> Result<Arra
 
 /// NumPy's `_ensure_ndmin_ndarray`: squeeze, then grow to at least `ndmin` axes, a 1-d array
 /// becoming a column.
-fn ensure_ndmin(a: Array, ndmin: usize) -> Result<Array> {
+pub(crate) fn ensure_ndmin(a: Array, ndmin: usize) -> Result<Array> {
     if ndmin > 2 {
         return Err(Error::InvalidValue);
     }
@@ -153,7 +155,7 @@ pub enum Encoding {
     Latin1,
 }
 
-fn read_text(mut r: impl Read, encoding: Encoding) -> Result<String> {
+pub(crate) fn read_text(mut r: impl Read, encoding: Encoding) -> Result<String> {
     let mut bytes = Vec::new();
     r.read_to_end(&mut bytes).map_err(io_err)?;
     let text = match encoding {
@@ -382,7 +384,7 @@ fn check_width<S>(rows: &[(usize, Vec<S>)]) -> Result<usize> {
 }
 
 /// The shape of `n` rows of `width` fields; NumPy reads no rows at all as a 1-d array.
-fn table_shape(n: usize, width: usize, usecols: Option<&[isize]>) -> Vec<usize> {
+pub(crate) fn table_shape(n: usize, width: usize, usecols: Option<&[isize]>) -> Vec<usize> {
     match (n, usecols) {
         (0, None) => vec![0],
         (0, Some(u)) => vec![0, u.len()],
@@ -506,6 +508,17 @@ pub fn loadtxt_elements(
     load_rows(&rows, o, converters)
 }
 
+/// How many rows [`loadtxt`] finds in a text, so that a caller can stop reading a file after the
+/// last row it wants.
+pub fn count_rows(r: impl Read, o: &LoadTxt) -> Result<usize> {
+    let text = read_text(r, o.encoding)?;
+    match o.quotechar {
+        Some(quote) => quoted_rows(&text, o, quote).map(|rows| rows.len()),
+        None => rows(&text, o.skiprows, &o.comments, o.delimiter.as_deref(), None)
+            .map(|rows| rows.len()),
+    }
+}
+
 /// The `TypeError`s of NumPy for a delimiter and comment markers that cannot be told apart.
 fn check_controls(o: &LoadTxt) -> Result<()> {
     let one = |s: &str| (s.chars().count() == 1).then(|| s.chars().next()).flatten();
@@ -550,7 +563,7 @@ fn check_controls(o: &LoadTxt) -> Result<()> {
 
 /// A column of a table of strings or times: an array of `shape` of `dtype`, a string width or a
 /// time unit that `dtype` leaves open read off the elements. Byte strings take `latin1` text.
-fn text_table(mut items: Vec<Element>, dtype: DType, shape: &[usize]) -> Result<Array> {
+pub(crate) fn text_table(mut items: Vec<Element>, dtype: DType, shape: &[usize]) -> Result<Array> {
     if matches!(dtype, DType::Bytes(_)) {
         for e in &mut items {
             if let Element::Str(s) = e {
@@ -615,6 +628,17 @@ fn load_rows<S: AsRef<str>>(
     converters: &mut [(Option<isize>, ElementConverter<'_>)],
 ) -> Result<Array> {
     let usecols = o.usecols.as_deref();
+    if let (Some(_), Some(cols)) = (o.dtype.fields(), usecols) {
+        let fields = crate::structured::leaves(o.dtype).len();
+        if cols.len() != fields {
+            return Err(Error::Type(format!(
+                "If a structured dtype is used, the number of columns in `usecols` must match the \
+                 effective number of fields. But {} usecols were given and the number of fields is \
+                 {fields}.",
+                cols.len()
+            )));
+        }
+    }
     // A record dtype says how many fields a row has; else every row has as many as the first.
     let width = match o.dtype.fields() {
         Some(_) => crate::structured::leaves(o.dtype).len(),
@@ -713,547 +737,6 @@ fn records<S: AsRef<str>>(
     crate::structured::from_leaves(dtype, &out)
 }
 
-/// Field names as NumPy's `genfromtxt` cleans them: trimmed, spaces made `_`, the characters
-/// ``~!@#$%^&*()-=+\|]}[{';: /?.>,<`` dropped, `_` after `return`, `file` and `print`, `f{i}`
-/// for none left; `a_1`, `a_2` for the second and third `a`.
-fn clean_names(names: Vec<String>) -> Vec<String> {
-    let drop = "~!@#$%^&*()-=+\\|]}[{';: /?.>,<";
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut unique = |n: String| {
-        let mut cnt = seen.get(&n).copied().unwrap_or(0);
-        let mut name = n.clone();
-        if cnt > 0 {
-            name = format!("{n}_{cnt}");
-            while seen.contains_key(&name) {
-                cnt += 1;
-                name = format!("{n}_{cnt}");
-            }
-        }
-        seen.insert(n, cnt + 1);
-        seen.entry(name.clone()).or_insert(1);
-        name
-    };
-    names
-        .into_iter()
-        .enumerate()
-        .map(|(i, n)| {
-            let n: String = n
-                .trim()
-                .replace(' ', "_")
-                .chars()
-                .filter(|c| !drop.contains(*c))
-                .collect();
-            match n.as_str() {
-                "" => format!("f{i}"),
-                "return" | "file" | "print" => n + "_",
-                _ => n,
-            }
-        })
-        .map(&mut unique)
-        .collect()
-}
-
-/// The names in the first line after `skip` that has fields, the text after a comment marker
-/// included, and the number of lines up to it.
-fn header_names(
-    text: &str,
-    skip: usize,
-    comments: &str,
-    delimiter: Option<&str>,
-) -> (usize, Vec<String>) {
-    for (i, line) in text.lines().enumerate().skip(skip) {
-        let line = match line.find(comments) {
-            Some(k) if !comments.is_empty() => line[k + comments.len()..].replace(comments, ""),
-            _ => line.to_string(),
-        };
-        let names: Vec<String> = fields(&line, delimiter)
-            .iter()
-            .map(|s| s.trim().to_string())
-            .collect();
-        if !names.is_empty() {
-            return (i + 1, names);
-        }
-    }
-    (skip, Vec::new())
-}
-
-/// `dtype` with the fields `names`: its own renamed, or, for a dtype without fields, a field of
-/// it for each name.
-fn named_dtype(dtype: DType, names: &[String]) -> Result<DType> {
-    let Some(layout) = dtype.fields() else {
-        let fields = names.iter().map(|n| Field::new(n, dtype)).collect();
-        return StructLayout::packed(fields, false);
-    };
-    let mut fields = layout.fields().to_vec();
-    for (f, n) in fields.iter_mut().zip(names) {
-        f.name.clone_from(n);
-    }
-    StructLayout::placed(fields, Some(layout.size()), layout.is_aligned())
-}
-
-/// Options of [`genfromtxt`], with NumPy's defaults.
-#[derive(Clone, Debug)]
-pub struct GenFromTxt {
-    /// `None` is NumPy's `dtype=None`: the type is read off the data, see [`genfromtxt`].
-    pub dtype: Option<DType>,
-    pub comments: String,
-    /// The field separator; `None` splits on runs of whitespace.
-    pub delimiter: Option<String>,
-    /// Lines skipped at the start.
-    pub skip_header: usize,
-    /// Data rows dropped at the end.
-    pub skip_footer: usize,
-    pub usecols: Option<Vec<isize>>,
-    /// Fields that mean "missing", besides empty ones.
-    pub missing_values: Vec<String>,
-    /// What missing and unreadable fields become; `None` is NumPy's default: NaN for floats,
-    /// `-1` for integers, `False` for booleans.
-    pub filling_values: Option<Scalar>,
-    /// At least this many axes: 0, 1 or 2.
-    pub ndmin: usize,
-    pub encoding: Encoding,
-    /// The names of the fields of records, one per column (or per column of all, with
-    /// `usecols`). With names the result is records, also of a `dtype` without fields.
-    pub names: Option<Vec<String>>,
-    /// Read the names from the first line with fields after `skip_header`, comment or not
-    /// (NumPy's `names=True`).
-    pub names_from_header: bool,
-    /// Entries of `usecols` given by field name, by their place in it: the number there is
-    /// replaced by the column of the field of that name.
-    pub usecol_names: Vec<(usize, String)>,
-    /// The result transposed; records stay as they are (their fields are the columns).
-    pub unpack: bool,
-    /// NumPy's `encoding="bytes"`: the text columns that `dtype: None` finds are byte strings,
-    /// unless one of them has text beyond ASCII.
-    pub text_as_bytes: bool,
-}
-
-impl Default for GenFromTxt {
-    fn default() -> Self {
-        GenFromTxt {
-            dtype: Some(DType::F64),
-            comments: "#".into(),
-            delimiter: None,
-            skip_header: 0,
-            skip_footer: 0,
-            usecols: None,
-            missing_values: Vec::new(),
-            filling_values: None,
-            ndmin: 0,
-            encoding: Encoding::Utf8,
-            names: None,
-            names_from_header: false,
-            usecol_names: Vec::new(),
-            unpack: false,
-            text_as_bytes: false,
-        }
-    }
-}
-
-/// `numpy.genfromtxt` without field names: like [`loadtxt`], but empty, missing and unreadable
-/// fields take the filling value instead of failing.
-///
-/// With `dtype: None` each column takes the first of bool, int64, float64 and complex128 that
-/// reads all its fields, else the narrowest `U` that holds it, as NumPy's `dtype=None` does.
-/// Columns of different types, or `names`, make records; a structured `dtype` reads a text field
-/// for each single element of a record. A column of hexadecimal floats, which NumPy reads as
-/// `longdouble`, is [`Error::NotImplemented`].
-pub fn genfromtxt(r: impl Read, o: &GenFromTxt) -> Result<Array> {
-    genfromtxt_with(r, o, &mut [])
-}
-
-/// [`genfromtxt`] with `converters`, as in [`loadtxt_with`]. They get missing fields too; where one
-/// fails with [`Error::InvalidValue`] or [`Error::Value`] the element is the filling value.
-pub fn genfromtxt_with(
-    r: impl Read,
-    o: &GenFromTxt,
-    converters: &mut [(Option<isize>, Converter<'_>)],
-) -> Result<Array> {
-    if let Some(d @ DType::Swapped(&dtype)) = o.dtype {
-        let native = GenFromTxt {
-            dtype: Some(dtype),
-            ..o.clone()
-        };
-        return genfromtxt_with(r, &native, converters)?.in_order_of(d);
-    }
-    let out = genfromtxt_table(r, o, converters)?;
-    Ok(match o.unpack && out.dtype().fields().is_none() {
-        true => out.t(),
-        false => out,
-    })
-}
-
-fn genfromtxt_table(
-    r: impl Read,
-    o: &GenFromTxt,
-    converters: &mut [(Option<isize>, Converter<'_>)],
-) -> Result<Array> {
-    let text = read_text(r, o.encoding)?;
-    let comments = [o.comments.clone()];
-    let (skip, mut names) = match o.names_from_header {
-        true => {
-            let (skip, names) =
-                header_names(&text, o.skip_header, &o.comments, o.delimiter.as_deref());
-            (skip, Some(names))
-        }
-        false => (o.skip_header, o.names.clone()),
-    };
-    let mut cols = o.usecols.clone();
-    if let (Some(cols), false) = (&mut cols, o.usecol_names.is_empty()) {
-        let all = clean_names(names.clone().unwrap_or_default());
-        for (at, name) in &o.usecol_names {
-            let i = all
-                .iter()
-                .position(|n| n == name)
-                .ok_or_else(|| Error::Value(format!("'{name}' is not in list")))?;
-            cols[*at] = i as isize;
-        }
-    }
-    let usecols = cols.as_deref();
-    if let (Some(n), Some(cols)) = (&names, usecols)
-        && n.len() > cols.len()
-    {
-        names = Some(pick(n.clone(), usecols, skip)?);
-    }
-    let names = names.map(clean_names);
-    let mut rows = rows(&text, skip, &comments, o.delimiter.as_deref(), usecols)?;
-    let Some(dtype) = o.dtype else {
-        let width = check_width(&rows)?;
-        return infer_table(rows, width, o, usecols, names, converters);
-    };
-    // The footer may have any number of columns.
-    rows.truncate(rows.len().saturating_sub(o.skip_footer));
-    let width = check_width(&rows)?;
-    let dtype = match &names {
-        Some(n) => named_dtype(dtype, n)?,
-        None => dtype,
-    };
-    if dtype.fields().is_some() {
-        if !converters.is_empty() {
-            return Err(Error::NotImplemented(
-                "genfromtxt with converters and a structured dtype",
-            ));
-        }
-        let missing = |t: &str| t.is_empty() || o.missing_values.iter().any(|m| m.trim() == t);
-        let fill = |d: DType, t: &str| {
-            let t = t.trim();
-            if !missing(t) && (!d.is_numeric() || parse_token(t, d).is_some()) {
-                return None;
-            }
-            // As in NumPy, `filling_values` fills numbers only.
-            Some(match o.filling_values {
-                Some(v) if d.is_numeric() => Element::Scalar(v),
-                _ if d.is_float() || d.is_complex() => Element::Scalar(Scalar::F64(f64::NAN)),
-                _ if d == DType::Bool => Element::Scalar(Scalar::Bool(false)),
-                _ if d.is_numeric() => Element::Scalar(Scalar::I64(-1)),
-                _ if d.is_time() => Element::Str("NaT".into()),
-                _ => Element::Str(String::new()),
-            })
-        };
-        return ensure_ndmin(records(&rows, dtype, Some(&fill), &[], &mut [])?, o.ndmin);
-    }
-    let missing = |t: &str| t.is_empty() || o.missing_values.iter().any(|m| m.trim() == t);
-    if matches!(
-        dtype,
-        DType::Str(_) | DType::Bytes(_) | DType::Datetime(_) | DType::Timedelta(_)
-    ) && converters.is_empty()
-    {
-        let fill = if dtype.is_time() { "NaT" } else { "" };
-        let items = rows
-            .iter()
-            .flat_map(|(_, fields)| fields)
-            .map(|t| {
-                let t = t.trim();
-                Element::Str(if missing(t) { fill } else { t }.to_string())
-            })
-            .collect();
-        let a = text_table(items, dtype, &table_shape(rows.len(), width, usecols))?;
-        return ensure_ndmin(a, o.ndmin);
-    }
-    dtype.numeric("reading text files")?;
-    let fill = match o.filling_values {
-        Some(v) => v.cast_checked(dtype)?,
-        None => match dtype {
-            DType::F32 | DType::F64 | DType::C64 | DType::C128 => {
-                Scalar::F64(f64::NAN).cast_unsafe(dtype)?
-            }
-            DType::Bool => Scalar::Bool(false),
-            _ => Scalar::I64(-1).cast_unsafe(dtype)?,
-        },
-    };
-    let of = match rows.len() {
-        0 => Vec::new(),
-        _ => converter_of(converters, width, usecols)?,
-    };
-    let mut values = Vec::with_capacity(rows.len() * width);
-    for (_, fields) in &rows {
-        for (t, converter) in fields.iter().zip(&of) {
-            values.push(match converter {
-                Some(i) => match converters[*i].1(t) {
-                    Err(Error::InvalidValue | Error::Value(_)) => fill,
-                    v => v?,
-                },
-                None if missing(t.trim()) => fill,
-                None => parse_token(t, dtype).unwrap_or(fill),
-            });
-        }
-    }
-    let a = from_scalars(&values, dtype, &table_shape(rows.len(), width, usecols))?;
-    ensure_ndmin(a, o.ndmin)
-}
-
-/// The kinds a `dtype=None` column of [`genfromtxt`] tries, in NumPy's order. `Other` is
-/// `longdouble` or a string, which numers does not have.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Guess {
-    Bool,
-    Int,
-    Float,
-    Complex,
-    Other,
-}
-
-impl Guess {
-    fn dtype(self) -> Option<DType> {
-        match self {
-            Guess::Bool => Some(DType::Bool),
-            Guess::Int => Some(DType::I64),
-            Guess::Float => Some(DType::F64),
-            Guess::Complex => Some(DType::C128),
-            Guess::Other => None,
-        }
-    }
-
-    /// NumPy's default for a missing field of this kind.
-    fn missing(self) -> Scalar {
-        match self {
-            Guess::Int => Scalar::I64(-1),
-            Guess::Float => Scalar::F64(f64::NAN),
-            Guess::Complex => Scalar::C128(Complex::new(f64::NAN, 0.0)),
-            Guess::Bool | Guess::Other => Scalar::Bool(false),
-        }
-    }
-
-    /// `t` read as Python's `str2bool`, `int`, `float` or `complex` reads it.
-    fn read(self, t: &str) -> Option<Scalar> {
-        match self {
-            Guess::Bool if t.eq_ignore_ascii_case("true") => Some(Scalar::Bool(true)),
-            Guess::Bool if t.eq_ignore_ascii_case("false") => Some(Scalar::Bool(false)),
-            Guess::Bool | Guess::Other => None,
-            Guess::Int => {
-                let t = python_digits(t.trim())?;
-                let digits = t.strip_prefix(['+', '-']).unwrap_or(&t);
-                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                t.parse().ok().map(Scalar::I64)
-            }
-            Guess::Float => real(&python_digits(t.trim())?).map(Scalar::F64),
-            Guess::Complex => complex(&python_digits(t.trim())?).map(Scalar::C128),
-        }
-    }
-}
-
-/// Whether `t` is a float in hexadecimal, as `0x1.8p3`.
-fn hex_float(t: &str) -> bool {
-    let t = t.strip_prefix(['+', '-']).unwrap_or(t);
-    let Some(body) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) else {
-        return false;
-    };
-    let (mantissa, exp) = body.split_once(['p', 'P']).unwrap_or((body, "0"));
-    let exp = exp.strip_prefix(['+', '-']).unwrap_or(exp);
-    mantissa.bytes().any(|b| b.is_ascii_hexdigit())
-        && mantissa.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.')
-        && mantissa.matches('.').count() <= 1
-        && !exp.is_empty()
-        && exp.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// `t` without the underscores that Python allows between two digits of a number, or `None`
-/// if one stands anywhere else.
-fn python_digits(t: &str) -> Option<std::borrow::Cow<'_, str>> {
-    if !t.contains('_') {
-        return Some(t.into());
-    }
-    let b = t.as_bytes();
-    let between_digits = |i: usize| {
-        i > 0 && i + 1 < b.len() && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit()
-    };
-    (0..b.len())
-        .all(|i| b[i] != b'_' || between_digits(i))
-        .then(|| t.replace('_', "").into())
-}
-
-/// A value of a `dtype=None` table as an element of the table's dtype, as NumPy's `np.array`
-/// stores the Python value: floats are truncated into integers, but NaN, infinity and complex
-/// numbers are errors there.
-fn store(v: Scalar, dtype: DType) -> Result<Scalar> {
-    if (dtype.is_integer() || dtype.is_float()) && matches!(v, Scalar::C64(_) | Scalar::C128(_)) {
-        let kind = if dtype.is_integer() { "int" } else { "float" };
-        return Err(Error::Type(format!(
-            "{kind}() argument must be a string, a bytes-like object or a real number, not \
-             'complex'"
-        )));
-    }
-    if dtype.is_integer() {
-        match v.to_f64() {
-            Some(x) if x.is_nan() => {
-                return Err(Error::Value("cannot convert float NaN to integer".into()));
-            }
-            Some(x) if x.is_infinite() => return Err(Error::Overflow),
-            _ => {}
-        }
-    }
-    v.cast_unsafe(dtype)
-}
-
-/// [`genfromtxt_with`] for `dtype: None`, on all rows: NumPy reads the type off the rows that
-/// `skip_footer` drops too. A column's kind is the first that reads each of its fields or finds
-/// it missing; a converter's is that of what it gives for the first row, or of the filling value.
-/// Only columns that NumPy marks as checked set the dtype: a bool column with a missing field
-/// does not, nor does a converter's that failed on one.
-fn infer_table(
-    mut rows: Vec<(usize, Vec<&str>)>,
-    width: usize,
-    o: &GenFromTxt,
-    usecols: Option<&[isize]>,
-    names: Option<Vec<String>>,
-    converters: &mut [(Option<isize>, Converter<'_>)],
-) -> Result<Array> {
-    const STRUCTURED: Error = Error::NotImplemented(
-        "genfromtxt(dtype=None) with a converter that fails on the first row: NumPy returns a \
-         structured array of text there, which numers does not make",
-    );
-    if rows.is_empty() {
-        return Array::zeros(StructLayout::packed(Vec::new(), false)?, &[0], Order::C);
-    }
-    let missing = |t: &str| t.is_empty() || o.missing_values.iter().any(|m| m.trim() == t);
-    let of = converter_of(converters, width, usecols)?;
-    let mut columns = Vec::with_capacity(width);
-    for (j, converter) in of.iter().enumerate() {
-        let mut values = Vec::with_capacity(rows.len());
-        let mut checked = true;
-        match converter {
-            Some(c) => {
-                let f = &mut converters[*c].1;
-                let first = match f(rows[0].1[j]) {
-                    Err(Error::InvalidValue | Error::Value(_)) => return Err(STRUCTURED),
-                    v => v?,
-                };
-                let kind = o.filling_values.unwrap_or(first).dtype();
-                let fill = o.filling_values.unwrap_or(Scalar::Bool(false));
-                for (k, (_, fields)) in rows.iter().enumerate() {
-                    let t = fields[j];
-                    values.push(match f(t) {
-                        Err(Error::InvalidValue | Error::Value(_)) if missing(t.trim()) => {
-                            checked = false;
-                            fill
-                        }
-                        Err(Error::InvalidValue | Error::Value(_)) => {
-                            return Err(Error::Value(format!(
-                                "Converter #{j} is locked and cannot be upgraded: (occurred line \
-                                 #{} for value '{t}')",
-                                k + 1 + o.skip_header
-                            )));
-                        }
-                        v => v?,
-                    });
-                }
-                columns.push((Some(kind), checked, values));
-            }
-            None => {
-                let column = || rows.iter().map(|r| r.1[j]);
-                let guess = [Guess::Bool, Guess::Int, Guess::Float, Guess::Complex]
-                    .into_iter()
-                    .find(|g| column().all(|t| g.read(t).is_some() || missing(t.trim())))
-                    .unwrap_or(Guess::Other);
-                if guess == Guess::Other
-                    && column().all(|t| hex_float(t.trim()) || missing(t.trim()))
-                {
-                    return Err(Error::NotImplemented(
-                        "genfromtxt(dtype=None) of a column of hexadecimal floats, which NumPy reads \
-                         as longdouble",
-                    ));
-                }
-                let fill = match (o.filling_values, guess) {
-                    (Some(v), _) => v,
-                    (None, g) => g.missing(),
-                };
-                for t in column() {
-                    values.push(guess.read(t).unwrap_or_else(|| {
-                        checked &= guess != Guess::Bool;
-                        fill
-                    }));
-                }
-                columns.push((guess.dtype(), checked, values));
-            }
-        }
-    }
-    let mut kinds: Vec<_> = columns.iter().filter(|c| c.1).map(|c| c.0).collect();
-    kinds.dedup();
-    rows.truncate(rows.len().saturating_sub(o.skip_footer));
-    let dtype = match kinds[..] {
-        [Some(d)] if names.is_none() => d,
-        _ => {
-            // Records, a field for each column; text in the narrowest `U` or `S` that holds it.
-            let bytes = o.text_as_bytes
-                && columns
-                    .iter()
-                    .enumerate()
-                    .all(|(j, c)| c.0.is_some() || rows.iter().all(|r| r.1[j].is_ascii()));
-            let mut fields = Vec::with_capacity(width);
-            for (j, c) in columns.iter().enumerate() {
-                let d = match c.0 {
-                    Some(d) => d,
-                    None => {
-                        let n = rows
-                            .iter()
-                            .map(|r| r.1[j].chars().count())
-                            .max()
-                            .unwrap_or(0);
-                        let n = u32::try_from(n.max(1)).map_err(|_| Error::Overflow)?;
-                        match bytes {
-                            true => DType::Bytes(n),
-                            false => DType::Str(n),
-                        }
-                    }
-                };
-                let name = names
-                    .as_ref()
-                    .and_then(|n| n.get(j))
-                    .cloned()
-                    .unwrap_or_default();
-                fields.push(Field::new(&name, d));
-            }
-            let dtype = StructLayout::packed(fields, false)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for (i, (_, texts)) in rows.iter().enumerate() {
-                let row = columns.iter().zip(texts).map(|(c, t)| match c.0 {
-                    Some(_) => Element::Scalar(c.2[i]),
-                    None => {
-                        let t = if missing(t.trim()) { "" } else { *t };
-                        match bytes {
-                            true => Element::Bytes(t.as_bytes().to_vec()),
-                            false => Element::Str(t.to_string()),
-                        }
-                    }
-                });
-                out.push(row.collect());
-            }
-            let a = crate::structured::from_leaves(dtype, &out)?;
-            return ensure_ndmin(a, o.ndmin);
-        }
-    };
-    let mut values = Vec::with_capacity(rows.len() * width);
-    for i in 0..rows.len() {
-        for c in &columns {
-            values.push(store(c.2[i], dtype)?);
-        }
-    }
-    let a = from_scalars(&values, dtype, &table_shape(rows.len(), width, usecols))?;
-    ensure_ndmin(a, o.ndmin)
-}
-
 /// `numpy.fromstring` in text mode: the elements of `text` between `sep`s, `count` of them
 /// (all if `None`). Whitespace around `sep` is optional; a `sep` of only whitespace splits on
 /// any run of it. An unreadable element is an error, not the end of the data as in NumPy, and
@@ -1289,8 +772,9 @@ pub fn fromstring(text: &str, dtype: DType, count: Option<usize>, sep: &str) -> 
         .enumerate()
         .map(|(i, t)| {
             parse_token(t, dtype).ok_or_else(|| {
-                Error::Io(format!(
-                    "element {i}: could not convert {t:?} to {}",
+                Error::Value(format!(
+                    "string or file could not be read to its end due to unmatched data: element \
+                     {i}, {t:?}, is no {}",
                     dtype.name()
                 ))
             })
@@ -1775,12 +1259,6 @@ mod tests {
 
     fn f(fmt: &str, x: f64) -> String {
         format_printf(fmt, &[Scalar::F64(x)]).unwrap()
-    }
-
-    #[test]
-    fn duplicate_names_get_numbers() {
-        let names = ["a", "a", "a_1", "b", "a"].map(String::from).to_vec();
-        assert_eq!(clean_names(names), ["a", "a_1", "a_1_1", "b", "a_2"]);
     }
 
     #[test]

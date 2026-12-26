@@ -4773,15 +4773,7 @@ impl Generator {
                 return Err(Error::InvalidValue);
             }
             if replace {
-                let mut cdf = Vec::with_capacity(n);
-                let mut acc = 0.0;
-                for &w in probs {
-                    acc += w / sum;
-                    cdf.push(acc);
-                }
-                if let Some(last) = cdf.last_mut() {
-                    *last = 1.0;
-                }
+                let cdf = crate::random_legacy::cdf(probs);
                 for _ in 0..k {
                     let u = self.rng.next_f64();
                     let idx = cdf.partition_point(|&c| c <= u).min(n - 1);
@@ -4792,25 +4784,18 @@ impl Generator {
                 if k > nonzero {
                     return Err(Error::InvalidValue);
                 }
-                let mut remaining = probs.to_vec();
-                let mut rem_sum = sum;
-                for _ in 0..k {
-                    let target = self.rng.next_f64() * rem_sum;
-                    let mut acc = 0.0;
-                    let mut chosen = n - 1;
-                    for (idx, &w) in remaining.iter().enumerate() {
-                        if w <= 0.0 {
-                            continue;
-                        }
-                        acc += w;
-                        chosen = idx;
-                        if acc >= target {
-                            break;
+                // As NumPy: as many draws as are missing, repeats dropped, until there are enough.
+                let mut left = probs.to_vec();
+                while out.len() < k {
+                    let u: Vec<f64> = (out.len()..k).map(|_| self.rng.next_f64()).collect();
+                    let cdf = crate::random_legacy::cdf(&left);
+                    for u in u {
+                        let i = cdf.partition_point(|&c| c <= u).min(n - 1);
+                        if left[i] > 0.0 {
+                            left[i] = 0.0;
+                            out.push(i);
                         }
                     }
-                    rem_sum -= remaining[chosen];
-                    remaining[chosen] = 0.0;
-                    out.push(chosen);
                 }
             }
         } else if replace {
@@ -6714,6 +6699,11 @@ impl Generator {
         size: Option<&[usize]>,
     ) -> Result<Array> {
         self.multivariate_hypergeometric_by(colors, nsample, size, |g, colors, n_draws| {
+            if colors.iter().sum::<i64>() >= 1_000_000_000 {
+                return value_error(
+                    "When method is \"marginals\", sum(colors) must be less than 1000000000.",
+                );
+            }
             let mut out = Vec::with_capacity(n_draws * colors.len());
             for _ in 0..n_draws {
                 out.extend_from_slice(&g.multivariate_hypergeometric_vec(colors, nsample)?);

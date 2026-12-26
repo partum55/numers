@@ -46,7 +46,8 @@ impl Kind {
             DType::Str(_) | DType::VString(_) => Ok(Kind::Str),
             DType::Bytes(_) => Ok(Kind::Bytes),
             d => Err(Error::Type(format!(
-                "string operation '{op}' on non-string array of dtype {d}"
+                "string operation '{op}' on non-string array of dtype {d}: ufunc '{op}' did not contain a \
+                 loop for it"
             ))),
         }
     }
@@ -1136,6 +1137,12 @@ pub(crate) fn multiply_capped(a: &Array, n: &Array, cap: Option<usize>) -> Resul
         let len = t.len().saturating_mul(n[i].max(0) as usize);
         sum.saturating_add(cap.map_or(len, |cap| cap.min(len)))
     });
+    // Longer than any string can be, whatever memory there is.
+    if total.saturating_mul(4) > isize::MAX as usize {
+        return Err(Error::Bounds(
+            "Overflow encountered in string multiply".into(),
+        ));
+    }
     crate::memory::check(total, 4)?;
     let mut out = Texts::with_capacity(n.len());
     for (i, t) in t.iter().enumerate() {

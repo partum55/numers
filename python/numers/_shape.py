@@ -132,7 +132,7 @@ def trim_zeros(filt, trim="fb", axis=None):
     return filt[start:start + size]
 
 
-def where(condition, x=None, y=None):
+def where(condition, x=None, y=None, /):
     if x is None and y is None:
         return _n._asarray(condition, None, None, None).nonzero()
     if x is None or y is None:

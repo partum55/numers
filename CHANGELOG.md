@@ -33,8 +33,45 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `numers::layout::INLINE_NDIM` is 4 instead of 8: arrays of up to 4 dimensions keep their shape without an
   allocation, and an `Array` takes 128 bytes instead of 256.
 
+### Added
+
+- `genfromtxt` takes `usemask`, `defaultfmt`, `autostrip`, `replace_space`, `deletechars`, `max_rows`, columns of fixed
+  widths, and converters with structured dtypes and by name.
+- `usemask=True` in `numers.lib.recfunctions`: `merge_arrays`, `append_fields`, `stack_arrays`, `join_by`.
+- `signature=` of a ufunc takes several dtypes, and `frompyfunc` gives a ufunc with
+  `reduce`, `at` and the other methods.
+- Subclasses of `numers.Array` are kept as in NumPy, through `__array_finalize__` and `__array_wrap__`. The methods of
+  ufuncs hand a call over to `__array_ufunc__`, and `sum`, `max` and similar call a method that a subclass wrote with
+  only the arguments given.
+- `datetime_as_string(timezone=)` takes `'local'` and `tzinfo` objects.
+- `set_printoptions(override_repr=)`, `load(max_header_size=)`, pickling without copying (protocol 5), `tril` and
+  `triu` of strings, dates and records, and `encode`/`decode` of `numers.strings` with every codec of Python.
+
 ### Fixed
 
+- `Generator.choice(p=)` draws NumPy's numbers for the same seed; with `replace=False` it drew others.
+- Complex `log` near the unit circle, `arcsin`, `arcsinh` and their relatives lost digits; complex `power` gave `inf`
+  where NumPy gives `nan`.
+- Indexing with an empty array next to other index arrays put its axes in the wrong place.
+- `einsum` adds long sums pairwise and rounds `float16` once, and returns a view where NumPy does.
+- `fft` of prime lengths is more exact.
+- `loadtxt(max_rows=)` leaves the rest of an open file for the next call, and `load` can be called again on a stream
+  with several arrays.
+- Writing into an unaligned field of a packed record changes the record.
+- `isin` of `int64` with `uint64` compares exactly instead of as `float64`.
+- `"today"` is the local date, as in NumPy.
+- Copies, sorts and joins of text fields without width (`S0`, `U0`) read memory that was not theirs and could crash.
+- `np.str_("a") + array` raised `TypeError`; `==` of records leaves an object with a higher `__array_priority__` or
+  `__array_ufunc__ = None` to compare itself.
+- `union1d` and the other set operations of times raised `ValueError`.
+- `datetime_as_string` writes units whose count does not fit 64 bits; `complex64(1j, 1j)` is an error.
+- `array(memmap, subok=True)` raised `TypeError`; `structured_to_unstructured` of a `recarray` gives a `recarray`.
+- `polyval` of a masked array keeps the mask, and `numers.testing` puts `err_msg` after the header, as in NumPy.
+- `isnat` is a ufunc, and `diag` of a matrix is a read-only view, as in NumPy.
+- `any`, `max`, `sum` and the other reductions of a subclass go through its `__array_ufunc__`, and functions of several
+  arrays give the class with the highest `__array_priority__`.
+- Many errors and warnings have NumPy's type, order and text, among them those of `bool` given as a size or an axis,
+  of buffers, DLPack and `__array__`.
 - `trace` warns about an overflow and rounds as NumPy's does.
 - A slice with bounds that do not fit in 64 bits is clipped, as in NumPy, instead of an `OverflowError`.
 - `squeeze` of an array without axes of length 1 gives the array itself, as in NumPy.

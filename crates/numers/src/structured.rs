@@ -32,6 +32,7 @@ use crate::layout::{CopyOrder, Order, broadcast_many, checked_count, contiguous_
 use crate::math_fn::RankKey;
 use crate::print::PrintOptions;
 use crate::reduce::{ReduceOptions, Reduction};
+use crate::storage::{Home, Storage};
 use crate::strings::quote;
 use crate::ufunc::{Input, Ufunc};
 use crate::{Array, Scalar};
@@ -1000,6 +1001,49 @@ pub fn field(a: &Array, name: &str) -> Result<Array> {
     field_of(a, find(layout_of(a)?, name)?)
 }
 
+/// [`field`], where a copy remembers its records: after writes to it, or to a view of it, on this
+/// thread, [`settle`] puts it back into them.
+///
+/// ```
+/// use numers::{Array, DType, Order, Scalar, structured};
+///
+/// let a = Array::zeros(DType::parse("i4,f8")?, &[2], Order::C)?;
+/// let x = structured::linked_field(&a, "f1")?;
+/// // SAFETY: nothing borrows from `x` while it is written.
+/// unsafe { x.writer_shared() }.set_scalar(&[1], Scalar::F64(2.5))?;
+/// structured::settle()?;
+/// assert_eq!(a.element(&[1])?.text()?, "(0, 2.5)");
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn linked_field(a: &Array, name: &str) -> Result<Array> {
+    let f = find(layout_of(a)?, name)?;
+    let out = field_of(a, f)?;
+    if !out.shares_storage(a) && a.is_writeable() {
+        out.storage().set_home(Home {
+            records: a.clone(),
+            field: f.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Puts the copies that [`linked_field`] made, and this thread wrote to since the last call, back
+/// into their records.
+pub fn settle() -> Result<()> {
+    while let Some(copy) = Storage::take_written() {
+        let Some(Home { records, field }) = copy.home() else {
+            continue;
+        };
+        let mut shape = records.shape().to_vec();
+        shape.extend_from_slice(&field.shape);
+        let strides = contiguous_strides(&shape, field.dtype.size(), Order::C)?;
+        let whole = Array::new(copy.clone(), 0, field.dtype, &shape, &strides, true)?;
+        records.storage().note_write(); // may be the copy of a field itself
+        put(records, field, &whole)?;
+    }
+    Ok(())
+}
+
 fn field_of(a: &Array, f: &Field) -> Result<Array> {
     let mut shape = a.shape().to_vec();
     shape.extend_from_slice(&f.shape);
@@ -1541,25 +1585,35 @@ pub(crate) fn words(a: &Array, o: &PrintOptions) -> Result<Vec<String>> {
             if k > 0 {
                 s.push_str(", ");
             }
-            nest(&words[i * per..(i + 1) * per], &f.shape, s);
+            let cut = if per > o.threshold { o.edgeitems } else { per };
+            nest(&words[i * per..(i + 1) * per], &f.shape, cut, s);
         }
     }
     let end = if layout.fields.len() == 1 { ",)" } else { ")" };
     Ok(out.into_iter().map(|s| s + end).collect())
 }
 
-/// `words` in the brackets of `shape`, without line breaks.
-fn nest(words: &[String], shape: &[usize], out: &mut String) {
+/// `words` in the brackets of `shape`, without line breaks, and `...` for what is further than
+/// `edge` items from the ends of an axis.
+fn nest(words: &[String], shape: &[usize], edge: usize, out: &mut String) {
     let [n, rest @ ..] = shape else {
         return out.push_str(&words[0]);
     };
     out.push('[');
     let step = rest.iter().product::<usize>();
+    let hidden = edge..n.saturating_sub(edge);
     for i in 0..*n {
+        if hidden.contains(&i) && i > hidden.start {
+            continue;
+        }
         if i > 0 {
             out.push_str(", ");
         }
-        nest(&words[i * step..(i + 1) * step], rest, out);
+        if hidden.contains(&i) {
+            out.push_str("...");
+            continue;
+        }
+        nest(&words[i * step..(i + 1) * step], rest, edge, out);
     }
     out.push(']');
 }
@@ -1584,7 +1638,7 @@ pub(crate) fn text(record: &Array) -> Result<String> {
             });
         }
         let mut s = String::new();
-        nest(&words, v.shape(), &mut s);
+        nest(&words, v.shape(), usize::MAX, &mut s);
         parts.push(s);
     }
     let comma = if parts.len() == 1 { "," } else { "" };

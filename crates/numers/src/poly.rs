@@ -278,7 +278,8 @@ pub fn roots(p: &Array) -> Result<Array> {
     if p.ndim() != 1 {
         return Err(Error::ShapeMismatch);
     }
-    on!(load(p)?, p => {
+    let single = matches!(p.dtype(), DType::F32 | DType::C64);
+    let found = on!(load(p)?, p => {
         let zero = Num::real(0.0);
         let Some(first) = p.iter().position(|&c| c != zero) else {
             return Array::zeros(DType::F64, &[0], Order::C);
@@ -303,7 +304,12 @@ pub fn roots(p: &Array) -> Result<Array> {
             Work::R(mut r) => { r.extend(std::iter::repeat_n(0.0, trailing)); Work::R(r) }
             Work::C(mut r) => { r.extend(std::iter::repeat_n(Complex::real(0.0), trailing)); Work::C(r) }
         })
-    })
+    })?;
+    match found.dtype() {
+        DType::C128 if single => found.astype(DType::C64),
+        DType::F64 if single => found.astype(DType::F32),
+        _ => Ok(found),
+    }
 }
 
 /// `numpy.polyval`: `p` at every element of `x`, in the shape of `x`.

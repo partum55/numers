@@ -194,7 +194,8 @@ impl SubnormalCheck for f64 {
 #[inline]
 fn check_unary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, x: F, out: F) -> u8 {
     let mut f = 0u8;
-    if !x.isnan() {
+    // Only the float16 loop of `spacing` reports that infinity has no next number.
+    if !x.isnan() && (op != Ufunc::Spacing || x.isfinite()) {
         if out.isnan() {
             f |= FpFlags::INVALID.bits();
         } else if out.isinf() && x.isfinite() {
@@ -224,7 +225,7 @@ fn check_binary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, a: F, b: F,
     if !a.isnan() && !b.isnan() {
         if out.isnan() {
             f |= FpFlags::INVALID.bits();
-        } else if out.isinf() && a.isfinite() && b.isfinite() {
+        } else if out.isinf() && a.isfinite() && (b.isfinite() || op == Ufunc::Nextafter) {
             let is_div = matches!(
                 op,
                 Ufunc::Divide
@@ -297,6 +298,13 @@ fn check_unary_fp_complex<T: ComplexFloat + SubnormalCheck>(
     f
 }
 
+/// Whether no part of `z` is a normal number.
+#[inline(always)]
+fn tiny<T: ComplexFloat + SubnormalCheck>(z: Complex<T>) -> bool {
+    let small = |x: T| x == T::ZERO || x.subnormal_val();
+    small(z.re) & small(z.im)
+}
+
 #[inline]
 fn check_binary_fp_complex<T: ComplexFloat + SubnormalCheck>(
     op: Ufunc,
@@ -309,18 +317,29 @@ fn check_binary_fp_complex<T: ComplexFloat + SubnormalCheck>(
         let inputs_finite =
             a.re.isfinite() && a.im.isfinite() && b.re.isfinite() && b.im.isfinite();
         let out_inf = out.re.isinf() || out.im.isinf();
+        let b_zero = b.re == T::ZERO && b.im == T::ZERO;
+        let a_zero = a.re == T::ZERO && a.im == T::ZERO;
+        let divides = matches!(op, Ufunc::Divide | Ufunc::TrueDivide);
         if out.is_nan() {
             f |= FpFlags::INVALID.bits();
+            // `1 / 0` is (inf, nan): the division of the real part comes first.
+            if divides && b_zero && !a_zero {
+                f |= FpFlags::DIVIDE.bits();
+            }
         } else if out_inf && inputs_finite {
-            let b_zero = b.re == T::ZERO && b.im == T::ZERO;
-            let a_zero = a.re == T::ZERO && a.im == T::ZERO;
-            if (matches!(op, Ufunc::Divide | Ufunc::TrueDivide) && b_zero)
-                || (matches!(op, Ufunc::Power | Ufunc::FloatPower) && a_zero)
-            {
+            if (divides && b_zero) || (matches!(op, Ufunc::Power | Ufunc::FloatPower) && a_zero) {
                 f |= FpFlags::DIVIDE.bits();
             } else {
                 f |= FpFlags::OVER.bits();
             }
+        } else if inputs_finite
+            && !a_zero
+            && !b_zero
+            && (divides || op == Ufunc::Multiply)
+            && tiny(out)
+        {
+            // Two operands that are not 0 give a part that is not 0, unless it was too small.
+            f |= FpFlags::UNDER.bits();
         }
     }
     f
@@ -808,9 +827,35 @@ fn c64_expm1(x: f64, y: f64) -> (f64, f64) {
     }
 }
 
+/// `ln |x + iy|`. Near the unit circle `hypot` rounds away what `ln` needs, so there it is
+/// `ln_1p(x² + y² - 1) / 2` with the squares and their sum in twice the precision.
+#[inline]
+fn ln_abs(x: f64, y: f64) -> f64 {
+    let h = x.hypot(y);
+    if !(0.7..1.5).contains(&h) {
+        return h.ln();
+    }
+    let (a, b) = (x.abs().max(y.abs()), x.abs().min(y.abs()));
+    let square = |v: f64| {
+        const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+        let t = SPLIT * v;
+        let hi = t - (t - v);
+        let lo = v - hi;
+        let p = v * v;
+        (p, ((hi * hi - p) + 2.0 * hi * lo) + lo * lo)
+    };
+    let ((a2, a_err), (b2, b_err)) = (square(a), square(b));
+    // Exact but for a2 below 1/2, where the sum is far from 0.
+    let d = a2 - 1.0;
+    let s = d + b2;
+    let v = s - d;
+    let s_err = (d - (s - v)) + (b2 - v);
+    0.5 * (s + (s_err + a_err + b_err)).ln_1p()
+}
+
 #[inline]
 fn c64_log(x: f64, y: f64) -> (f64, f64) {
-    (x.hypot(y).ln(), y.atan2(x))
+    (ln_abs(x, y), y.atan2(x))
 }
 
 #[inline]
@@ -841,8 +886,13 @@ fn c64_pow(xr: f64, xi: f64, yr: f64, yi: f64) -> (f64, f64) {
     if yi == 0.0 && yr == 2.0 {
         return (xr * xr - xi * xi, xr * xi + xi * xr);
     }
-    // Exact small integer exponent fast path.
-    if yi == 0.0 && yr.fract() == 0.0 && yr.abs() <= 32.0 && xr.is_finite() && xi.is_finite() {
+    // Small integer exponents by multiplication, in NumPy's order, which decides what infinities give.
+    if yi == 0.0 && yr == 3.0 {
+        let z = Complex::new(xr, xi);
+        let cube = z * (z * z);
+        return (cube.re, cube.im);
+    }
+    if yi == 0.0 && yr.fract() == 0.0 && yr.abs() < 100.0 {
         let mut e = yr as i32;
         let neg = e < 0;
         if neg {
@@ -858,6 +908,9 @@ fn c64_pow(xr: f64, xi: f64, yr: f64, yi: f64) -> (f64, f64) {
             e >>= 1;
         }
         if neg {
+            if acc.is_nan() {
+                return (f64::NAN, f64::NAN);
+            }
             let d = c_div(Complex::new(1.0, 0.0), acc);
             return (d.re, d.im);
         }
@@ -944,6 +997,52 @@ fn c64_tanh(x: f64, y: f64) -> (f64, f64) {
     ((2.0 * x).sinh() / d, (2.0 * y).sin() / d)
 }
 
+/// What `arcsin` and `arccosh` of `x + iy` share, for finite `x, y >= 0` below 1e150: the real
+/// part of `arccosh` and the real parts of `arcsin` and `arccos`, by the method of Hull, Fairgrieve
+/// and Tang ("Implementing the complex arcsine and arccosine functions using exception handling").
+#[inline]
+fn hull(x: f64, y: f64) -> (f64, f64, f64) {
+    if y < 1e-140 && x != 1.0 {
+        // y² would vanish.
+        return if x < 1.0 {
+            (y / ((1.0 - x) * (1.0 + x)).sqrt(), x.asin(), x.acos())
+        } else {
+            let root = ((x - 1.0) * (x + 1.0)).sqrt();
+            (
+                (x - 1.0 + root).ln_1p(),
+                std::f64::consts::FRAC_PI_2,
+                y / root,
+            )
+        };
+    }
+    let r = (x + 1.0).hypot(y);
+    let s = (x - 1.0).hypot(y);
+    let a = 0.5 * (r + s);
+    // The distances of the foci, less those along the axis.
+    let right = r + (x + 1.0);
+    let re = if a <= 1.5 {
+        let am1 = if x < 1.0 {
+            0.5 * (y * (y / right) + y * (y / (s + (1.0 - x))))
+        } else {
+            0.5 * (y * (y / right) + (s + (x - 1.0)))
+        };
+        (am1 + (am1 * (a + 1.0)).sqrt()).ln_1p()
+    } else {
+        (a + (a * a - 1.0).sqrt()).ln()
+    };
+    let b = x / a;
+    if b <= 0.6417 {
+        return (re, b.asin(), b.acos());
+    }
+    let ax = a + x;
+    let side = if x <= 1.0 {
+        (0.5 * ax * (y * (y / right) + (s + (1.0 - x)))).sqrt()
+    } else {
+        y * (0.5 * (ax / right + ax / (s + (x - 1.0)))).sqrt()
+    };
+    (re, (x / side).atan(), (side / x).atan())
+}
+
 #[inline]
 fn c64_arcsinh(x: f64, y: f64) -> (f64, f64) {
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
@@ -962,24 +1061,15 @@ fn c64_arcsinh(x: f64, y: f64) -> (f64, f64) {
     if x == 0.0 && y == 0.0 {
         return (x, y);
     }
-    let neg = x.is_sign_negative();
-    let (ax, ay) = if neg { (-x, -y) } else { (x, y) };
-    let (re, im) = if ax > 1e150 || ay.abs() > 1e150 {
+    let (ax, ay) = (x.abs(), y.abs());
+    let (re, im) = if ax > 1e150 || ay > 1e150 {
         let (lr, li) = c64_log(ax, ay);
         (lr + std::f64::consts::LN_2, li)
-    } else if ax < 1e-4 && ay.abs() < 1e-4 {
-        let z2r = ax * ax - ay * ay;
-        let z2i = 2.0 * ax * ay;
-        let (sr, si) = c64_sqrt(1.0 + z2r, z2i);
-        let d = c_div(Complex::new(z2r, z2i), Complex::new(1.0 + sr, si));
-        c64_log1p(ax + d.re, ay + d.im)
     } else {
-        let z2r = ax * ax - ay * ay;
-        let z2i = 2.0 * ax * ay;
-        let (sr, si) = c64_sqrt(1.0 + z2r, z2i);
-        c64_log(ax + sr, ay + si)
+        let (re, im, _) = hull(ay, ax);
+        (re, im)
     };
-    if neg { (-re, -im) } else { (re, im) }
+    (re.copysign(x), im.copysign(y))
 }
 
 #[inline]
@@ -1009,11 +1099,9 @@ fn c64_arccosh(x: f64, y: f64) -> (f64, f64) {
         let (lr, li) = c64_log(x, y);
         return (lr + std::f64::consts::LN_2, li);
     }
-    let (r1, i1) = c64_sqrt(x - 1.0, y);
-    let (r2, i2) = c64_sqrt(x + 1.0, y);
-    let pr = r1 * r2 - i1 * i2;
-    let pi = r1 * i2 + i1 * r2;
-    c64_log(x + pr, y + pi)
+    let (re, _, angle) = hull(x.abs(), y.abs());
+    let im = if x < 0.0 { PI - angle } else { angle };
+    (re, im.copysign(y))
 }
 
 #[inline]
@@ -1146,11 +1234,13 @@ where
         ($op_kind:ident, $f:expr) => {
             (
                 |c| {
+                    // Underflow is ignored unless asked for, and looking for it takes time.
+                    let under = get_err().under != ErrAction::Ignore;
                     two_fp::<Complex<T>, Complex<T>>(
                         c,
                         $f,
                         #[inline(always)]
-                        |o: Complex<T>| o.re.isfinite() & o.im.isfinite(),
+                        |o: Complex<T>| o.re.isfinite() & o.im.isfinite() & !(under && tiny(o)),
                         |_, _, _| false,
                         |a, b, o| check_binary_fp_complex(Ufunc::$op_kind, a, b, o),
                     )
@@ -3917,18 +4007,40 @@ fn f16_via_f32(
     let name = op.text();
     let mut done = if matches!(op, Ufunc::Nextafter | Ufunc::Spacing) {
         // These step in float16 units, so they cannot run in float32.
-        if where_mask.is_some() {
-            return Err(Error::NotImplemented(
-                "nextafter/spacing of float16 with where",
-            ));
+        let mut x = materialize_input(args[0], DType::F16)?;
+        if let Some(m) = where_mask {
+            // Zeros, which report nothing, stand where the mask is false.
+            let shape = crate::layout::broadcast_many(&[x.shape(), m.shape()])?;
+            let picked = Array::zeros(DType::F16, &shape, Order::C)?;
+            let (from, m) = (x.broadcast_to(&shape)?, m.broadcast_to(&shape)?);
+            assign_masked(&picked, &from, &m.astype(DType::Bool)?)?;
+            x = picked;
         }
-        let x = materialize_input(args[0], DType::F16)?;
+        let flags = std::sync::atomic::AtomicU8::new(0);
+        let flag = |f: FpFlags| {
+            flags.fetch_or(f.bits(), std::sync::atomic::Ordering::Relaxed);
+        };
         let r = if op == Ufunc::Spacing {
-            x.map_unary::<f16, f32>(|x| x.spacing().to_f32())?
+            x.map_unary::<f16, f32>(|x| {
+                let r = x.spacing();
+                if !x.is_finite() {
+                    flag(FpFlags::INVALID);
+                } else if !r.is_finite() {
+                    flag(FpFlags::OVER);
+                }
+                r.to_f32()
+            })?
         } else {
             let y = materialize_input(args[1], DType::F16)?;
-            x.map_binary::<f16, f16, f32>(&y, |x, y| x.next_after(y).to_f32())?
+            x.map_binary::<f16, f16, f32>(&y, |x, y| {
+                let r = x.next_after(y);
+                if x.is_finite() && !r.is_finite() && !r.is_nan() {
+                    flag(FpFlags::OVER);
+                }
+                r.to_f32()
+            })?
         };
+        report(FpFlags::from_bits(flags.into_inner()), name)?;
         Done {
             array: r,
             failed: false,
@@ -4360,15 +4472,17 @@ pub enum MixedUfunc {
     Frexp,
     Modf,
     Ldexp,
+    Isnat,
 }
 
 impl MixedUfunc {
     /// Every one of them.
-    pub const ALL: [MixedUfunc; 4] = [
+    pub const ALL: [MixedUfunc; 5] = [
         MixedUfunc::Divmod,
         MixedUfunc::Frexp,
         MixedUfunc::Modf,
         MixedUfunc::Ldexp,
+        MixedUfunc::Isnat,
     ];
 
     /// NumPy's name for this ufunc.
@@ -4378,6 +4492,7 @@ impl MixedUfunc {
             MixedUfunc::Frexp => "frexp",
             MixedUfunc::Modf => "modf",
             MixedUfunc::Ldexp => "ldexp",
+            MixedUfunc::Isnat => "isnat",
         }
     }
 
@@ -4385,14 +4500,14 @@ impl MixedUfunc {
     pub fn inputs(self) -> usize {
         match self {
             MixedUfunc::Divmod | MixedUfunc::Ldexp => 2,
-            MixedUfunc::Frexp | MixedUfunc::Modf => 1,
+            MixedUfunc::Frexp | MixedUfunc::Modf | MixedUfunc::Isnat => 1,
         }
     }
 
     /// The number of results.
     pub fn outputs(self) -> usize {
         match self {
-            MixedUfunc::Ldexp => 1,
+            MixedUfunc::Ldexp | MixedUfunc::Isnat => 1,
             _ => 2,
         }
     }
@@ -4411,6 +4526,9 @@ impl MixedUfunc {
                 .iter()
                 .flat_map(|&d| [vec![d, DType::I32, d], vec![d, DType::I64, d]])
                 .collect(),
+            MixedUfunc::Isnat => [DType::Datetime, DType::Timedelta]
+                .map(|of| vec![of(crate::datetime::TimeUnit::GENERIC), DType::Bool])
+                .to_vec(),
         }
     }
 
@@ -4510,7 +4628,9 @@ impl MixedUfunc {
         let mask = where_mask
             .map(|m| cast_to(m, DType::Bool)?.broadcast_to(&shape))
             .transpose()?;
-        if let Some(m) = &mask {
+        if let Some(m) = &mask
+            && self != MixedUfunc::Isnat
+        {
             // An operand that raises no error stands in for the ones that are not computed.
             let run = match self {
                 MixedUfunc::Divmod => Ufunc::FloorDivide
@@ -4548,6 +4668,7 @@ impl MixedUfunc {
             MixedUfunc::Frexp => frexp(&unary()?, None).map(|(m, e)| vec![m, e])?,
             MixedUfunc::Modf => modf(&unary()?, None).map(|(f, i)| vec![f, i])?,
             MixedUfunc::Ldexp => vec![ldexp(&args, None)?],
+            MixedUfunc::Isnat => vec![crate::datetime::isnat(&unary()?)?],
         };
         for (r, o) in results.iter().zip(out) {
             if let Some(o) = o

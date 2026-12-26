@@ -91,10 +91,20 @@ pub(crate) struct Plan1d<T> {
     kind: PlanKind<T>,
 }
 
-/// `exp(sign * 2 pi i * k / n)`, with `k` reduced first so that large `k` lose nothing.
+/// `exp(sign * 2 pi i * k / n)`. The angle is taken from the nearest quarter turn, by integers: at
+/// most `pi / 4` is left, so its rounding does not reach the last digit of the root.
 fn root<T: ComplexFloat>(k: usize, n: usize, sign: f64) -> Complex<T> {
-    let (c, s) = T::cos_sin_f64(sign * 2.0 * PI * ((k % n) as f64) / (n as f64));
-    Complex::new(c, s)
+    let (k4, n) = (4 * (k % n) as i128, n as i128);
+    let quarter = (2 * k4 + n) / (2 * n);
+    let rest = (k4 - quarter * n) as f64 / n as f64;
+    let (c, s) = T::cos_sin_f64(rest * (PI / 2.0));
+    let (c, s) = match quarter % 4 {
+        0 => (c, s),
+        1 => (-s, c),
+        2 => (-c, -s),
+        _ => (s, -c),
+    };
+    Complex::new(c, if sign < 0.0 { -s } else { s })
 }
 
 /// `n` as radices, fours first. `None` if `n` has a prime factor beyond [`DIRECT_PRIME`].
@@ -258,17 +268,30 @@ fn stage_part<T: ComplexFloat>(
                     out[q + 4 * s] = (m1 - n1) * w[3];
                 }
             }
+            // An odd prime. The terms of `j` and `r - j` have conjugate roots, so their sum takes the
+            // cosine and their difference the sine: half the products, and less rounding.
             _ => {
+                let half = r / 2;
                 for q in 0..s {
-                    for (j, aj) in a[..r].iter_mut().enumerate() {
-                        *aj = x[at(p, j, q)];
+                    let a0 = x[at(p, 0, q)];
+                    let mut total = a0;
+                    for j in 1..=half {
+                        let (u, v) = (x[at(p, j, q)], x[at(p, r - j, q)]);
+                        a[j] = u + v;
+                        a[half + j] = u - v;
+                        total += a[j];
                     }
-                    for k in 0..r {
-                        let mut b = a[0];
-                        for (j, &aj) in a[1..r].iter().enumerate() {
-                            b += aj * st.roots[((j + 1) * k) % r];
+                    out[q] = total;
+                    for k in 1..=half {
+                        let (mut even, mut odd) = (a0, Complex::zero());
+                        for j in 1..=half {
+                            let root = st.roots[(j * k) % r];
+                            even += a[j] * root.re;
+                            odd += a[half + j] * root.im;
                         }
-                        out[q + k * s] = if k == 0 { b } else { b * w[k - 1] };
+                        let odd = Complex::new(-odd.im, odd.re);
+                        out[q + k * s] = (even + odd) * w[k - 1];
+                        out[q + (r - k) * s] = (even - odd) * w[r - k - 1];
                     }
                 }
             }

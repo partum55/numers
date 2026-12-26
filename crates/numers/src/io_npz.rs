@@ -398,15 +398,30 @@ impl<R: Read + Seek> NpzReader<R> {
             .collect()
     }
 
+    /// The names of all entries, those that are no `.npy` too.
+    pub fn entry_names(&self) -> Vec<String> {
+        self.entries.iter().map(|e| e.name.clone()).collect()
+    }
+
     /// The array called `name`, with or without the `.npy` of its entry.
     pub fn get(&mut self, name: &str) -> Result<Array> {
         let file = format!("{name}.npy");
+        let file = match self.entries.iter().any(|e| e.name == file) {
+            true => &file,
+            false => name,
+        };
+        let npy = self.bytes(file)?;
+        read_npy(&mut npy.as_slice()).map_err(|err| npy_err(file, err))
+    }
+
+    /// What the entry `file` holds, unpacked.
+    pub fn bytes(&mut self, file: &str) -> Result<Vec<u8>> {
         let e = self
             .entries
             .iter()
-            .find(|e| e.name == file || e.name == name)
+            .find(|e| e.name == file)
             .cloned()
-            .ok_or_else(|| Error::Io(format!("{name} is not in the archive")))?;
+            .ok_or_else(|| Error::Io(format!("{file} is not in the archive")))?;
         let local = read_at(&mut self.r, e.offset, 30, self.len)?;
         let mut c = Cursor(&local);
         if c.u32()? != LOCAL {
@@ -425,7 +440,7 @@ impl<R: Read + Seek> NpzReader<R> {
         if npy.len() as u64 != e.size || crc32(&npy) != e.crc {
             return Err(bad(&format!("{} fails its CRC-32 check", e.name)));
         }
-        read_npy(&mut npy.as_slice()).map_err(|err| npy_err(&e.name, err))
+        Ok(npy)
     }
 }
 

@@ -391,6 +391,15 @@ pub unsafe fn tile_raw(
 
 /// Safe wrapper copying `src` into `dst` (matching dtype and shape, guarding overlap).
 pub(crate) fn copy_into(src: &crate::Array, dst: &crate::Array) -> Result<()> {
+    let (from, to) = (src.dtype(), dst.dtype());
+    if from != to && from.allocated() == to.allocated() && src.shape() == dst.shape() {
+        // One of the two is text without width, whose elements are all empty.
+        if to.size() == 0 {
+            return Ok(());
+        }
+        let empty = crate::Array::zeros(to, &[], crate::Order::C)?;
+        return copy_into(&empty.broadcast_to(dst.shape())?, dst);
+    }
     if src.dtype() != dst.dtype() {
         return Err(Error::IncompatibleDType {
             expected: dst.dtype(),
@@ -503,7 +512,9 @@ pub(crate) fn lined_up(rows: &[&crate::Array]) -> Result<Option<crate::Array>> {
 pub(crate) fn rolled(src: &crate::Array, shifts: &[isize]) -> Result<crate::Array> {
     // SAFETY: `roll_into` writes every element, or fails and the array is dropped unread.
     let out = unsafe { crate::Array::uninit(src.dtype(), src.shape(), crate::Order::C)? };
-    roll_into(src, &out, shifts)?;
+    if src.itemsize() > 0 {
+        roll_into(src, &out, shifts)?;
+    }
     Ok(out)
 }
 
@@ -516,7 +527,9 @@ pub(crate) fn repeated(
 ) -> Result<crate::Array> {
     // SAFETY: `repeat_into` writes every element, or fails and the array is dropped unread.
     let out = unsafe { crate::Array::uninit(src.dtype(), shape, crate::Order::C)? };
-    repeat_into(src, &out, axis, repeats)?;
+    if src.itemsize() > 0 {
+        repeat_into(src, &out, axis, repeats)?;
+    }
     Ok(out)
 }
 
@@ -524,7 +537,9 @@ pub(crate) fn repeated(
 pub(crate) fn tiled(src: &crate::Array, shape: &[usize]) -> Result<crate::Array> {
     // SAFETY: `tile_into` writes every element, or fails and the array is dropped unread.
     let out = unsafe { crate::Array::uninit(src.dtype(), shape, crate::Order::C)? };
-    tile_into(src, &out)?;
+    if src.itemsize() > 0 {
+        tile_into(src, &out)?;
+    }
     Ok(out)
 }
 

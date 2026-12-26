@@ -134,16 +134,27 @@ def write_array_header_2_0(fp, d):
     _write_header(fp, d, (2, 0))
 
 
+def _too_long(length):
+    return ValueError(f"Header info length ({length}) is large and may not be safe to load securely.\n"
+                      "To allow loading, adjust `max_header_size` or fully trust the `.npy` file using "
+                      "`allow_pickle=True`.\nFor safety against large resource use or crashes, sandboxing may be "
+                      "necessary.")
+
+
+def _check_length(start, max_header_size):
+    """Refuses a file whose first bytes, ``start``, announce a header past ``max_header_size``."""
+    length = int.from_bytes(start[8:10] if start[6:7] == b"\1" else start[8:12], "little")
+    if length > max_header_size:
+        raise _too_long(length)
+
+
 def _read_header(fp, version, max_header_size):
     """``(shape, fortran_order, dtype)`` and the bytes read."""
     length = _read_bytes(fp, 2 if version == (1, 0) else 4, "array header length")
     header = _read_bytes(fp, int.from_bytes(length, "little"), "array header")
     text = header.decode("utf-8" if version == (3, 0) else "latin1")
     if len(text) > max_header_size:
-        raise ValueError(f"Header info length ({len(text)}) is large and may not be safe to load securely.\n"
-                         "To allow loading, adjust `max_header_size` or fully trust the `.npy` file using "
-                         "`allow_pickle=True`.\nFor safety against large resource use or crashes, sandboxing may be "
-                         "necessary.")
+        raise _too_long(len(text))
     return _n._parse_npy_header(text), length + header
 
 

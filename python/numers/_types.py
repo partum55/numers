@@ -9,7 +9,7 @@ typecodes = {"Character": "c", "Integer": "bhilqnp", "UnsignedInteger": "BHILQNP
              "AllInteger": "bBhHiIlLqQnNpP", "AllFloat": "efdFD", "Datetime": "Mm", "All": "?bhilqnpBHILQNPefdFDSUVMm"}
 
 _concrete = [_s.bool, _s.complex64, _s.complex128, _s.float16, _s.float32, _s.float64, _s.float128, _s.int8, _s.int16, _s.int32,
-             _s.int64, _s.uint8, _s.uint16, _s.uint32, _s.uint64, _s.str_, _s.bytes_, _s.void, _s.datetime64,
+             _s.int64, _s.uint8, _s.uint16, _s.uint32, _s.uint64, _s.bytes_, _s.str_, _s.void, _s.datetime64,
              _s.timedelta64]
 
 ScalarType = (int, float, complex, _b.bool, bytes, str, memoryview, *_concrete)

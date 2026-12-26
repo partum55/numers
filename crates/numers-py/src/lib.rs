@@ -37,6 +37,13 @@ use pyo3::prelude::*;
 
 #[pymodule]
 fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    numers::datetime::set_local_offset(|| {
+        let offset = |py: Python<'_>| -> PyResult<i64> {
+            let now = py.import("time")?.call_method0("localtime")?;
+            now.getattr("tm_gmtoff")?.extract()
+        };
+        Python::attach(offset).unwrap_or(0)
+    });
     // The crate's version, as Python spells pre-releases: `1.0.0-rc.2` is `1.0.0rc2`.
     let version = env!("CARGO_PKG_VERSION")
         .replace("-alpha.", "a")
@@ -73,7 +80,10 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(options::_set_printoptions, m)?)?;
     m.add_function(wrap_pyfunction!(options::_array2string, m)?)?;
     m.add_function(wrap_pyfunction!(shape::_join, m)?)?;
-    m.add_function(wrap_pyfunction!(shape::_holds, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::_holder, m)?)?;
+    m.add_function(wrap_pyfunction!(flat::_flat_over, m)?)?;
+    m.add_function(wrap_pyfunction!(shape::_weak_dtype, m)?)?;
+    m.add_function(wrap_pyfunction!(array::_kept, m)?)?;
     m.add_function(wrap_pyfunction!(shape::_split, m)?)?;
     m.add_function(wrap_pyfunction!(shape::unstack, m)?)?;
     m.add_function(wrap_pyfunction!(shape::expand_dims, m)?)?;
@@ -139,6 +149,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(math::histogram_bin_edges, m)?)?;
     m.add_function(wrap_pyfunction!(math::_histogramdd, m)?)?;
     m.add_function(wrap_pyfunction!(io::_loadtxt_counts, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_loadtxt_rows, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::_unique, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::lexsort, m)?)?;
     m.add_function(wrap_pyfunction!(indexing::isin, m)?)?;
@@ -230,7 +241,6 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(io::frombuffer, m)?)?;
     m.add_function(wrap_pyfunction!(strings::_strings, m)?)?;
     random::register(m)?;
-    m.add_function(wrap_pyfunction!(datetime::_isnat, m)?)?;
     m.add_function(wrap_pyfunction!(datetime::_datetime_as_string, m)?)?;
     m.add_function(wrap_pyfunction!(datetime::datetime_data, m)?)?;
     m.add_class::<datetime::PyBusdayCalendar>()?;
@@ -242,6 +252,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<memmap::Memmap>()?;
     m.add_function(wrap_pyfunction!(memmap::_open_memmap, m)?)?;
     m.add_function(wrap_pyfunction!(io::_file_kind, m)?)?;
+    m.add_function(wrap_pyfunction!(io::_npy_data_len, m)?)?;
     m.add_class::<nditer::PyNdIter>()?;
     m.add_function(wrap_pyfunction!(nditer::nested_iters, m)?)?;
     Ok(())

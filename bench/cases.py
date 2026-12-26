@@ -97,7 +97,7 @@ def two(gen):
 INT_UFUNCS = {"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_count", "invert", "gcd", "lcm", "left_shift",
               "right_shift"}
 BOOL_UFUNCS = {"logical_and", "logical_or", "logical_xor", "logical_not"}
-OWN_INPUTS = {"ldexp", "matvec", "vecmat"}  # ufuncs that take no two float arrays alike: timed with their own cases
+OWN_INPUTS = {"isnat", "ldexp", "matvec", "vecmat"}  # ufuncs that take no float arrays alike: timed with their own cases
 
 
 def ufunc_inputs(name, nin):
@@ -693,6 +693,52 @@ case("np.ma: np.ma.sort(x).filled(0)", lambda L, x: L.ma.sort(x).filled(0), per_
      sizes=LIST, group=MA)
 
 
+# ---------------------------------------------------------------- float128
+F128 = "float128"
+F128_NOTE = "numers' float128 is IEEE binary128, 113 bits in software; NumPy's is the C long double, on x86 80 bits in hardware"
+
+
+def Q(count=1, gen=U):
+    """The same float64 values as each library's own float128."""
+    def make(L, n):
+        r = numpy.random.default_rng(n + count)
+        data = [gen(r, n) for _ in range(count)]
+        return [a.astype(numpy.longdouble) if L is numpy else L.asarray(a).astype("float128") for a in data]
+    return make
+
+
+def quad(name, fn, make, sizes=LIST, note=""):
+    case(name, fn, per_lib=make, sizes=sizes, group=F128, check="float128", note=note)
+
+
+quad("q + p", lambda L, q, p: q + p, Q(2), note=F128_NOTE)
+quad("q - p", lambda L, q, p: q - p, Q(2))
+quad("q * p", lambda L, q, p: q * p, Q(2))
+quad("q / p", lambda L, q, p: q / p, Q(2))
+quad("q + 1.0", lambda L, q: q + 1.0, Q())
+quad("-q", lambda L, q: -q, Q())
+quad("q > 0.5", lambda L, q: q > 0.5, Q())
+quad("q == p", lambda L, q, p: q == p, Q(2))
+quad("q[q > 0.5]", lambda L, q: q[q > 0.5], Q())
+quad("q.astype(float64)", lambda L, q: q.astype("float64"), Q())
+quad("a.astype(float128)", lambda L, a: a.astype("float128"), lambda L, n: [L.asarray(U(numpy.random.default_rng(n), n))])
+quad("q.sum()", lambda L, q: q.sum(), Q())
+quad("q.mean()", lambda L, q: q.mean(), Q())
+quad("q.std()", lambda L, q: q.std(), Q())
+quad("q.max()", lambda L, q: q.max(), Q())
+quad("np.cumsum(q)", lambda L, q: L.cumsum(q), Q())
+quad("np.dot(q, p)", lambda L, q, p: L.dot(q, p), Q(2))
+quad("Q @ P", lambda L, q, p: q @ p, Q(2, M), sizes=[n for n in MAT if n <= 100_000])
+quad("np.where(q > p, q, p)", lambda L, q, p: L.where(q > p, q, p), Q(2))
+quad("np.sort(q)", lambda L, q: L.sort(q), Q())
+quad("np.argsort(q)", lambda L, q: L.argsort(q), Q())
+quad("np.median(q)", lambda L, q: L.median(q), Q())
+for _n in ("sqrt", "exp", "log", "sin", "cos", "tan", "arctan", "tanh", "floor"):
+    quad(f"np.{_n}(q)", lambda L, q, _n=_n: getattr(L, _n)(q), Q())
+for _n in ("power", "hypot", "arctan2", "remainder", "maximum"):
+    quad(f"np.{_n}(q, p)", lambda L, q, p, _n=_n: getattr(L, _n)(q, p), Q(2))
+
+
 # ---------------------------------------------------------------- what is not timed
 TYPES = "a type or class: nothing to time"
 CONST = "a constant"
@@ -709,7 +755,7 @@ SKIP_TOP = {
     **dict.fromkeys(["e", "euler_gamma", "inf", "nan", "newaxis", "pi", "False_", "True_", "ScalarType", "sctypeDict",
                      "typecodes", "little_endian", "index_exp", "s_"], CONST),
     **dict.fromkeys(["bool", "bool_", "byte", "cdouble", "complex128", "complex64", "complexfloating", "csingle", "double",
-                     "dtype", "float16", "float32", "float64", "floating", "generic", "half", "inexact", "int16", "int32",
+                     "dtype", "float128", "float16", "float32", "float64", "floating", "generic", "half", "inexact", "int16", "int32",
                      "int64", "int8", "intc", "integer", "intp", "long", "longlong", "number", "short", "signedinteger",
                      "single", "ubyte", "ufunc", "uint16", "uint32", "uint64", "uint8", "uintc", "uintp", "ulong",
                      "ulonglong", "unsignedinteger", "ushort", "finfo", "iinfo", "int_", "uint", "bytes_", "character",

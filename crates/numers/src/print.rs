@@ -56,7 +56,9 @@ pub enum FloatMode {
 /// # Ok::<(), numers::Error>(())
 /// ```
 #[derive(Clone)]
-pub struct Formatter(Arc<dyn Fn(&Element) -> Option<String> + Send + Sync>);
+pub struct Formatter(Arc<Format>);
+
+type Format = dyn Fn(&Element) -> Option<String> + Send + Sync;
 
 impl Formatter {
     /// Wraps `f`, which gives the text of an element, or `None` for the usual one.

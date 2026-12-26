@@ -507,7 +507,6 @@ pub fn ufunc_with(
         }
         let inputs: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
         let out_arr = out.as_ref().map(|o| o.borrow().inner.clone());
-        check_out_shape(&ops, out_arr.as_ref())?;
         let done = guard(py, name, || match dtype {
             Some(d) => numers::ufunc::call_dtype(
                 op,
@@ -524,7 +523,8 @@ pub fn ufunc_with(
                 where_,
                 casting,
             ),
-        })?;
+        })
+        .map_err(|e| out_shape_error(py, e, &ops, out_arr.as_ref()))?;
         return result(py, done.array, out).map(Some);
     }
     let probe: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
@@ -625,7 +625,6 @@ pub fn ufunc_with(
             casting,
         ));
     }
-    check_out_shape(&ops, out_arr.as_ref())?;
     let inputs: Vec<Input<'_>> = ops.iter().map(|o| o.input(Some(run))).collect();
     let what = called(name, &ops);
     let mut negative_power = false;
@@ -649,23 +648,28 @@ pub fn ufunc_with(
             "Integers to negative integer powers are not allowed.",
         ));
     }
-    result(py, done?.array, out).map(Some)
+    let done = done.map_err(|e| out_shape_error(py, e, &ops, out_arr.as_ref()))?;
+    result(py, done.array, out).map(Some)
 }
 
-/// Checks that the results of `ops` fit into `out`.
-fn check_out_shape(ops: &[Operand], out: Option<&Array>) -> PyResult<()> {
-    let Some(out) = out else { return Ok(()) };
+/// `e`, or NumPy's error for an `out` that does not have the shape of `ops` together.
+fn out_shape_error(py: Python<'_>, e: PyErr, ops: &[Operand], out: Option<&Array>) -> PyErr {
+    let Some(out) = out.filter(|_| e.is_instance_of::<PyValueError>(py)) else {
+        return e;
+    };
     let shapes: Vec<&[usize]> = ops
         .iter()
         .filter_map(|x| x.as_array().map(Array::shape))
         .collect();
-    let every = [&shapes[..], &[out.shape()]].concat();
-    if numers::layout::broadcast_many(&shapes).is_ok()
-        && !numers::layout::broadcast_many(&every).is_ok_and(|s| *s == *out.shape())
-    {
-        return Err(crate::ufunc::outputs_error(&shapes, &[out.shape()]));
+    match numers::layout::broadcast_many(&shapes) {
+        Ok(all)
+            if !numers::layout::broadcast_many(&[&all, out.shape()])
+                .is_ok_and(|s| *s == *out.shape()) =>
+        {
+            crate::ufunc::outputs_error(&shapes, &[out.shape()])
+        }
+        _ => e,
     }
-    Ok(())
 }
 
 /// [`ufunc_with`] for the most usual calls, on a few numbers in arrays, or in one array and a Python

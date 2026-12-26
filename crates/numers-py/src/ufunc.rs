@@ -857,7 +857,7 @@ impl PyUfunc {
             .map(|o| o.as_ref().map(|o| o.borrow().inner.clone()))
             .collect();
         let refs: Vec<Option<&Array>> = inner.iter().map(Option::as_ref).collect();
-        let what = crate::array::called(name, &ops);
+        let what = crate::array::called(name, ops);
         let r = run(py, &what, || {
             let into = refs.iter().map(|o| o.map(shared_mut)).collect();
             op.call(&args, dtype, into, mask, casting)
@@ -1003,22 +1003,16 @@ impl PyUfunc {
                 };
                 cast_error(name, &which, from, to, casting)
             }
-            // The output, where the loop dimensions of the operands fit together.
-            Error::ShapeMismatch
-                if let Some(loops) = o.as_ref().and_then(|o| loop_shapes(op, [&a, &b, o])) =>
-            {
-                outputs_error(&[&loops[0], &loops[1]], &[&loops[2]])
-            }
-            Error::ShapeMismatch => {
-                let shapes = [Some(&a), Some(&b), o.as_ref()];
-                shape_error(
-                    &shapes
-                        .into_iter()
-                        .flatten()
-                        .map(Array::shape)
-                        .collect::<Vec<_>>(),
-                )
-            }
+            Error::ShapeMismatch => match o.as_ref().and_then(|o| loop_shapes(op, [&a, &b, o])) {
+                // The output, where the loop dimensions of the operands fit together.
+                Some(loops) => outputs_error(&[&loops[0], &loops[1]], &[&loops[2]]),
+                None => {
+                    let all = [Some(&a), Some(&b), o.as_ref()];
+                    let shapes: Vec<&[usize]> =
+                        all.into_iter().flatten().map(Array::shape).collect();
+                    shape_error(&shapes)
+                }
+            },
             e => to_py(py, e, name),
         })?;
         keep_array(py, result(py, r, out)?, keep)
@@ -1457,12 +1451,12 @@ impl PyUfunc {
         };
         let wrap = if subok { wrapper(inputs.iter())? } else { None };
         // The method of the arrays themselves would give `out` back as it is.
-        let usual = py
-            .get_type::<PyArray>()
-            .getattr(pyo3::intern!(py, "__array_wrap__"))?;
         let rewraps = |o: &Obj<'py>| {
-            let f = o.get_type().getattr(pyo3::intern!(py, "__array_wrap__"));
-            has_wrap(o) && !f.is_ok_and(|f| f.is(&usual))
+            let name = pyo3::intern!(py, "__array_wrap__");
+            let of = |t: &Bound<'py, pyo3::types::PyType>| t.getattr(name).ok();
+            !o.is_exact_instance_of::<PyArray>()
+                && has_wrap(o)
+                && !matches!((of(&o.get_type()), of(&py.get_type::<PyArray>())), (Some(a), Some(b)) if a.is(&b))
         };
         let of_outs = subok && outs.iter().any(rewraps);
         let r = this.call(py, args, out, r#where, casting, dtype, kwargs)?;

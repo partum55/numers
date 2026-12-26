@@ -13,6 +13,7 @@ use crate::io_text::{
     parse_token, read_text, real, table_shape, text_table,
 };
 use crate::kernels::complex::Complex;
+use crate::kernels::element::RawBool;
 use crate::layout::Order;
 use crate::scalar::Scalar;
 use crate::structured::{Field, StructLayout, from_leaves, leaves};
@@ -191,6 +192,7 @@ pub fn genfromtxt_with(
 /// fields. Converters of another type than `dtype` make the result records.
 ///
 /// ```
+/// use numers::DType;
 /// use numers::io_text::{GenFromTxt, genfromtxt_table};
 ///
 /// let o = GenFromTxt {
@@ -199,7 +201,7 @@ pub fn genfromtxt_with(
 ///     ..Default::default()
 /// };
 /// let t = genfromtxt_table("1,n/a\n,4".as_bytes(), &o, &mut [])?;
-/// assert_eq!(t.mask.to_vec::<bool>(), Some(vec![false, true, true, false]));
+/// assert_eq!(t.mask.astype(DType::U8)?.to_vec::<u8>(), Some(vec![0, 1, 1, 0]));
 /// # Ok::<(), numers::Error>(())
 /// ```
 pub fn genfromtxt_table(
@@ -571,8 +573,12 @@ impl<'a> Table<'a> {
                 }
                 (None, Some(c)) => match &usecols {
                     Some(cols) => cols.iter().position(|u| u == c),
-                    None if *c < 0 => usize::try_from(c + width as isize).ok(),
-                    None => Some(*c as usize),
+                    None => {
+                        let at = if *c < 0 { c + width as isize } else { *c };
+                        let at = usize::try_from(at).ok().filter(|&at| at < width);
+                        let gone = || Error::Index("list index out of range".into());
+                        Some(at.ok_or_else(gone)?)
+                    }
                 },
             };
             if let Some(slot) = at.and_then(|at| of.get_mut(at)) {
@@ -627,6 +633,23 @@ impl<'a> Table<'a> {
         }
         if !records && matches!(dtype, DType::Opaque { .. }) {
             dtype.numeric("reading text files")?;
+        }
+        if !records && dtype.is_numeric() && self.of.iter().all(Option::is_none) {
+            // The usual table: straight to the numbers.
+            let mut values = Vec::with_capacity(rows.len() * self.width);
+            for (_, fields) in rows {
+                for (j, t) in fields.iter().enumerate() {
+                    values.push(match parse_token(t, dtype) {
+                        Some(v) => v,
+                        None => match self.field(j, dtype, t)? {
+                            Element::Scalar(v) => store(v, dtype)?,
+                            e => parse_token(&e.text()?, dtype).ok_or(Error::InvalidValue)?,
+                        },
+                    });
+                }
+            }
+            let array = from_scalars(&values, dtype, &self.shape())?;
+            return Ok((array, self.plain_mask()?));
         }
         // The dtype of what each converter gives.
         let mut given: Vec<Option<DType>> = vec![None; self.width];
@@ -724,7 +747,12 @@ impl<'a> Table<'a> {
     }
 
     fn plain_mask(&self) -> Result<Array> {
-        plain(self.masks().concat(), DType::Bool, &self.shape())
+        let row = |(_, fields): &(usize, Vec<&str>)| -> Vec<RawBool> {
+            let of = |(j, t): (usize, &&str)| self.is_missing(j, t).into();
+            fields.iter().enumerate().map(of).collect()
+        };
+        let mask = self.rows[..self.count].iter().flat_map(row).collect();
+        Array::from_vec(mask, &self.shape())
     }
 
     /// The mask of the records `out`: NumPy also masks what equals a value for "missing" as its
@@ -750,7 +778,7 @@ impl<'a> Table<'a> {
                 }
             }
         }
-        from_leaves(crate::ma::mask_dtype(dtype)?, &masks)
+        from_leaves(crate::structured::mask_dtype(dtype)?, &masks)
     }
 
     /// The table and its mask for `dtype: None`, on all rows: NumPy reads the type off the rows

@@ -785,7 +785,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## MIT License
 
-- miniz_oxide 0.8.9
+- miniz_oxide 0.9.1
 
 ```text
 MIT License
@@ -817,7 +817,7 @@ SOFTWARE.
 
 ## MIT License
 
-- miniz_oxide 0.8.9
+- miniz_oxide 0.9.1
 
 ```text
 MIT License

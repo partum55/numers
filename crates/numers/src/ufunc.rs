@@ -2242,7 +2242,11 @@ impl Ufunc {
         }
         let out_dtype = out.map(Array::dtype);
         let ax = resolve_axis(axis, a.ndim())?;
-        if dtype.is_none_or(|d| d.is_bool()) && a.dtype() == DType::F128 && self.is_logical() {
+        let truths = match dtype {
+            Some(d) => d.is_bool(),
+            None => self.is_logical(),
+        };
+        if truths && a.dtype() == DType::F128 {
             return self.accumulate(
                 &a.astype(DType::Bool)?,
                 axis,

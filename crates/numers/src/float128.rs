@@ -146,9 +146,14 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
         // `crate::quad` if the last bit matters.
         DType::F16 | DType::F32 | DType::F64 | DType::C64 | DType::C128 => {
             let near: Vec<f64> = v.iter().map(|x| x.to_f64()).collect();
+            let infinite = |x: f64| match to {
+                DType::F16 => crate::half::f16::from_f64(x).to_f64().is_infinite(),
+                DType::F32 | DType::C64 => (x as f32).is_infinite(),
+                _ => x.is_infinite(),
+            };
             if v.iter()
                 .zip(&near)
-                .any(|(x, y)| x.is_finite() && y.is_infinite())
+                .any(|(x, &y)| x.is_finite() && infinite(y))
             {
                 report(FpFlags::OVER, "cast")?;
             }
@@ -406,12 +411,15 @@ fn is_complex(a: &Input) -> bool {
 
 /// `op` on operands of which one is `float128`.
 pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<Array> {
-    if args.iter().any(is_complex) {
+    // A narrower loop, or a complex one, that `dtype=` asks for.
+    let other = dtype.filter(|d| *d != DType::F128 && (d.is_float() || d.is_complex()));
+    if args.iter().any(is_complex) || other.is_some() {
         // Next to complex numbers a float128 is a complex128.
+        let to = other.unwrap_or(DType::C128);
         let held = args
             .iter()
             .map(|a| match a {
-                Input::Array(a) if a.dtype() == DType::F128 => cast(a, DType::C128).map(Some),
+                Input::Array(a) if a.dtype() == DType::F128 => cast(a, to).map(Some),
                 _ => Ok(None),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -432,6 +440,13 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
             ))),
             done => Ok(done?.array),
         };
+    }
+    if let Some(d) = dtype.filter(|d| d.is_integer()) {
+        return Err(Error::Type(format!(
+            "Cannot cast ufunc '{}' input 0 from dtype('float128') to dtype('{d}') with casting \
+             rule 'same_kind'",
+            op.name().to_str().unwrap_or("ufunc")
+        )));
     }
     let run = loop_of(op).filter(|_| dtype.is_none_or(|d| d == DType::F128));
     let Some(run) = run else {

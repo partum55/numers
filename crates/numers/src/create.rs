@@ -1830,6 +1830,19 @@ pub fn window(w: Window, m: usize) -> Result<Array> {
     Array::from_vec(out, &[m])
 }
 
+/// [`window`] in `float128`.
+///
+/// ```
+/// use numers::create::{Window, window_f128};
+///
+/// let w = window_f128(Window::Bartlett, 5)?.astype(numers::DType::F64)?;
+/// assert_eq!(w.to_vec::<f64>(), Some(vec![0.0, 0.5, 1.0, 0.5, 0.0]));
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn window_f128(w: Window, m: usize) -> Result<Array> {
+    crate::float128_fn::window(w, m)
+}
+
 /// Bartlett window of length `m`.
 pub fn bartlett(m: usize) -> Result<Array> {
     window(Window::Bartlett, m)

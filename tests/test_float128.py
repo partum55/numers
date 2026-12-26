@@ -144,6 +144,12 @@ np.quantile(T([4, np.nan]), [0.4, 1], weights=T([1, 1]), method="inverted_cdf")
 np.nanmax(T([1, np.nan]), initial=S(3))
 np.nanvar(T([1, np.nan, 3]), mean=S(2))
 np.sort_complex(T([3, 1]))
+[np.bartlett(S(5)), np.bartlett(S(1)), np.bartlett(S(0))]
+[f(S(6)).astype("f4") for f in (np.blackman, np.hamming, np.hanning)]
+np.kaiser(S(6), 14).astype("f4")
+np.equal.accumulate(T([0, 1, 1, 0]), dtype="?")
+np.true_divide(T([1, 2]), T([4, 5]), dtype="f4")
+np.true_divide(T([1, 2]), T([4, 5]), dtype="c16")
 np.array(["NaT"], "M8[D]").astype(D)
 T([np.nan, np.inf, 1]).astype("M8[D]")
 np.array(S(np.nan), "M8[D]")
@@ -179,6 +185,7 @@ def test_as_float64(call):
     ("overflow encountered in multiply", lambda: nr.finfo(F).max * nr.array([F(2)])),
     ("underflow encountered in multiply", lambda: nr.finfo(F).tiny * nr.array([nr.finfo(F).tiny])),
     ("overflow encountered in cast", lambda: nr.array([nr.finfo(F).max]).astype("f4")),
+    ("overflow encountered in cast", lambda: nr.array([F("1e300")]).astype("c8")),
     ("overflow encountered in dot", lambda: nr.dot(nr.array([nr.finfo(F).max]), nr.array([F(2)]))),
     ("overflow encountered in reduce", lambda: nr.array([nr.finfo(F).max] * 2).sum()),
     ("divide by zero encountered in floor_divide",
@@ -202,6 +209,16 @@ def test_what_is_refused():
         F("inf").as_integer_ratio()
     with pytest.warns(nr.exceptions.ComplexWarning):
         nr.array([1 + 1j]).astype(F)
+
+
+def test_range_of_a_histogram():
+    # Ends that float64 would round to 1.
+    eps = nr.finfo(F).eps
+    for ends in ([1 + eps, F(2)], [F(0), 1 - eps]):
+        for dtype in ("f2", "f4", "f8"):
+            count, edges = nr.histogram(nr.array([1.0], dtype), bins=1, range=nr.array(ends))
+            assert count.tolist() == [0] and edges.dtype == F
+            assert (nr.histogram_bin_edges(nr.array([1.0], dtype), 1, ends) == edges).all()
 
 
 def test_text_file(tmp_path):

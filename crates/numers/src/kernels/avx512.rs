@@ -2156,6 +2156,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn kernels_of_f32_match_the_portable_functions() {
         let x: Vec<f32> = inputs().iter().map(|&x| x as f32).collect();
         let near = |got: f32, want: f32| {

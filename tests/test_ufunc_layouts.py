@@ -88,7 +88,11 @@ def test_power_of_one_exponent(dtype, exponent):
     a, e = nr.array(x), nr.array(exponent, dtype=dtype)
     want = np.asarray(nr.power(a, e))
     np.testing.assert_array_equal(np.asarray(nr.power(a[::-1], e))[::-1], want)
-    np.testing.assert_array_equal([nr.power(v, e) for v in a], want)
+    # One number goes through the C library.
+    ends = np.isfinite(want)
+    one = np.array([nr.power(v, e) for v in a], dtype)
+    np.testing.assert_array_equal(one[~ends], want[~ends])
+    np.testing.assert_array_max_ulp(one[ends], want[ends], 1)
     if exponent in {-1.0, 0.5, 1.0, 2.0}:
         with np.errstate(all="ignore"):
             np.testing.assert_array_equal(want, x**exponent)

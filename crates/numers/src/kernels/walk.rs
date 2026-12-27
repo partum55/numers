@@ -569,7 +569,8 @@ pub unsafe fn unary_fp<A: Copy, O: Copy>(
                     #[inline(always)]
                     || unary_fp_block_run(o, a, len, block, &quiet, &fp),
                 ),
-                ([so, sa], Some(block)) => simd(
+                // Not a single number, which operators on scalars compute with `f` too.
+                ([so, sa], Some(block)) if sa != 0 => simd(
                     #[inline(always)]
                     || unary_fp_gather_run(o, a, len, [so, sa], block, &f, &quiet, &fp),
                 ),
@@ -871,7 +872,8 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
                     || binary_fp_block_run(o, a, b, len, [sa, sb], block, &quiet, &settled, &fp),
                 ),
                 // One value for all stays one: `power` has shortcuts for it.
-                (step, Some(block)) => simd(
+                // Not for two single numbers, which operators on scalars compute with `f` too.
+                (step, Some(block)) if step[1] != 0 || step[2] != 0 => simd(
                     #[inline(always)]
                     || {
                         binary_fp_gather_run(

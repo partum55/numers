@@ -888,9 +888,10 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
                         )
                     },
                 ),
-                // A copy costs little next to a slow function, and the compiler vectorizes the
-                // loop over local arrays where it gives up on the one over pointers (arctan2).
-                (step, None) if grain == SLOW_GRAIN => simd(
+                // The compiler vectorizes the loop over local arrays where it gives up on the one over
+                // pointers: for arctan2 and other slow functions, next to which a copy costs
+                // little, and for products of complex numbers (more than one number an element).
+                (step, None) if grain == SLOW_GRAIN || size_of::<O>() > align_of::<O>() => simd(
                     #[inline(always)]
                     || {
                         binary_fp_gather_run(
@@ -1015,6 +1016,26 @@ unsafe fn binary_fp_block_run<A: Copy, B: Copy, O: Copy>(
     flags
 }
 
+/// Copies elements `step` apart, from `a` on, to `out`; one element stays what it is.
+///
+/// # Safety
+/// `out.len()` elements are valid at `a`, none of them in `out`.
+#[inline(always)]
+unsafe fn gather<A: Copy>(a: *const A, step: isize, out: &mut [A]) {
+    // SAFETY: the caller's promise.
+    unsafe {
+        match step {
+            0 => out.fill(*a),
+            1 => std::ptr::copy_nonoverlapping(a, out.as_mut_ptr(), out.len()),
+            _ => {
+                for (k, x) in out.iter_mut().enumerate() {
+                    *x = *a.offset(k as isize * step);
+                }
+            }
+        }
+    }
+}
+
 /// The loop of [`binary_fp`] that copies blocks of the inputs to local arrays, gives them to
 /// `run(a, b, out, n)`, and checks and copies out the results.
 #[inline(always)]
@@ -1038,15 +1059,19 @@ unsafe fn binary_fp_gather_run<A: Copy, B: Copy, O: Copy>(
         let mut ys = [f(*a, *b); FP_BLOCK];
         for i in (0..len).step_by(FP_BLOCK) {
             let n = FP_BLOCK.min(len - i);
-            for k in 0..n {
-                xs[k] = *a.offset((i + k) as isize * sa);
-                zs[k] = *b.offset((i + k) as isize * sb);
-            }
+            gather(a.offset(i as isize * sa), sa, &mut xs[..n]);
+            gather(b.offset(i as isize * sb), sb, &mut zs[..n]);
             run(&xs, &zs, &mut ys, n);
             let mut ok = true;
-            for (k, &y) in ys[..n].iter().enumerate() {
+            for &y in &ys[..n] {
                 ok &= quiet(y);
-                o.offset((i + k) as isize * so).write(y);
+            }
+            if so == 1 {
+                std::ptr::copy_nonoverlapping(ys.as_ptr(), o.add(i), n);
+            } else {
+                for (k, &y) in ys[..n].iter().enumerate() {
+                    o.offset((i + k) as isize * so).write(y);
+                }
             }
             if !ok {
                 flags |= block_flags(n, |k| (xs[k], zs[k], ys[k]), settled, fp);

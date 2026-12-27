@@ -193,7 +193,7 @@ fn butterfly<T: ComplexFloat, const R: usize>(a: [Complex<T>; R]) -> [Complex<T>
             let t3 = turned(a[1] - a[2]) * h;
             (o[0], o[1], o[2]) = (a[0] + t1, t2 + t3, t2 - t3);
         }
-        4 => o.copy_from_slice(&butterfly4([a[0], a[1], a[2], a[3]])),
+        4 => [o[0], o[1], o[2], o[3]] = butterfly4([a[0], a[1], a[2], a[3]]),
         5 => {
             let c1 = T::from_f64_val((0.4 * PI).cos());
             let c2 = T::from_f64_val((0.8 * PI).cos());
@@ -235,13 +235,21 @@ fn place(j: usize, r: usize, inverse: bool) -> usize {
 }
 
 /// `R` runs of `W` elements of `x`, `step` apart.
+///
+/// Here and below there are loops and `inline(always)` closures only: `array::from_fn`,
+/// `copy_from_slice` and plain closures are not always inlined into functions with target features,
+/// and such a call costs more than a butterfly.
 #[inline(always)]
 fn runs<T, const R: usize, const W: usize>(
     x: &[Complex<T>],
     at: usize,
     step: usize,
 ) -> [&[Complex<T>; W]; R] {
-    std::array::from_fn(|j| x[at + j * step..].first_chunk().expect("inside the stage"))
+    let mut out = [x[at..].first_chunk().expect("inside the stage"); R];
+    for (j, o) in out.iter_mut().enumerate().skip(1) {
+        *o = x[at + j * step..].first_chunk().expect("inside the stage");
+    }
+    out
 }
 
 /// `W` butterflies at once: the elements `i` of the runs `a`, times `w(j, i)` when they come out.
@@ -253,7 +261,11 @@ fn butterflies<T: ComplexFloat, const R: usize, const W: usize>(
 ) -> ([[T; W]; R], [[T; W]; R]) {
     let (mut re, mut im) = ([[T::ZERO; W]; R], [[T::ZERO; W]; R]);
     for i in 0..W {
-        let o = butterfly::<T, R>(std::array::from_fn(|j| a[j][i]));
+        let mut o = [Complex::zero(); R];
+        for j in 0..R {
+            o[j] = a[j][i];
+        }
+        let o = butterfly::<T, R>(o);
         for j in 0..R {
             let z = if j == 0 { o[0] } else { o[j] * w(j, i) };
             (re[j][i], im[j][i]) = (z.re, z.im);
@@ -273,11 +285,15 @@ fn across<T: ComplexFloat, const R: usize, const W: usize>(
     inverse: bool,
 ) {
     let a = runs::<T, R, W>(x, q + st.s * p, st.s * st.m);
-    let w: [Complex<T>; R] = std::array::from_fn(|j| match j {
-        0 => Complex::zero(),
-        _ => st.twiddles[(place(j, R, inverse) - 1) * st.m + p],
-    });
-    let (re, im) = butterflies(a, |j, _| w[j]);
+    let mut w = [Complex::zero(); R];
+    for (j, w) in w.iter_mut().enumerate().skip(1) {
+        *w = st.twiddles[(place(j, R, inverse) - 1) * st.m + p];
+    }
+    let (re, im) = butterflies(
+        a,
+        #[inline(always)]
+        |j, _| w[j],
+    );
     for j in 0..R {
         let at = q + place(j, R, inverse) * st.s;
         let y: &mut [Complex<T>; W] = out[at..].first_chunk_mut().expect("inside the stage");
@@ -297,13 +313,19 @@ fn along<T: ComplexFloat, const R: usize, const W: usize>(
     inverse: bool,
 ) {
     let a = runs::<T, R, W>(x, p, st.m);
-    let w: [&[Complex<T>; W]; R] = std::array::from_fn(|j| {
-        let k = place(j, R, inverse).max(1) - 1;
-        st.twiddles[k * st.m + p..]
+    // Output 0 has no factor; any run stands in for it.
+    let mut w = runs::<T, R, W>(&st.twiddles, p, 0);
+    for (j, w) in w.iter_mut().enumerate().skip(1) {
+        let k = place(j, R, inverse) - 1;
+        *w = st.twiddles[k * st.m + p..]
             .first_chunk()
-            .expect("inside the stage")
-    });
-    let (re, im) = butterflies(a, |j, i| w[j][i]);
+            .expect("inside the stage");
+    }
+    let (re, im) = butterflies(
+        a,
+        #[inline(always)]
+        |j, i| w[j][i],
+    );
     let mut o = [[Complex::zero(); W]; R];
     for j in 0..R {
         let o = &mut o[place(j, R, inverse)];

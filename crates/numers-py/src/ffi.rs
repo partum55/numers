@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyMemoryView, PySlice, PyTuple};
 
-use numers::exchange::{Api, CAPSULE, Shared, VERSION};
+use numers::exchange::{Api, CAPSULE, ERRSTATE, ErrApi, FAILED, Shared, VERSION, pack};
 use numers::index::IndexItem;
 use numers::ma::{MaskedArray, Operand};
 use numers::memmap::NewNpy;
@@ -278,6 +278,32 @@ pub fn api(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     unsafe {
         let table = ptr::from_ref(api).cast_mut().cast();
         Bound::from_owned_ptr_or_err(py, ffi::PyCapsule_New(table, CAPSULE.as_ptr(), None))
+    }
+}
+
+/// [`ErrApi::state`]
+unsafe extern "C" fn api_state() -> u32 {
+    // SAFETY: the caller holds the GIL.
+    let py = unsafe { Python::assume_attached() };
+    crate::options::err_state(py).map_or_else(
+        |e| {
+            e.restore(py);
+            FAILED
+        },
+        pack,
+    )
+}
+
+/// The capsule by which numers-pyo3 reads the error state, without a call of `numers.geterr`.
+pub fn err_api(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    static API: ErrApi = ErrApi {
+        version: VERSION,
+        state: api_state,
+    };
+    // SAFETY: as in `api`.
+    unsafe {
+        let table = ptr::from_ref(&API).cast_mut().cast();
+        Bound::from_owned_ptr_or_err(py, ffi::PyCapsule_New(table, ERRSTATE.as_ptr(), None))
     }
 }
 

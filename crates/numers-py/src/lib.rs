@@ -60,6 +60,7 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(array::_matmul, m)?)?;
     m.add_function(wrap_pyfunction!(array::_divmod, m)?)?;
     m.add("_C_API", ffi::api(m.py())?)?;
+    m.add("_ERRSTATE", ffi::err_api(m.py())?)?;
     m.add_function(wrap_pyfunction!(convert::_asarray, m)?)?;
     m.add_function(wrap_pyfunction!(convert::_frombytes, m)?)?;
     m.add_function(wrap_pyfunction!(vstring::_string_dtype, m)?)?;

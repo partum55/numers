@@ -7,7 +7,7 @@ use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use crate::{Array, DType, Result, Storage};
+use crate::{Array, DType, ErrAction, ErrState, Result, Storage};
 
 /// The version of [`Api`] and [`Shared`]. Any change to them, or to the order of [`DTYPES`], needs
 /// a new one: a module that finds another version uses the buffer protocol.
@@ -157,6 +157,52 @@ unsafe impl Sync for Api {}
 /// The name of the capsule, which is the attribute it is kept as.
 pub const CAPSULE: &std::ffi::CStr = c"numers._numers._C_API";
 
+/// What the capsule [`ERRSTATE`] points at: a table of its own, so that modules which know only
+/// [`Api`] still find that one unchanged.
+#[repr(C)]
+pub struct ErrApi {
+    /// [`VERSION`], as in [`Api`].
+    pub version: u32,
+    /// The error state of the running context for [`unpack`], or [`FAILED`] with a Python exception
+    /// set. Needs the GIL.
+    pub state: unsafe extern "C" fn() -> u32,
+}
+
+/// The name of the capsule of [`ErrApi`].
+pub const ERRSTATE: &std::ffi::CStr = c"numers._numers._ERRSTATE";
+
+/// No error state: every action has a number below 15.
+pub const FAILED: u32 = u32::MAX;
+
+/// The actions by the number that stands for them, four bits each. As with [`DTYPES`], another order
+/// needs another version.
+const ACTIONS: [ErrAction; 6] = [
+    ErrAction::Ignore,
+    ErrAction::Warn,
+    ErrAction::Raise,
+    ErrAction::Print,
+    ErrAction::Call,
+    ErrAction::Log,
+];
+
+/// `s` as one number.
+pub fn pack(s: ErrState) -> u32 {
+    let number = |a| ACTIONS.iter().position(|&b| a == b).expect("all actions") as u32;
+    number(s.divide) | number(s.over) << 4 | number(s.under) << 8 | number(s.invalid) << 12
+}
+
+/// The error state that [`pack`] made `bits` of; `None` for any other number.
+pub fn unpack(bits: u32) -> Option<ErrState> {
+    let action = |i: u32| ACTIONS.get((bits >> (4 * i) & 15) as usize).copied();
+    (bits >> 16 == 0).then_some(())?;
+    Some(ErrState {
+        divide: action(0)?,
+        over: action(1)?,
+        under: action(2)?,
+        invalid: action(3)?,
+    })
+}
+
 /// Gives `shared` to `make`, which takes it over.
 ///
 /// # Safety
@@ -234,6 +280,21 @@ mod tests {
         assert_eq!(a.storage().exports(), 0);
         drop(Shared::new(&a, true).unwrap());
         assert_eq!(a.storage().exports(), 0);
+    }
+
+    #[test]
+    fn error_states_arrive_as_they_were() {
+        for (i, &a) in ACTIONS.iter().enumerate() {
+            let state = ErrState {
+                divide: a,
+                over: ACTIONS[(i + 1) % 6],
+                under: ACTIONS[(i + 2) % 6],
+                invalid: ACTIONS[(i + 3) % 6],
+            };
+            assert_eq!(unpack(pack(state)), Some(state));
+        }
+        assert_eq!(unpack(FAILED), None);
+        assert_eq!(unpack(6), None);
     }
 
     #[test]

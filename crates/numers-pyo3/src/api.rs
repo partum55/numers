@@ -2,8 +2,8 @@
 
 use std::mem::MaybeUninit;
 
-use numers::Array;
-use numers::exchange::{self, Api, CAPSULE, Shared, VERSION};
+use numers::exchange::{self, Api, CAPSULE, ERRSTATE, ErrApi, Shared, VERSION};
+use numers::{Array, ErrState};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -25,6 +25,30 @@ fn api(py: Python<'_>) -> Option<&'static Api> {
             ((&raw const (*table).version).read() == VERSION).then(|| &*table)
         }
     })
+}
+
+/// The error state of the running context; `None` if this numers has no table that gives it.
+pub fn state(py: Python<'_>) -> PyResult<Option<ErrState>> {
+    static API: PyOnceLock<Option<&'static ErrApi>> = PyOnceLock::new();
+    let api = *API.get_or_init(py, || {
+        // SAFETY: as in `api`.
+        unsafe {
+            let table = ffi::PyCapsule_Import(ERRSTATE.as_ptr(), 0).cast::<ErrApi>();
+            if table.is_null() {
+                ffi::PyErr_Clear();
+                return None;
+            }
+            ((&raw const (*table).version).read() == VERSION).then(|| &*table)
+        }
+    });
+    let Some(api) = api else {
+        return Ok(None);
+    };
+    // SAFETY: the GIL is held.
+    match unsafe { (api.state)() } {
+        exchange::FAILED => Err(PyErr::fetch(py)),
+        bits => Ok(exchange::unpack(bits)),
+    }
 }
 
 /// The array of `obj`, if it is a `numers.Array` that the table passes.

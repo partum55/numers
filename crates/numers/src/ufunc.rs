@@ -1300,7 +1300,23 @@ where
         Negative => c1_raw!(Same, Complex<T>, |z| -z),
         Positive => c1_raw!(Same, Complex<T>, |z| z),
         Conjugate => c1_raw!(Same, Complex<T>, Complex::conj),
-        Absolute => c1_raw!(Real, T, Complex::abs),
+        Absolute => (
+            |c| {
+                one_fp_split::<Complex<T>, T>(
+                    c,
+                    #[inline(always)]
+                    |z| z.re.hypot_quick(z.im),
+                    Complex::abs,
+                    #[inline(always)]
+                    |z| !z.re.hypot_plain(z.im),
+                    #[inline(always)]
+                    |_| true,
+                    |_, _| 0,
+                    crate::kernels::walk::GRAIN,
+                )
+            },
+            Out::Real,
+        ),
         Sign => c1_raw!(Same, Complex<T>, c_sign),
         Rint => c1_raw!(Same, Complex<T>, |z| Complex::new(z.re.rint(), z.im.rint())),
         Square => c1_fp!(Square, |z| z * z),

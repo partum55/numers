@@ -64,3 +64,19 @@ def test_angle(dtype, deg):
     assert got.dtype == want.dtype
     np.testing.assert_allclose(got, want, rtol=4 * np.finfo(want.dtype).eps)
     np.testing.assert_array_equal(np.signbit(got[got == 0]), np.signbit(want[want == 0]))
+
+
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_absolute_of_complex(dtype):
+    real = np.float32 if dtype == "complex64" else np.float64
+    rng, top = np.random.default_rng(0), np.finfo(real).maxexp
+    x, y = (np.ldexp(rng.normal(size=20000), rng.integers(-top, top - 4, 20000)).astype(real) for _ in range(2))
+    y[::2] = x[::2] * rng.uniform(-3, 3, 10000).astype(real)
+    ends = np.array([0.0, -0.0, 1.0, np.inf, -np.inf, np.nan, np.finfo(real).tiny, np.finfo(real).max / 2], real)
+    x, y = np.append(x, np.repeat(ends, 8)), np.append(y, np.tile(ends, 8))
+    z = np.empty(len(x), dtype)
+    z.real, z.imag = x, y
+    got, want = np.asarray(abs(nr.array(z))), np.hypot(x.astype(np.longdouble), y).astype(real)
+    np.testing.assert_array_equal(np.isfinite(got), np.isfinite(want))
+    np.testing.assert_array_max_ulp(got[np.isfinite(want)], want[np.isfinite(want)], 1)
+    np.testing.assert_array_equal(got[~np.isfinite(want)], want[~np.isfinite(want)])

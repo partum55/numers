@@ -172,6 +172,10 @@ pub trait ComplexFloat:
     fn to_f64_val(self) -> f64;
     fn abs_val(self) -> Self;
     fn atan2_val(self, x: Self) -> Self;
+    /// `hypot(self, y)` within 1 ULP, in code that vectorizes, where [`Self::hypot_plain`].
+    fn hypot_quick(self, y: Self) -> Self;
+    /// Whether both are finite and their squares neither overflow nor lose digits.
+    fn hypot_plain(self, y: Self) -> bool;
     fn sin_cos_val(self) -> (Self, Self);
     fn is_nan_val(self) -> bool;
     fn cos_sin_f64(angle: f64) -> (Self, Self);
@@ -196,6 +200,15 @@ impl ComplexFloat for f32 {
     #[inline(always)]
     fn abs_val(self) -> Self {
         self.abs()
+    }
+    #[inline(always)]
+    fn hypot_quick(self, y: Self) -> Self {
+        let (x, y) = (self as f64, y as f64);
+        (x * x + y * y).sqrt() as f32
+    }
+    #[inline(always)]
+    fn hypot_plain(self, y: Self) -> bool {
+        self.is_finite() & y.is_finite()
     }
     #[inline(always)]
     fn atan2_val(self, x: Self) -> Self {
@@ -235,6 +248,27 @@ impl ComplexFloat for f64 {
     #[inline(always)]
     fn abs_val(self) -> Self {
         self.abs()
+    }
+    #[inline(always)]
+    fn hypot_quick(self, y: Self) -> Self {
+        // glibc's: of `a >= b`, `a^2 + b^2` or `(a - b)^2 + 2ab`, whichever is more exact.
+        let (x, y) = (self.abs(), y.abs());
+        let (a, b) = if x > y { (x, y) } else { (y, x) };
+        let near = b + b >= a;
+        let d = a - b;
+        let (p, q, r) = if near {
+            (b + b, a, d * d)
+        } else {
+            (a, a, b * b)
+        };
+        p.mul_add(q, r).sqrt()
+    }
+    #[inline(always)]
+    fn hypot_plain(self, y: Self) -> bool {
+        const LOW: f64 = f64::from_bits((1023 - 450) << 52);
+        const HIGH: f64 = f64::from_bits((1023 + 500) << 52);
+        let (x, y) = (self.abs(), y.abs());
+        ((x <= HIGH) & (y <= HIGH)) & ((x >= LOW) | (y >= LOW) | ((x == 0.0) & (y == 0.0)))
     }
     #[inline(always)]
     fn atan2_val(self, x: Self) -> Self {

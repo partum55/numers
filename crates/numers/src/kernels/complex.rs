@@ -13,6 +13,11 @@ pub struct Complex<T> {
     pub im: T,
 }
 
+// SAFETY: two floats one after the other, without padding; every pattern of bits is one.
+unsafe impl<T: bytemuck::Zeroable> bytemuck::Zeroable for Complex<T> {}
+// SAFETY: as above, and `T` has the same size and alignment for both parts.
+unsafe impl<T: bytemuck::Pod> bytemuck::Pod for Complex<T> {}
+
 impl<T> Complex<T> {
     /// Creates a new complex number `re + im * i`.
     #[inline(always)]

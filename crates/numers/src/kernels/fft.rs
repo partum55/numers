@@ -1,6 +1,6 @@
 //! Pure Rust 1-D and N-D Fast Fourier Transforms, frequency grids, and shifts.
 //!
-//! Lengths whose prime factors are small go through a mixed-radix Stockham FFT (radix 4, 2, 3,
+//! Lengths whose prime factors are small go through a mixed-radix Stockham FFT (radix 8, 4, 2, 3,
 //! 5 and a direct butterfly for other primes up to 64); other lengths through Bluestein's chirp-z
 //! algorithm on such a length. Both are `O(N log N)`. Plans are made once per length.
 
@@ -60,7 +60,7 @@ struct Stage<T> {
     r: usize,
     m: usize,
     s: usize,
-    /// `w^(p * k)` for `p < m` and `1 <= k < r`, `w` the `m * r`-th root of unity.
+    /// `w^(p * k)` at `(k - 1) * m + p` for `p < m` and `1 <= k < r`, `w` the `m * r`-th root of unity.
     twiddles: Vec<Complex<T>>,
     /// The `r`-th roots of unity, for a radix without its own butterfly.
     roots: Vec<Complex<T>>,
@@ -68,12 +68,6 @@ struct Stage<T> {
 
 enum PlanKind<T> {
     One,
-    /// In place for short powers of two, where the passes of Stockham cost more than they save:
-    /// the bit-reversal swaps, then `twiddles[k] = root(k, n)` for `k < n / 2`.
-    Radix2 {
-        swaps: Vec<(u32, u32)>,
-        twiddles: Vec<Complex<T>>,
-    },
     Stockham(Vec<Stage<T>>),
     Bluestein {
         m: usize,
@@ -107,14 +101,20 @@ fn root<T: ComplexFloat>(k: usize, n: usize, sign: f64) -> Complex<T> {
     Complex::new(c, if sign < 0.0 { -s } else { s })
 }
 
-/// `n` as radices, fours first. `None` if `n` has a prime factor beyond [`DIRECT_PRIME`].
-fn radices(mut n: usize) -> Option<Vec<usize>> {
-    let mut out = Vec::new();
-    while n.is_multiple_of(4) {
-        out.push(4);
-        n /= 4;
-    }
-    let mut p = 2;
+/// `n` as radices, powers of two first. `None` if `n` has a prime factor beyond [`DIRECT_PRIME`].
+/// Eights are the fastest where a vector holds at most eight numbers (`eights`), else fours.
+fn radices(n: usize, eights: bool) -> Option<Vec<usize>> {
+    let twos = n.trailing_zeros() as usize;
+    let mut n = n >> twos;
+    let (r8, r4, r2) = match (eights, twos) {
+        (_, 1) => (0, 0, 1),
+        (true, _) if twos % 3 == 1 => (twos / 3 - 1, 2, 0),
+        (true, _) => (twos / 3, twos % 3 / 2, 0),
+        (false, _) if twos % 2 == 1 => (1, (twos - 3) / 2, 0),
+        (false, _) => (0, twos / 2, 0),
+    };
+    let mut out = [vec![8; r8], vec![4; r4], vec![2; r2]].concat();
+    let mut p = 3;
     while n > 1 {
         if p > DIRECT_PRIME {
             return None;
@@ -123,7 +123,7 @@ fn radices(mut n: usize) -> Option<Vec<usize>> {
             out.push(p);
             n /= p;
         }
-        p += 1;
+        p += 2;
     }
     Some(out)
 }
@@ -167,27 +167,227 @@ fn cached<P: Send + Sync + 'static>(n: usize, inverse: bool, make: impl FnOnce()
     plan
 }
 
-/// The longest power of two done by [`PlanKind::Radix2`].
-const RADIX2_MAX: usize = 1024;
-
-/// The in-place radix-2 transform of [`PlanKind::Radix2`].
+/// `-i * z`.
 #[inline(always)]
-fn radix2<T: ComplexFloat>(buf: &mut [Complex<T>], swaps: &[(u32, u32)], twiddles: &[Complex<T>]) {
-    let n = buf.len();
-    for &(i, j) in swaps {
-        buf.swap(i as usize, j as usize);
-    }
-    let mut half = 1;
-    while half < n {
-        let step = n / (2 * half);
-        for block in buf.chunks_exact_mut(2 * half) {
-            let (lo, hi) = block.split_at_mut(half);
-            for (k, (u, v)) in lo.iter_mut().zip(hi).enumerate() {
-                let t = *v * twiddles[k * step];
-                (*u, *v) = (*u + t, *u - t);
+fn turned<T: ComplexFloat>(z: Complex<T>) -> Complex<T> {
+    Complex::new(z.im, -z.re)
+}
+
+#[inline(always)]
+fn butterfly4<T: ComplexFloat>(a: [Complex<T>; 4]) -> [Complex<T>; 4] {
+    let (t0, t1) = (a[0] + a[2], a[0] - a[2]);
+    let (t2, t3) = (a[1] + a[3], turned(a[1] - a[3]));
+    [t0 + t2, t1 + t3, t0 - t2, t1 - t3]
+}
+
+/// The forward transform of `R` numbers, for the radices 2, 3, 4, 5 and 8.
+#[inline(always)]
+fn butterfly<T: ComplexFloat, const R: usize>(a: [Complex<T>; R]) -> [Complex<T>; R] {
+    let mut o = a;
+    match R {
+        2 => (o[0], o[1]) = (a[0] + a[1], a[0] - a[1]),
+        3 => {
+            let h = T::from_f64_val(0.75f64.sqrt());
+            let t1 = a[1] + a[2];
+            let t2 = a[0] - t1 * T::HALF;
+            let t3 = turned(a[1] - a[2]) * h;
+            (o[0], o[1], o[2]) = (a[0] + t1, t2 + t3, t2 - t3);
+        }
+        4 => [o[0], o[1], o[2], o[3]] = butterfly4([a[0], a[1], a[2], a[3]]),
+        5 => {
+            let c1 = T::from_f64_val((0.4 * PI).cos());
+            let c2 = T::from_f64_val((0.8 * PI).cos());
+            let s1 = T::from_f64_val((0.4 * PI).sin());
+            let s2 = T::from_f64_val((0.8 * PI).sin());
+            let (t1, t2, t3, t4) = (a[1] + a[4], a[2] + a[3], a[1] - a[4], a[2] - a[3]);
+            let m1 = a[0] + t1 * c1 + t2 * c2;
+            let m2 = a[0] + t1 * c2 + t2 * c1;
+            let n1 = turned(t3 * s1 + t4 * s2);
+            let n2 = turned(t3 * s2 - t4 * s1);
+            o[0] = a[0] + t1 + t2;
+            (o[1], o[4]) = (m1 + n1, m1 - n1);
+            (o[2], o[3]) = (m2 + n2, m2 - n2);
+        }
+        8 => {
+            let h = T::from_f64_val(0.5f64.sqrt());
+            let e = butterfly4([a[0], a[2], a[4], a[6]]);
+            let u = butterfly4([a[1], a[3], a[5], a[7]]);
+            let u = [
+                u[0],
+                (u[1] + turned(u[1])) * h,
+                turned(u[2]),
+                (turned(u[3]) - u[3]) * h,
+            ];
+            for k in 0..4 {
+                (o[k], o[k + 4]) = (e[k] + u[k], e[k] - u[k]);
             }
         }
-        half *= 2;
+        _ => unreachable!("a radix without a butterfly"),
+    }
+    o
+}
+
+/// The place of output `j` of a forward butterfly of radix `r`: the inverse one has the same
+/// outputs in the order `0, r - 1, ..., 1`.
+#[inline(always)]
+fn place(j: usize, r: usize, inverse: bool) -> usize {
+    if inverse && j > 0 { r - j } else { j }
+}
+
+/// `R` runs of `W` elements of `x`, `step` apart.
+///
+/// Here and below there are loops and `inline(always)` closures only: `array::from_fn`,
+/// `copy_from_slice` and plain closures are not always inlined into functions with target features,
+/// and such a call costs more than a butterfly.
+#[inline(always)]
+fn runs<T, const R: usize, const W: usize>(
+    x: &[Complex<T>],
+    at: usize,
+    step: usize,
+) -> [&[Complex<T>; W]; R] {
+    let mut out = [x[at..].first_chunk().expect("inside the stage"); R];
+    for (j, o) in out.iter_mut().enumerate().skip(1) {
+        *o = x[at + j * step..].first_chunk().expect("inside the stage");
+    }
+    out
+}
+
+/// `W` butterflies at once: the elements `i` of the runs `a`, times `w(j, i)` when they come out.
+/// Real and imaginary parts go to arrays of their own, which is what makes compilers use vectors.
+#[inline(always)]
+fn butterflies<T: ComplexFloat, const R: usize, const W: usize>(
+    a: [&[Complex<T>; W]; R],
+    w: impl Fn(usize, usize) -> Complex<T>,
+) -> ([[T; W]; R], [[T; W]; R]) {
+    let (mut re, mut im) = ([[T::ZERO; W]; R], [[T::ZERO; W]; R]);
+    for i in 0..W {
+        let mut o = [Complex::zero(); R];
+        for j in 0..R {
+            o[j] = a[j][i];
+        }
+        let o = butterfly::<T, R>(o);
+        for j in 0..R {
+            let z = if j == 0 { o[0] } else { o[j] * w(j, i) };
+            (re[j][i], im[j][i]) = (z.re, z.im);
+        }
+    }
+    (re, im)
+}
+
+/// The butterflies of `p` for the sequences `q .. q + W` of [`Stage`].
+#[inline(always)]
+fn across<T: ComplexFloat, const R: usize, const W: usize>(
+    st: &Stage<T>,
+    x: &[Complex<T>],
+    out: &mut [Complex<T>],
+    p: usize,
+    q: usize,
+    inverse: bool,
+) {
+    let a = runs::<T, R, W>(x, q + st.s * p, st.s * st.m);
+    let mut w = [Complex::zero(); R];
+    for (j, w) in w.iter_mut().enumerate().skip(1) {
+        *w = st.twiddles[(place(j, R, inverse) - 1) * st.m + p];
+    }
+    let (re, im) = butterflies(
+        a,
+        #[inline(always)]
+        |j, _| w[j],
+    );
+    for j in 0..R {
+        let at = q + place(j, R, inverse) * st.s;
+        let y: &mut [Complex<T>; W] = out[at..].first_chunk_mut().expect("inside the stage");
+        for i in 0..W {
+            y[i] = Complex::new(re[j][i], im[j][i]);
+        }
+    }
+}
+
+/// The butterflies `p .. p + W` of the first stage, which has one sequence.
+#[inline(always)]
+fn along<T: ComplexFloat, const R: usize, const W: usize>(
+    st: &Stage<T>,
+    x: &[Complex<T>],
+    out: &mut [Complex<T>],
+    p: usize,
+    inverse: bool,
+) {
+    let a = runs::<T, R, W>(x, p, st.m);
+    // Output 0 has no factor; any run stands in for it.
+    let mut w = runs::<T, R, W>(&st.twiddles, p, 0);
+    for (j, w) in w.iter_mut().enumerate().skip(1) {
+        let k = place(j, R, inverse) - 1;
+        *w = st.twiddles[k * st.m + p..]
+            .first_chunk()
+            .expect("inside the stage");
+    }
+    let (re, im) = butterflies(
+        a,
+        #[inline(always)]
+        |j, i| w[j][i],
+    );
+    let mut o = [[Complex::zero(); W]; R];
+    for j in 0..R {
+        let o = &mut o[place(j, R, inverse)];
+        for i in 0..W {
+            o[i] = Complex::new(re[j][i], im[j][i]);
+        }
+    }
+    for (i, y) in out.as_chunks_mut::<R>().0.iter_mut().enumerate() {
+        for k in 0..R {
+            y[k] = o[k][i];
+        }
+    }
+}
+
+/// [`stage_part`] for a radix with a butterfly.
+#[inline(always)]
+fn stage_of<T: ComplexFloat, const R: usize>(
+    st: &Stage<T>,
+    x: &[Complex<T>],
+    y: &mut [Complex<T>],
+    p0: usize,
+    inverse: bool,
+) {
+    let s = st.s;
+    if s == 1 {
+        let (n, mut i) = (y.len() / R, 0);
+        while i < n {
+            let w = if n - i >= 32 {
+                32
+            } else if n - i >= 8 {
+                8
+            } else {
+                1
+            };
+            let out = &mut y[i * R..(i + w) * R];
+            match w {
+                32 => along::<T, R, 32>(st, x, out, p0 + i, inverse),
+                8 => along::<T, R, 8>(st, x, out, p0 + i, inverse),
+                _ => along::<T, R, 1>(st, x, out, p0 + i, inverse),
+            }
+            i += w;
+        }
+        return;
+    }
+    for (dp, out) in y.chunks_exact_mut(s * R).enumerate() {
+        let (p, mut q) = (p0 + dp, 0);
+        while q + 32 <= s {
+            across::<T, R, 32>(st, x, out, p, q, inverse);
+            q += 32;
+        }
+        while q + 8 <= s {
+            across::<T, R, 8>(st, x, out, p, q, inverse);
+            q += 8;
+        }
+        if q + 4 <= s {
+            across::<T, R, 4>(st, x, out, p, q, inverse);
+            q += 4;
+        }
+        while q < s {
+            across::<T, R, 1>(st, x, out, p, q, inverse);
+            q += 1;
+        }
     }
 }
 
@@ -200,100 +400,47 @@ fn stage_part<T: ComplexFloat>(
     p0: usize,
     inverse: bool,
 ) {
+    match st.r {
+        2 => stage_of::<T, 2>(st, x, y, p0, inverse),
+        3 => stage_of::<T, 3>(st, x, y, p0, inverse),
+        4 => stage_of::<T, 4>(st, x, y, p0, inverse),
+        5 => stage_of::<T, 5>(st, x, y, p0, inverse),
+        8 => stage_of::<T, 8>(st, x, y, p0, inverse),
+        _ => stage_prime(st, x, y, p0),
+    }
+}
+
+/// [`stage_part`] for any odd prime. The terms of `j` and `r - j` have conjugate roots, so their sum
+/// takes the cosine and their difference the sine: half the products, and less rounding.
+#[inline(always)]
+fn stage_prime<T: ComplexFloat>(st: &Stage<T>, x: &[Complex<T>], y: &mut [Complex<T>], p0: usize) {
     let (r, m, s) = (st.r, st.m, st.s);
-    let tw = &st.twiddles;
-    let at = |p: usize, j: usize, q: usize| q + s * (p + j * m);
-    // `-i` times `z` (forward) or `i` times `z` (inverse).
-    let rot = |z: Complex<T>| {
-        if inverse {
-            Complex::new(-z.im, z.re)
-        } else {
-            Complex::new(z.im, -z.re)
-        }
-    };
+    let half = r / 2;
     let mut a = [Complex::zero(); DIRECT_PRIME];
     for (dp, out) in y.chunks_exact_mut(s * r).enumerate() {
         let p = p0 + dp;
-        let w = &tw[p * (r - 1)..(p + 1) * (r - 1)];
-        match r {
-            2 => {
-                for q in 0..s {
-                    let (a0, a1) = (x[at(p, 0, q)], x[at(p, 1, q)]);
-                    out[q] = a0 + a1;
-                    out[q + s] = (a0 - a1) * w[0];
-                }
+        let at = |j: usize, q: usize| q + s * (p + j * m);
+        let w = |k: usize| st.twiddles[(k - 1) * m + p];
+        for q in 0..s {
+            let a0 = x[at(0, q)];
+            let mut total = a0;
+            for j in 1..=half {
+                let (u, v) = (x[at(j, q)], x[at(r - j, q)]);
+                a[j] = u + v;
+                a[half + j] = u - v;
+                total += a[j];
             }
-            3 => {
-                let h = T::from_f64_val(0.75f64.sqrt());
-                for q in 0..s {
-                    let (a0, a1, a2) = (x[at(p, 0, q)], x[at(p, 1, q)], x[at(p, 2, q)]);
-                    let t1 = a1 + a2;
-                    let t2 = a0 - t1 * T::HALF;
-                    let t3 = rot(a1 - a2) * h;
-                    out[q] = a0 + t1;
-                    out[q + s] = (t2 + t3) * w[0];
-                    out[q + 2 * s] = (t2 - t3) * w[1];
+            out[q] = total;
+            for k in 1..=half {
+                let (mut even, mut odd) = (a0, Complex::zero());
+                for j in 1..=half {
+                    let root = st.roots[(j * k) % r];
+                    even += a[j] * root.re;
+                    odd += a[half + j] * root.im;
                 }
-            }
-            4 => {
-                for q in 0..s {
-                    let (a0, a1) = (x[at(p, 0, q)], x[at(p, 1, q)]);
-                    let (a2, a3) = (x[at(p, 2, q)], x[at(p, 3, q)]);
-                    let (t0, t1) = (a0 + a2, a0 - a2);
-                    let (t2, t3) = (a1 + a3, rot(a1 - a3));
-                    out[q] = t0 + t2;
-                    out[q + s] = (t1 + t3) * w[0];
-                    out[q + 2 * s] = (t0 - t2) * w[1];
-                    out[q + 3 * s] = (t1 - t3) * w[2];
-                }
-            }
-            5 => {
-                let c1 = T::from_f64_val((0.4 * PI).cos());
-                let c2 = T::from_f64_val((0.8 * PI).cos());
-                let s1 = T::from_f64_val((0.4 * PI).sin());
-                let s2 = T::from_f64_val((0.8 * PI).sin());
-                for q in 0..s {
-                    let a0 = x[at(p, 0, q)];
-                    let (a1, a4) = (x[at(p, 1, q)], x[at(p, 4, q)]);
-                    let (a2, a3) = (x[at(p, 2, q)], x[at(p, 3, q)]);
-                    let (t1, t2, t3, t4) = (a1 + a4, a2 + a3, a1 - a4, a2 - a3);
-                    let m1 = a0 + t1 * c1 + t2 * c2;
-                    let m2 = a0 + t1 * c2 + t2 * c1;
-                    let n1 = rot(t3 * s1 + t4 * s2);
-                    let n2 = rot(t3 * s2 - t4 * s1);
-                    out[q] = a0 + t1 + t2;
-                    out[q + s] = (m1 + n1) * w[0];
-                    out[q + 2 * s] = (m2 + n2) * w[1];
-                    out[q + 3 * s] = (m2 - n2) * w[2];
-                    out[q + 4 * s] = (m1 - n1) * w[3];
-                }
-            }
-            // An odd prime. The terms of `j` and `r - j` have conjugate roots, so their sum takes the
-            // cosine and their difference the sine: half the products, and less rounding.
-            _ => {
-                let half = r / 2;
-                for q in 0..s {
-                    let a0 = x[at(p, 0, q)];
-                    let mut total = a0;
-                    for j in 1..=half {
-                        let (u, v) = (x[at(p, j, q)], x[at(p, r - j, q)]);
-                        a[j] = u + v;
-                        a[half + j] = u - v;
-                        total += a[j];
-                    }
-                    out[q] = total;
-                    for k in 1..=half {
-                        let (mut even, mut odd) = (a0, Complex::zero());
-                        for j in 1..=half {
-                            let root = st.roots[(j * k) % r];
-                            even += a[j] * root.re;
-                            odd += a[half + j] * root.im;
-                        }
-                        let odd = Complex::new(-odd.im, odd.re);
-                        out[q + k * s] = (even + odd) * w[k - 1];
-                        out[q + (r - k) * s] = (even - odd) * w[r - k - 1];
-                    }
-                }
+                let odd = Complex::new(-odd.im, odd.re);
+                out[q + k * s] = (even + odd) * w(k);
+                out[q + (r - k) * s] = (even - odd) * w(r - k);
             }
         }
     }
@@ -309,25 +456,16 @@ impl<T: ComplexFloat + 'static> Plan1d<T> {
         let sign = if inverse { 1.0 } else { -1.0 };
         let kind = if n <= 1 {
             PlanKind::One
-        } else if n.is_power_of_two() && n <= RADIX2_MAX {
-            let bits = n.trailing_zeros();
-            let swaps = (0..n)
-                .map(|i| (i, i.reverse_bits() >> (usize::BITS - bits)))
-                .filter(|&(i, j)| i < j)
-                .map(|(i, j)| (i as u32, j as u32))
-                .collect();
-            let twiddles = (0..n / 2).map(|k| root(k, n, sign)).collect();
-            PlanKind::Radix2 { swaps, twiddles }
-        } else if let Some(rs) = radices(n) {
+        } else if let Some(rs) = radices(n, size_of::<T>() == 8) {
             let mut stages = Vec::with_capacity(rs.len());
             let (mut len, mut s) = (n, 1);
             for r in rs {
                 let m = len / r;
                 let mut twiddles = Vec::with_capacity(m * (r - 1));
-                for p in 0..m {
-                    twiddles.extend((1..r).map(|k| root(p * k, len, sign)));
+                for k in 1..r {
+                    twiddles.extend((0..m).map(|p| root(p * k, len, sign)));
                 }
-                let roots = if r > 5 {
+                let roots = if r > 5 && r != 8 {
                     (0..r).map(|k| root(k, r, sign)).collect()
                 } else {
                     Vec::new()
@@ -346,7 +484,8 @@ impl<T: ComplexFloat + 'static> Plan1d<T> {
         } else {
             // X_k = c_k * sum_j (x_j c_j) conj(c_{k-j}) with c_j = exp(sign pi i j^2 / n): a
             // convolution, done by FFTs of a length with small factors.
-            let m = smooth_from(2 * n - 1);
+            // Powers of two are the fastest factors.
+            let m = 16 * smooth_from((2 * n - 1).div_ceil(16));
             let two_n = (2 * n) as u128;
             let chirp: Vec<Complex<T>> = (0..n)
                 .map(|k| root(((k as u128 * k as u128) % two_n) as usize, 2 * n, sign))
@@ -374,7 +513,7 @@ impl<T: ComplexFloat + 'static> Plan1d<T> {
     #[inline]
     pub(crate) fn scratch_len(&self) -> usize {
         match &self.kind {
-            PlanKind::One | PlanKind::Radix2 { .. } => 0,
+            PlanKind::One => 0,
             PlanKind::Stockham(_) => self.n,
             PlanKind::Bluestein { m, inner, .. } => m + inner.scratch_len(),
         }
@@ -386,18 +525,6 @@ impl<T: ComplexFloat + 'static> Plan1d<T> {
             PlanKind::One => {
                 if self.n == 1 {
                     buf[0] = buf[0] * scale;
-                }
-            }
-            PlanKind::Radix2 { swaps, twiddles } => {
-                let buf = &mut buf[..self.n];
-                walk::simd(
-                    #[inline(always)]
-                    || radix2(buf, swaps, twiddles),
-                );
-                if scale != T::ONE {
-                    for z in buf {
-                        *z = *z * scale;
-                    }
                 }
             }
             PlanKind::Stockham(stages) => {
@@ -471,13 +598,7 @@ impl<T: ComplexFloat + 'static> RfftPlan<T> {
         if n > 1 && n.is_multiple_of(2) {
             let m = n / 2;
             let inner = Plan1d::get(m, false);
-            let step = -PI / (m as f64);
-            let unpack_twiddles = (1..m)
-                .map(|k| {
-                    let (c, s) = T::cos_sin_f64(step * (k as f64));
-                    Complex::new(c, s)
-                })
-                .collect();
+            let unpack_twiddles = (1..m).map(|k| root(k, n, -1.0)).collect();
             Self {
                 n,
                 inner,
@@ -492,6 +613,7 @@ impl<T: ComplexFloat + 'static> RfftPlan<T> {
         }
     }
 
+    /// The half `X_0 ..= X_{n/2}` of `real_in`, which has zeros after its end if shorter than `n`.
     pub(crate) fn execute_into(
         &self,
         real_in: &[T],
@@ -502,14 +624,20 @@ impl<T: ComplexFloat + 'static> RfftPlan<T> {
         conj_out: bool,
     ) {
         if self.n == 1 {
-            complex_out[0] = Complex::new(real_in[0] * scale, T::ZERO);
+            let x = real_in.first().map_or(T::ZERO, |&x| x);
+            complex_out[0] = Complex::new(x * scale, T::ZERO);
             return;
         }
         if self.n.is_multiple_of(2) {
             let m = self.n / 2;
             let z = &mut buf[..m];
-            for k in 0..m {
-                z[k] = Complex::new(real_in[2 * k], real_in[2 * k + 1]);
+            let (pairs, last) = real_in.as_chunks::<2>();
+            for (z, &[re, im]) in z.iter_mut().zip(pairs) {
+                *z = Complex::new(re, im);
+            }
+            z[pairs.len()..].fill(Complex::zero());
+            if let &[re] = last {
+                z[pairs.len()].re = re;
             }
             self.inner.execute(z, scratch, T::ONE);
             let z0 = z[0];
@@ -529,9 +657,10 @@ impl<T: ComplexFloat + 'static> RfftPlan<T> {
             }
         } else {
             let z = &mut buf[..self.n];
-            for k in 0..self.n {
-                z[k] = Complex::new(real_in[k], T::ZERO);
+            for (z, &re) in z.iter_mut().zip(real_in) {
+                *z = Complex::new(re, T::ZERO);
             }
+            z[real_in.len()..].fill(Complex::zero());
             self.inner.execute(z, scratch, scale);
             let out_len = self.n / 2 + 1;
             if conj_out {
@@ -678,8 +807,7 @@ mod tests {
 
     #[test]
     fn matches_the_definition() {
-        // Powers of two (radix-2 up to 1024, Stockham above), small primes, a direct prime (61),
-        // Bluestein (67, 2 * 101).
+        // Powers of two, small primes, a direct prime (61), Bluestein (67, 2 * 101).
         for n in [
             1, 2, 3, 4, 5, 6, 7, 8, 12, 15, 16, 30, 49, 61, 64, 67, 100, 128, 202, 243, 1000, 1024,
             2048,
@@ -721,8 +849,17 @@ mod tests {
                 assert!((g - w).abs() < 1e-12, "irfft n {n}: {g} {w}");
             }
         }
-        assert_eq!(radices(48), Some(vec![4, 4, 3]));
-        assert_eq!(radices(67), None);
+        for n in 1..3000 {
+            for eights in [false, true] {
+                if let Some(rs) = radices(n, eights) {
+                    assert_eq!(rs.iter().product::<usize>(), n);
+                }
+            }
+        }
+        assert_eq!(radices(48, true), Some(vec![4, 4, 3]));
+        assert_eq!(radices(512, true), Some(vec![8, 8, 8]));
+        assert_eq!(radices(512, false), Some(vec![8, 4, 4, 4]));
+        assert_eq!(radices(67, true), None);
         assert_eq!(smooth_from(2 * 67 - 1), 135);
     }
 }

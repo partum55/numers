@@ -75,6 +75,14 @@ def test_a_read_only_argument():
     same(ext.add(a, a), a * 2)
 
 
+def test_a_read_only_result_stays_so():
+    memory = bytes(24)
+    out = ext.echo(nr.frombuffer(memory))
+    assert nr.shares_memory(out, nr.frombuffer(memory)) and out.base is not None
+    with pytest.raises(ValueError):
+        out.flags.writeable = True
+
+
 def test_misaligned_elements_are_copied():
     # The field after a one-byte field of a packed record of NumPy is at odd addresses.
     record = np.zeros(3, dtype=[("flag", "u1"), ("x", "f8")])

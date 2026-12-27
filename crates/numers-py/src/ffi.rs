@@ -252,8 +252,8 @@ unsafe extern "C" fn api_get(obj: *mut c_void, out: *mut Shared) -> c_int {
 unsafe extern "C" fn api_make(shared: *mut Shared) -> *mut c_void {
     // SAFETY: the caller holds the GIL, and gives `shared` away.
     let (py, shared) = unsafe { (Python::assume_attached(), shared.read()) };
-    let made = shared
-        .into_array(true)
+    // SAFETY: numers-pyo3 gives only arrays away that nothing else in Rust reaches.
+    let made = unsafe { shared.into_array(true) }
         .map_err(|e| crate::error::to_py(py, e, "asarray"))
         .and_then(|a| Bound::new(py, PyArray::new(a)));
     match made {

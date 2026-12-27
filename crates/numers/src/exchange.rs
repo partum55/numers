@@ -111,7 +111,11 @@ impl Shared {
     }
 
     /// The array on the same memory, which is read-only unless `writeable`, and if it was so before.
-    pub fn into_array(self, writeable: bool) -> Result<Array> {
+    ///
+    /// # Safety
+    /// The result does not know of the array that `self` was made from. With `writeable`, nothing
+    /// else may use that memory while the result is written, as for [`Array::writer_shared`].
+    pub unsafe fn into_array(self, writeable: bool) -> Result<Array> {
         let (start, len, offset, ndim) = (self.start, self.len, self.offset, self.ndim);
         let (shape, strides) = (self.shape, self.strides);
         let dtype = DTYPES[self.dtype as usize];
@@ -189,7 +193,8 @@ mod tests {
             ];
             for v in views {
                 let there = Shared::new(&v, false).unwrap();
-                let there = there.into_array(true).unwrap();
+                // SAFETY: nothing is written.
+                let there = unsafe { there.into_array(true) }.unwrap();
                 assert_eq!(there.as_ptr(), v.as_ptr());
                 assert_eq!((there.dtype(), there.shape()), (dtype, v.shape()));
                 assert_eq!(there.strides(), v.strides());
@@ -206,7 +211,9 @@ mod tests {
     fn the_memory_lives_as_long_as_the_array() {
         let a = numbers(DType::F64);
         let storage = Arc::downgrade(a.storage());
-        let there = Shared::new(&a, false).unwrap().into_array(true).unwrap();
+        let there = Shared::new(&a, false).unwrap();
+        // SAFETY: nothing is written.
+        let there = unsafe { there.into_array(true) }.unwrap();
         drop(a);
         assert_eq!(there.to_vec::<f64>().unwrap()[11], 11.0);
         assert!(storage.upgrade().is_some());
@@ -219,7 +226,8 @@ mod tests {
         let a = numbers(DType::I32);
         let there = Shared::new(&a, true).unwrap();
         assert_eq!(a.storage().exports(), 1);
-        let there = there.into_array(false).unwrap();
+        // SAFETY: nothing is written.
+        let there = unsafe { there.into_array(false) }.unwrap();
         assert!(!there.is_writeable());
         assert_eq!(a.storage().exports(), 1);
         drop(there);

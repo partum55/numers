@@ -43,14 +43,19 @@ pub fn get(obj: Borrowed<'_, '_, PyAny>) -> PyResult<Option<Array>> {
         }
         shared.assume_init()
     };
-    let array = shared.into_array(false);
+    // SAFETY: nothing writes through a read-only array.
+    let array = unsafe { shared.into_array(false) };
     array
         .map(Some)
         .map_err(|e| to_pyerr(obj.py(), e, "asarray"))
 }
 
-/// A `numers.Array` on the memory of `array`; `None` if the table does not pass it.
+/// A `numers.Array` on the memory of `array`; `None` if the table does not pass it. A read-only one
+/// has to go through the buffer protocol: its `base` is what keeps Python from making it writeable.
 pub fn make<'py>(py: Python<'py>, array: &Array) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if !array.is_writeable() {
+        return Ok(None);
+    }
     let Some((api, shared)) = api(py).zip(Shared::new(array, false)) else {
         return Ok(None);
     };

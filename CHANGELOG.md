@@ -6,6 +6,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-27
+
+numers 2.2.0 makes small things cheaper: operators on single numbers, and arrays on their way to and from extension
+modules in Rust, such as sciers.
+
 ### Changed
 
 - numers-pyo3 passes arrays between Python and an extension module by a table of C functions instead of the buffer
@@ -715,7 +720,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/partum55/numers/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/partum55/numers/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/partum55/numers/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/partum55/numers/compare/v1.0.0...v1.1.0

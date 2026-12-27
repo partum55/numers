@@ -6,6 +6,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- Operators on scalars (`x * y`, `2.0 * x`, `x < y`, `-x` of `float64`, `float32` and integers, such as `a[i]` gives)
+  are about ten times faster. Results, dtypes and warnings are the same. In Rust, `Ufunc::on_numbers` and
+  `Ufunc::on_number` do the same without an array.
+
 ## [2.1.0] - 2026-12-26
 
 numers 2.1.0 is faster and closer to NumPy: every failure of NumPy's own test suite that had no explanation is fixed or

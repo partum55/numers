@@ -63,20 +63,31 @@ def _defers(b):
 
 
 _REPEATED = (list, _b.tuple, str, _b.bytes, bytearray)
+_QUICK = {name: i for i, name in enumerate(_n._scalar_ops())}
 
 
 def _binary(name):
+    # Numbers go straight to the operation, everything else (and all there is to warn of) to the ufunc.
+    quick, i = (_n._scalar_op, _QUICK[name]) if name in _QUICK else (lambda *_: None, 0)
     if name == "multiply":  # an integer repeats a list or a text: Python does it when this declines
         def op(a, b):
+            if (r := quick(i, a, b)) is not None:
+                return r
             return NotImplemented if isinstance(b, _REPEATED) or _defers(b) else _n._ufunc(name, a, b)
 
         def rop(a, b):
+            if (r := quick(i, b, a)) is not None:
+                return r
             return NotImplemented if isinstance(b, _REPEATED) else _n._ufunc(name, b, a)
     else:
         def op(a, b):
+            if (r := quick(i, a, b)) is not None:
+                return r
             return NotImplemented if _defers(b) else _n._ufunc(name, a, b)
 
         def rop(a, b):
+            if (r := quick(i, b, a)) is not None:
+                return r
             try:
                 return _n._ufunc(name, b, a)
             except TypeError:
@@ -87,10 +98,22 @@ def _binary(name):
     return op, rop
 
 
+def _unary(name):
+    quick, i = _n._scalar_op, _QUICK[name]
+
+    def op(a):
+        return _n._ufunc(name, a) if (r := quick(i, a)) is None else r
+
+    return op
+
+
 def _equality(name):
     ufunc = _binary(name)[0]
+    quick, i = _n._scalar_op, _QUICK[name]
 
     def op(a, b):
+        if (r := quick(i, a, b)) is not None:
+            return r
         if b is None:
             return name == "not_equal"
         if isinstance(b, (str, _b.bytes)) and not isinstance(a, (str, _b.bytes)):
@@ -289,14 +312,9 @@ class generic:
     def __rdivmod__(self, other):
         return _n._divmod(other, self)
 
-    def __neg__(self):
-        return _n._ufunc("negative", self)
-
-    def __pos__(self):
-        return _n._ufunc("positive", self)
-
-    def __abs__(self):
-        return _n._ufunc("absolute", self)
+    __neg__ = _unary("negative")
+    __pos__ = _unary("positive")
+    __abs__ = _unary("absolute")
 
     def __invert__(self):
         return _n._ufunc("invert", self)

@@ -59,6 +59,7 @@ mod faer_views;
 mod kernels;
 mod ops;
 mod overlap;
+mod scalar_ops;
 
 pub mod busday;
 pub mod complex;

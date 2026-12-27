@@ -10,6 +10,7 @@ use pyo3::types::{
 };
 
 use numers::datetime::NAT;
+use numers::ufunc::{Input, Ufunc};
 use numers::{Array, Complex, DType, Element, Error, Scalar, TimeBase, TimeUnit};
 
 use crate::array::PyArray;
@@ -160,6 +161,9 @@ const NUMBER_DTYPES: [DType; 14] = [
     DType::C64,
     DType::C128,
 ];
+
+/// The place of float64 in [`NUMBER_DTYPES`].
+const FLOAT64: usize = 11;
 
 /// Where the class of a number `s` is in [`number_classes`].
 fn number_slot(s: &Scalar) -> Option<usize> {
@@ -369,6 +373,91 @@ fn whole(v: i128) -> Option<Scalar> {
 fn int_scalar(obj: &Bound<'_, PyAny>) -> PyResult<(i128, Scalar)> {
     let v: i128 = obj.extract().map_err(|_| big_int(obj))?;
     Ok((v, whole(v).ok_or_else(|| big_int(obj))?))
+}
+
+/// The value of a number whose class is exactly a numers one or Python's `float` or `int`, for
+/// which no class of its own has a say in the result; `None` for anything else.
+fn plain<'a>(obj: &Bound<'_, PyAny>) -> PyResult<Option<Input<'a>>> {
+    let py = obj.py();
+    let class = obj.get_type();
+    if class.is(py.get_type::<PyFloat>()) {
+        return Ok(Some(Input::Float(obj.cast::<PyFloat>()?.value())));
+    }
+    if class.is(py.get_type::<PyInt>()) {
+        return Ok(obj.extract().ok().map(Input::Int));
+    }
+    let classes = number_classes(py)?;
+    if class.is(&classes[FLOAT64]) {
+        return Ok(Some(Input::Scalar(Scalar::F64(
+            obj.cast::<PyFloat>()?.value(),
+        ))));
+    }
+    let Some(i) = classes.iter().position(|c| class.is(c)) else {
+        return Ok(None);
+    };
+    let v = obj.getattr(pyo3::intern!(py, "_v"))?;
+    Ok(Some(Input::Scalar(match NUMBER_DTYPES[i] {
+        DType::I8 => Scalar::I8(v.extract()?),
+        DType::U8 => Scalar::U8(v.extract()?),
+        DType::I16 => Scalar::I16(v.extract()?),
+        DType::U16 => Scalar::U16(v.extract()?),
+        DType::I32 => Scalar::I32(v.extract()?),
+        DType::U32 => Scalar::U32(v.extract()?),
+        DType::I64 => Scalar::I64(v.extract()?),
+        DType::U64 => Scalar::U64(v.extract()?),
+        DType::F32 => Scalar::F32(v.extract::<f64>()? as f32),
+        _ => return Ok(None),
+    })))
+}
+
+/// The operators of Python in the order of the numbers that [`_scalar_op`] knows them by.
+const OPERATORS: [Ufunc; 19] = [
+    Ufunc::Add,
+    Ufunc::Subtract,
+    Ufunc::Multiply,
+    Ufunc::Divide,
+    Ufunc::FloorDivide,
+    Ufunc::Remainder,
+    Ufunc::Power,
+    Ufunc::BitwiseAnd,
+    Ufunc::BitwiseOr,
+    Ufunc::BitwiseXor,
+    Ufunc::Equal,
+    Ufunc::NotEqual,
+    Ufunc::Less,
+    Ufunc::LessEqual,
+    Ufunc::Greater,
+    Ufunc::GreaterEqual,
+    Ufunc::Negative,
+    Ufunc::Positive,
+    Ufunc::Absolute,
+];
+
+/// The names of the operators of [`_scalar_op`], in order.
+#[pyfunction]
+pub fn _scalar_ops() -> Vec<&'static str> {
+    let name = |op: &Ufunc| op.name().to_str().expect("ufunc names are ASCII");
+    OPERATORS.iter().map(name).collect()
+}
+
+/// `a op b`, or `op a`, of plain numbers without the machinery of a ufunc call; `None` where only
+/// `_ufunc` has the answer, or a warning to give.
+#[pyfunction]
+#[pyo3(signature = (op, a, b=None, /))]
+pub fn _scalar_op(
+    op: usize,
+    a: &Bound<'_, PyAny>,
+    b: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<Py<PyAny>>> {
+    let (Some(&op), Some(x)) = (OPERATORS.get(op), plain(a)?) else {
+        return Ok(None);
+    };
+    let r = match (x, b) {
+        (_, Some(b)) => plain(b)?.and_then(|y| op.on_numbers(x, y)),
+        (Input::Scalar(x), None) => op.on_number(x),
+        _ => None,
+    };
+    r.map(|r| to_py(a.py(), r)).transpose()
 }
 
 /// Whether [`coerce`] takes `obj` as a number: all that [`infer`] does, and an `int` of any size.

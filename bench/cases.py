@@ -148,6 +148,19 @@ case("a[::2]", lambda L, a: a[::2], one(U), group="operator")
 case("a[i]", lambda L, a: a[7], one(U), group="operator")
 case("a @ b", lambda L, a, b: a @ b, two(M), sizes=MAT, group="operator", check="linalg")
 
+# ---------------------------------------------------------------- operators on scalars: what loops over elements do
+def _scalars(t, *values):
+    return lambda L, n: [getattr(L, t)(v) for v in values]
+
+
+for _t, _x, _y in [("float64", 1.5, 2.5), ("float32", 1.5, 2.5), ("int64", 7, 3)]:
+    for _op, _f in [("+", lambda L, x, y: x + y), ("*", lambda L, x, y: x * y), ("/", lambda L, x, y: x / y), ("<", lambda L, x, y: x < y)]:
+        case(f"x {_op} y ({_t})", _f, per_lib=_scalars(_t, _x, _y), sizes=[1], group="scalar")
+case("2.0 * x (float64)", lambda L, x: 2.0 * x, per_lib=_scalars("float64", 1.5), sizes=[1], group="scalar")
+case("x ** 2 (float64)", lambda L, x: x**2, per_lib=_scalars("float64", 1.5), sizes=[1], group="scalar")
+case("x == y (float64)", lambda L, x, y: x == y, per_lib=_scalars("float64", 1.5, 2.5), sizes=[1], group="scalar")
+case("-x (float64)", lambda L, x: -x, per_lib=_scalars("float64", 1.5), sizes=[1], group="scalar")
+
 # ---------------------------------------------------------------- Array methods
 METHODS = {
     "all": ("a.all()", lambda L, a: a.all(), lambda r, n: [numpy.ones(n, bool)]),

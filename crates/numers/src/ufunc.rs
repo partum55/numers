@@ -2847,7 +2847,7 @@ fn unravel(mut flat: usize, shape: &[usize], out: &mut [usize]) {
     }
 }
 
-fn scalar_float<F: Float + Copy>(op: Ufunc, a: F, b: F) -> F {
+pub(crate) fn scalar_float<F: Float + Copy>(op: Ufunc, a: F, b: F) -> F {
     match op {
         Ufunc::Add => a.add(b),
         Ufunc::Subtract => a.subtract(b),

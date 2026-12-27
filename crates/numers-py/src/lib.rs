@@ -55,6 +55,8 @@ fn _numers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<flat::FlatIter>()?;
     m.add_class::<dtype::PyDType>()?;
     m.add_function(wrap_pyfunction!(array::_ufunc, m)?)?;
+    m.add_function(wrap_pyfunction!(scalar::_scalar_op, m)?)?;
+    m.add_function(wrap_pyfunction!(scalar::_scalar_ops, m)?)?;
     m.add_function(wrap_pyfunction!(array::_matmul, m)?)?;
     m.add_function(wrap_pyfunction!(array::_divmod, m)?)?;
     m.add("_C_API", ffi::api(m.py())?)?;

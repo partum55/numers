@@ -12,6 +12,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   protocol, in about a fifth of the time: `Arg` and `to_python` cost less than half a microsecond each. Both the
   Python package and the crate have to be of this version; with an older one of either, arrays go the old way. What
   `to_python` returns has no `base` any more, as an array made in Python.
+- Operators on scalars (`x * y`, `2.0 * x`, `x < y`, `-x` of `float64`, `float32` and integers, such as `a[i]` gives)
+  are about ten times faster. Results, dtypes and warnings are the same. In Rust, `Ufunc::on_numbers` and
+  `Ufunc::on_number` do the same without an array.
 
 ## [2.1.0] - 2026-12-26
 

@@ -392,7 +392,10 @@ fn plain<'a>(obj: &Bound<'_, PyAny>) -> PyResult<Option<Input<'a>>> {
             obj.cast::<PyFloat>()?.value(),
         ))));
     }
-    let Some(i) = classes.iter().position(|c| class.is(c)) else {
+    let i = classes.iter().position(|c| class.is(c));
+    // The others have no quick operators, so that their values need not be read.
+    let Some(i) = i.filter(|&i| NUMBER_DTYPES[i].is_integer() || NUMBER_DTYPES[i] == DType::F32)
+    else {
         return Ok(None);
     };
     let v = obj.getattr(pyo3::intern!(py, "_v"))?;

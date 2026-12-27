@@ -108,7 +108,6 @@ def _unary(name):
 
 
 def _equality(name):
-    ufunc = _binary(name)[0]
     quick, i = _n._scalar_op, _QUICK[name]
 
     def op(a, b):
@@ -121,7 +120,7 @@ def _equality(name):
         if isinstance(b, _n.Array) and type(b) is not _n.Array:  # which may compare in its own way
             return (_operator.eq if name == "equal" else _operator.ne)(_n._asarray(a), b)
         try:
-            return ufunc(a, b)
+            return NotImplemented if _defers(b) else _n._ufunc(name, a, b)
         except TypeError:
             if isinstance(b, generic):  # no loop for the two, a number and a date say: never equal
                 return bool(name == "not_equal")

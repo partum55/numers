@@ -229,24 +229,22 @@ impl PyArray {
 /// [`Api::get`]: the elements of `obj` for an extension module.
 unsafe extern "C" fn api_get(obj: *mut c_void, out: *mut Shared) -> c_int {
     // SAFETY: the caller holds the GIL, and `obj` is a borrowed `numers.Array`.
-    let array = unsafe {
-        let obj = Bound::from_borrowed_ptr(Python::assume_attached(), obj.cast());
-        let Ok(a) = obj.cast_unchecked::<PyArray>().try_borrow() else {
-            return 0;
-        };
-        a.inner.clone()
+    let obj = unsafe { Bound::from_borrowed_ptr(Python::assume_attached(), obj.cast()) };
+    // SAFETY: as above.
+    let Ok(a) = (unsafe { obj.cast_unchecked::<PyArray>() }).try_borrow() else {
+        return 0;
     };
     // The copy of a field, which other libraries may only read: the buffer protocol says so.
-    if array.storage().is_linked() {
+    if a.inner.storage().is_linked() {
         return 0;
     }
-    match Shared::new(array, true) {
-        Ok(shared) => {
+    match Shared::new(&a.inner, true) {
+        Some(shared) => {
             // SAFETY: the caller gives a place for one.
             unsafe { out.write(shared) };
             1
         }
-        Err(_) => 0,
+        None => 0,
     }
 }
 

@@ -76,14 +76,14 @@ unsafe extern "C" fn release_export(owner: *mut c_void) {
 }
 
 impl Shared {
-    /// `a` for the other side, or `a` again if only the buffer protocol can pass it: without
-    /// elements, with many axes, or of a dtype that is no number. With `export`, its storage counts
-    /// an export for as long as the other side has it.
-    pub fn new(a: Array, export: bool) -> std::result::Result<Self, Array> {
-        let dtype = DTYPES.iter().position(|&d| d == a.dtype());
-        let (Some(dtype), true) = (dtype, a.ndim() <= MAX_AXES && !a.is_empty()) else {
-            return Err(a);
-        };
+    /// `a` for the other side; `None` if only the buffer protocol can pass it: without elements,
+    /// with many axes, or of a dtype that is no number. With `export`, its storage counts an export
+    /// for as long as the other side has it.
+    pub fn new(a: &Array, export: bool) -> Option<Self> {
+        let dtype = DTYPES.iter().position(|&d| d == a.dtype())?;
+        if a.ndim() > MAX_AXES || a.is_empty() {
+            return None;
+        }
         let (mut shape, mut strides) = ([0; MAX_AXES], [0; MAX_AXES]);
         shape[..a.ndim()].copy_from_slice(a.shape());
         strides[..a.ndim()].copy_from_slice(a.strides());
@@ -92,14 +92,11 @@ impl Shared {
             let end = (n as isize - 1) * s;
             if end < 0 { low += end } else { high += end }
         }
-        let first = a.as_ptr();
-        let Some(start) = NonNull::new(first.wrapping_offset(low)) else {
-            return Err(a);
-        };
+        let start = NonNull::new(a.as_ptr().wrapping_offset(low))?;
         if export {
             a.storage().retain_export();
         }
-        Ok(Shared {
+        Some(Shared {
             start,
             len: (high - low) as usize + a.itemsize(),
             offset: low.unsigned_abs(),
@@ -108,7 +105,7 @@ impl Shared {
             ndim: a.ndim(),
             shape,
             strides,
-            owner: Box::into_raw(Box::new(a)).cast(),
+            owner: Box::into_raw(Box::new(a.clone())).cast(),
             release: if export { release_export } else { release },
         })
     }
@@ -191,7 +188,7 @@ mod tests {
                 a.view(0, &[], &[]).unwrap(),
             ];
             for v in views {
-                let there = Shared::new(v.clone(), false).ok().unwrap();
+                let there = Shared::new(&v, false).unwrap();
                 let there = there.into_array(true).unwrap();
                 assert_eq!(there.as_ptr(), v.as_ptr());
                 assert_eq!((there.dtype(), there.shape()), (dtype, v.shape()));
@@ -209,11 +206,8 @@ mod tests {
     fn the_memory_lives_as_long_as_the_array() {
         let a = numbers(DType::F64);
         let storage = Arc::downgrade(a.storage());
-        let there = Shared::new(a, false)
-            .ok()
-            .unwrap()
-            .into_array(true)
-            .unwrap();
+        let there = Shared::new(&a, false).unwrap().into_array(true).unwrap();
+        drop(a);
         assert_eq!(there.to_vec::<f64>().unwrap()[11], 11.0);
         assert!(storage.upgrade().is_some());
         drop(there);
@@ -223,14 +217,14 @@ mod tests {
     #[test]
     fn an_export_counts_until_it_ends() {
         let a = numbers(DType::I32);
-        let there = Shared::new(a.clone(), true).ok().unwrap();
+        let there = Shared::new(&a, true).unwrap();
         assert_eq!(a.storage().exports(), 1);
         let there = there.into_array(false).unwrap();
         assert!(!there.is_writeable());
         assert_eq!(a.storage().exports(), 1);
         drop(there);
         assert_eq!(a.storage().exports(), 0);
-        drop(Shared::new(a.clone(), true).ok().unwrap());
+        drop(Shared::new(&a, true).unwrap());
         assert_eq!(a.storage().exports(), 0);
     }
 
@@ -240,7 +234,8 @@ mod tests {
         let deep = Array::zeros(DType::F64, &[1; MAX_AXES + 1], Order::C).unwrap();
         let text = Array::zeros(DType::Str(3), &[2], Order::C).unwrap();
         for a in [empty, deep, text] {
-            assert!(Shared::new(a, true).is_err_and(|a| a.storage().exports() == 0));
+            assert!(Shared::new(&a, true).is_none());
+            assert_eq!(a.storage().exports(), 0);
         }
     }
 }

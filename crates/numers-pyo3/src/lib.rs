@@ -166,10 +166,9 @@ pub fn to_python(py: Python<'_>, mut array: Array) -> PyResult<Bound<'_, PyAny>>
     if array.writer().is_err() {
         array = array.copy(Order::C);
     }
-    let array = match api::make(py, array)? {
-        Ok(made) => return Ok(made),
-        Err(array) => array,
-    };
+    if let Some(made) = api::make(py, &array)? {
+        return Ok(made);
+    }
     let format = array
         .dtype()
         .buffer_format()

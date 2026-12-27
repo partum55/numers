@@ -49,17 +49,14 @@ pub fn get(obj: Borrowed<'_, '_, PyAny>) -> PyResult<Option<Array>> {
         .map_err(|e| to_pyerr(obj.py(), e, "asarray"))
 }
 
-/// A `numers.Array` on the memory of `array`, or `array` again if the table does not pass it.
-pub fn make(py: Python<'_>, array: Array) -> PyResult<Result<Bound<'_, PyAny>, Array>> {
-    let Some(api) = api(py) else {
-        return Ok(Err(array));
+/// A `numers.Array` on the memory of `array`; `None` if the table does not pass it.
+pub fn make<'py>(py: Python<'py>, array: &Array) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some((api, shared)) = api(py).zip(Shared::new(array, false)) else {
+        return Ok(None);
     };
-    match Shared::new(array, false) {
-        // SAFETY: the GIL is held. The result is a new reference, or null with an exception.
-        Ok(shared) => unsafe {
-            let made = exchange::make(api, shared).cast();
-            Bound::from_owned_ptr_or_err(py, made).map(Ok)
-        },
-        Err(array) => Ok(Err(array)),
+    // SAFETY: the GIL is held. The result is a new reference, or null with an exception.
+    unsafe {
+        let made = exchange::make(api, shared).cast();
+        Bound::from_owned_ptr_or_err(py, made).map(Some)
     }
 }

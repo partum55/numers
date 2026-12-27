@@ -118,40 +118,37 @@ fn real_of(dt: DType) -> Result<DType> {
     real_dtype(dt).ok_or(Error::InvalidValue)
 }
 
-/// Complex (or, with `R` real, real) lanes of `x` into complex lanes of `n` in `out`.
-fn c2c_lanes<T, R>(
+/// Complex lanes of `x` into complex lanes of `n` in `out`.
+fn c2c_lanes<T>(
     x: &Array,
     out: &Array,
     ax: usize,
     n: usize,
     inverse: bool,
     norm: Norm,
-    to_complex: impl Fn(R) -> Complex<T> + Sync,
 ) -> Result<()>
 where
     T: ComplexFloat + Item,
     Complex<T>: Item,
-    R: Item,
 {
     let plan = Plan1d::<T>::get(n, inverse);
     let scale = norm.scale::<T>(n, inverse);
-    x.zip_lanes_into::<R, Complex<T>, _>(
+    x.zip_lanes_into::<Complex<T>, Complex<T>, _>(
         ArrayMut::alias(out),
         ax,
         lane_work(n),
         || vec![Complex::<T>::zero(); plan.scratch_len()],
         |scratch, src, dst| {
             let len = src.len().min(n);
-            for (d, &s) in dst[..len].iter_mut().zip(src) {
-                *d = to_complex(s);
-            }
+            dst[..len].copy_from_slice(&src[..len]);
             dst[len..].fill(Complex::zero());
             plan.execute(dst, scratch, scale);
         },
     )
 }
 
-/// Real lanes of `x` into the `n / 2 + 1` complex lanes of `rfft` (`ihfft` when `conj_out`).
+/// Real lanes of `x` into the `n / 2 + 1` complex lanes of `rfft` (`ihfft` when `conj_out`), or into
+/// all `n` of `fft`, whose other half has their conjugates.
 fn rfft_lanes<T>(
     x: &Array,
     out: &Array,
@@ -165,6 +162,7 @@ where
     Complex<T>: Item,
 {
     let plan = RfftPlan::<T>::get(n);
+    let half = n / 2 + 1;
     let scale = norm.scale::<T>(n, false);
     let buf_len = if n > 1 && n.is_multiple_of(2) {
         n / 2
@@ -186,7 +184,11 @@ where
             let len = src.len().min(n);
             real[..len].copy_from_slice(&src[..len]);
             real[len..].fill(T::ZERO);
-            plan.execute_into(real, dst, buf, scratch, scale, conj_out);
+            plan.execute_into(real, &mut dst[..half], buf, scratch, scale, conj_out);
+            let (low, high) = dst.split_at_mut(half);
+            for (d, z) in high.iter_mut().rev().zip(&low[1..]) {
+                *d = z.conj();
+            }
         },
     )
 }
@@ -257,15 +259,13 @@ fn fft_1d_impl(
     if out.is_empty() || a.is_empty() {
         return Ok(out);
     }
+    let real_norm = if inverse { norm.swap() } else { norm };
     match x.dtype() {
-        DType::C64 => c2c_lanes::<f32, Complex<f32>>(&x, &out, ax, n, inverse, norm, |z| z)?,
-        DType::C128 => c2c_lanes::<f64, Complex<f64>>(&x, &out, ax, n, inverse, norm, |z| z)?,
-        DType::F32 => c2c_lanes(&x, &out, ax, n, inverse, norm, |r: f32| {
-            Complex::new(r, 0.0)
-        })?,
-        DType::F64 => c2c_lanes(&x, &out, ax, n, inverse, norm, |r: f64| {
-            Complex::new(r, 0.0)
-        })?,
+        DType::C64 => c2c_lanes::<f32>(&x, &out, ax, n, inverse, norm)?,
+        DType::C128 => c2c_lanes::<f64>(&x, &out, ax, n, inverse, norm)?,
+        // The inverse of real numbers is the conjugate of their transform.
+        DType::F32 => rfft_lanes::<f32>(&x, &out, ax, n, real_norm, inverse)?,
+        DType::F64 => rfft_lanes::<f64>(&x, &out, ax, n, real_norm, inverse)?,
         _ => return Err(Error::InvalidValue),
     }
     Ok(out)

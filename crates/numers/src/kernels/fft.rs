@@ -613,6 +613,7 @@ impl<T: ComplexFloat + 'static> RfftPlan<T> {
         }
     }
 
+    /// The half `X_0 ..= X_{n/2}` of `real_in`, which has zeros after its end if shorter than `n`.
     pub(crate) fn execute_into(
         &self,
         real_in: &[T],
@@ -623,14 +624,20 @@ impl<T: ComplexFloat + 'static> RfftPlan<T> {
         conj_out: bool,
     ) {
         if self.n == 1 {
-            complex_out[0] = Complex::new(real_in[0] * scale, T::ZERO);
+            let x = real_in.first().map_or(T::ZERO, |&x| x);
+            complex_out[0] = Complex::new(x * scale, T::ZERO);
             return;
         }
         if self.n.is_multiple_of(2) {
             let m = self.n / 2;
             let z = &mut buf[..m];
-            for k in 0..m {
-                z[k] = Complex::new(real_in[2 * k], real_in[2 * k + 1]);
+            let (pairs, last) = real_in.as_chunks::<2>();
+            for (z, &[re, im]) in z.iter_mut().zip(pairs) {
+                *z = Complex::new(re, im);
+            }
+            z[pairs.len()..].fill(Complex::zero());
+            if let &[re] = last {
+                z[pairs.len()].re = re;
             }
             self.inner.execute(z, scratch, T::ONE);
             let z0 = z[0];
@@ -650,9 +657,10 @@ impl<T: ComplexFloat + 'static> RfftPlan<T> {
             }
         } else {
             let z = &mut buf[..self.n];
-            for k in 0..self.n {
-                z[k] = Complex::new(real_in[k], T::ZERO);
+            for (z, &re) in z.iter_mut().zip(real_in) {
+                *z = Complex::new(re, T::ZERO);
             }
+            z[real_in.len()..].fill(Complex::zero());
             self.inner.execute(z, scratch, scale);
             let out_len = self.n / 2 + 1;
             if conj_out {

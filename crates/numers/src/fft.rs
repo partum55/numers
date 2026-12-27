@@ -173,18 +173,13 @@ where
         ArrayMut::alias(out),
         ax,
         lane_work(n),
-        || {
-            (
-                vec![T::ZERO; n],
-                vec![Complex::<T>::zero(); buf_len],
-                vec![Complex::<T>::zero(); plan.inner.scratch_len()],
-            )
-        },
-        |(real, buf, scratch), src, dst| {
-            let len = src.len().min(n);
-            real[..len].copy_from_slice(&src[..len]);
-            real[len..].fill(T::ZERO);
-            plan.execute_into(real, &mut dst[..half], buf, scratch, scale, conj_out);
+        // One buffer: the allocator gives several large ones back to the system after each call, and
+        // to touch new pages costs more than the transform.
+        || vec![Complex::<T>::zero(); buf_len + plan.inner.scratch_len()],
+        |bufs, src, dst| {
+            let (buf, scratch) = bufs.split_at_mut(buf_len);
+            let src = &src[..src.len().min(n)];
+            plan.execute_into(src, &mut dst[..half], buf, scratch, scale, conj_out);
             let (low, high) = dst.split_at_mut(half);
             for (d, z) in high.iter_mut().rev().zip(&low[1..]) {
                 *d = z.conj();
@@ -214,13 +209,9 @@ where
         ArrayMut::alias(out),
         ax,
         lane_work(n),
-        || {
-            (
-                vec![Complex::<T>::zero(); plan.buf_len()],
-                vec![Complex::<T>::zero(); plan.inner.scratch_len()],
-            )
-        },
-        |(buf, scratch), src, dst| {
+        || vec![Complex::<T>::zero(); plan.buf_len() + plan.inner.scratch_len()],
+        |bufs, src, dst| {
+            let (buf, scratch) = bufs.split_at_mut(plan.buf_len());
             if plan.takes_half() {
                 // The half `X_0 ..= X_{n/2}`, cut or padded, both ends real.
                 let half = n / 2;

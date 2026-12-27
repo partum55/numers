@@ -8,8 +8,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ### Changed
 
-- `numers.fft` is two to four times as fast from about 1,000 elements, and more exact: butterflies of radix 8 and 4 that
-  use vectors, and transforms of half the length where the input is real. The last digits differ from before.
+- `numers.fft` is two to five times as fast from about 1,000 elements, less so for a million, and more exact: butterflies
+  of radix 8 and 4 that use vectors, and transforms of half the length where the input is real. The last digits differ
+  from before.
 
 ## [2.2.0] - 2026-12-27
 

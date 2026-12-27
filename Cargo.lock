@@ -690,6 +690,7 @@ dependencies = [
 name = "numers"
 version = "2.2.0"
 dependencies = [
+ "bytemuck",
  "faer",
  "memmap2",
  "miniz_oxide",

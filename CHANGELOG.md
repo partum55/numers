@@ -6,6 +6,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- In Rust, `Complex<f32>` and `Complex<f64>` implement `bytemuck::Pod`, so that slices of them can be seen as those of
+  another library's complex numbers, such as faer's, without a copy.
+
 ### Changed
 
 - `numers_pyo3::guard` and `err_state` read the error state by a C function instead of `numers.geterr()`. Modules built

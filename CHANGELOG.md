@@ -6,6 +6,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- `numers_pyo3::guard` and `err_state` read the error state by a C function instead of `numers.geterr()`. Modules built
+  with the numers-pyo3 of 2.2.0 work as before.
+
 ## [2.2.0] - 2026-12-27
 
 numers 2.2.0 makes small things cheaper: operators on single numbers, and arrays on their way to and from extension

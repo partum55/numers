@@ -20,6 +20,8 @@ pub mod dtype;
 pub mod element;
 pub mod err_state;
 pub mod error;
+#[doc(hidden)]
+pub mod exchange;
 pub mod index;
 #[cfg(feature = "io")]
 pub mod io;
@@ -59,6 +61,7 @@ mod faer_views;
 mod kernels;
 mod ops;
 mod overlap;
+mod scalar_ops;
 
 pub mod busday;
 pub mod complex;

@@ -1,7 +1,6 @@
 # Push a tag like v0.1.0 to a commit of main to release it: CI on main builds and tests the wheels and the sdist of that
-# very commit, and this publishes exactly
-# those files to PyPI, the crate to crates.io, and makes a GitHub release. Both registries use
-# trusted publishing, so no tokens are stored here: on pypi.org and crates.io this repository,
+# very commit, and this publishes exactly those files to PyPI, the crates to crates.io, and makes a GitHub release.
+# Both registries use trusted publishing, so no tokens are stored here: on pypi.org and crates.io this repository,
 # this file and the environments pypi and crates-io are allowed to publish.
 name: Release
 

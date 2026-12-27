@@ -75,6 +75,14 @@ def test_a_read_only_argument():
     same(ext.add(a, a), a * 2)
 
 
+def test_a_read_only_result_stays_so():
+    memory = bytes(24)
+    out = ext.echo(nr.frombuffer(memory))
+    assert nr.shares_memory(out, nr.frombuffer(memory)) and out.base is not None
+    with pytest.raises(ValueError):
+        out.flags.writeable = True
+
+
 def test_misaligned_elements_are_copied():
     # The field after a one-byte field of a packed record of NumPy is at odd addresses.
     record = np.zeros(3, dtype=[("flag", "u1"), ("x", "f8")])
@@ -97,6 +105,39 @@ def test_an_array_that_rust_keeps_is_copied():
     a = holder.get()
     a[0] = 7.0
     assert holder.values() == [0.0, 0.0, 0.0]
+
+
+def test_many_axes_and_subclasses():
+    deep = nr.arange(4.0).reshape((1,) * 9 + (4,))
+    same(ext.add(deep, deep), deep * 2)
+    masked = nr.ma.masked_array([1.0, 2.0], [False, True])
+    assert ext.echo(masked).tolist() == nr.asarray(masked).tolist()
+    same(ext.add(np.arange(3.0), nr.arange(3.0)), nr.arange(3.0) * 2)
+
+
+def test_an_argument_pins_its_memory():
+    a = nr.arange(3.0)
+    out = ext.echo(a)
+    with pytest.raises(ValueError):
+        a.resize(100)
+    del out
+    a.resize(5)
+    assert a.tolist() == [0.0, 1.0, 2.0, 0.0, 0.0]
+
+
+def test_a_result_is_an_array_like_any_other():
+    out = ext.copy(nr.arange(3.0))
+    out.resize(5)
+    assert out.tolist() == [0.0, 1.0, 2.0, 0.0, 0.0]
+    view = ext.copy(nr.arange(4.0))[::2]
+    gc.collect()
+    assert view.tolist() == [0.0, 2.0]
+
+
+def test_the_field_of_a_record():
+    a = nr.zeros(3, dtype=[("flag", "u1"), ("x", "f8")])
+    a["x"] = [1.0, 2.0, 3.0]
+    same(ext.add(a["x"], 1), nr.array([2.0, 3.0, 4.0]))
 
 
 def test_what_asarray_takes():

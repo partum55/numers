@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "ask": [
+      "Bash(git push * v*)",
+      "Bash(git push *tag*)",
+      "Bash(gh release create *)",
+      "Bash(cargo publish *)",
+      "Bash(uv publish *)",
+      "Bash(gh api *pending_deployments*)",
+      "Bash(git * --hard*)",
+      "Bash(git checkout -- *)",
+      "Bash(git restore *)",
+      "Bash(git clean *)",
+      "Bash(git stash drop *)",
+      "Bash(git stash clear *)"
+    ]
+  }
+}

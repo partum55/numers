@@ -6,6 +6,21 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-27
+
+numers 2.2.0 makes small things cheaper: operators on single numbers, and arrays on their way to and from extension
+modules in Rust, such as sciers.
+
+### Changed
+
+- numers-pyo3 passes arrays between Python and an extension module by a table of C functions instead of the buffer
+  protocol, in about a fifth of the time: `Arg` and `to_python` cost less than half a microsecond each. Both the
+  Python package and the crate have to be of this version; with an older one of either, arrays go the old way. What
+  `to_python` returns has no `base` any more, as an array made in Python, unless it is read-only.
+- Operators on scalars (`x * y`, `2.0 * x`, `x < y`, `-x` of `float64`, `float32` and integers, such as `a[i]` gives)
+  are about ten times faster. Results, dtypes and warnings are the same. In Rust, `Ufunc::on_numbers` and
+  `Ufunc::on_number` do the same without an array.
+
 ## [2.1.0] - 2026-12-26
 
 numers 2.1.0 is faster and closer to NumPy: every failure of NumPy's own test suite that had no explanation is fixed or
@@ -705,7 +720,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/partum55/numers/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/partum55/numers/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/partum55/numers/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/partum55/numers/compare/v1.0.0...v1.1.0

@@ -11,8 +11,10 @@ use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyBufferError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyMemoryView, PySlice, PyTuple};
 
+use numers::exchange::{Api, CAPSULE, Shared, VERSION};
 use numers::index::IndexItem;
 use numers::ma::{MaskedArray, Operand};
 use numers::memmap::NewNpy;
@@ -221,6 +223,61 @@ impl PyArray {
 
     fn __dlpack_device__(&self) -> (i32, i32) {
         (KDL_CPU, 0)
+    }
+}
+
+/// [`Api::get`]: the elements of `obj` for an extension module.
+unsafe extern "C" fn api_get(obj: *mut c_void, out: *mut Shared) -> c_int {
+    // SAFETY: the caller holds the GIL, and `obj` is a borrowed `numers.Array`.
+    let obj = unsafe { Bound::from_borrowed_ptr(Python::assume_attached(), obj.cast()) };
+    // SAFETY: as above.
+    let Ok(a) = (unsafe { obj.cast_unchecked::<PyArray>() }).try_borrow() else {
+        return 0;
+    };
+    // The copy of a field, which other libraries may only read: the buffer protocol says so.
+    if a.inner.storage().is_linked() {
+        return 0;
+    }
+    match Shared::new(&a.inner, true) {
+        Some(shared) => {
+            // SAFETY: the caller gives a place for one.
+            unsafe { out.write(shared) };
+            1
+        }
+        None => 0,
+    }
+}
+
+/// [`Api::make`]: a `numers.Array` on the memory of an extension module.
+unsafe extern "C" fn api_make(shared: *mut Shared) -> *mut c_void {
+    // SAFETY: the caller holds the GIL, and gives `shared` away.
+    let (py, shared) = unsafe { (Python::assume_attached(), shared.read()) };
+    // SAFETY: numers-pyo3 gives only arrays away that nothing else in Rust reaches.
+    let made = unsafe { shared.into_array(true) }
+        .map_err(|e| crate::error::to_py(py, e, "asarray"))
+        .and_then(|a| Bound::new(py, PyArray::new(a)));
+    match made {
+        Ok(a) => a.into_ptr().cast(),
+        Err(e) => {
+            e.restore(py);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// The capsule by which numers-pyo3 opens and makes arrays, without the buffer protocol.
+pub fn api(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    static API: PyOnceLock<Api> = PyOnceLock::new();
+    let api = API.get_or_init(py, || Api {
+        version: VERSION,
+        array_type: py.get_type::<PyArray>().as_type_ptr().cast(),
+        get: api_get,
+        make: api_make,
+    });
+    // SAFETY: the table and the name are static, so that the capsule needs no destructor.
+    unsafe {
+        let table = ptr::from_ref(api).cast_mut().cast();
+        Bound::from_owned_ptr_or_err(py, ffi::PyCapsule_New(table, CAPSULE.as_ptr(), None))
     }
 }
 

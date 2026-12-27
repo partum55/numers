@@ -1,5 +1,7 @@
 //! Reduction constants.
 
+use super::complex::{Complex, ComplexFloat};
+
 /// The size of NumPy's buffer, in elements: `np.getbufsize()`.
 pub const NUMPY_BUFFER: usize = 8192;
 
@@ -28,6 +30,55 @@ pub(crate) fn dot<T: super::element::Element>(a: &[T], b: &[T]) -> T {
     sums.into_iter()
         .flatten()
         .fold(T::default(), |acc, s| acc.add(s))
+}
+
+/// [`dot`] of complex numbers, of the conjugates of `a` if `conj`.
+pub(crate) fn dot_complex<T: ComplexFloat>(
+    a: &[Complex<T>],
+    b: &[Complex<T>],
+    conj: bool,
+) -> Complex<T> {
+    // The sign is outside the products, so that no conjugate has to be made.
+    let sign = if conj { -T::ONE } else { T::ONE };
+    a.chunks(DOT_PIECE)
+        .zip(b.chunks(DOT_PIECE))
+        .fold(Complex::zero(), |s, (a, b)| {
+            s + super::walk::simd(
+                #[inline(always)]
+                || dot_complex_piece(a, b, sign),
+            )
+        })
+}
+
+/// 32 lanes of sums as in [`dot_piece`], with the parts in arrays of their own, for vectors.
+#[inline(always)]
+fn dot_complex_piece<T: ComplexFloat>(a: &[Complex<T>], b: &[Complex<T>], sign: T) -> Complex<T> {
+    let mut acc = [[T::ZERO; 32]; 2];
+    let (ca, ra) = a.as_chunks::<32>();
+    let (cb, rb) = b.as_chunks::<32>();
+    for (x, y) in ca.iter().zip(cb) {
+        let [mut xr, mut xi, mut yr, mut yi] = [[T::ZERO; 32]; 4];
+        for j in 0..32 {
+            (xr[j], xi[j], yr[j], yi[j]) = (x[j].re, sign * x[j].im, y[j].re, y[j].im);
+        }
+        for j in 0..32 {
+            acc[0][j] = acc[0][j] + (xr[j] * yr[j] - xi[j] * yi[j]);
+            acc[1][j] = acc[1][j] + (xr[j] * yi[j] + xi[j] * yr[j]);
+        }
+    }
+    let mut width = 32;
+    while width > 1 {
+        width /= 2;
+        for acc in &mut acc {
+            for j in 0..width {
+                acc[j] = acc[j] + acc[j + width];
+            }
+        }
+    }
+    let start = Complex::new(acc[0][0], acc[1][0]);
+    ra.iter()
+        .zip(rb)
+        .fold(start, |s, (x, &y)| s + Complex::new(x.re, sign * x.im) * y)
 }
 
 /// [`dot`] of many pairs of `k`-element vectors: `x[i..i + k]` with `y[j..j + k]` for each

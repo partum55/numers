@@ -870,6 +870,7 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
                     #[inline(always)]
                     || binary_fp_block_run(o, a, b, len, [sa, sb], block, &quiet, &settled, &fp),
                 ),
+                // One value for all stays one: `power` has shortcuts for it.
                 (step, Some(block)) => simd(
                     #[inline(always)]
                     || {
@@ -880,7 +881,16 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
                             len,
                             step,
                             #[inline(always)]
-                            |x, z, y, n| block(x.as_ptr(), 1, z.as_ptr(), 1, y.as_mut_ptr(), n),
+                            |x, z, y, n| {
+                                block(
+                                    x.as_ptr(),
+                                    usize::from(step[1] != 0),
+                                    z.as_ptr(),
+                                    usize::from(step[2] != 0),
+                                    y.as_mut_ptr(),
+                                    n,
+                                )
+                            },
                             &f,
                             &quiet,
                             &settled,

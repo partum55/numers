@@ -6,9 +6,8 @@ import numers as nr
 import numpy as np
 import pytest
 
-UNARY = ("sin cos tan arcsin arccos arctan sinh cosh tanh arcsinh arccosh arctanh exp exp2 expm1 log log2 log10 log1p "
-         "cbrt sqrt absolute").split()
-BINARY = "add subtract multiply divide power arctan2 hypot logaddexp fmod".split()
+UNARY = ["sin", "cos", "tan", "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "arcsinh", "arccosh", "arctanh", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "cbrt", "sqrt", "absolute"]
+BINARY = ["add", "subtract", "multiply", "divide", "power", "arctan2", "hypot", "logaddexp", "fmod"]
 SPECIAL = [0.0, -0.0, 1.0, -1.0, 0.5, 2.0, 1e-30, -1e-30, 88.0, -104.0, 1e30, np.inf, -np.inf, np.nan]
 
 
@@ -80,3 +79,16 @@ def test_absolute_of_complex(dtype):
     np.testing.assert_array_equal(np.isfinite(got), np.isfinite(want))
     np.testing.assert_array_max_ulp(got[np.isfinite(want)], want[np.isfinite(want)], 1)
     np.testing.assert_array_equal(got[~np.isfinite(want)], want[~np.isfinite(want)])
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("exponent", [-1.0, 0.5, 1.0, 2.0, 3.0, 1.7])
+def test_power_of_one_exponent(dtype, exponent):
+    x = np.abs(data(dtype, 0))
+    a, e = nr.array(x), nr.array(exponent, dtype=dtype)
+    want = np.asarray(nr.power(a, e))
+    np.testing.assert_array_equal(np.asarray(nr.power(a[::-1], e))[::-1], want)
+    np.testing.assert_array_equal([nr.power(v, e) for v in a], want)
+    if exponent in {-1.0, 0.5, 1.0, 2.0}:
+        with np.errstate(all="ignore"):
+            np.testing.assert_array_equal(want, x**exponent)

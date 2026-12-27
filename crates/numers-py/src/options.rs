@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyString, PyTuple};
 
 use numers::{DType, Element, ErrAction, ErrState, FloatMode, Formatter, PrintOptions, Sign};
 
@@ -41,15 +41,17 @@ fn state_var(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
 
 /// The error state of the running context.
 pub fn err_state(py: Python<'_>) -> PyResult<ErrState> {
-    let (divide, over, under, invalid): (String, String, String, String) = state_var(py)?
-        .call_method0(pyo3::intern!(py, "get"))?
-        .extract()?;
-    let parse = |s: &str| ErrAction::parse(s).map_err(|e| crate::error::to_py(py, e, "errstate"));
+    let state = state_var(py)?.call_method0(pyo3::intern!(py, "get"))?;
+    let state = state.cast::<PyTuple>()?;
+    let action = |i: usize| -> PyResult<ErrAction> {
+        ErrAction::parse(state.get_borrowed_item(i)?.cast::<PyString>()?.to_str()?)
+            .map_err(|e| crate::error::to_py(py, e, "errstate"))
+    };
     Ok(ErrState {
-        divide: parse(&divide)?,
-        over: parse(&over)?,
-        under: parse(&under)?,
-        invalid: parse(&invalid)?,
+        divide: action(0)?,
+        over: action(1)?,
+        under: action(2)?,
+        invalid: action(3)?,
     })
 }
 

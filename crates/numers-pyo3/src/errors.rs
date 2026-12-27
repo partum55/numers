@@ -14,6 +14,9 @@ use numers::{ErrAction, ErrState, Error, FpEvent, capture_events, with_errstate}
 /// The floating-point error handling that `numers.errstate` and `numers.seterr` set, as
 /// `numers.geterr()` gives it in this thread or task.
 pub fn err_state(py: Python<'_>) -> PyResult<ErrState> {
+    if let Some(state) = crate::api::state(py)? {
+        return Ok(state);
+    }
     let state = py.import("numers")?.call_method0("geterr")?;
     let state = state.cast::<PyDict>()?;
     let action = |kind: &str| -> PyResult<ErrAction> {

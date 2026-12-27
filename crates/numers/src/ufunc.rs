@@ -1234,16 +1234,29 @@ where
         ($op_kind:ident, $f:expr) => {
             (
                 |c| {
+                    let fp = |a, b, o| check_binary_fp_complex(Ufunc::$op_kind, a, b, o);
                     // Underflow is ignored unless asked for, and looking for it takes time.
-                    let under = get_err().under != ErrAction::Ignore;
-                    two_fp::<Complex<T>, Complex<T>>(
-                        c,
-                        $f,
-                        #[inline(always)]
-                        |o: Complex<T>| o.re.isfinite() & o.im.isfinite() & !(under && tiny(o)),
-                        |_, _, _| false,
-                        |a, b, o| check_binary_fp_complex(Ufunc::$op_kind, a, b, o),
-                    )
+                    if get_err().under == ErrAction::Ignore {
+                        two_fp::<Complex<T>, Complex<T>>(
+                            c,
+                            #[inline(always)]
+                            |a, b| ($f)(a, b),
+                            #[inline(always)]
+                            |o| o.re.isfinite() & o.im.isfinite(),
+                            |_, _, _| false,
+                            fp,
+                        )
+                    } else {
+                        two_fp::<Complex<T>, Complex<T>>(
+                            c,
+                            #[inline(always)]
+                            |a, b| ($f)(a, b),
+                            #[inline(always)]
+                            |o| o.re.isfinite() & o.im.isfinite() & !tiny(o),
+                            |_, _, _| false,
+                            fp,
+                        )
+                    }
                 },
                 Out::Same,
             )

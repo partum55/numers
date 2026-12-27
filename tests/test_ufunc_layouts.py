@@ -1,0 +1,66 @@
+"""A ufunc gives the same results and reports the same errors however its operands lie in memory."""
+
+import warnings
+
+import numers as nr
+import numpy as np
+import pytest
+
+UNARY = ("sin cos tan arcsin arccos arctan sinh cosh tanh arcsinh arccosh arctanh exp exp2 expm1 log log2 log10 log1p "
+         "cbrt sqrt absolute").split()
+BINARY = "add subtract multiply divide power arctan2 hypot logaddexp fmod".split()
+SPECIAL = [0.0, -0.0, 1.0, -1.0, 0.5, 2.0, 1e-30, -1e-30, 88.0, -104.0, 1e30, np.inf, -np.inf, np.nan]
+
+
+def run(call):
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        out = np.asarray(call())
+    return out, sorted({str(w.message) for w in seen})
+
+
+def data(dtype, seed):
+    rng = np.random.default_rng(seed)
+    x = np.concatenate([rng.normal(size=700) * 3, rng.permutation(SPECIAL * 3)]).astype(dtype)
+    return x + 1j * x[::-1] if dtype.startswith("c") else x
+
+
+def layouts(ufunc, *xs):
+    def spread(x, step):
+        wide = nr.zeros(len(x) * abs(step), dtype=x.dtype)
+        wide[::step] = nr.array(x)
+        return wide[::step]
+
+    flat = [nr.array(x) for x in xs]
+    want = run(lambda: ufunc(*flat))
+    out = nr.zeros(3 * len(xs[0]), dtype=want[0].dtype)
+    yield want
+    yield run(lambda: ufunc(*[spread(x, 2) for x in xs]))
+    yield run(lambda: ufunc(*[spread(x, -3) for x in xs]))
+    yield run(lambda: ufunc(*flat, out=out[::3]))
+    if want[0].dtype == xs[0].dtype:
+        yield run(lambda: ufunc(*flat, out=flat[0]))
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64", "complex64", "complex128"])
+@pytest.mark.parametrize("name", UNARY + BINARY)
+def test_same_in_every_layout(name, dtype):
+    if dtype.startswith("c") and name in {"cbrt", "arctan2", "hypot", "logaddexp", "fmod"}:
+        return
+    xs = [data(dtype, k) for k in range(1 + (name in BINARY))]
+    ufunc = getattr(nr, name)
+    first, *others = layouts(ufunc, *xs)
+    for got in others:
+        np.testing.assert_array_equal(got[0], first[0])
+        assert got[1] == first[1]
+
+
+@pytest.mark.parametrize("dtype", ["complex64", "complex128", "float32", "float64", "int64"])
+@pytest.mark.parametrize("deg", [False, True])
+def test_angle(dtype, deg):
+    x = data("float64", 0) if dtype != "int64" else np.arange(-300, 300)
+    x = (x + 1j * x[::-1] if dtype.startswith("c") else x).astype(dtype)
+    got, want = np.asarray(nr.angle(nr.array(x), deg)), np.angle(x, deg)
+    assert got.dtype == want.dtype
+    np.testing.assert_allclose(got, want, rtol=4 * np.finfo(want.dtype).eps)
+    np.testing.assert_array_equal(np.signbit(got[got == 0]), np.signbit(want[want == 0]))

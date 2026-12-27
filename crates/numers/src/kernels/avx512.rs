@@ -42,7 +42,29 @@ pub trait Blocks: Sized {
 
 impl Blocks for f32 {
     #[inline]
-    fn block(_op: Op) -> Option<Block<f32>> {
+    fn block(op: Op) -> Option<Block<f32>> {
+        #[cfg(target_arch = "x86_64")]
+        if crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512 {
+            return Some(match op {
+                Op::Cbrt => x86::cbrt_f32,
+                Op::Arctan => x86::arctan_f32,
+                Op::Arcsin => x86::arcsin_f32,
+                Op::Arccos => x86::arccos_f32,
+                Op::Arcsinh => x86::arcsinh_f32,
+                Op::Arccosh => x86::arccosh_f32,
+                Op::Arctanh => x86::arctanh_f32,
+                Op::Exp2 => x86::exp2_f32,
+                Op::Log2 => x86::log2_f32,
+                Op::Log10 => x86::log10_f32,
+                Op::Sinh => x86::sinh_f32,
+                Op::Cosh => x86::cosh_f32,
+                Op::Expm1 => x86::expm1_f32,
+                Op::Log1p => x86::log1p_f32,
+                // The portable ones of `f32` vectorize, and are faster.
+                Op::Exp | Op::Log | Op::Tanh | Op::Tan => return None,
+            });
+        }
+        let _ = op;
         None
     }
 }
@@ -86,12 +108,12 @@ pub type Pair<A, B = A, O = A> = unsafe fn(*const A, usize, *const B, usize, *mu
 #[inline]
 pub fn power_block<T: 'static>() -> Option<Pair<T>> {
     #[cfg(target_arch = "x86_64")]
-    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>()
-        && crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512
-    {
-        let f: Pair<f64> = x86::pow_f64;
-        // SAFETY: `T` is `f64`, so the two are the same type.
-        return Some(unsafe { std::mem::transmute_copy::<Pair<f64>, Pair<T>>(&f) });
+    if crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512 {
+        let pair: [&dyn std::any::Any; 2] =
+            [&(x86::pow_f64 as Pair<f64>), &(x86::pow_f32 as Pair<f32>)];
+        return pair
+            .iter()
+            .find_map(|f| f.downcast_ref::<Pair<T>>().copied());
     }
     None
 }
@@ -100,12 +122,14 @@ pub fn power_block<T: 'static>() -> Option<Pair<T>> {
 #[inline]
 pub fn arctan2_block<T: 'static>() -> Option<Pair<T>> {
     #[cfg(target_arch = "x86_64")]
-    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>()
-        && crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512
-    {
-        let f: Pair<f64> = x86::arctan2_f64;
-        // SAFETY: `T` is `f64`, so the two are the same type.
-        return Some(unsafe { std::mem::transmute_copy::<Pair<f64>, Pair<T>>(&f) });
+    if crate::kernels::walk::level() == crate::kernels::walk::Level::Avx512 {
+        let pair: [&dyn std::any::Any; 2] = [
+            &(x86::arctan2_f64 as Pair<f64>),
+            &(x86::arctan2_f32 as Pair<f32>),
+        ];
+        return pair
+            .iter()
+            .find_map(|f| f.downcast_ref::<Pair<T>>().copied());
     }
     None
 }
@@ -154,6 +178,62 @@ pub(crate) unsafe fn dot_f32(a: *const f32, b: *const f32, n: usize) -> Option<f
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
+
+    /// Elements that the kernels of `f32` widen at a time.
+    const WIDE: usize = 64;
+
+    /// Kernels of `f32` that compute in `f64` with those below.
+    macro_rules! through_f64 {
+        ($($name:ident $kernel:ident,)*) => {$(
+            #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+            pub unsafe fn $name(a: *const f32, o: *mut f32, n: usize) {
+                let mut buf = [0f64; WIDE];
+                for i in (0..n).step_by(WIDE) {
+                    let m = WIDE.min(n - i);
+                    // SAFETY: the caller's promise: `n` elements are valid at `a` and `o`.
+                    unsafe {
+                        for (k, x) in buf[..m].iter_mut().enumerate() {
+                            *x = *a.add(i + k) as f64;
+                        }
+                        $kernel(buf.as_ptr(), buf.as_mut_ptr(), m);
+                        for (k, &x) in buf[..m].iter().enumerate() {
+                            o.add(i + k).write(x as f32);
+                        }
+                    }
+                }
+            }
+        )*};
+        (pair $($name:ident $kernel:ident,)*) => {$(
+            #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+            pub unsafe fn $name(
+                a: *const f32, sa: usize, b: *const f32, sb: usize, o: *mut f32, n: usize,
+            ) {
+                let (mut x, mut y) = ([0f64; WIDE], [0f64; WIDE]);
+                for i in (0..n).step_by(WIDE) {
+                    let m = WIDE.min(n - i);
+                    // SAFETY: the caller's promise: `n` elements are valid at `o`, and at `a` and
+                    // `b` with their steps.
+                    unsafe {
+                        for k in 0..m {
+                            x[k] = *a.add((i + k) * sa) as f64;
+                            y[k] = *b.add((i + k) * sb) as f64;
+                        }
+                        $kernel(x.as_ptr(), 1, y.as_ptr(), sb, x.as_mut_ptr(), m);
+                        for (k, &x) in x[..m].iter().enumerate() {
+                            o.add(i + k).write(x as f32);
+                        }
+                    }
+                }
+            }
+        )*};
+    }
+    through_f64! {
+        cbrt_f32 cbrt_f64, arctan_f32 arctan_f64, arcsin_f32 arcsin_f64, arccos_f32 arccos_f64,
+        arcsinh_f32 arcsinh_f64, arccosh_f32 arccosh_f64, arctanh_f32 arctanh_f64,
+        exp2_f32 exp2_f64, log2_f32 log2_f64, log10_f32 log10_f64, sinh_f32 sinh_f64,
+        cosh_f32 cosh_f64, expm1_f32 expm1_f64, log1p_f32 log1p_f64,
+    }
+    through_f64! { pair pow_f32 pow_f64, arctan2_f32 arctan2_f64, }
 
     /// `x + MAGIC` rounds `x` to an integer, held in the low bits of the sum: `1.5 * 2^52`.
     const MAGIC: f64 = 6755399441055744.0;
@@ -2070,6 +2150,62 @@ mod tests {
                         buf[k].to_bits() == sep[k].to_bits() || buf[k].is_nan() && sep[k].is_nan()
                     );
                     assert!(ulps(sep[k], out[k]) == 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kernels_of_f32_match_the_portable_functions() {
+        let x: Vec<f32> = inputs().iter().map(|&x| x as f32).collect();
+        let near = |got: f32, want: f32| {
+            got.to_bits().abs_diff(want.to_bits()) <= 1 || got.is_nan() && want.is_nan()
+        };
+        let ops: [(Op, fn(f32) -> f32); 14] = [
+            (Op::Cbrt, math::Vector::cbrt_vector),
+            (Op::Arctan, math::Vector::arctan_vector),
+            (Op::Arcsin, math::Vector::arcsin_vector),
+            (Op::Arccos, math::Vector::arccos_vector),
+            (Op::Arcsinh, math::Vector::arcsinh_vector),
+            (Op::Arccosh, math::Vector::arccosh_vector),
+            (Op::Arctanh, math::Vector::arctanh_vector),
+            (Op::Exp2, math::Vector::exp2_vector),
+            (Op::Log2, math::Vector::log2_vector),
+            (Op::Log10, math::Vector::log10_vector),
+            (Op::Sinh, math::Vector::sinh_vector),
+            (Op::Cosh, math::Vector::cosh_vector),
+            (Op::Expm1, math::Vector::expm1_vector),
+            (Op::Log1p, math::Vector::log1p_vector),
+        ];
+        let mut out = vec![0f32; x.len()];
+        for (op, f) in ops {
+            let Some(block) = f32::block(op) else {
+                return; // no AVX-512 here
+            };
+            // SAFETY: both hold `x.len()` elements.
+            unsafe { block(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+            for (&x, &got) in x.iter().zip(&out) {
+                assert!(
+                    near(got, f(x)),
+                    "{op:?}({x:e}) = {got:e}, portable {:e}",
+                    f(x)
+                );
+            }
+        }
+        let y: Vec<f32> = x.iter().rev().copied().collect();
+        let pairs: [(Option<super::Pair<f32>>, fn(f32, f32) -> f32); 2] = [
+            (super::arctan2_block(), math::arctan2_f32),
+            (super::power_block(), f32::powf),
+        ];
+        for (block, f) in pairs {
+            for (sx, sy) in [(1, 1), (0, 1), (1, 0)] {
+                // SAFETY: all hold `x.len()` elements.
+                unsafe {
+                    block.unwrap()(x.as_ptr(), sx, y.as_ptr(), sy, out.as_mut_ptr(), x.len());
+                }
+                for k in 0..x.len() {
+                    let (x, y) = (x[k * sx], y[k * sy]);
+                    assert!(near(out[k], f(x, y)), "f({x:e}, {y:e}) = {:e}", out[k]);
                 }
             }
         }

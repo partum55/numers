@@ -9,6 +9,7 @@ use crate::array::ArrayMut;
 pub use crate::kernels::complex::Complex;
 use crate::kernels::complex::{ComplexFloat, cmp_complex};
 use crate::kernels::element::{Cast, RawBool};
+use crate::ufunc::{Arg, Ufunc, call};
 use crate::{Array, DType, Error, Item, Result, axis_order};
 
 /// Returns the real floating-point dtype corresponding to a complex dtype (`C64 -> F32`, `C128 -> F64`).
@@ -276,21 +277,29 @@ pub fn angle(a: &Array, deg: bool) -> Result<Array> {
             let f = crate::half::f16::from_f64(f64::RAD_TO_DEG).to_f32();
             r.map_unary(|x: crate::half::f16| crate::half::f16::from_f32(x.to_f32() * f))
         }
-        DType::C64 => a.map_unary(|z: Complex<f32>| {
-            let v = z.im.atan2(z.re);
-            if deg { v * f32::RAD_TO_DEG } else { v }
-        }),
-        DType::C128 => a.map_unary(|z: Complex<f64>| {
-            let v = z.im.atan2(z.re);
-            if deg { v * f64::RAD_TO_DEG } else { v }
-        }),
+        DType::C64 | DType::C128 => {
+            let (im, re) = (imag(a)?, real(a)?);
+            let r = call(Ufunc::Arctan2, &[Arg::Array(&im), Arg::Array(&re)], None)?.array;
+            match (deg, d) {
+                (false, _) => Ok(r),
+                (true, DType::C64) => r.map_unary(|v: f32| v * f32::RAD_TO_DEG),
+                (true, _) => r.map_unary(|v: f64| v * f64::RAD_TO_DEG),
+            }
+        }
         DType::Bool | DType::I8 | DType::U8 | DType::I16 | DType::U16 | DType::F32 => {
             macro_rules! ang32 {
                 ($t:ty) => {
                     a.map_unary(|x: $t| {
                         let re: f32 = Cast::<f32>::cast(x);
-                        let v = 0.0_f32.atan2(re);
-                        if deg { v * f32::RAD_TO_DEG } else { v }
+                        // atan2(0, re)
+                        let half = if deg { 180.0 } else { std::f32::consts::PI };
+                        if re.is_nan() {
+                            re
+                        } else if re.is_sign_negative() {
+                            half
+                        } else {
+                            0.0
+                        }
                     })
                 };
             }
@@ -309,8 +318,14 @@ pub fn angle(a: &Array, deg: bool) -> Result<Array> {
                 ($t:ty) => {
                     a.map_unary(|x: $t| {
                         let re: f64 = Cast::<f64>::cast(x);
-                        let v = 0.0_f64.atan2(re);
-                        if deg { v * f64::RAD_TO_DEG } else { v }
+                        let half = if deg { 180.0 } else { std::f64::consts::PI };
+                        if re.is_nan() {
+                            re
+                        } else if re.is_sign_negative() {
+                            half
+                        } else {
+                            0.0
+                        }
                     })
                 };
             }

@@ -150,6 +150,15 @@ mod tests {
     }
 
     #[test]
+    fn slices_of_complex_numbers_are_faers() {
+        let a = [Complex::new(1.0f64, 2.0), Complex::new(3.0, 4.0)];
+        let b: &[c64] = bytemuck::cast_slice(&a);
+        assert_eq!(b, [c64::new(1.0, 2.0), c64::new(3.0, 4.0)]);
+        let a = [Complex::new(1.0f32, 2.0)];
+        assert_eq!(bytemuck::cast_slice::<_, c32>(&a), [c32::new(1.0, 2.0)]);
+    }
+
+    #[test]
     fn every_stride() {
         let a = Array::from_vec((0..24).map(f64::from).collect(), &[4, 6]).unwrap();
         same(&a);

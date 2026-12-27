@@ -6,8 +6,16 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Added
+
+- In Rust, `Complex<f32>` and `Complex<f64>` implement `bytemuck::Pod`, so that slices of them can be seen as those of
+  another library's complex numbers, such as faer's, without a copy.
+
 ### Changed
 
+- `numers.fft` is two to five times as fast from about 1,000 elements, less so for a million, and more exact: butterflies
+  of radix 8 and 4 that use vectors, and transforms of half the length where the input is real. The last digits differ
+  from before.
 - `numers_pyo3::guard` and `err_state` read the error state by a C function instead of `numers.geterr()`. Modules built
   with the numers-pyo3 of 2.2.0 work as before.
 

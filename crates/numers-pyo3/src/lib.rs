@@ -1,7 +1,9 @@
 //! `numers.Array` objects of the Python package numers as [`Array`]s and back, without copying.
 //!
 //! The package is a library of its own, with its own copy of the numers crate, so an extension
-//! module cannot open its objects. Both sides speak the buffer protocol (PEP 3118) instead.
+//! module cannot open its objects. numers has a table of C functions for that, which costs about
+//! as much as making a small array does. What it does not cover (subclasses, more than 8 axes,
+//! arrays without elements), and a numers without the table, goes by the buffer protocol (PEP 3118).
 //!
 //! - [`Arg`] takes whatever `numers.asarray` takes, of a numeric or `bool` dtype;
 //! - [`to_python`] gives an [`Array`] to Python;
@@ -22,6 +24,7 @@
 //!
 //! With `abi3`, the module needs Python 3.11 or later, for the buffer protocol.
 
+mod api;
 mod errors;
 
 use std::ffi::{CString, c_int};
@@ -60,6 +63,9 @@ impl<'py> FromPyObject<'_, 'py> for Arg {
     type Error = PyErr;
 
     fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if let Some(array) = api::get(obj)? {
+            return Ok(Arg(array));
+        }
         let array = asarray(obj.py())?.call1((obj,))?;
         from_buffer(&array).map(Arg)
     }
@@ -160,6 +166,10 @@ pub fn to_python(py: Python<'_>, mut array: Array) -> PyResult<Bound<'_, PyAny>>
     if array.writer().is_err() {
         array = array.copy(Order::C);
     }
+    let array = match api::make(py, array)? {
+        Ok(made) => return Ok(made),
+        Err(array) => array,
+    };
     let format = array
         .dtype()
         .buffer_format()

@@ -20,6 +20,8 @@ pub mod dtype;
 pub mod element;
 pub mod err_state;
 pub mod error;
+#[doc(hidden)]
+pub mod exchange;
 pub mod index;
 #[cfg(feature = "io")]
 pub mod io;

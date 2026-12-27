@@ -109,7 +109,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - run: cargo miri test -p numers --features faer --lib -- array::tests faer_views kernels::ufunc_loops kernels::gather kernels::shape
+      - run: cargo miri test -p numers --features faer --lib -- array::tests exchange faer_views kernels::ufunc_loops kernels::gather kernels::shape
 
   # THIRD_PARTY_DEPENDENCIES.md, which ships in the wheels, follows Cargo.lock.
   licenses:

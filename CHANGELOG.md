@@ -6,6 +6,39 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+numers follows NumPy 2.6, with what it added, changed and deprecated.
+
+### Added
+
+- `top_k`, `minmax`, `ma.minmax`, `ma.unwrap` and `ma.assert_array_equal`; `descending=True` in `partition` and
+  `argpartition`.
+- The abstract dtype classes `dtypes.NumberAbstractDType`, `IntegerAbstractDType`, ..., which `isdtype` takes too, and
+  `typing.Array0D` to `Array4D`.
+- Scalars have `__dlpack__`. Timedeltas can be divided by `bool`, and `positive` takes `bool`.
+- `StringDType` arrays convert to `U` and `S` without a size, as wide as their longest string.
+
+### Changed
+
+- `random.Generator.poisson` and `negative_binomial` are more accurate for large means, and so may give other samples for the
+  same seed than before. `RandomState` keeps its samples.
+- `unwrap` keeps the dtype of its input, integers and `float16` too, and takes periods of any sign; unsigned integers and
+  complex numbers are a `TypeError`.
+- `nansum`, `nanmean`, `nancumsum`, `nanargmin` and `nanargmax` skip `NaT`.
+- `intersect1d` of signed integers with `uint64` gives `int64`, not `float64`.
+- `insert` gives an `IndexError` for every index out of bounds, and reads a list of booleans as a mask.
+- Python integers that do not fit the dtype are an `OverflowError` in `ufunc.at`, `ufunc.outer`, `concatenate` and `choose`.
+- A missing value of `StringDType` that is like NaN is unequal (`!=`) to everything. Bytes that are no UTF-8 are a
+  `UnicodeDecodeError`.
+- `m8[ns]` and `m8[1000ps]` are equal dtypes.
+- `linalg.qr` no longer takes the modes `"full"` and `"economic"`.
+- Deprecated, with NumPy's warnings: `isfortran`; `dot` of arrays that puts the axes of the second one in the middle; FFTs
+  over no axes; `append` where a Python number would change the dtype; `isdtype` with a dtype instance; `require` with several
+  requirements in one string; `einsum` with a `dtype` that it ignores.
+
+### Fixed
+
+- `i0` of large numbers and of infinity, `reciprocal(0j)`, `spacing(nan)`, and `linspace` between equal infinities.
+
 ## [2.3.1] - 2026-12-28
 
 numers 2.3.1 corrects norms of arrays with NaN, and makes complex numbers with real ones, norms and calls on single numbers

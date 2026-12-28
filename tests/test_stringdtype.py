@@ -265,7 +265,7 @@ def test_missing_and_bytes_casts():
     assert np.can_cast(np.dtypes.StringDType(na_object=None), nan)
     assert not np.can_cast(nan, np.dtypes.StringDType())
     assert np.array(["é".encode()]).astype("T").tolist() == ["é"]
-    with pytest.raises(TypeError, match="Invalid UTF-8"):
+    with pytest.raises(UnicodeDecodeError, match="invalid start byte"):
         np.array([b"\xff"]).astype("T")
 
 
@@ -304,7 +304,7 @@ def test_void_and_struct_casts():
     a = s("ab", "é")
     assert a.astype("V3").tolist() == [b"ab\0", "é".encode() + b"\0"]
     check(a.astype("V3").astype(T), ["ab", "é"])
-    with pytest.raises(TypeError, match="Invalid UTF-8"):
+    with pytest.raises(UnicodeDecodeError, match="invalid start byte"):
         np.array([b"\xff"], "V1").astype(T)
     with pytest.raises(TypeError, match="structured or subarray"):
         a.astype("i8,i8")

@@ -5954,14 +5954,25 @@ impl Generator {
         Ok(self.poisson_draw(lam))
     }
 
-    /// NumPy's `random_poisson`, which `Generator` and `RandomState` share.
+    /// NumPy's `random_poisson`, whose last test loses no digits to cancellation.
     pub(crate) fn poisson_draw(&mut self, lam: f64) -> i64 {
+        self.poisson_with(lam, poisson_log)
+    }
+
+    /// The samples that `RandomState` keeps for good: those of NumPy before 2.6.
+    pub(crate) fn legacy_poisson_draw(&mut self, lam: f64) -> i64 {
+        self.poisson_with(lam, |k, lam| {
+            -lam + (k as f64) * lam.ln() - loggam(k as f64 + 1.0)
+        })
+    }
+
+    /// A Poisson draw by transformed rejection; `log_pmf` is the logarithm of a probability.
+    fn poisson_with(&mut self, lam: f64, log_pmf: impl Fn(i64, f64) -> f64) -> i64 {
         if lam == 0.0 {
             return 0;
         }
         if lam >= 10.0 {
             let slam = lam.sqrt();
-            let loglam = lam.ln();
             let b = 0.931 + 2.53 * slam;
             let a = -0.059 + 0.02483 * b;
             let invalpha = 1.1239 + 1.1328 / (b - 3.4);
@@ -5977,9 +5988,7 @@ impl Generator {
                 if k < 0 || ((us < 0.013) && (v > us)) {
                     continue;
                 }
-                if v.ln() + invalpha.ln() - (a / (us * us) + b).ln()
-                    <= -lam + (k as f64) * loglam - loggam(k as f64 + 1.0)
-                {
+                if v.ln() + invalpha.ln() - (a / (us * us) + b).ln() <= log_pmf(k, lam) {
                     return k;
                 }
             }
@@ -6931,6 +6940,81 @@ fn logfactorial(k: i64) -> f64 {
     let kf = k as f64;
     (kf + 0.5) * kf.ln() - kf
         + (0.918_938_533_204_672_8 + (1.0 / kf) * (1.0 / 12.0 - 1.0 / (360.0 * kf * kf)))
+}
+
+/// The logarithm of the probability of `k` under a Poisson distribution, by the saddle point of
+/// C. Loader, "Fast and Accurate Computation of Binomial Probabilities", 2002.
+fn poisson_log(k: i64, lam: f64) -> f64 {
+    const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+    if k == 0 {
+        return -lam;
+    }
+    let x = k as f64;
+    -stirling_error(k) - deviance(x, lam) - HALF_LN_2PI - 0.5 * x.ln()
+}
+
+/// `ln(n!) - ln(sqrt(2 pi n) (n / e)^n)`.
+fn stirling_error(n: i64) -> f64 {
+    const SMALL: [f64; 16] = [
+        0.0,
+        0.081061466795327258219670264,
+        0.041340695955409294093822081,
+        0.0276779256849983391487892927,
+        0.020790672103765093111522771,
+        0.0166446911898211921631948653,
+        0.013876128823070747998745727,
+        0.0118967099458917700950557241,
+        0.010411265261972096497478567,
+        0.0092554621827127329177286366,
+        0.008330563433362871256469318,
+        0.0075736754879518407949720242,
+        0.006942840107209529865664152,
+        0.0064089941880042070684396310,
+        0.005951370112758847735624416,
+        0.0055547335519628013710386899,
+    ];
+    if n < 16 {
+        return SMALL[n as usize];
+    }
+    let x = n as f64;
+    let q = x * x;
+    let terms: &[f64] = &[
+        1.0 / 12.0,
+        1.0 / 360.0,
+        1.0 / 1260.0,
+        1.0 / 1680.0,
+        1.0 / 1188.0,
+    ];
+    let count = match n {
+        501.. => 2,
+        81.. => 3,
+        36.. => 4,
+        _ => 5,
+    };
+    let sum = terms[..count]
+        .iter()
+        .rev()
+        .copied()
+        .reduce(|s, t| t - s / q);
+    sum.unwrap_or(0.0) / x
+}
+
+/// `x ln(x / m) + m - x`, without cancellation where `x` is near `m`.
+fn deviance(x: f64, m: f64) -> f64 {
+    if (x - m).abs() < 0.1 * (x + m) {
+        let v = (x - m) / (x + m);
+        let mut s = (x - m) * (x - m) / (x + m);
+        let mut e = 2.0 * x * v;
+        for j in 1.. {
+            e *= v * v;
+            let next = s + e / f64::from(2 * j + 1);
+            if next == s {
+                return next;
+            }
+            s = next;
+        }
+    }
+    x * (x / m).ln() + m - x
 }
 
 /// NumPy's `random_loggam`: log-gamma for `x > 0`, with its rounding.

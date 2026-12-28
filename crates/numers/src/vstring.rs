@@ -492,8 +492,25 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
                 .iter()
                 .map(|b| {
                     let end = b.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1);
-                    let s = std::str::from_utf8(&b[..end])
-                        .map_err(|_| Error::Type("Invalid UTF-8 bytes in the array".into()))?;
+                    let s = std::str::from_utf8(&b[..end]).map_err(|e| {
+                        let start = e.valid_up_to();
+                        // Python counts one byte where the text ends too early.
+                        let (len, reason) = match e.error_len() {
+                            None => (end - start, "unexpected end of data"),
+                            Some(n) if n == 1 && !(0xc2..=0xf4).contains(&b[start]) => {
+                                (1, "invalid start byte")
+                            }
+                            Some(n) => (n, "invalid continuation byte"),
+                        };
+                        Error::Codec {
+                            encode: false,
+                            encoding: "utf-8",
+                            input: b[..end].iter().map(|&b| u32::from(b)).collect(),
+                            start,
+                            end: start + len,
+                            reason: reason.into(),
+                        }
+                    })?;
                     Ok(Some(s.into()))
                 })
                 .collect::<Result<Vec<Value>>>()?;

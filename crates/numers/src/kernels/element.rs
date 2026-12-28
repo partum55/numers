@@ -302,11 +302,6 @@ macro_rules! float_trait {
             #[inline]
             fn spacing(self) -> Self {
                 if !self.is_finite() {
-                    // NumPy's spacing goes through the C library, and Windows' warns of NaN too.
-                    if cfg!(windows) && self.is_nan() {
-                        let inf = std::hint::black_box(<$t>::INFINITY);
-                        std::hint::black_box(inf - inf);
-                    }
                     return <$t>::NAN;
                 }
                 if self == 0.0 {
@@ -364,7 +359,10 @@ macro_rules! float_trait {
                 if x <= 8.0 {
                     x.exp() * chbevl(x / 2.0 - 2.0, &I0_A)
                 } else {
-                    x.exp() * chbevl(32.0 / x - 2.0, &I0_B) / x.sqrt()
+                    // In two steps: the exponential alone overflows before the function does.
+                    let half = (0.5 * x).exp();
+                    if x == Self::INFINITY { return x }
+                    half * (chbevl(32.0 / x - 2.0, &I0_B) / x.sqrt()) * half
                 }
             }
             #[inline(always)] fn isnan(self) -> bool { self.is_nan() }

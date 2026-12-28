@@ -270,12 +270,32 @@ pub fn unwrap(
     axis: isize,
     period: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let a = arr(p)?;
+    let mut a = arr(p)?;
+    let by = match period {
+        Some(p) => p.clone(),
+        None => PyFloat::new(py, std::f64::consts::TAU).into_any(),
+    };
+    let own = Bound::new(py, PyArray::new(a.clone()))?.into_any();
+    let to = crate::misc::result_type(py, vec![own, by])?.get().0;
+    if !(to.is_float() || to == DType::F128 || to.is_integer() && !to.is_unsigned()) {
+        let dtypes = py.import("numers.dtypes")?;
+        let class = |d: numers::DType| -> PyResult<String> {
+            let of = dtypes.call_method1("_class_of", (crate::dtype::PyDType::from(d),))?;
+            Ok(of.repr()?.to_string())
+        };
+        let (own, disc) = (class(to)?, class(numers::DType::F64)?);
+        return Err(PyTypeError::new_err(format!(
+            "ufunc '_unwrap' did not contain a loop with signature matching types ({own}, {disc}, {own}) -> {own}"
+        )));
+    }
+    if to != a.dtype() {
+        a = guard(py, "_unwrap", || a.astype(to))?;
+    }
     if let Some(period) = period
-        && a.dtype().is_integer()
-        && let Ok(period) = period.extract::<i64>()
+        && to.is_integer()
     {
-        let r = guard(py, "unwrap", || {
+        let period = period.extract::<i64>()?;
+        let r = guard(py, "_unwrap", || {
             math_fn::unwrap_int(&a, discont, axis, period)
         })?;
         return new(py, r);
@@ -283,7 +303,7 @@ pub fn unwrap(
     let period = period.map_or(Ok(std::f64::consts::TAU), |p| p.extract())?;
     new(
         py,
-        guard(py, "unwrap", || math_fn::unwrap(&a, discont, axis, period))?,
+        guard(py, "_unwrap", || math_fn::unwrap(&a, discont, axis, period))?,
     )
 }
 

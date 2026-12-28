@@ -168,6 +168,24 @@ impl TimeUnit {
         self.count
     }
 
+    /// The same step in the coarsest of the decimal units, `ns` for `1000ps`. As in NumPy, a dtype
+    /// is equal to those of the same step in them, but `60s` stays apart from `m`.
+    #[must_use]
+    pub fn canonical(self) -> Self {
+        let TimeUnit { base, count } = self;
+        let coarser = BASES
+            .iter()
+            .map(|b| b.0)
+            .find(|b| b.step() == 1000 && b.finer(1) == Some(base));
+        match coarser {
+            Some(base) if count % 1000 == 0 => {
+                let count = count / 1000;
+                TimeUnit { base, count }.canonical()
+            }
+            _ => self,
+        }
+    }
+
     /// Whether this is [`TimeUnit::GENERIC`].
     pub fn is_generic(self) -> bool {
         self.base == Generic
@@ -1497,10 +1515,10 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                         }
                     }
                 }
-                // NumPy divides timedeltas by integers, not by `bool`.
-                (Delta(u), Int) if op != Ufunc::Remainder && !b.dtype().is_bool() => {
+                (Delta(u), Int) if op != Ufunc::Remainder => {
                     let (x, y) = spread_out(joined(u)?)?;
-                    if y.contains(&0) {
+                    // `False` is no such error in NumPy, which only gives NaT for it.
+                    if y.contains(&0) && !b.dtype().is_bool() {
                         report(FpFlags::DIVIDE, "divide")?;
                     }
                     let f = |(&p, &q): (&i64, &i64)| {

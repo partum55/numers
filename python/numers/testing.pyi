@@ -32,9 +32,11 @@ class KnownFailureException(builtins.Exception):
 BLAS_SUPPORTS_FPE: builtins.bool
 HAS_LAPACK64: builtins.bool
 HAS_REFCOUNT: builtins.bool
+HAS_SUBPROCESSES: builtins.bool
 IS_64BIT: builtins.bool
 IS_EDITABLE: builtins.bool
 IS_INSTALLED: builtins.bool
+IS_IOS: builtins.bool
 IS_MUSL: builtins.bool
 IS_PYPY: builtins.bool
 IS_PYSTON: builtins.bool

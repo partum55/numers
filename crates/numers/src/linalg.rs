@@ -809,7 +809,11 @@ pub fn cross_axes(
     axis_out: isize,
 ) -> Result<Array> {
     if a.ndim() == 0 || b.ndim() == 0 {
-        return Err(Error::value("At least one array has zero dimension"));
+        return Err(Error::Value(format!(
+            "Input arrays must be at least 1-dimensional, but a.ndim = {} and b.ndim = {}",
+            a.ndim(),
+            b.ndim()
+        )));
     }
     let ax_a = resolve_axis(axis_a, a.ndim())?;
     let ax_b = resolve_axis(axis_b, b.ndim())?;

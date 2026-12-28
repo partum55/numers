@@ -19,10 +19,40 @@ class _Meta(type(_dtype)):
         return cls._make(*args, **kwargs)
 
 
+def _abstract(name, doc, kinds, base=_dtype):
+    def make(*args):
+        raise TypeError(f"cannot create 'numpy.dtypes.{name}' instances")
+
+    return _Meta(name, (base,), {"__doc__": doc, "__module__": __name__, "type": None,
+                                 "_holds": staticmethod(lambda x: x.kind in kinds), "_make": staticmethod(make)})
+
+
+NumberAbstractDType = _abstract("NumberAbstractDType", "The dtypes of numbers.", "iufc")
+IntegerAbstractDType = _abstract("IntegerAbstractDType", "The dtypes of integers.", "iu", NumberAbstractDType)
+SignedIntegerAbstractDType = _abstract("SignedIntegerAbstractDType", "The dtypes of signed integers.", "i",
+                                       IntegerAbstractDType)
+UnsignedIntegerAbstractDType = _abstract("UnsignedIntegerAbstractDType", "The dtypes of unsigned integers.", "u",
+                                         IntegerAbstractDType)
+InexactAbstractDType = _abstract("InexactAbstractDType", "The dtypes of floats and complex numbers.", "fc",
+                                 NumberAbstractDType)
+FloatingAbstractDType = _abstract("FloatingAbstractDType", "The dtypes of floats.", "f", InexactAbstractDType)
+ComplexFloatingAbstractDType = _abstract("ComplexFloatingAbstractDType", "The dtypes of complex numbers.", "c",
+                                         InexactAbstractDType)
+_BASES = {"i": SignedIntegerAbstractDType, "u": UnsignedIntegerAbstractDType, "f": FloatingAbstractDType,
+          "c": ComplexFloatingAbstractDType}
+
+
 def _class(name, doc, d, holds, make):
     # A type with `_dtype` is understood as a dtype: `zeros(2, Float64DType)`.
-    return _Meta(name, (_dtype,), {"__doc__": doc, "__module__": __name__, "type": d.type, "_dtype": d,
-                                   "_holds": staticmethod(holds), "_make": staticmethod(make)})
+    return _Meta(name, (_BASES.get(d.kind, _dtype),), {"__doc__": doc, "__module__": __name__, "type": d.type,
+                                                       "_dtype": d, "_holds": staticmethod(holds),
+                                                       "_make": staticmethod(make)})
+
+
+def _class_of(d):
+    """The class of a dtype, which in NumPy is ``type(d)``."""
+    return next((c for n, c in globals().items() if n.endswith("DType") and "Abstract" not in n and isinstance(d, c)),
+                type(d))
 
 
 def _number(name, doc, code):
@@ -33,7 +63,7 @@ def _number(name, doc, code):
             raise TypeError("currently only the no-argument instantiation is supported; use `np.dtype` instead.")
         return d
 
-    return _class(name, doc, d, lambda x: x == d, make)
+    return _class(name, doc, d, lambda x: x.newbyteorder("=") == d, make)
 
 
 def _text(name, doc, kind):

@@ -23,6 +23,10 @@ sctypeDict = {name: _n.dtype(name).type for name in (
 
 def common_type(*arrays):
     """The float or complex scalar type that holds the values of every array."""
+    for a in arrays:
+        if isinstance(a, (type, _n.dtype)):
+            raise TypeError(f"common_type takes array inputs, not '{a}'. To find a common type for dtypes or scalar types "
+                            "use np.result_type or np.promote_types instead.")
     return _n._common_type([a.dtype for a in arrays]).type
 
 

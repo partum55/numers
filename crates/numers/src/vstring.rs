@@ -436,17 +436,19 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
                 .collect();
             Array::from_vec(truth, src.shape())
         }
-        (DType::VString(from), DType::Str(0) | DType::Bytes(0) | DType::Opaque { size: 0, .. }) => {
-            Err(Error::Type(format!(
-                "cannot cast dtype {} to <class 'numpy.dtypes.{}'>.",
-                from.repr_text(),
-                match to {
-                    DType::Str(_) => "StrDType",
-                    DType::Bytes(_) => "BytesDType",
-                    _ => "VoidDType",
-                },
-            )))
+        // As wide as the longest one.
+        (DType::VString(from), DType::Str(0)) => fixed(src, from),
+        (DType::VString(from), DType::Bytes(0)) => {
+            let text = fixed(src, from)?;
+            let DType::Str(n) = text.dtype() else {
+                return Ok(text);
+            };
+            text.astype(DType::Bytes(n))
         }
+        (DType::VString(from), DType::Opaque { size: 0, .. }) => Err(Error::Type(format!(
+            "cannot cast dtype {} to <class 'numpy.dtypes.VoidDType'>.",
+            from.repr_text(),
+        ))),
         (DType::VString(_), DType::Struct(_)) => Err(Error::Type(format!(
             "Only casts from StringDType to unstructured void dtypes are supported, but {to} is a \
              structured or subarray dtype."
@@ -680,13 +682,13 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
         from_values(spec, &shape, &found)
     };
     match op {
-        // A missing NaN is neither equal nor unequal; other missing values equal each other.
+        // A missing NaN is unequal to everything; other missing values equal each other.
         Ufunc::Equal | Ufunc::NotEqual => {
             let want = op == Ufunc::Equal;
             let found: Vec<RawBool> = pairs
                 .clone()
                 .map(|(p, q)| match (p, q) {
-                    (None, _) | (_, None) if nan => false,
+                    (None, _) | (_, None) if nan => !want,
                     _ => (p == q) == want,
                 })
                 .map(Into::into)

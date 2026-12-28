@@ -4,9 +4,9 @@
 
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt, PyString, PyType};
+use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt, PyType};
 
-use numers::misc::{self, FloatPos, FloatSci, Kind, Trim};
+use numers::misc::{self, FloatPos, FloatSci, Trim};
 use numers::{Array, Casting, DType, testing};
 
 use crate::array::PyArray;
@@ -96,8 +96,8 @@ pub fn _same_locations(
 /// See https://numpy.org/doc/stable/reference/generated/numpy.base_repr.html
 #[pyfunction]
 #[pyo3(signature = (number, base=2, padding=0))]
-pub fn base_repr(py: Python<'_>, number: i64, base: u32, padding: usize) -> PyResult<String> {
-    misc::base_repr(number, base, padding).map_err(|e| match e {
+pub fn base_repr(py: Python<'_>, number: i64, base: u32, padding: isize) -> PyResult<String> {
+    misc::base_repr(number, base, padding.max(0) as usize).map_err(|e| match e {
         numers::Error::InvalidValue => {
             PyValueError::new_err("Bases greater than 36 not handled in base_repr.")
         }
@@ -277,48 +277,6 @@ fn dtype_arg(o: &Obj<'_>) -> PyResult<DType> {
         return to_dtype(&o.getattr("dtype")?);
     }
     to_dtype(o)
-}
-
-/// `isdtype(dtype, kinds)` / `issubdtype`, kinds named as NumPy's (`'integral'`, ...) or dtypes.
-#[pyfunction]
-pub fn _isdtype(
-    dtype: &Obj<'_>,
-    #[pyo3(from_py_with = sized)] kinds: Vec<Bound<'_, PyAny>>,
-) -> PyResult<bool> {
-    let is_dtype = |o: &Obj<'_>| o.is_instance_of::<PyDType>() || o.is_instance_of::<PyType>();
-    if !is_dtype(dtype) {
-        return Err(PyTypeError::new_err(format!(
-            "dtype argument must be a NumPy dtype, but it is a {}.",
-            dtype.get_type().str()?
-        )));
-    }
-    let d = dtype_arg(dtype)?;
-    let mut ks = Vec::with_capacity(kinds.len());
-    for k in &kinds {
-        if !is_dtype(k) && !k.is_instance_of::<PyString>() {
-            return Err(PyTypeError::new_err(format!(
-                "kind argument must be comprised of NumPy dtypes or strings only, but is a {}.",
-                k.get_type().str()?
-            )));
-        }
-        ks.push(match k.extract::<String>().as_deref() {
-            Ok("bool") => Kind::Bool,
-            Ok("signed integer") => Kind::SignedInteger,
-            Ok("unsigned integer") => Kind::UnsignedInteger,
-            Ok("integral") => Kind::Integral,
-            Ok("real floating") => Kind::RealFloating,
-            Ok("complex floating") => Kind::ComplexFloating,
-            Ok("numeric") => Kind::Numeric,
-            Ok(_) => {
-                return Err(PyValueError::new_err(format!(
-                    "kind argument is a string, but {} is not a known kind name.",
-                    k.repr()?
-                )));
-            }
-            _ => Kind::Exact(to_dtype(k)?),
-        });
-    }
-    Ok(misc::isdtype(d, &ks))
 }
 
 /// One dtype object promoted with itself is returned as it is, with its metadata.

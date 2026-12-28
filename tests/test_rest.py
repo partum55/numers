@@ -186,10 +186,10 @@ def test_scalar_never_equals_text(value):
 
 @pytest.mark.parametrize("m", [np, nu])
 def test_scalar_class_getitem(m):
-    for cls in (m.number, m.integer, m.floating, m.bool, m.datetime64, m.dtype):
+    for cls in (m.number, m.integer, m.floating, m.bool, m.datetime64, m.timedelta64, m.dtype):
         assert cls[typing.Any]
     assert m.complexfloating[typing.Any, typing.Any]
-    for cls in (m.int8, m.float64, m.complex128, m.timedelta64, m.generic, m.str_):
+    for cls in (m.int8, m.float64, m.complex128, m.generic, m.str_):
         with pytest.raises(TypeError):
             cls[typing.Any]
     for args in ((), (int, int)):

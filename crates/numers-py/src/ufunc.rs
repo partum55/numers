@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use pyo3::exceptions::{
-    PyIndexError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyUserWarning, PyValueError,
+    PyIndexError, PyNotImplementedError, PyOverflowError, PyRuntimeError, PyTypeError,
+    PyUserWarning, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -868,6 +869,15 @@ impl PyUfunc {
         })?;
         let r = r.map_err(|e| match e {
             Error::InvalidValue => no_types(name),
+            Error::UnsupportedDType { .. } if op == MixedUfunc::Ldexp && dtype.is_some() => {
+                let text = |d: DType| format!("dtype({})", d.repr_text());
+                let given: Vec<String> = held.iter().map(|a| text(a.dtype())).collect();
+                PyTypeError::new_err(format!(
+                    "ufunc 'ldexp' did not contain a loop with signature matching types ({}) -> {}",
+                    given.join(", "),
+                    dtype.map_or_else(|| "None".into(), text)
+                ))
+            }
             Error::UnsupportedDType { .. } => no_matching_loop(name),
             Error::CastError { from, to } => {
                 let out = refs
@@ -1249,8 +1259,8 @@ impl PyUfunc {
     fn reducible(&self, method: &str) -> PyResult<Ufunc> {
         Err(match self.0 {
             Kind::Plain(op) if op.inputs() == 2 => return Ok(op),
-            Kind::Mixed(MixedUfunc::Divmod) => PyValueError::new_err(format!(
-                "{method} only supported for functions returning a single value"
+            Kind::Mixed(MixedUfunc::Divmod) => PyTypeError::new_err(format!(
+                "divmod.{method} is not supported: the resolved loop does not register a reduction loop"
             )),
             Kind::Mixed(MixedUfunc::Ldexp) => {
                 PyNotImplementedError::new_err(format!("numers: ldexp.{method} is not implemented"))
@@ -1740,6 +1750,28 @@ impl PyUfunc {
             operand(name, &args.get_item(0)?)?,
             operand(name, &args.get_item(1)?)?,
         );
+        // The call below knows the bounds of Python numbers, and what they do beside each dtype.
+        let big = |o: &Operand| match *o {
+            Operand::Int(v) => i64::try_from(v).is_err(),
+            Operand::BigInt(_) => true,
+            _ => false,
+        };
+        let fits = |n: &Operand, o: &Operand| match (n, o) {
+            (Operand::Int(v), Operand::Array(a)) => {
+                !a.dtype().is_integer() || a.dtype().holds_int(*v)
+            }
+            _ => !big(n),
+        };
+        if !(fits(&x, &y) && fits(&y, &x)) {
+            return Err(PyOverflowError::new_err(match (&x, &y) {
+                (Operand::Int(v), Operand::Array(a)) | (Operand::Array(a), Operand::Int(v))
+                    if !big(&x) && !big(&y) =>
+                {
+                    format!("Python integer {v} out of bounds for {}", a.dtype().name())
+                }
+                _ => "Python int too large to convert to C long".into(),
+            }));
+        }
         if let (Kind::Plain(op), None) = (this.0, kwargs) {
             let ([out], keep) = out.one()?;
             let o = out.as_ref().map(|o| o.borrow().inner.clone());

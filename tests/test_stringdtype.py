@@ -57,8 +57,8 @@ def test_casts():
     check(np.array([1, -2], "i1").astype(T), ["1", "-2"])
     check(np.array(["ab", "c"]).astype(T), ["ab", "c"])
     check(np.array([1, 2], "m8[s]").astype(T), ["1", "2"])
-    with pytest.raises(TypeError, match="cannot cast"):
-        a.astype("U")
+    check(a.astype("U"), ["1", "12"], "U2")
+    check(a.astype("S"), [b"1", b"12"], "S2")
     with pytest.raises(ValueError, match="invalid literal"):
         s("x").astype("i8")
     with pytest.raises(TypeError):
@@ -183,7 +183,7 @@ def test_missing(na):
             a * 2
         assert a.astype(bool).tolist() == [True, False, True]
     elif na is np.nan:
-        assert (a == a).tolist() == [True, False, True] and (a != a).tolist() == [False, False, False]
+        assert (a == a).tolist() == [True, False, True] and (a != a).tolist() == [False, True, False]
         assert np.isnan(a).tolist() == [False, True, False]
         check(np.sort(a), ["a", "b", na], d)
         check(a + a, ["bb", na, "aa"], d)

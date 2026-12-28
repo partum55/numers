@@ -1,11 +1,15 @@
 """Joining, splitting and rearranging arrays."""
 
 import functools as _functools
+import warnings as _warnings
 
 from . import _numers as _n
 from ._methods import _masked_aware
-from ._numers import (append, block, broadcast_arrays, broadcast_shapes, broadcast_to, delete, insert, resize,
+from ._numers import (block, broadcast_arrays, broadcast_shapes, broadcast_to, delete, insert, resize,
                       unstack)
+
+
+_PYTHON = (int, float, complex)
 
 
 def _with_mask(f):
@@ -138,3 +142,20 @@ def where(condition, x=None, y=None, /):
     if x is None or y is None:
         raise ValueError("either both or neither of x and y should be given")
     return _n._where(condition, x, y)
+
+
+def append(arr, values, axis=None):
+    """The array with values appended at the end, along an axis.
+
+    See https://numpy.org/doc/stable/reference/generated/numpy.append.html"""
+    out = _n.append(arr, values, axis)
+    if axis is None and (type(arr) in _PYTHON or type(values) in _PYTHON):
+        future = _n.result_type(*(x if type(x) in _PYTHON else _n._asarray(x, None, None, None) for x in (arr, values)))
+        if future != out.dtype:
+            _warnings.warn(
+                "np.append converted Python numeric scalars to arrays before choosing the result dtype, producing dtype "
+                f"{out.dtype}. This behavior will change in a future release, these inputs will use dtype {future}, which "
+                "may round values differently or raise an error. Use np.concatenate((arr, values), axis=None) for the "
+                f"future behavior; add dtype={str(out.dtype)!r} to that call to keep the current result.",
+                FutureWarning, stacklevel=2)
+    return out

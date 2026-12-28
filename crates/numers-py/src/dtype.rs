@@ -783,6 +783,15 @@ fn ctypes_spec<'py>(t: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     Ok(spec.into_any())
 }
 
+/// `d` as its equality sees it: `m8[1000ps]` is `m8[ns]`.
+fn step(d: DType) -> DType {
+    match d {
+        DType::Datetime(u) => DType::Datetime(u.canonical()),
+        DType::Timedelta(u) => DType::Timedelta(u.canonical()),
+        d => d,
+    }
+}
+
 #[pymethods]
 impl PyDType {
     /// `align` places the fields of a structured dtype as in C; `copy` changes nothing.
@@ -1148,7 +1157,8 @@ impl PyDType {
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
         !other.is_none()
-            && shaped_dtype(other, false).is_ok_and(|(d, shape)| d == self.0 && shape == self.2)
+            && shaped_dtype(other, false)
+                .is_ok_and(|(d, shape)| step(d) == step(self.0) && shape == self.2)
     }
 
     fn __ne__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -1157,7 +1167,7 @@ impl PyDType {
 
     fn __hash__(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.0, &self.2).hash(&mut h);
+        (step(self.0), &self.2).hash(&mut h);
         h.finish()
     }
 

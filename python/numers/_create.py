@@ -1,5 +1,7 @@
 """Array creation beyond ``zeros``/``ones``/``full``/``arange``."""
 
+import warnings as _warnings
+
 from . import _interop
 from . import _numers as _n
 from ._array_api import _check_device
@@ -102,6 +104,9 @@ def require(a, dtype=None, requirements=None, *, like=None):
     if like is not None:
         return _interop._like(require, like, (a,), {"dtype": dtype, "requirements": requirements})
     from . import asanyarray, asarray
+    if isinstance(requirements, str) and len(requirements) > 1:
+        _warnings.warn("Passing several requirements as one string to numpy.require is deprecated. Pass them as a list "
+                       f"instead, for example requirements={list(requirements)}.", DeprecationWarning, stacklevel=2)
     flags = {_REQUIRE[r.upper()] for r in requirements or ()}
     need = flags - {"E"}
     if need >= {"C", "F"}:

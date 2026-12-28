@@ -73,6 +73,7 @@ __all__ = [
     "stack",
     "union1d",
     "unique",
+    "unwrap",
     "vander",
     "vstack",
 ]
@@ -444,3 +445,24 @@ class mr_class:
 
 
 mr_ = mr_class()
+
+
+def unwrap(p, discont=None, axis=-1, *, period=2 * np.pi):
+    """``numers.unwrap`` where a masked element is skipped: the next one is compared with the last not masked."""
+    p = asanyarray(p)
+    mask = getmask(p)
+    if mask is nomask:
+        result = masked_array(np.unwrap(getdata(p), discont, axis, period=period))
+    else:
+        axis = range(p.ndim)[axis] if -p.ndim <= axis < p.ndim else np.lib.array_utils.normalize_axis_index(axis, p.ndim)
+        # Every masked element takes the last value before it, or else the first after it.
+        shape = [1] * p.ndim
+        shape[axis] = n = p.shape[axis]
+        held = np.maximum.accumulate(np.where(mask, -1, np.arange(n).reshape(shape)), axis=axis)
+        if n:
+            held = np.where(held < 0, np.argmax(~mask, axis=axis, keepdims=True), held)
+        out = np.unwrap(np.take_along_axis(getdata(p), held, axis=axis), discont, axis, period=period)
+        out[mask] = 0
+        result = masked_array(out, mask=mask.copy())
+    result._update_from(p)
+    return result.view(type(p))

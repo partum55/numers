@@ -390,6 +390,16 @@ for _name in ("item", "to_device", "__copy__", "__deepcopy__"):
     getattr(generic, _name).__wrapped__ = getattr(_n.Array, _name)
 
 
+def _dlpack(self, *, stream=None, max_version=None, dl_device=None, copy=None):
+    """The scalar as a 0-d array for other libraries, in memory of its own."""
+    return _n._asarray(self, None, None, None).copy().__dlpack__(stream=stream, max_version=max_version,
+                                                                  dl_device=dl_device, copy=copy)
+
+
+generic.__dlpack__ = _dlpack
+generic.__dlpack_device__ = lambda self: (1, 0)
+
+
 class number(generic):
     """Base of the numeric scalar types."""
 
@@ -860,8 +870,8 @@ class void(flexible):
         return type(self)._of, (self._a,)
 
 
-# The two concrete types NumPy lets take an argument.
-bool.__class_getitem__ = datetime64.__class_getitem__ = classmethod(_types.GenericAlias)
+# The three concrete types NumPy lets take an argument.
+bool.__class_getitem__ = datetime64.__class_getitem__ = timedelta64.__class_getitem__ = classmethod(_types.GenericAlias)
 
 for _cls in (flexible, character, str_, bytes_, void, datetime64, timedelta64):
     _cls.__module__ = "numers"

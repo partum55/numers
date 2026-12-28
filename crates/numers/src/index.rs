@@ -1195,7 +1195,9 @@ pub fn bincount(x: &Array, weights: Option<&Array>, minlength: usize) -> Result<
     if low < 0 {
         // A uint64 beyond int64 wrapped around: too many bins to count.
         if x.dtype() == DType::U64 {
-            crate::memory::fits::<usize>(usize::MAX)?;
+            return Err(Error::value(
+                "'list' argument contains a value too large for bincount",
+            ));
         }
         return Err(Error::value(
             "'list' argument must have no negative elements",

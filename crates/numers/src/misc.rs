@@ -24,17 +24,17 @@ pub fn base_repr(number: i64, base: u32, padding: usize) -> Result<String> {
     crate::memory::fits::<u8>(padding)?;
     let mut n = number.unsigned_abs();
     let mut digits = Vec::new();
-    while n > 0 {
+    loop {
         digits.push(DIGITS[(n % u64::from(base)) as usize]);
         n /= u64::from(base);
+        if n == 0 {
+            break;
+        }
     }
     digits.reverse();
     let mut out = String::from(if number < 0 { "-" } else { "" });
     out += &"0".repeat(padding);
     out += std::str::from_utf8(&digits).expect("ASCII digits");
-    if out.is_empty() {
-        out.push('0');
-    }
     Ok(out)
 }
 

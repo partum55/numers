@@ -340,7 +340,8 @@ pub const GENERIC_TIMEDELTA: &str = "The 'generic' unit for NumPy timedelta is d
 /// Whether `op` of a time and a bare integer takes the integer as a timedelta without a unit,
 /// which NumPy deprecates.
 pub fn takes_integer_as_time(op: Ufunc) -> bool {
-    matches!(op, Ufunc::Add | Ufunc::Subtract) || op.compares()
+    use Ufunc::*;
+    matches!(op, Add | Subtract | Maximum | Minimum | Fmax | Fmin) || op.compares()
 }
 
 /// Whether the integer operator `op` of the scalars `a` and `b` (`a` alone for `negative` and

@@ -323,13 +323,17 @@ pub fn index_array(obj: &Obj<'_>) -> PyResult<Array> {
     }
     let exact = a.dtype().is_integer() || a.dtype().is_bool();
     if a.dtype().is_complex() || !exact && obj.is_instance_of::<PyArray>() {
-        return Err(crate::error::cast_error(a.dtype(), numers::INTP, "safe"));
+        return Err(crate::error::cast_error(
+            a.dtype(),
+            numers::INTP,
+            "same_kind",
+        ));
     }
     guard(py, "astype", || a.astype(numers::INTP))
 }
 
-/// The arrays `objs` in their common dtype, in which Python numbers are weak (NEP 50): those wrap
-/// around if they do not fit it.
+/// The arrays `objs` in their common dtype, in which Python numbers are weak (NEP 50): those that
+/// do not fit it are an `OverflowError`.
 pub fn common_arrays(py: Python<'_>, objs: &[Obj<'_>]) -> PyResult<Vec<Array>> {
     let mut arrays = Vec::with_capacity(objs.len());
     let mut ops = Vec::with_capacity(objs.len());
@@ -343,6 +347,17 @@ pub fn common_arrays(py: Python<'_>, objs: &[Obj<'_>]) -> PyResult<Vec<Array>> {
     }
     let dtype =
         numers::dtype::result_type(&ops).map_err(|e| crate::error::to_py(py, e, "result_type"))?;
+    for op in &ops {
+        if let numers::dtype::Operand::Int(v) = *op
+            && dtype.is_integer()
+            && !dtype.holds_int(v)
+        {
+            return Err(PyOverflowError::new_err(format!(
+                "Python integer {v} out of bounds for {}",
+                dtype.name()
+            )));
+        }
+    }
     guard(py, "astype", || {
         arrays.iter().map(|a| a.astype(dtype)).collect()
     })
@@ -1076,6 +1091,7 @@ impl PyArray {
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
         let (a, b) = (values(slf)?, to_array(b, None)?.0);
+        crate::linalg::warn_interleaved(slf.py(), &a, &b)?;
         let work = a
             .len()
             .saturating_mul(b.len().min(a.shape().last().copied().unwrap_or(1)));

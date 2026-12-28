@@ -89,6 +89,8 @@ class finfo:
     def __new__(cls, dtype):
         if dtype is None:
             raise TypeError("dtype must not be None")
+        if isinstance(dtype, (type, _n.dtype)) and dtype in cls._cache:
+            return cls._cache[dtype]
         d, name, _ = _limits_dtype(dtype)
         info = None if d is None else _n._finfo(d)
         if d is not None and d == _n.dtype("float128"):
@@ -97,7 +99,10 @@ class finfo:
             raise ValueError(f"data type {name} not compatible with finfo")
         self = object.__new__(cls)
         self.__dict__.update(info)
-        return cls._cache.setdefault(self.dtype, self)
+        self = cls._cache.setdefault(self.dtype, self)
+        if isinstance(dtype, (type, _n.dtype)):
+            cls._cache[dtype] = self
+        return self
 
     def __str__(self):
         return self._str

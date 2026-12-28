@@ -166,6 +166,18 @@ pub(crate) fn shaped_dtype(obj: &Bound<'_, PyAny>, align: bool) -> PyResult<(DTy
     if obj.is_none() {
         return one(DType::F64);
     }
+    // Python's own types are the most common, as in `dtype=float`: before all tests by attributes.
+    let own = [
+        (py.get_type::<PyFloat>(), DType::F64),
+        (py.get_type::<PyInt>(), INTP),
+        (py.get_type::<PyComplex>(), DType::C128),
+        (py.get_type::<PyBool>(), DType::Bool),
+        (py.get_type::<PyString>(), DType::Str(0)),
+        (py.get_type::<PyBytes>(), DType::Bytes(0)),
+    ];
+    if let Some((_, d)) = own.iter().find(|(t, _)| obj.is(t)) {
+        return one(*d);
+    }
     if obj.is_instance_of::<crate::array::PyArray>() {
         return Err(PyTypeError::new_err(
             "Cannot construct a dtype from an array",
@@ -264,19 +276,7 @@ pub(crate) fn shaped_dtype(obj: &Bound<'_, PyAny>, align: bool) -> PyResult<(DTy
             Ok(d) => d.cast::<PyDType>().ok().map(|d| d.get().0),
             Err(_) => None,
         };
-        if t.is(py.get_type::<PyFloat>()) {
-            Some(DType::F64)
-        } else if t.is(py.get_type::<PyInt>()) {
-            Some(INTP)
-        } else if t.is(py.get_type::<PyComplex>()) {
-            Some(DType::C128)
-        } else if t.is(py.get_type::<PyBool>()) {
-            Some(DType::Bool)
-        } else if t.is(py.get_type::<PyString>()) {
-            Some(DType::Str(0))
-        } else if t.is(py.get_type::<PyBytes>()) {
-            Some(DType::Bytes(0))
-        } else if let Some(d) = of("dtype").or_else(|| of("_dtype")) {
+        if let Some(d) = of("dtype").or_else(|| of("_dtype")) {
             Some(d) // a numers scalar type; those of no fixed size have `_dtype`
         } else if t.module()?.to_str()?.starts_with("numpy") {
             DType::parse(t.name()?.to_str()?).ok() // numpy.float64 and friends

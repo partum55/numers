@@ -6,6 +6,29 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-28
+
+numers 2.3.0 is about speed: Fourier transforms, elementary functions of `float32`, `sin` and `cos`, and complex numbers.
+
+### Added
+
+- In Rust, `Complex<f32>` and `Complex<f64>` implement `bytemuck::Pod`, so that slices of them can be seen as those of
+  another library's complex numbers, such as faer's, without a copy.
+
+### Changed
+
+- `numers.fft` is two to five times as fast from about 1,000 elements, less so for a million, and more exact: butterflies
+  of radix 8 and 4 that use vectors, and transforms of half the length where the input is real. The last digits differ
+  from before.
+- `sin` and `cos`, and `tan` of `float32`, use vectors now, as they were meant to: five times as fast or more.
+- With AVX-512, `float32` has vector kernels for `sinh`, `cosh`, `expm1`, `log1p`, `log2`, `log10`, `exp2`, `cbrt`,
+  `power`, `arctan2` and the inverse functions, and strided operands of these functions use them too, for `float64` as
+  well. `angle` of complex numbers is several times as fast. `arctan2` uses vectors without AVX-512 too.
+- Complex numbers: `*` and `abs`, `@`, `dot`, `vdot`, `vecdot` and `linalg.norm` are 3 to 20 times as fast. `norm` sums
+  squares as NumPy does, so it overflows where NumPy's does.
+- `numers_pyo3::guard` and `err_state` read the error state by a C function instead of `numers.geterr()`. Modules built
+  with the numers-pyo3 of 2.2.0 work as before.
+
 ## [2.2.0] - 2026-12-27
 
 numers 2.2.0 makes small things cheaper: operators on single numbers, and arrays on their way to and from extension
@@ -720,7 +743,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/partum55/numers/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/partum55/numers/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/partum55/numers/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/partum55/numers/compare/v1.1.0...v2.0.0

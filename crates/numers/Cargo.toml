@@ -33,6 +33,8 @@ rayon = "1.12"
 miniz_oxide = { version = "0.9", optional = true }
 # With rayon, on numers' own pool: see `par::faer`.
 faer = { version = "0.24", default-features = false, features = ["std", "linalg", "rayon"] }
+# `Pod` for `Complex`; faer has it too.
+bytemuck = "1"
 # Memory-mapped files: numpy.memmap.
 memmap2 = "0.9"
 

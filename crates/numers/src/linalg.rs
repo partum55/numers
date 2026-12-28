@@ -317,8 +317,8 @@ pub fn product(what: Product, a: &Array, b: &Array) -> Result<Array> {
     }
 }
 
-trait FaerComplexScalar: crate::kernels::complex::ComplexFloat {
-    type Faer: faer::traits::ComplexField + Copy;
+trait FaerComplexScalar: crate::kernels::complex::ComplexFloat + bytemuck::Pod {
+    type Faer: faer::traits::ComplexField + bytemuck::Pod;
     fn to_faer(z: Complex<Self>) -> Self::Faer;
     fn from_faer(z: Self::Faer) -> Complex<Self>;
 }
@@ -513,15 +513,20 @@ fn matmul_complex<F: FaerComplexScalar>(
 where
     F::Faer: Send + Sync,
 {
+    if let [1, k, 1] = dims {
+        let dot = |&(i, j): &(usize, usize)| {
+            crate::kernels::reduce::dot_complex(&a[i..i + k], &b[j..j + k], false)
+        };
+        return starts.iter().map(dot).collect();
+    }
     if !big {
         return matmul_loop(a, b, starts, dims, Complex::zero(), |o, x, y| o + x * y);
     }
-    let to_faer = |s: &[Complex<F>]| s.iter().map(|&z| F::to_faer(z)).collect::<Vec<_>>();
     let zero = F::to_faer(Complex::zero());
     let one = F::to_faer(Complex::new(F::ONE, F::ZERO));
     matmul_faer(
-        &to_faer(a),
-        &to_faer(b),
+        bytemuck::cast_slice(a),
+        bytemuck::cast_slice(b),
         starts,
         dims,
         [false; 2],
@@ -706,21 +711,13 @@ fn flat_dot_sum(a: &Array, b: &Array, run: DType, conjugate_a: bool) -> Result<A
         DType::C64 => {
             let sa = c_slice::<Complex<f32>>(a_c)?;
             let sb = c_slice::<Complex<f32>>(b_c)?;
-            let mut acc = Complex::<f32>::zero();
-            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                let lhs = if conjugate_a { x.conj() } else { x };
-                acc += lhs * y;
-            }
+            let acc = crate::kernels::reduce::dot_complex(sa, sb, conjugate_a);
             Array::from_vec(vec![acc], &[])
         }
         DType::C128 => {
             let sa = c_slice::<Complex<f64>>(a_c)?;
             let sb = c_slice::<Complex<f64>>(b_c)?;
-            let mut acc = Complex::<f64>::zero();
-            for (&x, &y) in sa.iter().zip(sb.iter()) {
-                let lhs = if conjugate_a { x.conj() } else { x };
-                acc += lhs * y;
-            }
+            let acc = crate::kernels::reduce::dot_complex(sa, sb, conjugate_a);
             Array::from_vec(vec![acc], &[])
         }
         DType::F128 => {
@@ -985,6 +982,13 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
         }};
     }
     macro_rules! dot_lanes {
+        (conj $t:ty) => {{
+            let (x, y) = (c_slice::<Complex<$t>>(&a_c)?, c_slice(&b_c)?);
+            let lanes = sa.iter().zip(&sb).map(|(&i, &j)| {
+                crate::kernels::reduce::dot_complex(&x[i..i + k], &y[j..j + k], true)
+            });
+            Array::from_vec(lanes.collect(), &batch)
+        }};
         ($t:ty) => {{
             let (x, y) = (c_slice::<$t>(&a_c)?, c_slice::<$t>(&b_c)?);
             let starts: Vec<(usize, usize)> = sa.iter().copied().zip(sb.iter().copied()).collect();
@@ -1009,14 +1013,8 @@ pub fn vecdot(a: &Array, b: &Array, axis: isize) -> Result<Array> {
         DType::F128 => sum_lanes!(f128, |acc: f128, x: f128, y: f128| acc + x * y),
         DType::F32 => dot_lanes!(f32),
         DType::F64 => dot_lanes!(f64),
-        DType::C64 => sum_lanes!(
-            Complex<f32>,
-            |acc: Complex<f32>, x: Complex<f32>, y: Complex<f32>| acc + x.conj() * y
-        ),
-        DType::C128 => sum_lanes!(
-            Complex<f64>,
-            |acc: Complex<f64>, x: Complex<f64>, y: Complex<f64>| acc + x.conj() * y
-        ),
+        DType::C64 => dot_lanes!(conj f32),
+        DType::C128 => dot_lanes!(conj f64),
         d => Err(Error::UnsupportedDType {
             op: "vecdot",
             dtype: d,
@@ -2136,10 +2134,10 @@ pub fn norm(
 /// The 2-norm of all of `x` as NumPy computes it, for float32 and float64 (and integers and bools,
 /// which it takes as float64): `sqrt(dot(x, x))` of `x` in memory order for `norm` (`by_dot`),
 /// `sqrt(add.reduce(x * x))` of `x` flattened in C order, which sums pairwise, for `vector_norm`.
-/// None for other dtypes and empty arrays, which the general code takes.
+/// A complex number counts as two real ones. None for other dtypes and empty arrays, which the general code takes.
 fn real_norm(x: &Array, keepdims: bool, by_dot: bool) -> Result<Option<Array>> {
     let x = match x.dtype() {
-        DType::F32 | DType::F64 => x.clone(),
+        DType::F32 | DType::F64 | DType::C64 | DType::C128 => x.clone(),
         d if d.is_integer() || d == DType::Bool => x.astype(DType::F64)?,
         _ => return Ok(None),
     };
@@ -2155,8 +2153,8 @@ fn real_norm(x: &Array, keepdims: bool, by_dot: bool) -> Result<Option<Array>> {
         x.try_copy(Order::C)?
     };
     macro_rules! go {
-        ($t:ty) => {{
-            let s = c_slice::<$t>(&flat)?;
+        ($t:ty, $s:expr) => {{
+            let s: &[$t] = $s;
             let sq = if by_dot {
                 crate::kernels::reduce::dot(s, s)
             } else {
@@ -2167,8 +2165,10 @@ fn real_norm(x: &Array, keepdims: bool, by_dot: bool) -> Result<Option<Array>> {
     }
     reporting_arithmetic("dot", || {
         Ok(Some(match flat.dtype() {
-            DType::F64 => go!(f64),
-            _ => go!(f32),
+            DType::F64 => go!(f64, c_slice(&flat)?),
+            DType::F32 => go!(f32, c_slice(&flat)?),
+            DType::C128 => go!(f64, bytemuck::cast_slice(c_slice::<Complex<f64>>(&flat)?)),
+            _ => go!(f32, bytemuck::cast_slice(c_slice::<Complex<f32>>(&flat)?)),
         }))
     })
 }

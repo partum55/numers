@@ -6,6 +6,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-12-28
+
+numers 2.3.1 corrects norms of arrays with NaN, and makes complex numbers with real ones, norms and calls on single numbers
+faster.
+
 ### Changed
 
 - Arithmetic and comparisons of complex arrays with real ones, or of `complex64` with `complex128`, are about ten times as

@@ -688,8 +688,8 @@ fn out_shape_error(py: Python<'_>, e: PyErr, ops: &[Operand], out: Option<&Array
     }
 }
 
-/// [`ufunc_with`] for the most usual calls, on a few numbers in arrays, or in one array and a Python
-/// `float` or `int` that its dtype holds: straight from the operands, with nothing kept for calls
+/// [`ufunc_with`] for the most usual calls, on a few numbers in arrays, in one array and a number
+/// that its dtype holds, or of one number: straight from the operands, with nothing kept for calls
 /// that need more. `None` for any other call.
 pub(crate) fn usual_call(
     py: Python<'_>,
@@ -708,11 +708,7 @@ pub(crate) fn usual_call(
     };
     let input = |i: usize, array: &'_ Option<PyRef<'_, PyArray>>| match array {
         Some(_) => None,
-        None if args[i].is_exact_instance_of::<PyFloat>() => {
-            args[i].extract().ok().map(Input::Float)
-        }
-        None if args[i].is_exact_instance_of::<PyInt>() => args[i].extract().ok().map(Input::Int),
-        None => None,
+        None => scalar::plain(args[i]).ok().flatten(),
     };
     let numbers = [
         input(0, &a),
@@ -724,7 +720,8 @@ pub(crate) fn usual_call(
     );
     let inputs = match (first, second) {
         (Some(x), Some(y)) if a.is_some() || b.is_some() => [x, y],
-        (Some(x), None) if args.len() == 1 && a.is_some() => [x, x],
+        (Some(x @ (Input::Array(_) | Input::Scalar(_))), None) if args.len() == 1 => [x, x],
+        (Some(Input::Float(v)), None) if args.len() == 1 => [Input::Scalar(Scalar::F64(v)); 2],
         _ => return Ok(None),
     };
     let inputs = &inputs[..args.len()];
@@ -738,7 +735,8 @@ pub(crate) fn usual_call(
         _ => true,
     };
     let narrow = matches!(run, DType::F16 | DType::F32 | DType::C64);
-    if narrow && numbers.iter().any(Option::is_some)
+    let weak = |n: &Option<Input<'_>>| matches!(n, Some(Input::Int(_) | Input::Float(_)));
+    if narrow && numbers.iter().any(weak)
         || !numbers.iter().all(held)
         || op == Ufunc::Power && run.is_integer()
     {

@@ -377,7 +377,7 @@ fn int_scalar(obj: &Bound<'_, PyAny>) -> PyResult<(i128, Scalar)> {
 
 /// The value of a number whose class is exactly a numers one or Python's `float` or `int`, for
 /// which no class of its own has a say in the result; `None` for anything else.
-fn plain<'a>(obj: &Bound<'_, PyAny>) -> PyResult<Option<Input<'a>>> {
+pub(crate) fn plain<'a>(obj: &Bound<'_, PyAny>) -> PyResult<Option<Input<'a>>> {
     let py = obj.py();
     let class = obj.get_type();
     if class.is(py.get_type::<PyFloat>()) {
@@ -455,6 +455,13 @@ pub fn _scalar_op(
     let (Some(&op), Some(x)) = (OPERATORS.get(op), plain(a)?) else {
         return Ok(None);
     };
+    // Not of 0-d arrays, whose results are scalars and may have to warn.
+    if let Some(b) = b
+        && let Ok(array) = b.cast_exact::<PyArray>()
+        && array.try_borrow().is_ok_and(|b| b.inner.ndim() > 0)
+    {
+        return crate::array::usual_call(a.py(), op, &[a, b], numers::Casting::SameKind);
+    }
     let r = match (x, b) {
         (_, Some(b)) => plain(b)?.and_then(|y| op.on_numbers(x, y)),
         (Input::Scalar(x), None) => op.on_number(x),

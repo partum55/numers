@@ -12,6 +12,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
   fast: the operand that has to be converted was converted one number at a time. `astype("complex64")` of a `complex128`
   array is three to seven times as fast.
 - `linalg.norm`, `vector_norm` and `matrix_norm` of orders other than 2 are three to ten times as fast on large arrays.
+- A numers scalar next to an array, as in `a[0] * u`, and a ufunc of one number take the short path of small arrays: about
+  twice as fast.
 - `float`, `int`, `complex`, `bool`, `str` and `bytes` as a dtype are read about five times as fast, and `finfo` of a type or
   dtype that was asked for before is a lookup.
 

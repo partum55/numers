@@ -219,7 +219,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v7
       - name: Build
-        run: uv venv --python ${{ matrix.python }} && uv pip install maturin pytest "numpy>=2" && .venv/bin/maturin develop --release
+        # The tests compare with NumPy 2.5; 2.6 changed some results and errors, which numers does not follow yet.
+        run: uv venv --python ${{ matrix.python }} && uv pip install maturin pytest "numpy>=2,<2.6" && .venv/bin/maturin develop --release
       # The extension module of tests/test_bridge.py, which drives numers-pyo3.
       - run: .venv/bin/maturin develop --release -m crates/numers-pyo3-test/Cargo.toml
       - name: Tests

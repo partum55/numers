@@ -99,3 +99,86 @@ def test_power_of_one_exponent(dtype, exponent):
             numpy = x**exponent
         np.testing.assert_array_equal(want[~ends], numpy[~ends])
         np.testing.assert_array_max_ulp(want[ends], numpy[ends], 1)
+
+
+@pytest.mark.parametrize("real", ["?", "i1", "u2", "i8", "u8", "f2", "f4", "f8", "c8"])
+@pytest.mark.parametrize("wide", ["c8", "c16"])
+@pytest.mark.parametrize("step", [1, 3, -2])
+def test_operands_cast_to_complex(real, wide, step):
+    """Operands that a complex loop casts, over more than one block, of any stride, and one that is repeated."""
+    rng = np.random.default_rng(5)
+    a = (abs(rng.normal(size=5000)) * 30).astype(real)
+    z = (rng.normal(size=5000) + 1j * rng.normal(size=5000)).astype(wide)
+    if real in ("f4", "f8", "c8"):
+        a[:4] = [np.nan, np.inf, -np.inf, -0.0]
+    if real in ("i8", "u8"):
+        a[:2] = np.iinfo(real).max, np.iinfo(real).max - 1000
+    ours, theirs = (nr.asarray(a)[::step], nr.asarray(z)[::step]), (a[::step], z[::step])
+    with np.errstate(all="ignore"), nr.errstate(all="ignore"):
+        for f in ("add", "multiply", "equal"):
+            for get in (lambda x, w: (x, w), lambda x, w: (w, x), lambda x, w: (x[7:8], w)):
+                got, want = getattr(nr, f)(*get(*ours)), getattr(np, f)(*get(*theirs))
+                assert got.dtype == want.dtype
+                np.testing.assert_allclose(np.asarray(got), want, rtol=1e-6 if want.dtype == "c8" else 1e-14)
+
+
+@pytest.mark.parametrize(("value", "kind"), [(1e300, "over"), (1e-300, "under")])
+@pytest.mark.parametrize("imag", [False, True])
+def test_cast_to_complex64_reports_both_parts(value, kind, imag):
+    z = np.full(5000, 1 + 1j)
+    z[4321] = complex(1, value) if imag else complex(value, 1)
+    with pytest.raises(FloatingPointError, match=kind), nr.errstate(**{kind: "raise"}):
+        nr.asarray(z).astype("c8")
+    with nr.errstate(all="raise"):
+        assert (nr.full(5000, 1 + 0j).astype("c8") == 1).all()
+
+
+@pytest.mark.parametrize("kind", ["i1", "u1", "i2", "i4", "u4", "i8", "u8", "f4", "f8", "c16", "?"])
+def test_scalar_and_array_operators_are_numpys(kind):
+    """Values, dtypes, warnings and errors, of a numers scalar next to an array of every dtype."""
+    import operator as o
+    import warnings
+
+    def run(f, *args):
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            try:
+                r = f(*args)
+            except (TypeError, ValueError, OverflowError) as e:
+                return type(e).__name__
+        return np.asarray(r), type(r).__name__ == "generic", sorted({str(w.message) for w in seen})
+
+    ops = [o.add, o.sub, o.mul, o.truediv, o.floordiv, o.mod, o.pow, o.lt, o.eq, o.ne, o.and_]
+    for other in ["i1", "u8", "i8", "f4", "f8", "c8", "?"]:
+        for value in (0, 1, 100):
+            for shape in ((3,), (1,), (0,), (2, 3), ()):
+                v = np.resize(np.array([0, 1, 9]), shape).astype(other)
+                pairs = [(np.dtype(kind).type(value), v), (nr.dtype(kind).type(value), nr.asarray(v))]
+                for op in ops:
+                    for swap in (False, True):
+                        want, got = (run(op, *(p[::-1] if swap else p)) for p in pairs)
+                        note = f"{op.__name__} {kind} {other} {value} {shape} {swap}"
+                        if isinstance(want, str) or isinstance(got, str):
+                            assert isinstance(want, str) == isinstance(got, str), (note, want, got)
+                            continue
+                        assert got[0].dtype == want[0].dtype and got[0].shape == want[0].shape, note
+                        np.testing.assert_allclose(got[0], want[0], rtol=1e-6, err_msg=note)
+                        assert got[2] == want[2], note
+
+
+@pytest.mark.parametrize("name", ["exp", "sqrt", "log", "negative", "absolute", "isnan", "sin"])
+def test_ufunc_of_one_number(name):
+    for value in (2, 2.5, True, 1 + 2j, np.int8(3), np.float32(2.5), np.uint64(2**63), -1.0, 1000.0):
+        ours = nr.dtype(value.dtype.name).type(value) if isinstance(value, np.generic) else value
+        results = []
+        for xp, v in ((np, value), (nr, ours)):
+            with np.errstate(all="ignore"), nr.errstate(all="ignore"):
+                try:
+                    results.append(getattr(xp, name)(v))
+                except TypeError:
+                    results.append(None)
+        want, got = results
+        assert (want is None) == (got is None), (name, value)
+        if want is not None:
+            assert np.asarray(got).dtype == np.asarray(want).dtype and isinstance(got, nr.generic), (name, value)
+            np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-6)

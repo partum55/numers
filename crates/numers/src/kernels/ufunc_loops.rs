@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::dtype::{DType, Item};
 use crate::error::{Error, Result};
+use crate::kernels::complex::Complex;
 use crate::kernels::element::{BLOCK, Cast, RawBool};
 use crate::kernels::walk::{binary, binary2, simd, unary, unary2, walk_par};
 use crate::layout::{MAX_NDIM, Order, broadcast_strides};
@@ -870,32 +871,74 @@ pub(crate) fn binary2_into<A: Item, B: Item, O1: Item, O2: Item>(
 /// `src` must be valid for `len` elements separated by `step`; `dst` must be writable for `len`
 /// contiguous elements of `to`.
 unsafe fn cast_1d(from: DType, to: DType, src: *const u8, step: isize, dst: *mut u8, len: usize) {
-    let native = |d: DType| !d.is_complex() && d != DType::F16;
-    if native(from) && native(to) {
-        with_real!(to, O => with_real!(from, I => {
-            let src = src.cast::<I>();
-            let dst = dst.cast::<O>();
-            // As slices, which the compiler knows to be apart, so that it takes many at a time.
-            // SAFETY: the caller's promises; what is about to be written may hold nothing yet.
-            let to = unsafe { std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<O>>(), len) };
-            simd(#[inline(always)] move || unsafe {
+    /// `f` of every element.
+    ///
+    /// # Safety
+    /// As for `cast_1d`, with elements of `I` and `O`.
+    unsafe fn fill<I: Copy, O: Copy>(
+        src: *const I,
+        step: isize,
+        dst: *mut O,
+        len: usize,
+        f: impl Fn(I) -> O,
+    ) {
+        // As slices, which the compiler knows to be apart, so that it takes many at a time.
+        // SAFETY: the caller's promises; what is about to be written may hold nothing yet.
+        let to = unsafe { std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<O>>(), len) };
+        simd(
+            #[inline(always)]
+            move || unsafe {
                 if step == 1 {
                     let from = std::slice::from_raw_parts(src, len);
                     for (o, &x) in to.iter_mut().zip(from) {
-                        o.write(Cast::<O>::cast(x));
+                        o.write(f(x));
                     }
                 } else if step == 0 {
-                    to.fill(MaybeUninit::new(Cast::<O>::cast(*src)));
+                    to.fill(MaybeUninit::new(f(*src)));
                 } else {
                     for (i, o) in to.iter_mut().enumerate() {
-                        o.write(Cast::<O>::cast(*src.offset(i as isize * step)));
+                        o.write(f(*src.offset(i as isize * step)));
                     }
                 }
-            });
-        }, unreachable!("{from:?}")), unreachable!("{to:?}"));
-        return;
+            },
+        );
     }
-    // Complex and float16 conversions, one scalar at a time.
+    let real = |d: DType| !d.is_complex() && d != DType::F16;
+    // SAFETY: the caller's promises.
+    unsafe {
+        match (from, to) {
+            (_, DType::C64) if real(from) => {
+                with_real!(from, I => fill(src.cast::<I>(), step, dst.cast(), len, #[inline(always)] |x| {
+                    Complex::new(Cast::<f64>::cast(x) as f32, 0.0)
+                }), unreachable!("{from:?}"));
+                return;
+            }
+            (_, DType::C128) if real(from) => {
+                with_real!(from, I => fill(src.cast::<I>(), step, dst.cast(), len, #[inline(always)] |x| {
+                    Complex::new(Cast::<f64>::cast(x), 0.0)
+                }), unreachable!("{from:?}"));
+                return;
+            }
+            (DType::C64, DType::C128) => {
+                return fill(
+                    src.cast(),
+                    step,
+                    dst.cast(),
+                    len,
+                    #[inline(always)]
+                    |z: Complex<f32>| Complex::new(f64::from(z.re), f64::from(z.im)),
+                );
+            }
+            _ if real(from) && real(to) => {
+                with_real!(to, O => with_real!(from, I => fill(
+                    src.cast::<I>(), step, dst.cast::<O>(), len, Cast::<O>::cast
+                ), unreachable!("{from:?}")), unreachable!("{to:?}"));
+                return;
+            }
+            _ => {}
+        }
+    }
+    // Conversions of float16, one scalar at a time.
     for i in 0..len as isize {
         unsafe {
             let s = Scalar::read_from(from, src.offset(i * step * from.size() as isize))

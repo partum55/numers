@@ -931,7 +931,7 @@ unsafe fn cast_1d(from: DType, to: DType, src: *const u8, step: isize, dst: *mut
             }
             _ if real(from) && real(to) => {
                 with_real!(to, O => with_real!(from, I => fill(
-                    src.cast::<I>(), step, dst.cast::<O>(), len, #[inline(always)] |x| Cast::<O>::cast(x)
+                    src.cast::<I>(), step, dst.cast::<O>(), len, Cast::<O>::cast
                 ), unreachable!("{from:?}")), unreachable!("{to:?}"));
                 return;
             }

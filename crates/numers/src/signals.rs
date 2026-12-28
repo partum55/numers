@@ -337,6 +337,10 @@ pub const GENERIC_TIMEDELTA: &str = "The 'generic' unit for NumPy timedelta is d
     will raise an error in the future. This includes implicit conversion of bare integers (e.g. \
     `+ 1`). Please use a specific unit instead.";
 
+/// The same warning for an array or a scalar of integers with a dtype.
+pub const GENERIC_INTEGERS: &str = "The 'generic' unit for NumPy timedelta is deprecated, and will \
+    raise an error in the future. Please convert the integer with an explicit unit.";
+
 /// Whether `op` of a time and a bare integer takes the integer as a timedelta without a unit,
 /// which NumPy deprecates.
 pub fn takes_integer_as_time(op: Ufunc) -> bool {

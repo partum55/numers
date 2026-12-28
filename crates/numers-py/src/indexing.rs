@@ -63,7 +63,7 @@ pub fn _unique(
     axis: Option<isize>,
     sorted: bool,
 ) -> PyResult<Py<PyAny>> {
-    let a = arr(ar)?;
+    let a = kept(ar)?;
     if !sorted && !(index || inverse || counts) && axis.is_none() {
         let values = guard(py, "unique", || {
             numers::sort::unique_unsorted(&a, equal_nan)
@@ -511,6 +511,11 @@ pub fn copyto(
         false => DType::F64,
     };
     let to = d.dtype();
+    if matches!(to, DType::Datetime(u) if u.is_generic()) && src.is_instance_of::<PyInt>() {
+        return Err(PyValueError::new_err(
+            "Converting an integer to a NumPy datetime requires a specified unit",
+        ));
+    }
     let fits = to.is_float() || to.is_complex() || to.is_integer() && own == DType::I64;
     let s = match to {
         // An equivalent dtype is asked for, and a Python number has its default one.

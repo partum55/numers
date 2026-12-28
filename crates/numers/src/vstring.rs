@@ -796,6 +796,14 @@ fn repeat(a: &Array, n: &Input, refuse: &dyn Fn() -> Error) -> Result<Array> {
     from_values(spec, &shape, &found)
 }
 
+/// The places of the missing strings of `a`, flat, which `equal_nan=False` keeps apart.
+pub(crate) fn missing(a: &Array) -> Result<Vec<i64>> {
+    let found = values(a)?;
+    let nan = spec_of(a)?.nan_like();
+    let at = (0..found.len()).filter(|&i| nan && found[i].is_none());
+    Ok(at.map(|i| i as i64).collect())
+}
+
 /// The different strings of `a` in no promised order, for which a missing one needs no place among
 /// the others: `numpy.unique(a, sorted=False)`.
 pub(crate) fn unique_unsorted(a: &Array) -> Result<Array> {

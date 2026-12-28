@@ -130,6 +130,9 @@ pub fn _fftn(
         let msg = "N-D transforms with no axes to transform are deprecated and will raise a ValueError in a future \
                     version of NumPy. (Deprecated NumPy 2.6)";
         deprecated(py, msg)?;
+        if kind.starts_with("rfft") {
+            return finish(py, x, out, kind); // stays real
+        }
     }
     // -1 keeps the length of the axis.
     let length = |(i, &n, count): (usize, &i64, usize)| match n {

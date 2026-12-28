@@ -1983,10 +1983,7 @@ pub fn digitize(x: &Array, bins: &Array, right: bool) -> Result<Array> {
         return Err(Error::dtype("x may not be complex"));
     }
     if bins.ndim() != 1 {
-        return Err(Error::value(match bins.ndim() {
-            0 => "object of too small depth for desired array",
-            _ => "bins must be one-dimensional",
-        }));
+        return Err(Error::value("bins must be one-dimensional"));
     }
     if float128_fn::any(&[x, bins]) {
         let ranks = crate::element::ranks(&[x, bins])?;

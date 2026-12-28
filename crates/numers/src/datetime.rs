@@ -148,8 +148,9 @@ impl TimeUnit {
     /// `count` times `base`, as in `datetime64[10ms]`; an error if `count` is 0 or too large.
     pub fn new(base: TimeBase, count: u32) -> Result<Self> {
         if count == 0 || count > i32::MAX as u32 {
-            return Err(Error::Value(format!(
-                "invalid multiple {count} of a time unit"
+            return Err(Error::Type(format!(
+                "Invalid datetime metadata string \"[{count}{}]\" at position 1",
+                base.symbol()
             )));
         }
         Ok(match base {
@@ -1629,6 +1630,10 @@ pub(crate) fn reduce(
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
     use Reduction::*;
+    let a = &match what {
+        Mean => in_unit_of(a, opts.out())?,
+        _ => a.clone(),
+    };
     let dtype = a.dtype();
     let unit = unit_of(dtype);
     let dated = matches!(dtype, DType::Datetime(_));
@@ -1782,45 +1787,26 @@ pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
 /// `found`, the `unique` of the timedeltas `a` with one NaT at the end, with every NaT apart as
 /// NumPy has them without `equal_nan`.
 pub(crate) fn nat_apart(a: &Array, found: UniqueResult) -> Result<UniqueResult> {
-    let ints = |x: &Array| -> Result<Vec<i64>> {
-        x.astype(DType::I64)?.to_vec().ok_or(Error::InvalidValue)
-    };
     let flat = a.ravel(crate::Order::C)?.view_as(DType::I64)?;
-    let nats: Vec<i64> = (ints(&flat)?.iter().enumerate())
-        .filter(|&(_, &v)| v == NAT)
-        .map(|(i, _)| i as i64)
+    let all: Vec<i64> = flat.to_vec().ok_or(Error::InvalidValue)?;
+    let nats: Vec<i64> = (0i64..)
+        .zip(&all)
+        .filter(|x| *x.1 == NAT)
+        .map(|x| x.0)
         .collect();
-    if nats.len() < 2 {
-        return Ok(found);
-    }
-    let last = found.values.len() - 1;
-    // `v` without its last entry, then `more`, in the dtype and shape of `like`.
-    let swap = |like: &Array, more: &[i64]| -> Result<Array> {
-        let mut v = ints(like)?;
-        v.truncate(last);
-        v.extend_from_slice(more);
-        let n = v.len();
-        Array::from_vec(v, &[n])?.astype(like.dtype())
-    };
-    let values = swap(&found.values.view_as(DType::I64)?, &vec![NAT; nats.len()])?;
-    let inverse = match found.inverse {
-        Some(inv) => {
-            let mut v = ints(&inv)?;
-            for (j, &i) in nats.iter().enumerate() {
-                v[i as usize] = (last + j) as i64;
-            }
-            Some(Array::from_vec(v, inv.shape())?.astype(inv.dtype())?)
+    crate::element::nan_apart(a, found, &nats)
+}
+
+/// The timedeltas `a` in the unit of `out` if that is a finer one, so that a mean keeps its fractions.
+pub(crate) fn in_unit_of(a: &Array, out: Option<&Array>) -> Result<Array> {
+    match (a.dtype(), out.map(Array::dtype)) {
+        (from @ DType::Timedelta(_), Some(to @ DType::Timedelta(_)))
+            if from != to && crate::promote_types(from, to) == Ok(to) =>
+        {
+            a.astype(to)
         }
-        None => None,
-    };
-    Ok(UniqueResult {
-        values: values.view_as(a.dtype())?,
-        indices: found.indices.map(|x| swap(&x, &nats)).transpose()?,
-        counts: (found.counts)
-            .map(|x| swap(&x, &vec![1; nats.len()]))
-            .transpose()?,
-        inverse,
-    })
+        _ => Ok(a.clone()),
+    }
 }
 
 /// `a == b` or `a != b` (`op`) as NumPy's operators have it where one is a time: where the

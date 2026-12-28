@@ -170,9 +170,8 @@ fn optimize_of(o: Option<&Obj<'_>>, usual: EinsumOptimize) -> PyResult<EinsumPla
     let method = |o: &Obj<'_>| match &*o.cast::<PyString>()?.to_cow()? {
         "greedy" => Ok(EinsumOptimize::Greedy),
         "optimal" => Ok(EinsumOptimize::Optimal),
-        other => Err(PyKeyError::new_err((
-            "Path name %s not found",
-            other.to_string(),
+        other => Err(PyKeyError::new_err(format!(
+            "Path name '{other}' not found"
         ))),
     };
     let Some(o) = o else {

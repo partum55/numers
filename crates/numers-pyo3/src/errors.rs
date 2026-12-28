@@ -143,6 +143,15 @@ pub fn to_pyerr(py: Python<'_>, e: Error, op: &str) -> PyErr {
             PyFloatingPointError::new_err(format!("{} encountered in {op}", flags.label()))
         }
         Error::NotImplemented(_) | Error::NotYet { .. } => PyNotImplementedError::new_err(msg),
+        Error::Io(m) if m.starts_with("bad .npz archive") => {
+            match py
+                .import("zipfile")
+                .and_then(|z| z.getattr("BadZipFile")?.call1((m,)))
+            {
+                Ok(e) => PyErr::from_value(e),
+                Err(e) => e,
+            }
+        }
         Error::Io(_) => PyOSError::new_err(msg),
         Error::Runtime(_) => PyRuntimeError::new_err(msg),
         Error::Bounds(_) => PyOverflowError::new_err(msg),

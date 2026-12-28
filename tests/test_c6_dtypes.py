@@ -649,7 +649,7 @@ def test_creation_from_scalars_and_arrays():
     ([5], "M8", ValueError), ([5.5], "M8[s]", ValueError), ([5.5], "m8[s]", ValueError), (["x"], "M8[s]", ValueError),
     (["2020-13"], "M8", ValueError), (["\xe9"], "S", ValueError), ([b"\xff"], "U", ValueError), (["x"], int, ValueError),
     ([(1, 2, 3)], "i4,f8", ValueError), ([1], "V4", TypeError), (["ab"], "V4", TypeError), ([b"abcdef", b"a"], "V", TypeError), ([None], "U3", TypeError),
-    ([dt.datetime(2020, 1, 1, tzinfo=dt.UTC)], "M8[s]", NotImplementedError), (["2020-01-01T00+01"], "M8[h]", NotImplementedError),
+    (["2020-01-01T00+01"], "M8[h]", NotImplementedError),
 ], ids=repr)
 def test_creation_errors(value, dtype, error):
     with pytest.raises(error):

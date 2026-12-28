@@ -366,6 +366,7 @@ fn from_ctypes(t: &Bound<'_, PyType>) -> PyResult<Option<(DType, Vec<usize>)>> {
         "c" => "S1".to_string(),
         "f" => "f4".to_string(),
         "d" => "f8".to_string(),
+        "F" | "D" => format!("c{}", size()?),
         "b" | "h" | "i" | "l" | "q" => format!("i{}", size()?),
         "B" | "H" | "I" | "L" | "Q" | "P" => format!("u{}", size()?),
         _ => return Err(not_understood(t)),
@@ -534,13 +535,14 @@ fn from_dict(d: &Bound<'_, PyDict>, align: bool) -> PyResult<DType> {
     let offsets = offsets
         .map(|o| {
             o.into_iter()
-                .map(usize::try_from)
-                .collect::<Result<Vec<_>, _>>()
+                .map(|o| {
+                    usize::try_from(o).map_err(|_| {
+                        PyValueError::new_err(format!("offset {o} cannot be negative"))
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()
         })
-        .transpose()
-        .map_err(|_: std::num::TryFromIntError| {
-            PyValueError::new_err("offsets must not be negative")
-        })?;
+        .transpose()?;
     let titles: Option<Vec<Option<String>>> = get("titles")?.map(|t| sized(&t)).transpose()?;
     if formats.len() != names.len()
         || offsets.as_ref().is_some_and(|o| o.len() != names.len())

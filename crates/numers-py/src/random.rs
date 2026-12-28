@@ -195,16 +195,22 @@ impl PySeedSequence {
         Ok(PyArray::new(a))
     }
 
-    fn spawn(&mut self, py: Python<'_>, n_children: isize) -> PyResult<Vec<PySeedSequence>> {
+    fn spawn(slf: &Bound<'_, Self>, n_children: isize) -> PyResult<Vec<PySeedSequence>> {
+        let py = slf.py();
         let n = usize::try_from(n_children)
             .map_err(|_| PyValueError::new_err("n_children must be non-negative"))?;
         guard(py, "spawn", || numers::memory::fits::<[u64; 32]>(n))?;
-        let kids = self.inner.spawn(n);
+        // Borrowed only here, with the GIL held, so that threads may share the sequence.
+        let mut s = slf.borrow_mut();
+        if n > (u32::MAX - s.inner.n_children_spawned) as usize {
+            return Err(PyOverflowError::new_err("too many children spawned"));
+        }
+        let kids = s.inner.spawn(n);
         Ok(kids
             .into_iter()
             .map(|inner| PySeedSequence {
                 inner,
-                entropy: self.entropy.clone_ref(py),
+                entropy: s.entropy.clone_ref(py),
             })
             .collect())
     }
@@ -526,7 +532,7 @@ impl PyBitGenerator {
         let seq = slf.get().seed_seq(py).ok_or_else(|| {
             PyTypeError::new_err("The underlying SeedSequence does not implement spawning.")
         })?;
-        let kids = seq.bind(py).borrow_mut().spawn(py, n_children)?;
+        let kids = PySeedSequence::spawn(seq.bind(py), n_children)?;
         kids.into_iter()
             .map(|s| slf.get_type().call1((s,)))
             .collect()

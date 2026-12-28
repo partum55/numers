@@ -1852,6 +1852,20 @@ impl PyUfunc {
             .filter(|b| !b.is_none())
             .map(|b| operand(name(op), &b))
             .transpose()?;
+        // A Python int past int64 is a number of the array's dtype.
+        let d = target.dtype().native();
+        let b = match b {
+            Some(Operand::Int(v)) if i64::try_from(v).is_err() && d != DType::F128 => {
+                Some(match u64::try_from(v) {
+                    _ if !d.is_integer() => Operand::Float(v as f64),
+                    Ok(v) if d == DType::U64 => Operand::Scalar(Scalar::U64(v)),
+                    _ => return Err(crate::scalar::too_big()),
+                })
+            }
+            Some(Operand::BigInt(_)) if d.is_integer() => return Err(crate::scalar::too_big()),
+            Some(Operand::BigInt(v)) => Some(Operand::Float(v)),
+            b => b,
+        };
         run(py, name(op), || {
             op.at_index(shared_mut(&target), &key, b.as_ref().map(|b| b.input(None)))
         })?
@@ -1904,6 +1918,13 @@ impl PyUfunc {
             .any(|d| d.cast::<PyDType>().is_ok_and(|d| d.get().is_subarray()))
         {
             return Err(no_types(name));
+        }
+        if !reduction
+            && !matches!(dtypes.get_item(nin)?, d if d.is_none() || d.is_instance_of::<PyDType>())
+        {
+            return Err(PyTypeError::new_err(
+                "Output descriptors must be NumPy dtypes or None.",
+            ));
         }
         // Strings compare as they are.
         if op.compares() && !reduction && signature.is_none() {
@@ -1962,7 +1983,20 @@ impl PyUfunc {
                     Input::Scalar(guard(py, name, || Scalar::zero(d))?)
                 });
             }
-            let (mut run, mut res) = op.types_inputs(&inputs).ok_or_else(|| no_loop(op, &[]))?;
+            // Python numbers alone have the dtypes of arrays of them.
+            let strong = inputs.iter().map(|x| match x {
+                Input::Int(_) => Input::Scalar(Scalar::I64(0)),
+                Input::Float(_) => Input::Scalar(Scalar::F64(0.0)),
+                Input::Complex(z) => Input::Scalar(Scalar::C128(*z)),
+                x => *x,
+            });
+            let weak = inputs.iter().all(|x| !matches!(x, Input::Scalar(_)));
+            let given: Vec<_> = if weak {
+                strong.collect()
+            } else {
+                inputs.clone()
+            };
+            let (mut run, mut res) = op.types_inputs(&given).ok_or_else(|| no_loop(op, &[]))?;
             if let Some(d) = chosen {
                 let result = op.loops().into_iter().find(|l| l.0 == d);
                 (run, res) = (d, result.map_or(d, |l| l.1));

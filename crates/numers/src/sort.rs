@@ -1702,6 +1702,13 @@ pub fn unique_unsorted(a: &Array, equal_nan: bool) -> Result<Array> {
 /// ```
 pub fn unique_with(a: &Array, opts: UniqueOptions) -> Result<UniqueResult> {
     let (return_index, return_inverse, return_counts) = (opts.index, opts.inverse, opts.counts);
+    if !a.dtype().is_native() {
+        let found = unique_with(&a.to_native()?, opts)?;
+        return Ok(UniqueResult {
+            values: found.values.in_order_of(a.dtype())?,
+            ..found
+        });
+    }
     if !a.dtype().is_numeric() {
         return crate::element::unique(a, opts);
     }

@@ -1192,12 +1192,11 @@ pub fn bincount(x: &Array, weights: Option<&Array>, minlength: usize) -> Result<
     };
     let vals = wide.as_slice::<i64>().ok_or(Error::InvalidValue)?;
     let (low, high) = crate::kernels::extra::extent(vals);
+    let too_large = || Error::value("'list' argument contains a value too large for bincount");
     if low < 0 {
         // A uint64 beyond int64 wrapped around: too many bins to count.
         if x.dtype() == DType::U64 {
-            return Err(Error::value(
-                "'list' argument contains a value too large for bincount",
-            ));
+            return Err(too_large());
         }
         return Err(Error::value(
             "'list' argument must have no negative elements",
@@ -1205,8 +1204,9 @@ pub fn bincount(x: &Array, weights: Option<&Array>, minlength: usize) -> Result<
     }
     let length = usize::try_from(high)
         .ok()
-        .and_then(|high| high.checked_add(1))
-        .ok_or(Error::Overflow)?
+        .filter(|&high| high < isize::MAX as usize)
+        .ok_or_else(too_large)?
+        .saturating_add(1)
         .max(minlength);
 
     crate::memory::fits::<usize>(length)?;

@@ -214,10 +214,12 @@ pub fn _join(
     }
     let mut dtype = dtype_opt(dtype)?;
     // Along no axis scalars may stand among the arrays, and Python's give way to the others.
-    if axis.is_none() && mode == "concatenate" && dtype.is_none() && out.is_none_or(|o| o.is_none())
-    {
-        dtype = weak_dtype(py, seq)?;
-        if let Some(d) = dtype {
+    if axis.is_none() && mode == "concatenate" && dtype.is_none() {
+        let weak = weak_dtype(py, seq)?;
+        if out.is_none_or(|o| o.is_none()) {
+            dtype = weak;
+        }
+        if let Some(d) = weak {
             for (x, a) in seq.try_iter()?.zip(&mut all) {
                 let x = x?;
                 if python_number(&x) {
@@ -756,7 +758,13 @@ fn index_list(
                     _ => "boolean array argument obj to insert must be one dimensional".into(),
                 }));
             }
-            at = guard(py, what, || at.flatnonzero())?;
+            // The masked elements of a masked array are not true.
+            at = match obj.cast::<PyArray>() {
+                Ok(m) if !m.is_exact_instance_of::<PyArray>() => {
+                    to_array(&m.call_method0("nonzero")?.get_item(0)?, None)?.0
+                }
+                _ => guard(py, what, || at.flatnonzero())?,
+            };
         } else if at.is_empty() && !obj.is_instance_of::<PyArray>() {
             at = guard(py, what, || at.astype(numers::INTP))?; // `[]` is no float array here
         }

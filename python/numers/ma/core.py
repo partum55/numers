@@ -1031,7 +1031,7 @@ class MaskedArray(np.Array):
         values = asanyarray(values)
         if self._hardmask and self._mask is not nomask:
             keep = np.asarray(indices).ravel()
-            free = ~self._mask.ravel()[keep]
+            free = ~np.take(self._mask, keep, mode=mode)
             indices, values = keep[free], resize(values, keep.shape)[free]
         self._data.put(indices, values._data, mode=mode)
         if self._mask is nomask and values._mask is nomask:
@@ -2299,8 +2299,8 @@ def minmax(obj, axis=None, out=None, fill_value=None, keepdims=_NoValue):
 def assert_array_equal(actual, desired, err_msg="", verbose=True, *, strict=False):
     """Raises ``AssertionError`` unless the masks are equal, and the data wherever it is not masked."""
     __tracebackhide__ = True
-    import operator
-    from numers.testing import assert_array_compare, build_err_msg
+    from numers.testing import assert_array_equal as assert_plain_equal
+    from numers.testing import build_err_msg
     actual, desired = asanyarray(actual), asanyarray(desired)
     header = "Arrays are not equal"
 
@@ -2324,10 +2324,9 @@ def assert_array_equal(actual, desired, err_msg="", verbose=True, *, strict=Fals
                     text += f"\n {p.tolist()}: {a!s} (ACTUAL), {d!s} (DESIRED)"
             raise AssertionError(with_arrays(build_err_msg([], text, header=header, verbose=False)))
     try:
-        assert_array_compare(operator.__eq__, actual.filled(0), desired.filled(0), err_msg=err_msg, verbose=False,
-                             header=header, strict=strict)
+        assert_plain_equal(actual.filled(0), desired.filled(0), err_msg, strict=strict)
     except AssertionError as e:
-        raise AssertionError(with_arrays(str(e))) from None
+        raise AssertionError(with_arrays(str(e).split("\n ACTUAL: ")[0])) from None
 
 
 def ptp(obj, axis=None, out=None, fill_value=None, keepdims=_NoValue):

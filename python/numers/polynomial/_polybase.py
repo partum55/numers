@@ -313,6 +313,9 @@ class ABCPolyBase:
         [roots] = pu.as_series([roots], trim=False)
         if domain is None:
             domain = pu.getdomain(roots)
+            if domain[0] == domain[1]:  # one root: a domain of no width maps nowhere
+                domain[0] -= 1
+                domain[1] += 1
         elif isinstance(domain, list) and not domain:
             domain = cls.domain
         window = cls.window if window is None else window

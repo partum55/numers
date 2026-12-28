@@ -5,8 +5,8 @@
 
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::{
-    PyIndexError, PyMemoryError, PyNotImplementedError, PyOverflowError, PyRuntimeError,
-    PyTypeError, PyValueError, PyZeroDivisionError,
+    PyIndexError, PyMemoryError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError,
+    PyZeroDivisionError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -352,7 +352,7 @@ fn is_leaf(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<bool> {
     let special = match dtype {
         Some(DType::VString(_)) => return crate::vstring::is_leaf(obj),
         Some(DType::Struct(_)) => obj.is_instance_of::<PyTuple>(),
-        Some(d) if d.is_time() => obj.is_none() || time_object(obj)?.is_some(),
+        Some(d) if d.is_time() => obj.is_none() || is_time_object(obj)?,
         // An int of any size.
         Some(DType::F128) => {
             obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<pyo3::types::PyBool>()
@@ -362,8 +362,15 @@ fn is_leaf(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<bool> {
     Ok(special || element_of(obj)?.is_some())
 }
 
+/// Whether `obj` is a `datetime.datetime`, `date` or `timedelta`.
+fn is_time_object(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let module = obj.py().import("datetime")?;
+    Ok(obj.is_instance(&module.getattr("date")?)?
+        || obj.is_instance(&module.getattr("timedelta")?)?)
+}
+
 /// A `datetime.datetime`, `date` or `timedelta` as a value with NumPy's unit for it.
-fn time_object(obj: &Bound<'_, PyAny>) -> PyResult<Option<Element>> {
+fn time_object(obj: &Bound<'_, PyAny>, warn: bool) -> PyResult<Option<Element>> {
     let py = obj.py();
     let module = py.import("datetime")?;
     let is = |name: &str| obj.is_instance(&module.getattr(name)?);
@@ -377,11 +384,27 @@ fn time_object(obj: &Bound<'_, PyAny>) -> PyResult<Option<Element>> {
             .map_err(|_| PyOverflowError::new_err("timedelta is too large for numers"))?;
         return Ok(Some(Element::Scalar(Scalar::Timedelta(v, micro))));
     }
+    let mut obj = obj.clone();
     let unit = if is("datetime")? {
-        if !obj.getattr("tzinfo")?.is_none() {
-            return Err(PyNotImplementedError::new_err(
-                "numers does not support datetimes with a time zone yet",
-            ));
+        let zone = obj.getattr("tzinfo")?;
+        if !zone.is_none() {
+            if warn {
+                let msg = c"no explicit representation of timezones available for np.datetime64";
+                PyErr::warn(
+                    py,
+                    &py.get_type::<pyo3::exceptions::PyUserWarning>(),
+                    msg,
+                    1,
+                )?;
+            }
+            // The time in UTC.
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("tzinfo", py.None())?;
+            let offset = zone.call_method1("utcoffset", (&obj,))?;
+            obj = obj.call_method("replace", (), Some(&kwargs))?;
+            if !offset.is_none() {
+                obj = obj.sub(offset)?;
+            }
         }
         micro
     } else if is("date")? {
@@ -460,7 +483,7 @@ pub fn write_value(obj: &Bound<'_, PyAny>, dtype: DType, out: &mut Vec<u8>) -> P
         None if dtype.is_time() && obj.is_none() => Element::Str("NaT".into()),
         None => {
             let time = if dtype.is_time() {
-                time_object(obj)?
+                time_object(obj, true)?
             } else {
                 None
             };
@@ -628,7 +651,7 @@ pub fn resolve(dtype: DType, leaves: &[Bound<'_, PyAny>]) -> PyResult<DType> {
                 let e = match element_of(leaf)? {
                     Some(e) => Some(e),
                     None if leaf.is_none() => None,
-                    None => time_object(leaf)?,
+                    None => time_object(leaf, false)?, // the warning comes with the value
                 };
                 let text = match &e {
                     Some(Element::Str(s)) => s.clone(),
@@ -1578,12 +1601,14 @@ pub fn ones(
     let _ = device;
     let (mut shape, order) = (shape_of(shape)?, layout(order)?);
     let dtype = array_dtype(dtype, &mut shape)?;
-    any_array(
-        py,
+    any_array(py, {
+        if matches!(dtype, DType::Timedelta(u) if u.is_generic()) {
+            crate::error::deprecated(py, numers::GENERIC_TIMEDELTA)?;
+        }
         guard_sized(py, "ones", size_of(&shape), || {
             Array::ones(dtype, &shape, order)
-        })?,
-    )
+        })?
+    })
 }
 
 /// A new array of the given shape and dtype, without initializing the elements.

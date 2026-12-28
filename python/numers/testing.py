@@ -314,7 +314,7 @@ def assert_no_warnings(*args, **kwargs):
             _warnings.simplefilter("always")
             yield
             if log:
-                raise AssertionError(f"Got warnings{_calling(name)}: {log}")
+                raise AssertionError(f"Got warnings{_calling(name)}: {[w.message for w in log]}")
 
     return _guarded(context, args, kwargs)
 

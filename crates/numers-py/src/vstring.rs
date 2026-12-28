@@ -31,7 +31,9 @@ pub fn object(py: Python<'_>, na: Na) -> Py<PyAny> {
 }
 
 fn is_nan(obj: &Bound<'_, PyAny>) -> bool {
-    obj.is_instance_of::<PyFloat>() && obj.extract::<f64>().is_ok_and(f64::is_nan)
+    // Not only `float`: the scalars of numers and NumPy too, but no arrays or text.
+    let number = obj.is_instance_of::<PyFloat>() || obj.hasattr("is_integer").unwrap_or(false);
+    number && obj.extract::<f64>().is_ok_and(f64::is_nan)
 }
 
 /// The [`Na`] of `obj`: the same one for the same object, any float NaN, or equal strings.

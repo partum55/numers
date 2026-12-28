@@ -301,7 +301,10 @@ macro_rules! float_trait {
             }
             #[inline]
             fn spacing(self) -> Self {
-                if !self.is_finite() {
+                if self.is_nan() {
+                    return self; // with its sign and payload
+                }
+                if self.is_infinite() {
                     return <$t>::NAN;
                 }
                 if self == 0.0 {

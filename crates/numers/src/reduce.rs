@@ -2889,6 +2889,22 @@ fn cumulate_impl(
         };
     }
     if !a.dtype().is_numeric() {
+        if let (DType::VString(_), false, true, false) =
+            (a.dtype(), multiply, include_initial, skip_nan)
+        {
+            let opts = ReduceOptions {
+                dtype,
+                ..Default::default()
+            };
+            let sums = crate::element::cumulate(a, axis, opts)?;
+            let ax = resolve_axis(axis.unwrap_or(0), sums.ndim())?;
+            let mut shape = sums.shape().to_vec();
+            shape[ax] = 1;
+            let none = Array::zeros(sums.dtype(), &shape, Order::C)?;
+            let mode = crate::shape::JoinMode::Concatenate(Some(ax as isize));
+            let out = out.map(ArrayMut::alias);
+            return crate::shape::join_with(&[&none, &sums], mode, None, out, Casting::SameKind);
+        }
         if multiply || include_initial || skip_nan {
             return Err(Error::NotYet {
                 op: "this cumulative function",
@@ -3424,6 +3440,7 @@ pub fn nan_reduce(
 /// `nanmean` of times: the sum of those that are not NaT by their number, and NaT where there is none.
 fn nan_mean_time(a: &Array, axes: Option<&[isize]>, opts: ReduceOptions<'_>) -> Result<Array> {
     use crate::ufunc::{Arg, Ufunc, call};
+    let a = &crate::datetime::in_unit_of(a, opts.out())?;
     let nat = crate::datetime::isnat(a)?;
     let given = call(Ufunc::LogicalNot, &[Arg::Array(&nat)], None)?.array;
     let part = |x: &Array| {
@@ -3554,8 +3571,9 @@ fn nan_reduce_opts(
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
     use crate::ufunc::Ufunc;
-    let plain = opts.dtype.is_none() && opts.initial.is_none() && opts.where_.is_none();
     let d = a.dtype();
+    let plain = opts.dtype.is_none() && opts.initial.is_none() && opts.where_.is_none();
+    let plain = plain && !(d.is_time() && what == NanOp::Mean); // it looks at the unit of `out`
     if d.is_numeric() && float128_fn::wanted(d, opts.dtype, opts.out()) {
         return nan_reduce_opts(&a.astype(DType::F128)?, what, axes, opts);
     }

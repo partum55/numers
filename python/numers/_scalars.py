@@ -391,9 +391,10 @@ for _name in ("item", "to_device", "__copy__", "__deepcopy__"):
 
 
 def _dlpack(self, *, stream=None, max_version=None, dl_device=None, copy=None):
-    """The scalar as a 0-d array for other libraries, in memory of its own."""
-    return _n._asarray(self, None, None, None).copy().__dlpack__(stream=stream, max_version=max_version,
-                                                                  dl_device=dl_device, copy=copy)
+    """The scalar as a 0-d array for other libraries, read-only unless they ask for a copy."""
+    a = _n._asarray(self, None, None, None).copy()
+    a.flags.writeable = _b.bool(copy)
+    return a.__dlpack__(stream=stream, max_version=max_version, dl_device=dl_device, copy=copy)
 
 
 generic.__dlpack__ = _dlpack

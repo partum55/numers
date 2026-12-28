@@ -372,6 +372,8 @@ class _PyUfunc:
 
     def reduce(self, array, axis=0, *, keepdims=False):
         """The function between all elements along ``axis``, starting from the identity if there is one."""
+        if self.nout == 0:
+            raise ValueError("reduce not supported for functions returning no value")
         if self.nin != 2 or self.nout != 1:
             raise ValueError("reduce only supported for binary functions returning a single value")
         a = _asarray(array)

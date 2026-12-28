@@ -99,3 +99,35 @@ def test_power_of_one_exponent(dtype, exponent):
             numpy = x**exponent
         np.testing.assert_array_equal(want[~ends], numpy[~ends])
         np.testing.assert_array_max_ulp(want[ends], numpy[ends], 1)
+
+
+@pytest.mark.parametrize("real", ["?", "i1", "u2", "i8", "u8", "f2", "f4", "f8", "c8"])
+@pytest.mark.parametrize("wide", ["c8", "c16"])
+@pytest.mark.parametrize("step", [1, 3, -2])
+def test_operands_cast_to_complex(real, wide, step):
+    """Operands that a complex loop casts, over more than one block, of any stride, and one that is repeated."""
+    rng = np.random.default_rng(5)
+    a = (abs(rng.normal(size=5000)) * 30).astype(real)
+    z = (rng.normal(size=5000) + 1j * rng.normal(size=5000)).astype(wide)
+    if real in ("f4", "f8", "c8"):
+        a[:4] = [np.nan, np.inf, -np.inf, -0.0]
+    if real in ("i8", "u8"):
+        a[:2] = np.iinfo(real).max, np.iinfo(real).max - 1000
+    ours, theirs = (nr.asarray(a)[::step], nr.asarray(z)[::step]), (a[::step], z[::step])
+    with np.errstate(all="ignore"), nr.errstate(all="ignore"):
+        for f in ("add", "multiply", "equal"):
+            for get in (lambda x, w: (x, w), lambda x, w: (w, x), lambda x, w: (x[7:8], w)):
+                got, want = getattr(nr, f)(*get(*ours)), getattr(np, f)(*get(*theirs))
+                assert got.dtype == want.dtype
+                np.testing.assert_allclose(np.asarray(got), want, rtol=1e-6 if want.dtype == "c8" else 1e-14)
+
+
+@pytest.mark.parametrize(("value", "kind"), [(1e300, "over"), (1e-300, "under")])
+@pytest.mark.parametrize("imag", [False, True])
+def test_cast_to_complex64_reports_both_parts(value, kind, imag):
+    z = np.full(5000, 1 + 1j)
+    z[4321] = complex(1, value) if imag else complex(value, 1)
+    with pytest.raises(FloatingPointError, match=kind), nr.errstate(**{kind: "raise"}):
+        nr.asarray(z).astype("c8")
+    with nr.errstate(all="raise"):
+        assert (nr.full(5000, 1 + 0j).astype("c8") == 1).all()

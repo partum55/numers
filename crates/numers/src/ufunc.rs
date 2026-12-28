@@ -3614,12 +3614,13 @@ fn cast_map<I: Parts, O: Parts>(
     };
     // A float result that is finite and normal lost nothing, which spares the look at the values.
     let tiny = match narrowing {
-        Narrowing::ToFloat { tiny, .. } if !both => tiny,
+        Narrowing::ToFloat { tiny, .. } => tiny,
         _ => f64::INFINITY,
     };
     let quiet = move |y: O| {
-        let y = y.parts().0.abs();
-        (y > tiny) & (y < f64::INFINITY)
+        let normal = |y: f64| (y.abs() > tiny) & (y.abs() < f64::INFINITY);
+        let (re, im) = y.parts();
+        normal(re) & (!both | normal(im))
     };
     let flags = src.map_unary_into_flagged(dst, f, quiet, |x: I| {
         let (re, im) = x.parts();

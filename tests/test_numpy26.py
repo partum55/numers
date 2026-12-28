@@ -1,7 +1,9 @@
 """What NumPy 2.6 added or changed."""
 
+import datetime as dt
 import re
 import warnings
+import zipfile
 
 import numers as nr
 import numpy as np
@@ -263,3 +265,48 @@ def test_dtype_classes():
 
 def test_scalar_dlpack():
     assert nr.float32(1.5).__dlpack_device__() == (1, 0) and nr.from_dlpack(nr.float32(1.5)) == 1.5
+
+
+@pytest.mark.parametrize("casting", ["no", "equiv", "safe", "same_kind"])
+@pytest.mark.parametrize(("dtype", "value"), [("u1", 3), ("i8", 3), ("f4", 3), ("f4", 3.0), ("f8", 3.0), ("c8", 1j), ("T", "x")])
+def test_casting_of_python_values(dtype, value, casting):
+    text = f"np.add(np.ones(2, {dtype!r}), {value!r}, casting={casting!r})"
+    assert outcome(nr, text) == outcome(np, text)
+
+
+def test_datetime_with_time_zone():
+    west = dt.timezone(dt.timedelta(hours=-8))
+    with pytest.warns(UserWarning, match="no explicit representation of timezones") as seen:
+        assert str(nr.datetime64(dt.datetime(2000, 1, 1, tzinfo=west), "s")) == "2000-01-01T08:00:00"
+    assert len(seen) == 1
+
+
+def test_unwrap_masked():
+    p = nr.ma.MaskedArray([0.0, 1, 2, 2 + 2 * np.pi], mask=[0, 0, 1, 0])
+    r = nr.unwrap(p)
+    assert isinstance(r, nr.ma.MaskedArray)
+    assert r.mask.tolist() == [False, False, True, False]
+
+
+def test_append_large_and_text():
+    with pytest.warns(FutureWarning, match="no common dtype"):
+        assert nr.append(nr.array(["1"], "U1"), 1).tolist() == ["1", "1"]
+    with pytest.raises(OverflowError):
+        nr.concatenate((nr.array([1], "i1"), 300), axis=None, dtype="i1", casting="unsafe")
+
+
+def test_real_transform_over_no_axes():
+    with pytest.warns(DeprecationWarning, match="no axes"):
+        assert nr.fft.rfftn(nr.ones((2, 3)), axes=()).dtype == "f8"
+
+
+def test_unique_missing_text():
+    a = nr.array(["a", nr.nan, nr.nan], nr.dtypes.StringDType(na_object=np.float32("nan")))
+    assert nr.unique(a, equal_nan=False).size == 3
+
+
+def test_broken_npz(tmp_path):
+    path = tmp_path / "a.npz"
+    path.write_bytes(b"PK\x03\x04 not a zip")
+    with pytest.raises(zipfile.BadZipFile):
+        nr.load(path)

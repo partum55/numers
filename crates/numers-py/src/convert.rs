@@ -401,6 +401,15 @@ fn time_object(obj: &Bound<'_, PyAny>, warn: bool) -> PyResult<Option<Element>> 
             let kwargs = PyDict::new(py);
             kwargs.set_item("tzinfo", py.None())?;
             let offset = zone.call_method1("utcoffset", (&obj,))?;
+            if !offset.is_none()
+                && offset
+                    .call_method0("total_seconds")?
+                    .extract::<f64>()?
+                    .abs()
+                    > f64::from(i32::MAX)
+            {
+                return Err(PyValueError::new_err("timezone offset is out of range"));
+            }
             obj = obj.call_method("replace", (), Some(&kwargs))?;
             if !offset.is_none() {
                 obj = obj.sub(offset)?;

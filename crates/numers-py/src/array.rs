@@ -419,10 +419,12 @@ pub fn ufunc_with(
     if out.is_none()
         && where_.is_none()
         && dtype.is_none()
+        && !matches!(casting, Casting::No | Casting::Equiv)
         && let Some(r) = usual_call(py, op, args, casting)?
     {
         return Ok(Some(r));
     }
+    crate::ufunc::text_as_is(args, casting)?;
     let mut ops = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
         // `Operand::of` converts to native order, so what forbids that is checked first.
@@ -445,10 +447,14 @@ pub fn ufunc_with(
             None => return Ok(None),
         }
     }
-    if ops
-        .iter()
-        .all(|o| !matches!(o, Operand::Array(_) | Operand::Scalar(_)))
-    {
+    let typed = |o: &Operand| matches!(o, Operand::Array(_) | Operand::Scalar(_));
+    if matches!(casting, Casting::No | Casting::Equiv) && ops.iter().any(typed) {
+        let inputs: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
+        if let Some((run, _)) = op.types_inputs(&inputs) {
+            crate::ufunc::python_as_is(&inputs, dtype.unwrap_or(run), casting)?;
+        }
+    }
+    if !ops.iter().any(typed) {
         let ints = ops.len() == 2
             && dtype.is_none()
             && ops

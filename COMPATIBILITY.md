@@ -1,6 +1,6 @@
 # NumPy compatibility
 
-`numers` reimplements NumPy 2.x in pure Rust (`crates/numers`). NumPy is not a dependency of the
+`numers` reimplements NumPy 2.6 in pure Rust (`crates/numers`). NumPy is not a dependency of the
 crate, and interop happens only at the Python boundary through the buffer protocol,
 `__array_interface__` and DLPack. This file covers what is implemented, where numers deliberately
 differs from NumPy, and what is still missing.
@@ -48,7 +48,7 @@ Where the standard and NumPy disagree, numers mostly does as NumPy:
 - `floor_divide` of infinities gives NaN, and of a finite number by an infinity -1 or 0.
 - `clip` calls its bounds `a_min` and `a_max` first, and the limits in `finfo` are numers scalars.
 
-It does as the standard where NumPy 2.5 does not: `finfo` and `iinfo` take arrays, `fftfreq` and `rfftfreq` take `dtype=`,
+It does as the standard where NumPy 2.6 does not: `finfo` and `iinfo` take arrays, `fftfreq` and `rfftfreq` take `dtype=`,
 and `expm1` of complex infinities is not NaN throughout.
 
 ## Intentional differences
@@ -64,7 +64,7 @@ and `expm1` of complex infinities is not NaN throughout.
 - **Rust-native state.** `ErrState` and `PrintOptions` are thread-local Rust state. Python's `with errstate(...)` and `with printoptions(...)` wrap them.
 
 ### Python layer
-- **`ldexp` has no `reduce`, `accumulate`, `reduceat` or `at`**, and `resolve_dtypes` covers only ufuncs with one result and one loop dtype. `power.reduce` and `arctan2.reduce` combine every element from left to right; NumPy 2.5 skips elements of contiguous float data.
+- **`ldexp` has no `reduce`, `accumulate`, `reduceat` or `at`**, and `resolve_dtypes` covers only ufuncs with one result and one loop dtype. `power.reduce` and `arctan2.reduce` combine every element from left to right; NumPy 2.6 skips elements of contiguous float data.
 - **`signature=` with several dtypes** casts the operands and the results to them around numers' own loop. A combination that NumPy has no loop for raises `UFuncTypeError`, as there.
 - **Error handling has no `'log'` mode**, and `seterrcall` takes only callables (called as `func(kind, flag)`). `errstate` is thread-local, not a context variable.
 - **`Array` methods not ported:** `getfield`/`setfield`, `dump`/`dumps`, `itemset`, `ptp` (removed from `ndarray` in NumPy 2). `setflags` changes only `write`.
@@ -163,7 +163,7 @@ The object dtype is not planned. `numpy.object_`, `f2py`, `core`,
 
 Differences in what works:
 - A dtype without a buffer format (times and raw bytes) goes to NumPy through `__array_interface__`.
-- `dtype.flags` has the bits 8, 16 and 128; NumPy 2.5 adds internal ones that depend on how the dtype was written.
+- `dtype.flags` has the bits 8, 16 and 128; NumPy 2.6 adds internal ones that depend on how the dtype was written.
 - `dtype((numpy.record, ...))` is a plain structured dtype.
 - The layouts of structured dtypes are kept for the life of the process.
 

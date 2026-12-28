@@ -228,6 +228,19 @@ pub fn _join(
             }
         }
     }
+    // A Python int has to fit the dtype asked for, whatever a cast would wrap it to.
+    if let Some(d) = dtype.filter(|d| d.is_integer())
+        && axis.is_none()
+        && mode == "concatenate"
+        && !matches!(casting, "no" | "equiv")
+    {
+        for x in seq.try_iter()? {
+            let x = x?;
+            if x.is_exact_instance_of::<pyo3::types::PyInt>() {
+                to_array(&x, Some(d))?;
+            }
+        }
+    }
     let refs: Vec<&Array> = all.iter().collect();
     let out = out
         .filter(|o| !o.is_none())

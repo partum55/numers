@@ -569,6 +569,49 @@ fn no_matching_loop(name: &str) -> PyErr {
     ))
 }
 
+/// An error if a Python number among `inputs` is not of the dtype `run` already: it converts to any
+/// dtype of its kind, which `casting` "no" and "equiv" forbid.
+pub fn python_as_is(inputs: &[Input<'_>], run: DType, casting: Casting) -> PyResult<()> {
+    if !matches!(casting, Casting::No | Casting::Equiv) {
+        return Ok(());
+    }
+    for x in inputs {
+        let (kind, own) = match x {
+            Input::Int(_) => ("int", DType::I64),
+            Input::Float(_) => ("float", DType::F64),
+            Input::Complex(_) => ("complex", DType::C128),
+            _ => continue,
+        };
+        if own != run {
+            return Err(PyTypeError::new_err(format!(
+                "cannot cast Python {kind} to {run} under the casting rule '{}'",
+                casting_name(casting)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The same for a Python `str` next to an array of `StringDType`.
+pub fn text_as_is(args: &[&Obj<'_>], casting: Casting) -> PyResult<()> {
+    if !matches!(casting, Casting::No | Casting::Equiv)
+        || !args.iter().any(|a| a.is_exact_instance_of::<PyString>())
+    {
+        return Ok(());
+    }
+    for a in args {
+        if let Ok(a) = a.cast::<PyArray>()
+            && let d @ DType::VString(_) = a.borrow().inner.dtype()
+        {
+            return Err(PyTypeError::new_err(format!(
+                "cannot cast Python str to {d} under the casting rule '{}'",
+                casting_name(casting)
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn cast_error(name: &str, operand: &str, from: DType, to: DType, casting: Casting) -> PyErr {
     PyTypeError::new_err(format!(
         "Cannot cast ufunc '{name}' {operand} from dtype({}) to dtype({}) with casting rule '{}'",
@@ -2001,23 +2044,7 @@ impl PyUfunc {
                 let result = op.loops().into_iter().find(|l| l.0 == d);
                 (run, res) = (d, result.map_or(d, |l| l.1));
             }
-            // A Python number converts to any dtype of its kind, which is no equivalent one.
-            if matches!(casting, Casting::No | Casting::Equiv) {
-                for x in &inputs {
-                    let (kind, own) = match x {
-                        Input::Int(_) => ("int", DType::I64),
-                        Input::Float(_) => ("float", DType::F64),
-                        Input::Complex(_) => ("complex", DType::C128),
-                        _ => continue,
-                    };
-                    if own != run {
-                        return Err(PyTypeError::new_err(format!(
-                            "cannot cast Python {kind} to {run} under the casting rule '{}'",
-                            casting_name(casting)
-                        )));
-                    }
-                }
-            }
+            python_as_is(&inputs, run, casting)?;
             for (i, x) in inputs.iter().enumerate() {
                 if let Input::Scalar(s) = x
                     && !numers::can_cast(s.dtype(), run, casting)

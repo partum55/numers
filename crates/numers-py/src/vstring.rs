@@ -103,7 +103,8 @@ pub fn value(obj: &Bound<'_, PyAny>, spec: VString) -> PyResult<Option<String>> 
     if let Some(na) = spec.na {
         let held = object(py, na);
         let held = held.bind(py);
-        if na.kind() != NaKind::Text && (held.is(obj) || is_nan(held) && is_nan(obj)) {
+        // Any NaN is missing where the missing value is like NaN, as `pandas.NA` is.
+        if na.kind() != NaKind::Text && held.is(obj) || na.kind() == NaKind::Nan && is_nan(obj) {
             return Ok(None);
         }
     }

@@ -7,6 +7,7 @@ from . import _numers as _n
 from ._methods import _masked_aware
 from ._numers import (block, broadcast_arrays, broadcast_shapes, broadcast_to, delete, insert, resize,
                       unstack)
+from .exceptions import DTypePromotionError
 
 
 _PYTHON = (int, float, complex)
@@ -150,12 +151,17 @@ def append(arr, values, axis=None):
     See https://numpy.org/doc/stable/reference/generated/numpy.append.html"""
     out = _n.append(arr, values, axis)
     if axis is None and (type(arr) in _PYTHON or type(values) in _PYTHON):
-        future = _n.result_type(*(x if type(x) in _PYTHON else _n._asarray(x, None, None, None) for x in (arr, values)))
+        try:
+            future = _n.result_type(*(x if type(x) in _PYTHON else _n._asarray(x, None, None, None)
+                                      for x in (arr, values)))
+            change = f"these inputs will use dtype {future}, which may round values differently or raise an error"
+        except DTypePromotionError:
+            future, change = None, "these inputs have no common dtype and will raise an error"
         if future != out.dtype:
             _warnings.warn(
                 "np.append converted Python numeric scalars to arrays before choosing the result dtype, producing dtype "
-                f"{out.dtype}. This behavior will change in a future release, these inputs will use dtype {future}, which "
-                "may round values differently or raise an error. Use np.concatenate((arr, values), axis=None) for the "
+                f"{out.dtype}. This behavior will change in a future release, {change}. Use "
+                "np.concatenate((arr, values), axis=None) for the "
                 f"future behavior; add dtype={str(out.dtype)!r} to that call to keep the current result.",
                 FutureWarning, stacklevel=2)
     return out

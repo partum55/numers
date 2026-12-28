@@ -94,5 +94,8 @@ def test_power_of_one_exponent(dtype, exponent):
     np.testing.assert_array_equal(one[~ends], want[~ends])
     np.testing.assert_array_max_ulp(one[ends], want[ends], 1)
     if exponent in {-1.0, 0.5, 1.0, 2.0}:
+        # NumPy squares, divides and takes roots; without AVX-512 the C library's function is used here.
         with np.errstate(all="ignore"):
-            np.testing.assert_array_equal(want, x**exponent)
+            numpy = x**exponent
+        np.testing.assert_array_equal(want[~ends], numpy[~ends])
+        np.testing.assert_array_max_ulp(want[ends], numpy[ends], 1)

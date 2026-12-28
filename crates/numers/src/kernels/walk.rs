@@ -569,6 +569,11 @@ pub unsafe fn unary_fp<A: Copy, O: Copy>(
                     #[inline(always)]
                     || unary_fp_block_run(o, a, len, block, &quiet, &fp),
                 ),
+                // Not a single number, which operators on scalars compute with `f` too.
+                ([so, sa], Some(block)) if sa != 0 => simd(
+                    #[inline(always)]
+                    || unary_fp_gather_run(o, a, len, [so, sa], block, &f, &quiet, &fp),
+                ),
                 _ => simd(
                     #[inline(always)]
                     || match step {
@@ -624,6 +629,37 @@ unsafe fn unary_fp_block_run<A: Copy, O: Copy>(
             }
         }
         i += n;
+    }
+    flags
+}
+
+/// [`unary_fp_block_run`] for strided elements, copied to where they are contiguous and back.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unary_fp_gather_run<A: Copy, O: Copy>(
+    o: *mut O,
+    a: *const A,
+    len: usize,
+    [so, sa]: [isize; 2],
+    block: crate::kernels::avx512::Block<A, O>,
+    f: &impl Fn(A) -> O,
+    quiet: &impl Fn(O) -> bool,
+    fp: &impl Fn(A, O) -> u8,
+) -> u8 {
+    let mut flags = 0;
+    // SAFETY: the caller's promises: elements `0..len` are valid in both.
+    unsafe {
+        let (mut xs, mut ys) = ([*a; FP_BLOCK], [f(*a); FP_BLOCK]);
+        for i in (0..len).step_by(FP_BLOCK) {
+            let n = FP_BLOCK.min(len - i);
+            for (k, x) in xs[..n].iter_mut().enumerate() {
+                *x = *a.offset((i + k) as isize * sa);
+            }
+            flags |= unary_fp_block_run(ys.as_mut_ptr(), xs.as_ptr(), n, block, quiet, fp);
+            for (k, &y) in ys[..n].iter().enumerate() {
+                o.offset((i + k) as isize * so).write(y);
+            }
+        }
     }
     flags
 }
@@ -727,17 +763,19 @@ unsafe fn unary_fp_split_run<A: Copy, O: Copy>(
             any |= needs_full(x);
         }
         let mut ys = [fast(first); FP_BLOCK];
-        let mut ok = true;
         if any {
             for (y, &x) in ys[..n].iter_mut().zip(&xs[..n]) {
                 *y = full(x);
-                ok &= quiet(*y);
             }
         } else {
             for (y, &x) in ys[..n].iter_mut().zip(&xs[..n]) {
                 *y = fast(x);
-                ok &= quiet(*y);
             }
+        }
+        // In a loop of its own: in the one above it keeps the compiler from vectorizing sin and cos.
+        let mut ok = true;
+        for &y in &ys[..n] {
+            ok &= quiet(y);
         }
         for (k, &y) in ys[..n].iter().enumerate() {
             unsafe { o.offset((i + k) as isize * so).write(y) };
@@ -832,6 +870,60 @@ pub unsafe fn binary_fp<A: Copy, B: Copy, O: Copy>(
                 ([1, sa @ (0 | 1), sb @ (0 | 1)], Some(block)) if sa + sb > 0 => simd(
                     #[inline(always)]
                     || binary_fp_block_run(o, a, b, len, [sa, sb], block, &quiet, &settled, &fp),
+                ),
+                // One value for all stays one: `power` has shortcuts for it.
+                // Not for two single numbers, which operators on scalars compute with `f` too.
+                (step, Some(block)) if step[1] != 0 || step[2] != 0 => simd(
+                    #[inline(always)]
+                    || {
+                        binary_fp_gather_run(
+                            o,
+                            a,
+                            b,
+                            len,
+                            step,
+                            #[inline(always)]
+                            |x, z, y, n| {
+                                block(
+                                    x.as_ptr(),
+                                    usize::from(step[1] != 0),
+                                    z.as_ptr(),
+                                    usize::from(step[2] != 0),
+                                    y.as_mut_ptr(),
+                                    n,
+                                )
+                            },
+                            &f,
+                            &quiet,
+                            &settled,
+                            &fp,
+                        )
+                    },
+                ),
+                // The compiler vectorizes the loop over local arrays where it gives up on the one over
+                // pointers: for arctan2 and other slow functions, next to which a copy costs
+                // little, and for products of complex numbers (more than one number an element).
+                (step, None) if grain == SLOW_GRAIN || size_of::<O>() > align_of::<O>() => simd(
+                    #[inline(always)]
+                    || {
+                        binary_fp_gather_run(
+                            o,
+                            a,
+                            b,
+                            len,
+                            step,
+                            #[inline(always)]
+                            |x, z, y, n| {
+                                for ((y, &x), &z) in y[..n].iter_mut().zip(&x[..n]).zip(&z[..n]) {
+                                    *y = f(x, z);
+                                }
+                            },
+                            &f,
+                            &quiet,
+                            &settled,
+                            &fp,
+                        )
+                    },
                 ),
                 _ => simd(
                     #[inline(always)]
@@ -932,6 +1024,71 @@ unsafe fn binary_fp_block_run<A: Copy, B: Copy, O: Copy>(
             }
         }
         i += n;
+    }
+    flags
+}
+
+/// Copies elements `step` apart, from `a` on, to `out`; one element stays what it is.
+///
+/// # Safety
+/// `out.len()` elements are valid at `a`, none of them in `out`.
+#[inline(always)]
+unsafe fn gather<A: Copy>(a: *const A, step: isize, out: &mut [A]) {
+    // SAFETY: the caller's promise.
+    unsafe {
+        match step {
+            0 => out.fill(*a),
+            1 => std::ptr::copy_nonoverlapping(a, out.as_mut_ptr(), out.len()),
+            _ => {
+                for (k, x) in out.iter_mut().enumerate() {
+                    *x = *a.offset(k as isize * step);
+                }
+            }
+        }
+    }
+}
+
+/// The loop of [`binary_fp`] that copies blocks of the inputs to local arrays, gives them to
+/// `run(a, b, out, n)`, and checks and copies out the results.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn binary_fp_gather_run<A: Copy, B: Copy, O: Copy>(
+    o: *mut O,
+    a: *const A,
+    b: *const B,
+    len: usize,
+    [so, sa, sb]: [isize; 3],
+    run: impl Fn(&[A; FP_BLOCK], &[B; FP_BLOCK], &mut [O; FP_BLOCK], usize),
+    f: &impl Fn(A, B) -> O,
+    quiet: &impl Fn(O) -> bool,
+    settled: &impl Fn(A, B, O) -> bool,
+    fp: &impl Fn(A, B, O) -> u8,
+) -> u8 {
+    let mut flags = 0;
+    // SAFETY: the caller's promises: elements `0..len` are valid in all three.
+    unsafe {
+        let (mut xs, mut zs) = ([*a; FP_BLOCK], [*b; FP_BLOCK]);
+        let mut ys = [f(*a, *b); FP_BLOCK];
+        for i in (0..len).step_by(FP_BLOCK) {
+            let n = FP_BLOCK.min(len - i);
+            gather(a.offset(i as isize * sa), sa, &mut xs[..n]);
+            gather(b.offset(i as isize * sb), sb, &mut zs[..n]);
+            run(&xs, &zs, &mut ys, n);
+            let mut ok = true;
+            for &y in &ys[..n] {
+                ok &= quiet(y);
+            }
+            if so == 1 {
+                std::ptr::copy_nonoverlapping(ys.as_ptr(), o.add(i), n);
+            } else {
+                for (k, &y) in ys[..n].iter().enumerate() {
+                    o.offset((i + k) as isize * so).write(y);
+                }
+            }
+            if !ok {
+                flags |= block_flags(n, |k| (xs[k], zs[k], ys[k]), settled, fp);
+            }
+        }
     }
     flags
 }

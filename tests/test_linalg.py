@@ -86,3 +86,20 @@ def test_singular_where_numpy_says_so(a):
     # What NumPy says on OpenBLAS; on another BLAS rounding may leave it a tiny pivot and no error.
     with pytest.raises(nr.linalg.LinAlgError, match="Singular matrix"):
         nr.linalg.inv(nr.asarray(a.tolist()))
+
+
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+@pytest.mark.parametrize("n", [1, 7, 31, 32, 33, 100, 20000])
+def test_products_and_norms_of_complex_vectors(dtype, n):
+    rng = np.random.default_rng(n)
+    x, y = ((rng.normal(size=n) + 1j * rng.normal(size=n)).astype(dtype) for _ in range(2))
+    a, b, eps = nr.array(x), nr.array(y), float(np.finfo(dtype).eps) * 8
+    size = np.linalg.norm(x) * np.linalg.norm(y)
+    wide = x.astype("clongdouble"), y.astype("clongdouble")
+    for got in (a @ b, nr.dot(a, b), nr.inner(a, b), a[::-1] @ b[::-1]):
+        assert abs(complex(got) - complex((wide[0] * wide[1]).sum())) <= eps * size
+    for got in (nr.vdot(a, b), nr.vecdot(a, b), nr.vecdot(nr.stack([a, b]), b)[0]):
+        assert abs(complex(got) - complex((wide[0].conj() * wide[1]).sum())) <= eps * size
+    for f in (nr.linalg.norm, nr.linalg.vector_norm):
+        got = f(a)
+        assert got.dtype == np.linalg.norm(x).dtype and got == pytest.approx(np.linalg.norm(x), rel=eps)

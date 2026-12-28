@@ -58,7 +58,7 @@ pub const RELEASE_GIL: usize = 4096;
 
 /// Calls on fewer elements do not look whether all errors are ignored: it would cost more than
 /// finding them does.
-const LOOK_AHEAD: usize = 1 << 14;
+const LOOK_AHEAD: usize = 1 << 10;
 
 /// [`run`] for a call that works on about `work` elements.
 pub fn run_sized<T: Send>(
@@ -70,11 +70,16 @@ pub fn run_sized<T: Send>(
     // With all errors ignored the loops need not look for any. A call of unknown size does not
     // look either: most are small, for which looking costs more than it saves.
     let sized = (LOOK_AHEAD..usize::MAX).contains(&work);
-    let action = match sized && crate::options::all_ignored(py)? {
-        true => ErrAction::Ignore,
-        false => ErrAction::Warn,
-    };
-    let (out, events) = capture_as(py, work, action, f);
+    let mut look = ErrState::all(ErrAction::Warn);
+    if sized {
+        let state = crate::options::err_state(py)?;
+        if state == ErrState::all(ErrAction::Ignore) {
+            look = state;
+        } else if state.under == ErrAction::Ignore {
+            look.under = ErrAction::Ignore; // the default, and the search that costs most
+        }
+    }
+    let (out, events) = capture_as(py, work, look, f);
     // A failed call raises its error alone, as NumPy stops at the first problem.
     if out.is_ok() && !events.is_empty() {
         signal(py, op, events)?;
@@ -89,17 +94,17 @@ pub fn capture<T: Send>(
     work: usize,
     f: impl FnOnce() -> numers::Result<T> + Send,
 ) -> (numers::Result<T>, Vec<FpEvent>) {
-    capture_as(py, work, ErrAction::Warn, f)
+    capture_as(py, work, ErrState::all(ErrAction::Warn), f)
 }
 
 fn capture_as<T: Send>(
     py: Python<'_>,
     work: usize,
-    action: ErrAction,
+    look: ErrState,
     f: impl FnOnce() -> numers::Result<T> + Send,
 ) -> (numers::Result<T>, Vec<FpEvent>) {
     let all = || {
-        let out = with_errstate(ErrState::all(action), f);
+        let out = with_errstate(look, f);
         // What was written to the copy of an unaligned field belongs into its records.
         let settled = numers::structured::settle();
         out.and_then(|out| settled.map(|()| out))

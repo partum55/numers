@@ -55,17 +55,6 @@ pub fn err_state(py: Python<'_>) -> PyResult<ErrState> {
     })
 }
 
-/// Whether the context ignores every error, without making its `ErrState`.
-pub fn all_ignored(py: Python<'_>) -> PyResult<bool> {
-    let state = state_var(py)?.call_method0(pyo3::intern!(py, "get"))?;
-    for action in state.try_iter()? {
-        if action?.cast::<PyString>()?.to_str()? != "ignore" {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// `(divide, over, under, invalid)` of the context's `ErrState`.
 #[pyfunction]
 pub fn _geterr(py: Python<'_>) -> PyResult<Policy> {

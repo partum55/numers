@@ -16,6 +16,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - `numers.fft` is two to five times as fast from about 1,000 elements, less so for a million, and more exact: butterflies
   of radix 8 and 4 that use vectors, and transforms of half the length where the input is real. The last digits differ
   from before.
+- `sin` and `cos`, and `tan` of `float32`, use vectors now, as they were meant to: five times as fast or more.
+- With AVX-512, `float32` has vector kernels for `sinh`, `cosh`, `expm1`, `log1p`, `log2`, `log10`, `exp2`, `cbrt`,
+  `power`, `arctan2` and the inverse functions, and strided operands of these functions use them too, for `float64` as
+  well. `angle` of complex numbers is several times as fast. `arctan2` uses vectors without AVX-512 too.
+- Complex numbers: `*` and `abs`, `@`, `dot`, `vdot`, `vecdot` and `linalg.norm` are 3 to 20 times as fast. `norm` sums
+  squares as NumPy does, so it overflows where NumPy's does.
 - `numers_pyo3::guard` and `err_state` read the error state by a C function instead of `numers.geterr()`. Modules built
   with the numers-pyo3 of 2.2.0 work as before.
 

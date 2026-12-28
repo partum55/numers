@@ -6,6 +6,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+### Changed
+
+- Arithmetic and comparisons of complex arrays with real ones, or of `complex64` with `complex128`, are about ten times as
+  fast: the operand that has to be converted was converted one number at a time. `astype("complex64")` of a `complex128`
+  array is three to seven times as fast.
+
 ## [2.3.0] - 2026-12-28
 
 numers 2.3.0 is about speed: Fourier transforms, elementary functions of `float32`, `sin` and `cos`, and complex numbers.

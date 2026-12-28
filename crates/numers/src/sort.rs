@@ -578,18 +578,23 @@ fn sort_slice<T: Sortable>(row: &mut [T], kind: SortKind, desc: bool) {
     }
 }
 
-fn partition_slice<T: Sortable>(row: &mut [T], positions: &[usize]) {
+fn partition_slice<T: Sortable>(row: &mut [T], positions: &[usize], desc: bool) {
+    let cmp = if desc {
+        T::numpy_cmp_desc
+    } else {
+        T::numpy_cmp
+    };
     if row.len() <= 16 {
-        row.sort_unstable_by(|&a, &b| T::numpy_cmp(a, b));
+        row.sort_unstable_by(|&a, &b| cmp(a, b));
         return;
     }
-    if T::quick_select(row, positions) {
+    if !desc && T::quick_select(row, positions) {
         return;
     }
     let mut from = 0usize;
     for &p in positions {
         if p >= from && from < row.len() {
-            row[from..].select_nth_unstable_by(p - from, |&a, &b| T::numpy_cmp(a, b));
+            row[from..].select_nth_unstable_by(p - from, |&a, &b| cmp(a, b));
             from = p + 1;
         }
     }
@@ -599,7 +604,7 @@ fn partition_slice<T: Sortable>(row: &mut [T], positions: &[usize]) {
 /// `k`th of a sort, those equal to it and the others, each in order. `None` where it is a NaN.
 fn arg_partition<T: Sortable>(row: &[T], k: usize) -> Option<Vec<usize>> {
     let mut sorted = row.to_vec();
-    partition_slice(&mut sorted, &[k]);
+    partition_slice(&mut sorted, &[k], false);
     let middle = sorted[k];
     if middle.is_nan_val() {
         return None;
@@ -795,32 +800,62 @@ pub fn partition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array>
 
 /// Partitions `a` in place at `kth` along `axis`.
 pub fn partition_in_place(a: ArrayMut<'_>, kth: &[isize], axis: isize) -> Result<()> {
-    let a = a.get();
+    partition_impl(a.get(), kth, axis, false)
+}
+
+/// Partitions `a` in place at `kth` along `axis` as [`sort_descending_in_place`] orders: larger elements
+/// before the `kth`, and NaNs last (`partition(descending=True)`).
+///
+/// ```
+/// use numers::Array;
+/// use numers::sort::partition_descending_in_place;
+///
+/// let mut a = Array::from_vec(vec![1.0, f64::NAN, 3.0, 2.0], &[4])?;
+/// partition_descending_in_place(a.writer()?, &[1], -1)?;
+/// assert_eq!(a.to_vec::<f64>().unwrap()[..2], [3.0, 2.0]);
+/// # Ok::<(), numers::Error>(())
+/// ```
+pub fn partition_descending_in_place(a: ArrayMut<'_>, kth: &[isize], axis: isize) -> Result<()> {
+    partition_impl(a.get(), kth, axis, true)
+}
+
+fn partition_impl(a: &Array, kth: &[isize], axis: isize, desc: bool) -> Result<()> {
     if !a.dtype().is_native() {
-        return sorted_native(a, |a| partition_in_place(ArrayMut::alias(a), kth, axis));
+        return sorted_native(a, |a| partition_impl(a, kth, axis, desc));
     }
     let ax = resolve_axis(axis, a.ndim())?;
     let positions = resolve_kth(kth, a.shape()[ax], a.is_empty())?;
     // Other dtypes (records, strings) are sorted whole, which partitions them too.
     if !a.dtype().is_numeric() {
-        return crate::element::sort_in_place(a, axis, SortKind::Stable, false);
+        return crate::element::sort_in_place(a, axis, SortKind::Stable, desc);
     }
     with_numeric!(a.dtype(), T => {
-        a.update_rows::<T>(axis, |_, row| partition_slice(row, &positions))
+        a.update_rows::<T>(axis, |_, row| partition_slice(row, &positions, desc))
     })
 }
 
 /// Returns indices that partition `a` at `kth` along `axis`.
 pub fn argpartition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array> {
+    argpartition_impl(a, kth, axis, false)
+}
+
+/// Returns indices that partition `a` at `kth` along `axis` as [`partition_descending_in_place`] does.
+pub fn argpartition_descending(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Array> {
+    argpartition_impl(a, kth, axis, true)
+}
+
+fn argpartition_impl(a: &Array, kth: &[isize], axis: Option<isize>, desc: bool) -> Result<Array> {
     let (src, ax) = prep_axis(a, axis)?;
     let positions = resolve_kth(kth, src.shape()[ax], src.is_empty())?;
     if !a.dtype().is_numeric() {
-        return crate::element::argsort(&src, Some(ax as isize), SortKind::Stable, false);
+        return crate::element::argsort(&src, Some(ax as isize), SortKind::Stable, desc);
     }
     if src.is_empty() {
         return Array::zeros(INTP, src.shape(), Order::C);
     }
-    if INTP == DType::I64
+    // ponytail: larger elements first takes the comparison below, without the faster ways.
+    if !desc
+        && INTP == DType::I64
         && src.ndim() == 1
         && let [k] = positions[..]
         && src.len() > 16
@@ -845,11 +880,13 @@ pub fn argpartition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Arr
         .collect();
     let mut rows_out = Vec::new();
     with_numeric!(src.dtype(), T => {
+        let cmp = if desc { T::numpy_cmp_desc } else { T::numpy_cmp };
         let mut pairs: Vec<(usize, T)> = Vec::new();
         let (mut narrow, mut wide): (Vec<u64>, Vec<u128>) = (Vec::new(), Vec::new());
         src.for_each_row::<T>(ax as isize, |idx, row| {
             let base: usize = idx.iter().zip(&outer_strides).map(|(&c, &s)| c * s).sum();
-            if let [k] = positions[..]
+            if !desc
+                && let [k] = positions[..]
                 && row.len() > 16
                 && let Some(order) = arg_partition(row, k)
             {
@@ -859,7 +896,7 @@ pub fn argpartition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Arr
             // A type with a radix key: the key and the position in one integer, which orders as
             // the comparison below with its tie-break (so the result is the same) and compares in
             // one or two instructions: a u64 for keys of up to 32 bits, else a u128.
-            if row.len() > 16 && row.first().and_then(|&v| T::key_u64(v)).is_some() {
+            if !desc && row.len() > 16 && row.first().and_then(|&v| T::key_u64(v)).is_some() {
                 let key = |v: T| T::key_u64(v).unwrap_or(u64::MAX);
                 let order: Vec<usize> = if size_of::<T>() <= 4 && u32::try_from(row.len()).is_ok() {
                     narrow.clear();
@@ -879,14 +916,14 @@ pub fn argpartition(a: &Array, kth: &[isize], axis: Option<isize>) -> Result<Arr
             pairs.extend(row.iter().copied().enumerate());
             if pairs.len() <= 16 {
                 pairs.sort_unstable_by(|&(ia, va), &(ib, vb)| {
-                    T::numpy_cmp(va, vb).then_with(|| ia.cmp(&ib))
+                    cmp(va, vb).then_with(|| ia.cmp(&ib))
                 });
             } else {
                 let mut from = 0usize;
                 for &p in &positions {
                     if p >= from && from < pairs.len() {
                         pairs[from..].select_nth_unstable_by(p - from, |&(ia, va), &(ib, vb)| {
-                            T::numpy_cmp(va, vb).then_with(|| ia.cmp(&ib))
+                            cmp(va, vb).then_with(|| ia.cmp(&ib))
                         });
                         from = p + 1;
                     }

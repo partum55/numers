@@ -11,6 +11,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 - Arithmetic and comparisons of complex arrays with real ones, or of `complex64` with `complex128`, are about ten times as
   fast: the operand that has to be converted was converted one number at a time. `astype("complex64")` of a `complex128`
   array is three to seven times as fast.
+- `linalg.norm`, `vector_norm` and `matrix_norm` of orders other than 2 are three to ten times as fast on large arrays.
+
+### Fixed
+
+- `linalg.norm`, `vector_norm` and `matrix_norm` of orders `inf` and `-inf`, and of matrices also 1 and -1, passed over NaN
+  and gave a number; they give NaN, as NumPy does.
 
 ## [2.3.0] - 2026-12-28
 

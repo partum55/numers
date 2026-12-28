@@ -1736,6 +1736,13 @@ fn real_scalar_to_array(val: f64, dt: DType, shape: &[usize], data: Vec<f64>) ->
     }
 }
 
+fn keeping(keepdims: bool) -> ReduceOptions<'static> {
+    ReduceOptions {
+        keepdims,
+        ..ReduceOptions::default()
+    }
+}
+
 /// `numpy.linalg.vector_norm`: vector norm along `axes` (`None` => all axes).
 pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) -> Result<Array> {
     if x.dtype() == DType::F128 {
@@ -1779,6 +1786,32 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
         return Array::zeros(real_dt, &final_shape, Order::C);
     }
 
+    if ord != 2.0 && red_count > 0 {
+        let x = cast_array(x, work_dt)?;
+        let reduce = |a: &Array, what| reduce_with(a, what, axes, keeping(keepdims));
+        if ord == 0.0 {
+            let nonzero = call(Ufunc::NotEqual, &[Arg::Array(&x), Arg::Float(0.0)], None)?.array;
+            return reduce(&cast_array(&nonzero, real_dt)?, Reduction::Sum);
+        }
+        let mags = call(Ufunc::Absolute, &[Arg::Array(&x)], None)?.array;
+        if ord.is_infinite() {
+            return reduce(
+                &mags,
+                if ord > 0.0 {
+                    Reduction::Max
+                } else {
+                    Reduction::Min
+                },
+            );
+        }
+        if ord == 1.0 {
+            return reduce(&mags, Reduction::Sum);
+        }
+        let power =
+            |a: &Array, e| Ok(call(Ufunc::Power, &[Arg::Array(a), Arg::Float(e)], None)?.array);
+        return power(&reduce(&power(&mags, ord)?, Reduction::Sum)?, ord.recip());
+    }
+
     let mut perm = kept;
     perm.extend_from_slice(&axes_resolved);
     let xc = cast_array(&x.permute(&perm)?, work_dt)?;
@@ -1786,36 +1819,15 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
     let out_count: usize = out_shape.iter().product();
     let mut out_vals = Vec::with_capacity(out_count);
 
-    let eval_slice = |mags: &[f64]| -> Result<f64> {
-        if mags.is_empty() {
-            return Ok(0.0);
+    // Two-pass scaled sum of squares avoids overflow/underflow.
+    let two_norm = |mags: &[f64]| -> f64 {
+        let scale = mags.iter().copied().fold(0.0, f64::max);
+        if scale == 0.0 || !scale.is_finite() {
+            // The maximum passes over NaN, the sum does not.
+            return scale + mags.iter().sum::<f64>();
         }
-        if ord == 2.0 {
-            // Two-pass scaled sum of squares avoids overflow/underflow.
-            let scale = mags.iter().copied().fold(0.0, f64::max);
-            if scale == 0.0 {
-                return Ok(0.0);
-            }
-            if !scale.is_finite() {
-                return Ok(scale);
-            }
-            let ssq: f64 = mags.iter().map(|&m| (m / scale) * (m / scale)).sum();
-            Ok(scale * ssq.sqrt())
-        } else if ord == 1.0 {
-            Ok(mags.iter().sum())
-        } else if ord == 0.0 {
-            Ok(mags.iter().filter(|&&m| m != 0.0).count() as f64)
-        } else if ord == f64::INFINITY {
-            Ok(mags.iter().copied().fold(0.0, f64::max))
-        } else if ord == f64::NEG_INFINITY {
-            Ok(mags.iter().copied().fold(f64::INFINITY, f64::min))
-        } else {
-            Ok(mags
-                .iter()
-                .map(|&m| m.powf(ord))
-                .sum::<f64>()
-                .powf(1.0 / ord))
-        }
+        let ssq: f64 = mags.iter().map(|&m| (m / scale) * (m / scale)).sum();
+        scale * ssq.sqrt()
     };
 
     let mut mags = vec![0.0f64; red_count];
@@ -1827,7 +1839,7 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
                     for (dst, &v) in mags.iter_mut().zip(&s[b * red_count..(b + 1) * red_count]) {
                         *dst = (v as f64).abs();
                     }
-                    out_vals.push(eval_slice(&mags)?);
+                    out_vals.push(two_norm(&mags));
                 } else {
                     out_vals.push(0.0);
                 }
@@ -1840,7 +1852,7 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
                     for (dst, &v) in mags.iter_mut().zip(&s[b * red_count..(b + 1) * red_count]) {
                         *dst = v.abs();
                     }
-                    out_vals.push(eval_slice(&mags)?);
+                    out_vals.push(two_norm(&mags));
                 } else {
                     out_vals.push(0.0);
                 }
@@ -1853,7 +1865,7 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
                     for (dst, &z) in mags.iter_mut().zip(&s[b * red_count..(b + 1) * red_count]) {
                         *dst = (z.re as f64).hypot(z.im as f64);
                     }
-                    out_vals.push(eval_slice(&mags)?);
+                    out_vals.push(two_norm(&mags));
                 } else {
                     out_vals.push(0.0);
                 }
@@ -1866,7 +1878,7 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
                     for (dst, &z) in mags.iter_mut().zip(&s[b * red_count..(b + 1) * red_count]) {
                         *dst = z.re.hypot(z.im);
                     }
-                    out_vals.push(eval_slice(&mags)?);
+                    out_vals.push(two_norm(&mags));
                 } else {
                     out_vals.push(0.0);
                 }
@@ -1941,6 +1953,20 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
         return real_scalar_to_array(0.0, real_dt, &out_shape, vals);
     }
 
+    let sums_and_pick = match ord {
+        MatrixNormOrd::P1 => Some((-2, Reduction::Max)),
+        MatrixNormOrd::Neg1 => Some((-2, Reduction::Min)),
+        MatrixNormOrd::Inf => Some((-1, Reduction::Max)),
+        MatrixNormOrd::NegInf => Some((-1, Reduction::Min)),
+        _ => None,
+    };
+    if let Some((axis, pick)) = sums_and_pick {
+        let x = cast_array(x, work_dt)?;
+        let mags = call(Ufunc::Absolute, &[Arg::Array(&x)], None)?.array;
+        let sums = reduce_with(&mags, Reduction::Sum, Some(&[axis]), keeping(true))?;
+        return reduce_with(&sums, pick, Some(&[-2, -1]), keeping(keepdims));
+    }
+
     let xc = c_copy_if_needed(&cast_array(x, work_dt)?)?;
     let mat_len = m * n;
     if ord == MatrixNormOrd::Fro {
@@ -1991,53 +2017,27 @@ pub fn matrix_norm(x: &Array, ord: MatrixNormOrd, keepdims: bool) -> Result<Arra
 
     for b in 0..batch_count {
         let base = b * mat_len;
-        let val = match ord {
-            MatrixNormOrd::Fro => {
-                let mut scale = 0.0f64;
-                for idx in base..base + mat_len {
-                    scale = scale.max(mag_at(s32, s64, sc64, sc128, idx));
-                }
-                if scale == 0.0 || !scale.is_finite() {
-                    scale
-                } else {
-                    let ssq: f64 = (base..base + mat_len)
-                        .map(|idx| {
-                            let r = mag_at(s32, s64, sc64, sc128, idx) / scale;
-                            r * r
-                        })
-                        .sum();
-                    scale * ssq.sqrt()
-                }
+        // Only complex matrices and the Frobenius norm are left.
+        let val = {
+            let mut scale = 0.0f64;
+            for idx in base..base + mat_len {
+                scale = scale.max(mag_at(s32, s64, sc64, sc128, idx));
             }
-            MatrixNormOrd::P1 => (0..n)
-                .map(|j| {
-                    (0..m)
-                        .map(|i| mag_at(s32, s64, sc64, sc128, base + i * n + j))
+            if scale == 0.0 || !scale.is_finite() {
+                // The maximum passes over NaN, the sum does not.
+                scale
+                    + (base..base + mat_len)
+                        .map(|idx| mag_at(s32, s64, sc64, sc128, idx))
                         .sum::<f64>()
-                })
-                .fold(0.0, f64::max),
-            MatrixNormOrd::Neg1 => (0..n)
-                .map(|j| {
-                    (0..m)
-                        .map(|i| mag_at(s32, s64, sc64, sc128, base + i * n + j))
-                        .sum::<f64>()
-                })
-                .fold(f64::INFINITY, f64::min),
-            MatrixNormOrd::Inf => (0..m)
-                .map(|i| {
-                    (0..n)
-                        .map(|j| mag_at(s32, s64, sc64, sc128, base + i * n + j))
-                        .sum::<f64>()
-                })
-                .fold(0.0, f64::max),
-            MatrixNormOrd::NegInf => (0..m)
-                .map(|i| {
-                    (0..n)
-                        .map(|j| mag_at(s32, s64, sc64, sc128, base + i * n + j))
-                        .sum::<f64>()
-                })
-                .fold(f64::INFINITY, f64::min),
-            _ => unreachable!(),
+            } else {
+                let ssq: f64 = (base..base + mat_len)
+                    .map(|idx| {
+                        let r = mag_at(s32, s64, sc64, sc128, idx) / scale;
+                        r * r
+                    })
+                    .sum();
+                scale * ssq.sqrt()
+            }
         };
         vals.push(val);
     }

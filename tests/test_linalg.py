@@ -103,3 +103,34 @@ def test_products_and_norms_of_complex_vectors(dtype, n):
     for f in (nr.linalg.norm, nr.linalg.vector_norm):
         got = f(a)
         assert got.dtype == np.linalg.norm(x).dtype and got == pytest.approx(np.linalg.norm(x), rel=eps)
+
+
+@pytest.mark.parametrize("dtype", ["f2", "f4", "f8", "c8", "c16", "i4", "?"])
+@pytest.mark.parametrize("special", [None, np.nan, np.inf, 0.0])
+def test_norms_of_every_order(dtype, special):
+    a = np.random.default_rng(3).normal(size=(6, 40, 50)) * 3
+    if special is not None and dtype[0] in "fc":
+        a[1, 2, 3] = a[2, :, 4] = special
+        a[3] = special
+    if dtype[0] == "c":
+        a = np.stack([a, a[::-1]], axis=-1).view(complex)[..., 0]  # `1j * inf` would have a NaN
+    a = a.astype(dtype)
+    b = nr.asarray(a)
+    if dtype == "f2":  # NumPy adds in float16, which overflows, and we in float32
+        a = a.astype("f4")
+
+    def same(got, want):
+        want = np.asarray(want, dtype if dtype == "f2" else None)
+        assert got.dtype == want.dtype and got.shape == want.shape
+        np.testing.assert_allclose(np.asarray(got), want, rtol={"e": 1e-2, "f": 2e-5}.get(want.dtype.char, 1e-12))
+
+    with np.errstate(all="ignore"), nr.errstate(all="ignore"):
+        for keepdims in (False, True):
+            for order in (0, 1, 2, 3, 0.5, -1, -2, np.inf, -np.inf):
+                same(nr.linalg.norm(b[1, 2], order, keepdims=keepdims), np.linalg.norm(a[1, 2], order, keepdims=keepdims))
+                for axis in (0, -1, (0, 2), None):
+                    got, want = (x.linalg.vector_norm(y, ord=order, axis=axis, keepdims=keepdims) for x, y in ((nr, b), (np, a)))
+                    same(got, want)
+            for order in (1, -1, np.inf, -np.inf, "fro"):
+                same(nr.linalg.norm(b, order, (2, 0), keepdims), np.linalg.norm(a, order, (2, 0), keepdims))
+                same(nr.linalg.norm(b[1].T, order), np.linalg.norm(a[1].T, order))

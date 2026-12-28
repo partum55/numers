@@ -6,6 +6,10 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-28
+
+numers 2.3.0 is about speed: Fourier transforms, elementary functions of `float32`, `sin` and `cos`, and complex numbers.
+
 ### Added
 
 - In Rust, `Complex<f32>` and `Complex<f64>` implement `bytemuck::Pod`, so that slices of them can be seen as those of
@@ -739,7 +743,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/partum55/numers/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/partum55/numers/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/partum55/numers/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/partum55/numers/compare/v1.1.0...v2.0.0

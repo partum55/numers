@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "numers"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "bytemuck",
  "faer",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "numers-py"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "numers",
  "numers-pyo3",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "numers-pyo3"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "numers",
  "pyo3",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "numers-pyo3-test"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "numers",
  "numers-pyo3",

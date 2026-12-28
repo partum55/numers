@@ -215,7 +215,7 @@ def head_size(s, head):
 def tables(results):
     m = results["machine"]
     out = ["# numers against NumPy", "",
-           (f"Machine: {footer(m)}, {m['ram']} RAM, {m['os']}, Rust {m.get('rustc') or '?'}, numers built with "
+           (f"Machine: {footer(m)}, {m['ram']} RAM, {m['os']}{', Rust ' + m['rustc'] if m.get('rustc') else ''}, numers installed with "
            f"`{m.get('build', 'maturin develop --release')}`."), ""]
     if results.get("runs"):
         scores = ", ".join(f"{r['geomean_speedup']:.3f}{' (kept)' if r['kept'] else ''}" for r in results["runs"])

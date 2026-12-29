@@ -39,8 +39,8 @@ numers follows NumPy 2.6, with what it added, changed and deprecated.
   numbers in a ufunc with `casting="no"` or `"equiv"` that do not have its dtype already.
 - `numers.load` of a broken `.npz` raises `zipfile.BadZipFile`, not `OSError`.
 - `linalg.qr` no longer takes the modes `"full"` and `"economic"`.
-- Deprecated, with NumPy's warnings: integers of any kind added to times or subtracted from them; `isfortran`; `dot` of arrays that puts the axes of the second one in the middle; FFTs
-  over no axes; `append` where a Python number would change the dtype; `isdtype` with a dtype instance; `require` with several
+- Deprecated, with NumPy's warnings: integers of any kind added to times or subtracted from them; `isfortran`; `dot` of
+  arrays that puts the axes of the second one in the middle; FFTs over no axes; `append` where a Python number would change the dtype; `isdtype` with a dtype instance; `require` with several
   requirements in one string; `einsum` with a `dtype` that it ignores.
 
 ### Fixed
@@ -812,7 +812,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v2.3.0...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v2.3.1...HEAD
+[2.3.1]: https://github.com/partum55/numers/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/partum55/numers/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/partum55/numers/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/partum55/numers/compare/v2.0.0...v2.1.0

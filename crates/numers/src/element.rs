@@ -509,10 +509,59 @@ pub(crate) fn unique(a: &Array, opts: UniqueOptions) -> Result<UniqueResult> {
         indices: opts.index.then_some(first),
         ..found
     };
-    if !opts.equal_nan && axis.is_none() && matches!(a.dtype(), DType::Timedelta(_)) {
-        return crate::datetime::nat_apart(a, found);
+    if !opts.equal_nan && axis.is_none() {
+        match a.dtype() {
+            DType::Timedelta(_) => return crate::datetime::nat_apart(a, found),
+            DType::VString(_) => return nan_apart(a, found, &crate::vstring::missing(a)?),
+            _ => {}
+        }
     }
     Ok(found)
+}
+
+/// `found` with each of the missing elements of `a`, which are at `at`, in an entry of its own and
+/// not all in the last one.
+pub(crate) fn nan_apart(a: &Array, found: UniqueResult, at: &[i64]) -> Result<UniqueResult> {
+    if at.len() < 2 {
+        return Ok(found);
+    }
+    let ints = |x: &Array| -> Result<Vec<i64>> {
+        x.astype(DType::I64)?.to_vec().ok_or(Error::InvalidValue)
+    };
+    let last = found.values.len() - 1;
+    let of = |v: Vec<i64>, like: &Array| {
+        let shape = [v.len()];
+        Array::from_vec(v, &shape)?.astype(like.dtype())
+    };
+    // `x` without its last entry, then `more`.
+    let swap = |x: Array, more: &[i64]| {
+        let mut v = ints(&x)?;
+        v.truncate(last);
+        v.extend_from_slice(more);
+        of(v, &x)
+    };
+    let indices = Array::from_vec(at.to_vec(), &[at.len()])?;
+    let missing = a.ravel(Order::C)?.take(&indices, None)?;
+    let others = found.values.slice(0, 0, 1, last)?;
+    let inverse = |x: Array| {
+        let mut v = ints(&x)?;
+        for (j, &i) in at.iter().enumerate() {
+            v[i as usize] = (last + j) as i64;
+        }
+        Array::from_vec(v, x.shape())?.astype(x.dtype())
+    };
+    Ok(UniqueResult {
+        values: crate::shape::join(
+            &[&others, &missing],
+            crate::shape::JoinMode::Concatenate(Some(0)),
+        )?,
+        indices: found.indices.map(|x| swap(x, at)).transpose()?,
+        counts: found
+            .counts
+            .map(|x| swap(x, &vec![1; at.len()]))
+            .transpose()?,
+        inverse: found.inverse.map(inverse).transpose()?,
+    })
 }
 
 /// `numpy.where(cond, x, y)` where `x` or `y` is not numeric.

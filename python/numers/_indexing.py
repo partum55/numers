@@ -1,9 +1,13 @@
 """Set routines, searching and indexing helpers."""
 
+import warnings as _warnings
+
 from . import _numers as _n
 from ._methods import _masked_aware
 from ._numers import (copyto, fill_diagonal, intersect1d, isin, ix_, lexsort, packbits, ravel_multi_index,
                       select, unpackbits, unravel_index)
+from ._shape import _with_mask
+from .exceptions import ComplexWarning
 
 
 argwhere = _masked_aware(_n.argwhere)
@@ -84,6 +88,7 @@ def putmask(a, /, mask, values):
     _n.putmask(a, mask, values)
 
 
+@_with_mask
 def take_along_axis(arr, indices, axis=-1):
     return _n.take_along_axis(arr, indices, axis)
 
@@ -99,7 +104,7 @@ _PAD_OPTIONS = {"empty": (), "edge": (), "wrap": (), "constant": ("constant_valu
 
 def pad(array, pad_width, mode="constant", **kwargs):
     """``array`` with ``pad_width`` elements added before and after each axis, made by ``mode``."""
-    from . import asarray
+    from . import asarray, result_type
     a = asarray(array)
     if type(pad_width) is int and pad_width >= 0:
         widths = [(pad_width, pad_width)] * a.ndim
@@ -125,7 +130,17 @@ def pad(array, pad_width, mode="constant", **kwargs):
     if unsupported:
         raise ValueError(f"unsupported keyword arguments for mode '{mode}': {unsupported}")
     values = kwargs.get("constant_values", kwargs.get("end_values"))
+    if "stat_length" in _PAD_OPTIONS[mode] and a.dtype.kind in "USTV":
+        raise TypeError(f"mode '{mode}' needs numbers, not dtype {a.dtype}")
     length = kwargs.get("stat_length")
+    if mode not in ("constant", "empty") and a.size == 0:
+        values = length = None  # nothing to make them from: the axes without elements must stay so
+    if mode == "linear_ramp" and values is not None:
+        values = asarray(values)
+        result_type(1.0, values)  # an error for what is no number
+        if values.dtype.kind == "c" and a.dtype.kind != "c":
+            _warnings.warn("Casting complex values to real discards the imaginary part", ComplexWarning, stacklevel=2)
+            values = values.real
     return _n._pad(a, widths, mode, None if values is None else _pairs(values, a.ndim),
                    None if length is None else _pairs(length, a.ndim, True),
                    kwargs.get("reflect_type") == "odd")

@@ -120,6 +120,20 @@ pub fn _fftn(
     let out = crate::ufunc::out_of(out)?;
     let x = to_array(a, None)?.0;
     let (axes, norm) = (axes_of(axes)?, norm_of(norm)?);
+    let count = axes.as_ref().map(Vec::len).or(s.as_ref().map(Vec::len));
+    if count.unwrap_or(x.ndim()) == 0 {
+        if kind.starts_with("irfft") {
+            return Err(PyValueError::new_err(
+                "N-D transforms need at least one axis to transform.",
+            ));
+        }
+        let msg = "N-D transforms with no axes to transform are deprecated and will raise a ValueError in a future \
+                    version of NumPy. (Deprecated NumPy 2.6)";
+        deprecated(py, msg)?;
+        if kind.starts_with("rfft") {
+            return finish(py, x, out, kind); // stays real
+        }
+    }
     // -1 keeps the length of the axis.
     let length = |(i, &n, count): (usize, &i64, usize)| match n {
         -1 => {

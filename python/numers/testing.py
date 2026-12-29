@@ -6,6 +6,7 @@ import os as _os
 import pathlib as _pathlib
 import platform as _platform
 import re as _re
+import subprocess as _subprocess
 import sys as _sys
 import sysconfig as _sysconfig
 import unittest as _unittest
@@ -25,6 +26,8 @@ IS_MUSL = "musl" in (_sysconfig.get_config_var("HOST_GNU_TYPE") or "")
 IS_64BIT = _sys.maxsize > 2**32
 HAS_REFCOUNT = hasattr(_sys, "getrefcount") and not IS_PYSTON
 HAS_LAPACK64 = False  # numers has no LAPACK
+IS_IOS = _sys.platform == "ios"
+HAS_SUBPROCESSES = getattr(_subprocess, "_can_fork_exec", True) and _sys.platform != "android"
 BLAS_SUPPORTS_FPE = True  # nor BLAS: its own products report floating-point errors
 NOGIL_BUILD = bool(_sysconfig.get_config_var("Py_GIL_DISABLED"))
 verbose = 0
@@ -311,7 +314,7 @@ def assert_no_warnings(*args, **kwargs):
             _warnings.simplefilter("always")
             yield
             if log:
-                raise AssertionError(f"Got warnings{_calling(name)}: {log}")
+                raise AssertionError(f"Got warnings{_calling(name)}: {[w.message for w in log]}")
 
     return _guarded(context, args, kwargs)
 

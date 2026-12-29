@@ -8,9 +8,9 @@ from ._array_api import __array_api_version__, __array_namespace_info__, _check_
 from ._config import (array2string, array_repr, array_str, errstate, getbufsize, geterr, geterrcall, get_printoptions,
                       printoptions, setbufsize, seterr, seterrcall, set_printoptions, show_config, show_runtime)
 from ._methods import (all, amax, amin, any, argmax, argmin, argpartition, argsort, around, choose, clip, compress,
-                       copy, cumprod, cumsum, diagonal, matrix_transpose, max, mean, min, ndim, nonzero, partition,
+                       copy, cumprod, cumsum, diagonal, matrix_transpose, max, mean, min, minmax, ndim, nonzero, partition,
                        permute_dims, prod, put, ravel, repeat, reshape, round, searchsorted, shape, size, sort, squeeze,
-                       std, sum, swapaxes, take, trace, transpose, var)
+                       std, sum, swapaxes, take, top_k, trace, transpose, var)
 from ._shape import (append, array_split, atleast_1d, atleast_2d, atleast_3d, block, broadcast_arrays,
                      broadcast_shapes, broadcast_to, column_stack,
                      concat, concatenate, delete, dsplit, dstack, expand_dims, flip, fliplr, flipud, hsplit, hstack, insert,

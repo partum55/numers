@@ -517,15 +517,19 @@ impl Array {
                 repeats.len()
             )));
         }
+        let fits = |n: &usize| *n <= isize::MAX as usize;
+        let too_large = || Error::value("total number of repeats is too large");
         let new_len = if repeats.len() == 1 {
             shape[ax]
                 .checked_mul(repeats[0])
-                .ok_or(Error::InvalidValue)?
+                .filter(fits)
+                .ok_or_else(too_large)?
         } else {
             repeats
                 .iter()
                 .try_fold(0usize, |acc, &r| acc.checked_add(r))
-                .ok_or(Error::InvalidValue)?
+                .filter(fits)
+                .ok_or_else(too_large)?
         };
         let mut out_shape = shape.to_vec();
         out_shape[ax] = new_len;
@@ -748,6 +752,14 @@ pub(crate) fn cast_array(a: &Array, dtype: DType) -> Result<Array> {
 
 fn common_join_dtype(arrays: &[&Array]) -> Result<DType> {
     let mut common = arrays[0].dtype();
+    if arrays.iter().all(|a| a.dtype().is_numeric()) && arrays.iter().any(|a| a.dtype() != common) {
+        // All at once: (int8, uint8, float16) is float16, whatever the order.
+        let all: Vec<_> = arrays
+            .iter()
+            .map(|a| crate::Operand::Array(a.dtype()))
+            .collect();
+        return crate::dtype::result_type(&all);
+    }
     for a in &arrays[1..] {
         // Records promote even with themselves: to the layout without gaps.
         if a.dtype() != common || common.fields().is_some() {

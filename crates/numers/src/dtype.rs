@@ -849,6 +849,16 @@ pub fn can_cast(from: DType, to: DType, casting: Casting) -> bool {
         return casting != Casting::No && (a == b || can_cast(a, b, casting));
     }
     let (Ok(kf), Ok(kt)) = (kind(from), kind(to)) else {
+        // One step in two units (`ns` and `1000ps`) needs no cast.
+        match (from, to) {
+            (DType::Datetime(a), DType::Datetime(b))
+            | (DType::Timedelta(a), DType::Timedelta(b))
+                if a.canonical() == b.canonical() =>
+            {
+                return true;
+            }
+            _ => {}
+        }
         return crate::element::cast_safety(from, to).is_some_and(|needs| needs <= casting);
     };
     match casting {

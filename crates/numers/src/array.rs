@@ -314,12 +314,6 @@ impl Array {
         if !dtype.is_native() {
             return Self::ones(dtype.native(), shape, order)?.in_order_of(dtype);
         }
-        // NumPy makes ones of generic datetimes, though no integer converts to one.
-        if let DType::Datetime(unit) = dtype
-            && unit.is_generic()
-        {
-            return Self::filled(dtype, shape, &Scalar::Datetime(1, unit).into(), order);
-        }
         // Ones of void are the bytes of an integer one.
         if let DType::Opaque { .. } = dtype {
             return Self::filled(DType::I64, shape, &Scalar::I64(1).into(), order)?.astype(dtype);

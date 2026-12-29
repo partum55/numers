@@ -47,6 +47,7 @@ __all__ = [
     "array",
     "asanyarray",
     "asarray",
+    "assert_array_equal",
     "bitwise_and",
     "bitwise_or",
     "bitwise_xor",
@@ -142,6 +143,7 @@ __all__ = [
     "min",
     "minimum",
     "minimum_fill_value",
+    "minmax",
     "mod",
     "multiply",
     "mvoid",
@@ -1029,7 +1031,7 @@ class MaskedArray(np.Array):
         values = asanyarray(values)
         if self._hardmask and self._mask is not nomask:
             keep = np.asarray(indices).ravel()
-            free = ~self._mask.ravel()[keep]
+            free = ~np.take(self._mask, keep, mode=mode)
             indices, values = keep[free], resize(values, keep.shape)[free]
         self._data.put(indices, values._data, mode=mode)
         if self._mask is nomask and values._mask is nomask:
@@ -2284,6 +2286,47 @@ def max(obj, axis=None, out=None, fill_value=None, keepdims=_NoValue):
 
 
 amin, amax = min, max
+
+
+def minmax(obj, axis=None, out=None, fill_value=None, keepdims=_NoValue):
+    """The minimum and the maximum of ``obj``; ``out`` is a pair of arrays."""
+    if out is not None and (type(out) is not tuple or len(out) != 2):
+        raise TypeError("'out' must be a tuple of two arrays")
+    low, high = out or (None, None)
+    return min(obj, axis, low, fill_value, keepdims), max(obj, axis, high, fill_value, keepdims)
+
+
+def assert_array_equal(actual, desired, err_msg="", verbose=True, *, strict=False):
+    """Raises ``AssertionError`` unless the masks are equal, and the data wherever it is not masked."""
+    __tracebackhide__ = True
+    from numers.testing import assert_array_equal as assert_plain_equal
+    from numers.testing import build_err_msg
+    actual, desired = asanyarray(actual), asanyarray(desired)
+    header = "Arrays are not equal"
+
+    def with_arrays(msg):
+        for name, a in (("ACTUAL", actual), ("DESIRED", desired)) if verbose else ():
+            lines = repr(a).splitlines()
+            msg += f"\n {name}: " + ("\n".join(lines[:3]) + "..." if len(lines) > 4 else "\n".join(lines))
+        return msg
+
+    if actual.shape == desired.shape or (not strict and 0 in (actual.ndim, desired.ndim)):
+        differ = getmaskarray(actual) != getmaskarray(desired)
+        if differ.any():
+            n = np.count_nonzero(differ)
+            text = f"{err_msg}\nMismatched mask elements: {n} / {differ.size} ({100 * n / differ.size:.3g}%)"
+            if differ.ndim > 0:
+                at = np.argwhere(differ)
+                text += ("\nMask mismatch at index:" if n == 1 else "\nMask mismatch at indices:" if n <= 5
+                         else "\nFirst 5 mask mismatches are at indices:")
+                for p in at[:5]:
+                    a, d = (x if x.ndim == 0 else x[tuple(p)] for x in (actual, desired))
+                    text += f"\n {p.tolist()}: {a!s} (ACTUAL), {d!s} (DESIRED)"
+            raise AssertionError(with_arrays(build_err_msg([], text, header=header, verbose=False)))
+    try:
+        assert_plain_equal(actual.filled(0), desired.filled(0), err_msg, strict=strict)
+    except AssertionError as e:
+        raise AssertionError(with_arrays(str(e).split("\n ACTUAL: ")[0])) from None
 
 
 def ptp(obj, axis=None, out=None, fill_value=None, keepdims=_NoValue):

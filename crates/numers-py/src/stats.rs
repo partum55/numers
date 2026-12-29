@@ -20,6 +20,14 @@ use crate::methods::{dtype_opt, into_out, no_numbers_in_text, write_out};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
+/// `msg` with the name that a missing value has in `dtype`.
+fn nat_if_time(msg: &str, dtype: numers::DType) -> String {
+    match dtype.is_time() {
+        true => msg.replace("NaN", "NaT"),
+        false => msg.into(),
+    }
+}
+
 /// `nansum`, `nanprod`, `nanmin`, `nanmax`, `nanmean`, `nanvar`, `nanstd` and `ptp`.
 #[pyfunction]
 #[pyo3(signature = (kind, a, axis=None, keepdims=false, ddof=0.0, dtype=None, out=None, initial=None, r#where=None))]
@@ -84,6 +92,7 @@ pub fn _nan(
             && events.iter().any(|e| e.op == kind)
         {
             events.retain(|e| e.flags != numers::FpFlags::INVALID);
+            let msg = nat_if_time(msg, x.dtype());
             let msg = std::ffi::CString::new(msg).expect("no NUL in a message");
             PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 1)?;
         }
@@ -156,7 +165,7 @@ pub fn _nanarg(
     })
     .map_err(
         |e| match e.is_instance_of::<PyValueError>(py) && !x.is_empty() {
-            true => PyValueError::new_err("All-NaN slice encountered"),
+            true => PyValueError::new_err(nat_if_time("All-NaN slice encountered", x.dtype())),
             false if e.value(py).to_string() == "nothing is given" => {
                 PyValueError::new_err(format!(
                     "attempt to get {} of an empty sequence",
@@ -281,6 +290,7 @@ pub fn _median(
                 &category,
                 match lanes_empty {
                     true => c"Mean of empty slice",
+                    false if x.dtype().is_time() => c"All-NaT slice encountered",
                     false => c"All-NaN slice encountered",
                 },
                 1,
@@ -370,7 +380,7 @@ pub fn _quantile(
             .map(|m| format!("'{}'", m.0))
             .collect();
         return Err(PyValueError::new_err(format!(
-            "'{method}' is not a valid method. Use one of: dict_keys([{}])",
+            "'{method}' is not a valid method. Use one of: {}",
             names.join(", ")
         )));
     };
@@ -403,7 +413,10 @@ pub fn _quantile(
         e => crate::error::to_py(py, e, "quantile"),
     })?;
     if !events.is_empty() {
-        let msg = c"All-NaN slice encountered";
+        let msg = match x.dtype().is_time() {
+            true => c"All-NaT slice encountered",
+            false => c"All-NaN slice encountered",
+        };
         PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), msg, 1)?;
     }
     let Some(out) = crate::ufunc::out_of(out.cloned())? else {

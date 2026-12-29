@@ -488,6 +488,7 @@ pub fn _ma_dot(
     strict: bool,
 ) -> PyResult<Pair> {
     let (x, y) = (masked(&a.0, Some(&a.1))?, masked(&b.0, Some(&b.1))?);
+    crate::linalg::warn_interleaved(py, &x.data, &y.data)?;
     pair(py, guard(py, "dot", || MaskedArray::dot(&x, &y, strict))?)
 }
 

@@ -31,7 +31,9 @@ pub fn object(py: Python<'_>, na: Na) -> Py<PyAny> {
 }
 
 fn is_nan(obj: &Bound<'_, PyAny>) -> bool {
-    obj.is_instance_of::<PyFloat>() && obj.extract::<f64>().is_ok_and(f64::is_nan)
+    // Not only `float`: the scalars of numers and NumPy too, but no arrays or text.
+    let number = obj.is_instance_of::<PyFloat>() || obj.hasattr("is_integer").unwrap_or(false);
+    number && obj.extract::<f64>().is_ok_and(f64::is_nan)
 }
 
 /// The [`Na`] of `obj`: the same one for the same object, any float NaN, or equal strings.
@@ -101,7 +103,8 @@ pub fn value(obj: &Bound<'_, PyAny>, spec: VString) -> PyResult<Option<String>> 
     if let Some(na) = spec.na {
         let held = object(py, na);
         let held = held.bind(py);
-        if na.kind() != NaKind::Text && (held.is(obj) || is_nan(held) && is_nan(obj)) {
+        // Any NaN is missing where the missing value is like NaN, as `pandas.NA` is.
+        if na.kind() != NaKind::Text && held.is(obj) || na.kind() == NaKind::Nan && is_nan(obj) {
             return Ok(None);
         }
     }

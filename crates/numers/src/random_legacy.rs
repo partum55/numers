@@ -177,7 +177,7 @@ impl RandomState {
             let n = self.legacy_gauss() + nonc.sqrt();
             return chi2 + n * n;
         }
-        let i = self.generator.poisson_draw(nonc / 2.0);
+        let i = self.generator.legacy_poisson_draw(nonc / 2.0);
         let out = self.legacy_chisquare(df + i.wrapping_mul(2) as f64);
         if nonc.is_nan() { f64::NAN } else { out }
     }
@@ -829,7 +829,9 @@ impl RandomState {
     /// Draws from the Poisson distribution, as `numpy.random.RandomState.poisson`.
     pub fn poisson(&mut self, lam: Param<'_>, size: Option<&[usize]>) -> Result<Array> {
         let params = [(lam, "lam", Cons::Poisson)];
-        self.draw(size, params, |s, [lam]| s.generator.poisson_draw(lam))
+        self.draw(size, params, |s, [lam]| {
+            s.generator.legacy_poisson_draw(lam)
+        })
     }
 
     /// Draws from the negative binomial distribution, as `numpy.random.RandomState.negative_binomial`.
@@ -842,7 +844,7 @@ impl RandomState {
         let params = [(n, "n", Cons::Positive), (p, "p", Cons::Unit)];
         self.draw(size, params, |s, [n, p]| {
             let y = (1.0 - p) / p * s.legacy_gamma(n);
-            s.generator.poisson_draw(y)
+            s.generator.legacy_poisson_draw(y)
         })
     }
 

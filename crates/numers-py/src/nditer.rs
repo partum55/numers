@@ -50,7 +50,10 @@ fn names(obj: &Obj<'_>, what: &str) -> PyResult<Vec<String>> {
     }
     items(obj)?
         .iter()
-        .map(|s| s.extract().map_err(|_| bad()))
+        .map(|s| match s.extract::<Vec<u8>>() {
+            Ok(b) if !s.is_instance_of::<PyString>() => String::from_utf8(b).map_err(|_| bad()),
+            _ => s.extract().map_err(|_| bad()),
+        })
         .collect()
 }
 

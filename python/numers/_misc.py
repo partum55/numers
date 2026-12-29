@@ -3,6 +3,7 @@
 import builtins as _b
 import enum
 import numbers as _numbers
+import warnings as _warnings
 from types import GenericAlias as _GenericAlias
 
 from . import _numers as _n
@@ -16,6 +17,7 @@ def _asarray(a):
 
 
 def isfortran(a):
+    _warnings.warn("numpy.isfortran is deprecated. Use a.flags.fnc instead.", DeprecationWarning, stacklevel=2)
     return _n.isfortran(_asarray(a))
 
 
@@ -41,14 +43,42 @@ def iterable(y):
     return True
 
 
-_KINDS = {_s.bool: "bool", _s.signedinteger: "signed integer", _s.unsignedinteger: "unsigned integer",
-          _s.integer: "integral", _s.floating: "real floating", _s.complexfloating: "complex floating",
-          _s.number: "numeric"}
+def _kind(kind):
+    from . import dtypes
+    if isinstance(kind, str):
+        names = {"bool": "Bool", "signed integer": "SignedIntegerAbstract", "unsigned integer": "UnsignedIntegerAbstract",
+                 "integral": "IntegerAbstract", "real floating": "FloatingAbstract",
+                 "complex floating": "ComplexFloatingAbstract", "numeric": "NumberAbstract"}
+        if kind not in names:
+            raise ValueError(f"kind argument is a string, but {kind!r} is not a known kind name.")
+        return getattr(dtypes, names[kind] + "DType")
+    if isinstance(kind, type):
+        if issubclass(kind, _n.dtype):
+            return kind
+        d = _n.dtype(kind)
+        if d.type is kind:
+            return dtypes._class_of(d)
+    if isinstance(kind, _n.dtype):
+        _warnings.warn("isdtype() with a dtype instance as second argument is deprecated as it has no clear meaning.  Use "
+                       "`==` instead which also checks byte-order or use a string/class from `numpy.dtypes.<kind>`. Scalar "
+                       "classes (`np.int64`, etc.) can generally be used as well. (Deprecated NumPy 2.6).",
+                       DeprecationWarning, stacklevel=3)
+        return dtypes._class_of(kind)
+    raise TypeError(f"kind argument must be a DType class or string, but it is a {type(kind)}.")
 
 
 def isdtype(dtype, kind):
-    kinds = kind if isinstance(kind, tuple) else (kind,)
-    return _n._isdtype(dtype, [_KINDS.get(k, k) for k in kinds])
+    d = dtype
+    if isinstance(d, type) and issubclass(d, _s.generic):
+        try:
+            d = _n.dtype(d)
+        except TypeError:
+            pass
+    if not isinstance(d, _n.dtype):
+        raise TypeError("dtype argument must be a NumPy dtype or concrete scalar type, "
+                        f"but it is a {type(dtype)}.")
+    kinds = [_kind(k) for k in kind] if isinstance(kind, tuple) else [_kind(kind)]
+    return _b.any(isinstance(d, k) for k in kinds)
 
 
 def issubdtype(arg1, arg2):
@@ -173,12 +203,14 @@ def apply_along_axis(func1d, axis, arr, *args, **kwargs):
 
 
 def apply_over_axes(func, a, axes):
-    from . import expand_dims
-    val = _n.Array.view(_asarray(a))  # not a matrix, whose sums stay 2-D
-    for axis in [axes] if isinstance(axes, int) else axes:
-        axis = axis % val.ndim
-        res = _asarray(func(val, axis))
+    from . import asanyarray, expand_dims
+    val = asanyarray(a)
+    for axis in (axes,) if _asarray(axes).ndim == 0 else axes:
+        axis = axis + val.ndim if axis < 0 else axis
+        res = func(val, axis)
         val = res if res.ndim == val.ndim else expand_dims(res, axis)
+        if val.ndim != res.ndim and val.ndim != res.ndim + 1:
+            raise ValueError("function is not returning an array of the correct shape")
     return val
 
 
@@ -340,6 +372,8 @@ class _PyUfunc:
 
     def reduce(self, array, axis=0, *, keepdims=False):
         """The function between all elements along ``axis``, starting from the identity if there is one."""
+        if self.nout == 0:
+            raise ValueError("reduce not supported for functions returning no value")
         if self.nin != 2 or self.nout != 1:
             raise ValueError("reduce only supported for binary functions returning a single value")
         a = _asarray(array)

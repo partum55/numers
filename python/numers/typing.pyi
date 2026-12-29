@@ -12,6 +12,11 @@ class _SupportsDType(Protocol):
     def dtype(self) -> Any: ...
 
 type NDArray[ScalarT: generic] = Array[tuple[Any, ...], dtype[ScalarT]]
+type Array0D[ScalarT: generic] = Array[tuple[()], dtype[ScalarT]]
+type Array1D[ScalarT: generic] = Array[tuple[int], dtype[ScalarT]]
+type Array2D[ScalarT: generic] = Array[tuple[int, int], dtype[ScalarT]]
+type Array3D[ScalarT: generic] = Array[tuple[int, int, int], dtype[ScalarT]]
+type Array4D[ScalarT: generic] = Array[tuple[int, int, int, int], dtype[ScalarT]]
 type ArrayLike = Array | generic | Buffer | _SupportsArray | Sequence[Any] | bool | int | float | complex | str | bytes
 type DTypeLike = type[Any] | dtype | _SupportsDType | tuple[Any, Any] | list[Any] | dict[str, Any] | str | None
 

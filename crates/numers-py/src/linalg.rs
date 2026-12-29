@@ -31,6 +31,17 @@ fn tuple(py: Python<'_>, parts: Vec<Array>) -> PyResult<Py<PyAny>> {
     Ok(PyTuple::new(py, items)?.into_any().unbind())
 }
 
+/// NumPy's warning about a `dot` that puts the axes of `b` in the middle of the result.
+pub fn warn_interleaved(py: Python<'_>, a: &Array, b: &Array) -> PyResult<()> {
+    if a.ndim() < 2 || b.ndim() <= 2 {
+        return Ok(());
+    }
+    let msg = "numpy.dot received arrays with a.ndim >= 2 and b.ndim > 2. This places the leading dimensions of b in \
+                the middle of the result, which is deprecated and will eventually raise an error. Use \
+                numpy.tensordot(a, b, axes=[-1, -2]) instead. (Deprecated NumPy 2.6)";
+    crate::error::deprecated(py, msg)
+}
+
 /// Two-operand products: `dot`, `vdot`, `inner`, `outer`, `kron`, `matmul`, `solve`.
 #[pyfunction]
 #[pyo3(signature = (kind, a, b, out=None))]
@@ -42,6 +53,9 @@ pub fn _product(
     out: Option<Bound<'_, PyArray>>,
 ) -> PyResult<Py<PyAny>> {
     let (x, y) = (arr(a)?, arr(b)?);
+    if kind == "dot" {
+        warn_interleaved(py, &x, &y)?;
+    }
     // The ufunc or function that NumPy's own computes with, which its warnings name.
     let op = match kind {
         "inner" => "dot",
@@ -156,9 +170,8 @@ fn optimize_of(o: Option<&Obj<'_>>, usual: EinsumOptimize) -> PyResult<EinsumPla
     let method = |o: &Obj<'_>| match &*o.cast::<PyString>()?.to_cow()? {
         "greedy" => Ok(EinsumOptimize::Greedy),
         "optimal" => Ok(EinsumOptimize::Optimal),
-        other => Err(PyKeyError::new_err((
-            "Path name %s not found",
-            other.to_string(),
+        other => Err(PyKeyError::new_err(format!(
+            "Path name '{other}' not found"
         ))),
     };
     let Some(o) = o else {
@@ -267,9 +280,24 @@ pub fn einsum(
             "casting must be one of 'no', 'equiv', 'safe', 'same_kind', or 'unsafe'",
         )
     })?;
-    let r = guard(py, "einsum", || {
-        la::einsum(&subscripts, &refs, opt, order, dtype, rule)
-    })?;
+    let run = &|dtype| la::einsum(&subscripts, &refs, opt.clone(), order, dtype, rule);
+    let r = match (&refs[..], dtype, &out) {
+        // NumPy looks at `dtype` only when it computes, and a view of the operand needs nothing computed.
+        ([a], Some(d), None) if !numers::can_cast(a.dtype(), d, rule) => {
+            match guard(py, "einsum", || run(None))? {
+                r if a.shares_storage(&r) => {
+                    crate::error::deprecated(
+                        py,
+                        "einsum ignored `dtype` and returned a view of the operand because `casting` does not \
+                         allow the cast. This will raise a TypeError in the future. (Deprecated NumPy 2.6)",
+                    )?;
+                    r
+                }
+                _ => guard(py, "einsum", || run(dtype))?,
+            }
+        }
+        _ => guard(py, "einsum", || run(dtype))?,
+    };
     // A view of the only operand has it for its base.
     if let ([a], None) = (&refs[..], &out)
         && a.shares_storage(&r)

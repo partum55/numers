@@ -366,6 +366,7 @@ fn from_ctypes(t: &Bound<'_, PyType>) -> PyResult<Option<(DType, Vec<usize>)>> {
         "c" => "S1".to_string(),
         "f" => "f4".to_string(),
         "d" => "f8".to_string(),
+        "F" | "D" => format!("c{}", size()?),
         "b" | "h" | "i" | "l" | "q" => format!("i{}", size()?),
         "B" | "H" | "I" | "L" | "Q" | "P" => format!("u{}", size()?),
         _ => return Err(not_understood(t)),
@@ -534,13 +535,14 @@ fn from_dict(d: &Bound<'_, PyDict>, align: bool) -> PyResult<DType> {
     let offsets = offsets
         .map(|o| {
             o.into_iter()
-                .map(usize::try_from)
-                .collect::<Result<Vec<_>, _>>()
+                .map(|o| {
+                    usize::try_from(o).map_err(|_| {
+                        PyValueError::new_err(format!("offset {o} cannot be negative"))
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()
         })
-        .transpose()
-        .map_err(|_: std::num::TryFromIntError| {
-            PyValueError::new_err("offsets must not be negative")
-        })?;
+        .transpose()?;
     let titles: Option<Vec<Option<String>>> = get("titles")?.map(|t| sized(&t)).transpose()?;
     if formats.len() != names.len()
         || offsets.as_ref().is_some_and(|o| o.len() != names.len())
@@ -781,6 +783,15 @@ fn ctypes_spec<'py>(t: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     spec.set_item("offsets", offsets)?;
     spec.set_item("itemsize", size)?;
     Ok(spec.into_any())
+}
+
+/// `d` as its equality sees it: `m8[1000ps]` is `m8[ns]`.
+fn step(d: DType) -> DType {
+    match d {
+        DType::Datetime(u) => DType::Datetime(u.canonical()),
+        DType::Timedelta(u) => DType::Timedelta(u.canonical()),
+        d => d,
+    }
 }
 
 #[pymethods]
@@ -1148,7 +1159,8 @@ impl PyDType {
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
         !other.is_none()
-            && shaped_dtype(other, false).is_ok_and(|(d, shape)| d == self.0 && shape == self.2)
+            && shaped_dtype(other, false)
+                .is_ok_and(|(d, shape)| step(d) == step(self.0) && shape == self.2)
     }
 
     fn __ne__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -1157,7 +1169,7 @@ impl PyDType {
 
     fn __hash__(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.0, &self.2).hash(&mut h);
+        (step(self.0), &self.2).hash(&mut h);
         h.finish()
     }
 

@@ -134,7 +134,9 @@ impl f16 {
     pub fn spacing(self) -> f16 {
         let h = self.0;
         let (exp, sig) = (h & 0x7c00, h & 0x03ff);
-        f16(if exp == 0x7c00 {
+        f16(if self.is_nan() {
+            h
+        } else if exp == 0x7c00 {
             0x7e00
         } else if h == 0x7bff {
             0x7c00

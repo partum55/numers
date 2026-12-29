@@ -48,13 +48,9 @@ def cholesky(a, /, *, upper=False):
 
 def qr(a, mode="reduced"):
     """The QR decomposition; ``mode`` is ``"reduced"``, ``"complete"``, ``"r"`` or ``"raw"``."""
-    if mode in ("f", "full"):
-        _warnings.warn("The 'full' option is deprecated in favor of 'reduced'.\nFor backward compatibility let "
-                       "mode default.", DeprecationWarning, stacklevel=2)
-        mode = "reduced"
-    if mode in ("e", "economic"):
-        _warnings.warn("The 'economic' option is deprecated.", DeprecationWarning, stacklevel=2)
-        return _n._decomp("qr_economic", a)
+    if mode in ("f", "full", "e", "economic"):
+        raise ValueError(f"The '{mode}' option was deprecated in NumPy 1.8 and has been removed. Use 'reduced' instead "
+                         "of 'full'/'f', and 'raw' instead of 'economic'/'e'.")
     if mode == "raw":
         return _n._decomp("qr_raw", a)
     if mode not in ("reduced", "complete", "r"):

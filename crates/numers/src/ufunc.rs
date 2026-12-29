@@ -194,7 +194,7 @@ impl SubnormalCheck for f64 {
 #[inline]
 fn check_unary_fp_real<F: Float + SubnormalCheck + Copy>(op: Ufunc, x: F, out: F) -> u8 {
     let mut f = 0u8;
-    // Only the float16 loop of `spacing` reports that infinity has no next number.
+    // Infinity has no next number, which `spacing` does not report.
     if !x.isnan() && (op != Ufunc::Spacing || x.isfinite()) {
         if out.isnan() {
             f |= FpFlags::INVALID.bits();
@@ -278,6 +278,9 @@ fn check_unary_fp_complex<T: ComplexFloat + SubnormalCheck>(
         let out_inf = out.re.isinf() || out.im.isinf();
         if out.is_nan() {
             f |= FpFlags::INVALID.bits();
+            if op == Ufunc::Reciprocal && x.re == T::ZERO && x.im == T::ZERO {
+                f |= FpFlags::DIVIDE.bits();
+            }
         } else if out_inf && x_finite {
             if matches!(
                 op,
@@ -1423,8 +1426,11 @@ where
     ))
 }
 
-/// `1 / z` by NumPy's steps, which keep the signs of zeros.
+/// `1 / z` by NumPy's steps, which keep the signs of zeros. `1 / 0` is (inf, nan), as in a division.
 fn c_reciprocal<T: ComplexFloat>(z: Complex<T>) -> Complex<T> {
+    if z.re == T::ZERO && z.im == T::ZERO {
+        return Complex::new(T::ONE / z.re.abs_val(), T::from_f64_val(f64::NAN));
+    }
     if z.im.abs_val() <= z.re.abs_val() {
         let r = z.im / z.re;
         let d = z.re + z.im * r;
@@ -1468,7 +1474,9 @@ impl Ufunc {
             ($t:ty: $($f:ident)*) => { None$(.or_else(|| $f::<$t>(self)))* };
         }
         match dtype {
-            DType::Bool if self == Ufunc::Absolute => Some((|c| one(c, |x: RawBool| x), Out::Same)),
+            DType::Bool if matches!(self, Ufunc::Absolute | Ufunc::Positive) => {
+                Some((|c| one(c, |x: RawBool| x), Out::Same))
+            }
             DType::Bool => any!(RawBool: element bits whole),
             DType::I8 => any!(i8: element number bits integer whole int_reciprocal),
             DType::U8 => any!(u8: element number bits integer whole int_reciprocal),
@@ -2412,6 +2420,15 @@ impl Ufunc {
             Some(b) => self.types_inputs(&[Input::Array(a), b]),
         }
         .ok_or_else(|| self.unsupported(dtype))?;
+        if let Some(Input::Int(v)) = b
+            && run.is_integer()
+            && !run.holds_int(v.into())
+        {
+            return Err(Error::Bounds(format!(
+                "Python integer {v} out of bounds for {}",
+                run.name()
+            )));
+        }
         let (shape, slots) = selected(a, key)?;
         let b = b
             .map(|b| {
@@ -4117,9 +4134,7 @@ fn f16_via_f32(
         let r = if op == Ufunc::Spacing {
             x.map_unary::<f16, f32>(|x| {
                 let r = x.spacing();
-                if !x.is_finite() {
-                    flag(FpFlags::INVALID);
-                } else if !r.is_finite() {
+                if x.is_finite() && !r.is_finite() {
                     flag(FpFlags::OVER);
                 }
                 r.to_f32()

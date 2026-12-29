@@ -159,14 +159,46 @@ def argsort(a, axis=-1, kind=None, order=None, *, stable=None, descending=None):
     return _a(a).argsort(axis=axis, kind=kind, order=order, stable=stable, **more)
 
 
-def partition(a, kth, axis=-1, kind="introselect", order=None):
+def partition(a, kth, axis=-1, kind=None, order=None, descending=None):
     a = _a(a).flatten() if axis is None else _a(a).copy()
-    a.partition(kth, -1 if axis is None else axis, kind, order)
+    a.partition(kth, -1 if axis is None else axis, order=order, **_kw(kind=kind, descending=descending))
     return a
 
 
-def argpartition(a, kth, axis=-1, kind="introselect", order=None):
-    return _a(a).argpartition(kth, axis, kind, order)
+def argpartition(a, kth, axis=-1, kind=None, order=None, descending=None):
+    return _a(a).argpartition(kth, axis, order=order, **_kw(kind=kind, descending=descending))
+
+
+def top_k(a, k, /, *, axis=-1, mode="largest", sorted=True):
+    if k < 0:
+        raise ValueError(f"k(={k}) provided must be a non-negative integer.")
+    if mode not in ("largest", "smallest"):
+        raise ValueError(f'mode(="{mode}") must be either "largest" or "smallest".')
+    from . import asanyarray, take_along_axis
+    a, largest = asanyarray(a), mode == "largest"
+    if axis is None:
+        a, axis = a.ravel(), -1
+    axis = _n.normalize_axis_index(axis, a.ndim)
+    at = argpartition(a, k - 1 if k else [], axis, descending=largest)[(slice(None),) * axis + (slice(k),)]
+    values = take_along_axis(a, at, axis)
+    if sorted:
+        order = argsort(values, axis, descending=largest)
+        values, at = take_along_axis(values, order, axis), take_along_axis(at, order, axis)
+    return values, at
+
+
+def minmax(a, axis=None, out=None, keepdims=False, initial=None, where=None):
+    # ponytail: two passes; one for both in Rust if someone needs the speed.
+    if out is not None and (type(out) is not tuple or len(out) != 2):
+        raise TypeError("'out' must be a tuple of two arrays")
+    out_min, out_max = out or (None, None)
+    low, high = initial if isinstance(initial, tuple) else (initial, initial)
+    smallest = min(a, axis, None, keepdims, low, where)
+    largest = max(a, axis, out_max, keepdims, high, where)
+    if out_min is None:
+        return smallest, largest
+    out_min[...] = smallest  # only now: `out_min` may be memory of `a`
+    return out_min, largest
 
 
 def searchsorted(a, v, side="left", sorter=None):

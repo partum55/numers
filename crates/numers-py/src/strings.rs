@@ -158,6 +158,8 @@ pub fn _strings(py: Python<'_>, op: &str, args: &Bound<'_, PyTuple>) -> PyResult
         }
         "partition" | "rpartition" => {
             let sep = arr(1)?;
+            numers::promote_types(a.dtype(), sep.dtype())
+                .map_err(|e| crate::error::to_py(py, e, op))?;
             let parts = guard(py, op, || {
                 string_ops::partition(&a, &sep, op == "rpartition")
             })?;

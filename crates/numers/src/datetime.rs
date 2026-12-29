@@ -148,8 +148,9 @@ impl TimeUnit {
     /// `count` times `base`, as in `datetime64[10ms]`; an error if `count` is 0 or too large.
     pub fn new(base: TimeBase, count: u32) -> Result<Self> {
         if count == 0 || count > i32::MAX as u32 {
-            return Err(Error::Value(format!(
-                "invalid multiple {count} of a time unit"
+            return Err(Error::Type(format!(
+                "Invalid datetime metadata string \"[{count}{}]\" at position 1",
+                base.symbol()
             )));
         }
         Ok(match base {
@@ -166,6 +167,24 @@ impl TimeUnit {
     /// How many of the base unit make one step.
     pub const fn count(self) -> u32 {
         self.count
+    }
+
+    /// The same step in the coarsest of the decimal units, `ns` for `1000ps`. As in NumPy, a dtype
+    /// is equal to those of the same step in them, but `60s` stays apart from `m`.
+    #[must_use]
+    pub fn canonical(self) -> Self {
+        let TimeUnit { base, count } = self;
+        let coarser = BASES
+            .iter()
+            .map(|b| b.0)
+            .find(|b| b.step() == 1000 && b.finer(1) == Some(base));
+        match coarser {
+            Some(base) if count % 1000 == 0 => {
+                let count = count / 1000;
+                TimeUnit { base, count }.canonical()
+            }
+            _ => self,
+        }
     }
 
     /// Whether this is [`TimeUnit::GENERIC`].
@@ -1497,10 +1516,10 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
                         }
                     }
                 }
-                // NumPy divides timedeltas by integers, not by `bool`.
-                (Delta(u), Int) if op != Ufunc::Remainder && !b.dtype().is_bool() => {
+                (Delta(u), Int) if op != Ufunc::Remainder => {
                     let (x, y) = spread_out(joined(u)?)?;
-                    if y.contains(&0) {
+                    // `False` is no such error in NumPy, which only gives NaT for it.
+                    if y.contains(&0) && !b.dtype().is_bool() {
                         report(FpFlags::DIVIDE, "divide")?;
                     }
                     let f = |(&p, &q): (&i64, &i64)| {
@@ -1611,6 +1630,10 @@ pub(crate) fn reduce(
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
     use Reduction::*;
+    let a = &match what {
+        Mean => in_unit_of(a, opts.out())?,
+        _ => a.clone(),
+    };
     let dtype = a.dtype();
     let unit = unit_of(dtype);
     let dated = matches!(dtype, DType::Datetime(_));
@@ -1764,45 +1787,26 @@ pub(crate) fn ranks(arrays: &[&Array]) -> Result<Vec<Array>> {
 /// `found`, the `unique` of the timedeltas `a` with one NaT at the end, with every NaT apart as
 /// NumPy has them without `equal_nan`.
 pub(crate) fn nat_apart(a: &Array, found: UniqueResult) -> Result<UniqueResult> {
-    let ints = |x: &Array| -> Result<Vec<i64>> {
-        x.astype(DType::I64)?.to_vec().ok_or(Error::InvalidValue)
-    };
     let flat = a.ravel(crate::Order::C)?.view_as(DType::I64)?;
-    let nats: Vec<i64> = (ints(&flat)?.iter().enumerate())
-        .filter(|&(_, &v)| v == NAT)
-        .map(|(i, _)| i as i64)
+    let all: Vec<i64> = flat.to_vec().ok_or(Error::InvalidValue)?;
+    let nats: Vec<i64> = (0i64..)
+        .zip(&all)
+        .filter(|x| *x.1 == NAT)
+        .map(|x| x.0)
         .collect();
-    if nats.len() < 2 {
-        return Ok(found);
-    }
-    let last = found.values.len() - 1;
-    // `v` without its last entry, then `more`, in the dtype and shape of `like`.
-    let swap = |like: &Array, more: &[i64]| -> Result<Array> {
-        let mut v = ints(like)?;
-        v.truncate(last);
-        v.extend_from_slice(more);
-        let n = v.len();
-        Array::from_vec(v, &[n])?.astype(like.dtype())
-    };
-    let values = swap(&found.values.view_as(DType::I64)?, &vec![NAT; nats.len()])?;
-    let inverse = match found.inverse {
-        Some(inv) => {
-            let mut v = ints(&inv)?;
-            for (j, &i) in nats.iter().enumerate() {
-                v[i as usize] = (last + j) as i64;
-            }
-            Some(Array::from_vec(v, inv.shape())?.astype(inv.dtype())?)
+    crate::element::nan_apart(a, found, &nats)
+}
+
+/// The timedeltas `a` in the unit of `out` if that is a finer one, so that a mean keeps its fractions.
+pub(crate) fn in_unit_of(a: &Array, out: Option<&Array>) -> Result<Array> {
+    match (a.dtype(), out.map(Array::dtype)) {
+        (from @ DType::Timedelta(_), Some(to @ DType::Timedelta(_)))
+            if from != to && crate::promote_types(from, to) == Ok(to) =>
+        {
+            a.astype(to)
         }
-        None => None,
-    };
-    Ok(UniqueResult {
-        values: values.view_as(a.dtype())?,
-        indices: found.indices.map(|x| swap(&x, &nats)).transpose()?,
-        counts: (found.counts)
-            .map(|x| swap(&x, &vec![1; nats.len()]))
-            .transpose()?,
-        inverse,
-    })
+        _ => Ok(a.clone()),
+    }
 }
 
 /// `a == b` or `a != b` (`op`) as NumPy's operators have it where one is a time: where the

@@ -1129,6 +1129,7 @@ impl ScalarNanExt for Scalar {
             DType::F64 => Scalar::F64(f64::NAN),
             DType::C64 => Scalar::C64(Complex::new(f32::NAN, f32::NAN)),
             DType::C128 => Scalar::C128(Complex::new(f64::NAN, f64::NAN)),
+            DType::Timedelta(unit) => Scalar::Timedelta(i64::MIN, unit),
             _ => return Err(Error::InvalidValue),
         })
     }
@@ -2814,8 +2815,10 @@ pub fn cumulative(
 /// `numpy.nancumsum` / `numpy.nancumprod` along `axis` (or flattened array when `None`),
 /// replacing NaNs with `0` (sum) or `1` (prod).
 pub fn nan_cumulate(a: &Array, axis: Option<isize>, multiply: bool) -> Result<Array> {
-    // NumPy does not skip NaT here.
-    cumulate_impl(a, axis, multiply, false, None, None, !a.dtype().is_time())
+    if a.dtype().is_time() {
+        return nan_cumulate_with(a, axis, multiply, None, None);
+    }
+    cumulate_impl(a, axis, multiply, false, None, None, true)
 }
 
 /// [`nan_cumulate`] in `dtype`, into `out` if given.
@@ -2827,17 +2830,18 @@ pub fn nan_cumulate_with(
     out: Option<ArrayMut<'_>>,
 ) -> Result<Array> {
     let out = out.map(ArrayMut::get);
-    // NaN is replaced before the cast: integers have none. NaT stays, as in NumPy.
-    let a = match a.dtype().is_time() {
-        true => a.clone(),
-        false => nan_replaced(&a.to_native()?, Scalar::I64(i64::from(multiply)))?,
-    };
+    // NaN is replaced before the cast: integers have none.
+    let a = nan_replaced(&a.to_native()?, Scalar::I64(i64::from(multiply)))?;
     cumulate_impl(&a, axis, multiply, false, dtype, out, false)
 }
 
 /// `a` with `value` in place of every NaN.
 fn nan_replaced(a: &Array, value: Scalar) -> Result<Array> {
     use crate::ufunc::{Arg, Ufunc, call};
+    if let DType::Timedelta(unit) = a.dtype() {
+        let nat = crate::datetime::isnat(a)?;
+        return nat.where_select(Scalar::Timedelta(value.to_i64().unwrap_or(0), unit), a);
+    }
     let quad = a.dtype() == DType::F128;
     if !quad && !a.dtype().is_float() && !a.dtype().is_complex() {
         return Ok(a.clone());
@@ -2885,6 +2889,22 @@ fn cumulate_impl(
         };
     }
     if !a.dtype().is_numeric() {
+        if let (DType::VString(_), false, true, false) =
+            (a.dtype(), multiply, include_initial, skip_nan)
+        {
+            let opts = ReduceOptions {
+                dtype,
+                ..Default::default()
+            };
+            let sums = crate::element::cumulate(a, axis, opts)?;
+            let ax = resolve_axis(axis.unwrap_or(0), sums.ndim())?;
+            let mut shape = sums.shape().to_vec();
+            shape[ax] = 1;
+            let none = Array::zeros(sums.dtype(), &shape, Order::C)?;
+            let mode = crate::shape::JoinMode::Concatenate(Some(ax as isize));
+            let out = out.map(ArrayMut::alias);
+            return crate::shape::join_with(&[&none, &sums], mode, None, out, Casting::SameKind);
+        }
         if multiply || include_initial || skip_nan {
             return Err(Error::NotYet {
                 op: "this cumulative function",
@@ -3417,7 +3437,38 @@ pub fn nan_reduce(
     Ok(k_out)
 }
 
-/// [`nan_reduce`] of times: the minimum and the maximum skip NaT, a sum and a mean do not.
+/// `nanmean` of times: the sum of those that are not NaT by their number, and NaT where there is none.
+fn nan_mean_time(a: &Array, axes: Option<&[isize]>, opts: ReduceOptions<'_>) -> Result<Array> {
+    use crate::ufunc::{Arg, Ufunc, call};
+    let a = &crate::datetime::in_unit_of(a, opts.out())?;
+    let nat = crate::datetime::isnat(a)?;
+    let given = call(Ufunc::LogicalNot, &[Arg::Array(&nat)], None)?.array;
+    let part = |x: &Array| {
+        let opts = ReduceOptions {
+            keepdims: opts.keepdims,
+            where_: opts.where_,
+            ..Default::default()
+        };
+        reduce_with(x, Sum, axes, opts)
+    };
+    let (sum, count) = (
+        part(&nan_replaced(a, Scalar::I64(0))?)?,
+        part(&given.astype(DType::I64)?)?,
+    );
+    let mut empty = false;
+    count.for_each_scalar(|_, n| empty |= n.to_i64() == Some(0))?;
+    // The empty ones are 0 / 1 first, so that nothing is divided by 0.
+    let none = call(Ufunc::LogicalNot, &[Arg::Array(&count)], None)?.array;
+    let count = none.where_select(Scalar::I64(1), &count)?;
+    let mean = call(Ufunc::Divide, &[Arg::Array(&sum), Arg::Array(&count)], None)?.array;
+    if !empty {
+        return Ok(mean);
+    }
+    report(FpFlags::INVALID, nan_op_name(NanOp::Mean))?;
+    none.where_select(Scalar::from_nan_of(mean.dtype())?, &mean)
+}
+
+/// [`nan_reduce`] of times, without their NaT.
 fn nan_reduce_time(
     a: &Array,
     what: NanOp,
@@ -3426,8 +3477,14 @@ fn nan_reduce_time(
 ) -> Result<Array> {
     use crate::ufunc::Ufunc;
     let op = match what {
-        NanOp::Sum => return reduce(a, Sum, axes, keepdims, 0),
-        NanOp::Mean => return reduce(a, Mean, axes, keepdims, 0),
+        NanOp::Sum => return reduce(&nan_replaced(a, Scalar::I64(0))?, Sum, axes, keepdims, 0),
+        NanOp::Mean => {
+            let opts = ReduceOptions {
+                keepdims,
+                ..Default::default()
+            };
+            return nan_mean_time(a, axes, opts);
+        }
         NanOp::Min => Ufunc::Fmin,
         NanOp::Max => Ufunc::Fmax,
         NanOp::Ptp => {
@@ -3514,8 +3571,9 @@ fn nan_reduce_opts(
     opts: ReduceOptions<'_>,
 ) -> Result<Array> {
     use crate::ufunc::Ufunc;
-    let plain = opts.dtype.is_none() && opts.initial.is_none() && opts.where_.is_none();
     let d = a.dtype();
+    let plain = opts.dtype.is_none() && opts.initial.is_none() && opts.where_.is_none();
+    let plain = plain && !(d.is_time() && what == NanOp::Mean); // it looks at the unit of `out`
     if d.is_numeric() && float128_fn::wanted(d, opts.dtype, opts.out()) {
         return nan_reduce_opts(&a.astype(DType::F128)?, what, axes, opts);
     }
@@ -3555,6 +3613,7 @@ fn nan_reduce_opts(
             return Ok(r);
         }
         _ if opts.initial.is_some() => return Err(Error::InvalidValue),
+        NanOp::Mean if d.is_time() => nan_mean_time(a, axes, opts.dup())?,
         NanOp::Mean if !has_nan => return reduce_with(a, Mean, axes, opts.dup()),
         NanOp::Var if !has_nan => return reduce_with(a, Var, axes, opts.dup()),
         NanOp::Std if !has_nan => return reduce_with(a, Std, axes, opts.dup()),
@@ -4135,22 +4194,22 @@ pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) ->
             .collect()
     };
 
-    // NumPy does not skip NaT here.
-    if a.dtype().is_time() {
-        let what = if largest { Argmax } else { Argmin };
-        let r = reduce(&src, what, Some(&[ax as isize]), false, 0)?;
-        return r.reshape(&out_shape).ok_or(Error::ShapeMismatch);
-    }
+    // Times are their counts here, and NaT the least of them.
+    let time = src.dtype().is_time();
+    let src = match time {
+        true => src.astype(DType::I64)?,
+        false => src,
+    };
 
     let mut positions = Vec::new();
     let mut all_valid = true;
 
     macro_rules! scan_real {
-        ($t:ty, $is_float:expr) => {
+        ($t:ty, $skip:expr) => {
             src.for_each_row::<$t>(ax as isize, |_, row| {
                 let mut best: Option<(usize, $t)> = None;
                 for (i, &v) in row.iter().enumerate() {
-                    if $is_float && v.is_nan() {
+                    if $skip(v) {
                         continue;
                     }
                     let take = match best {
@@ -4213,18 +4272,18 @@ pub fn nan_arg(a: &Array, axis: Option<isize>, keepdims: bool, largest: bool) ->
     }
 
     match src.dtype() {
-        DType::Bool => scan_real!(RawBool, false),
-        DType::I8 => scan_real!(i8, false),
-        DType::U8 => scan_real!(u8, false),
-        DType::I16 => scan_real!(i16, false),
-        DType::U16 => scan_real!(u16, false),
-        DType::I32 => scan_real!(i32, false),
-        DType::U32 => scan_real!(u32, false),
-        DType::I64 => scan_real!(i64, false),
-        DType::U64 => scan_real!(u64, false),
-        DType::F32 => scan_real!(f32, true),
+        DType::Bool => scan_real!(RawBool, |_: RawBool| false),
+        DType::I8 => scan_real!(i8, |_: i8| false),
+        DType::U8 => scan_real!(u8, |_: u8| false),
+        DType::I16 => scan_real!(i16, |_: i16| false),
+        DType::U16 => scan_real!(u16, |_: u16| false),
+        DType::I32 => scan_real!(i32, |_: i32| false),
+        DType::U32 => scan_real!(u32, |_: u32| false),
+        DType::I64 => scan_real!(i64, |v: i64| time && v == i64::MIN),
+        DType::U64 => scan_real!(u64, |_: u64| false),
+        DType::F32 => scan_real!(f32, |v: f32| v.is_nan()),
         DType::F16 => return nan_arg(&widen(a)?, axis, keepdims, largest),
-        DType::F64 => scan_real!(f64, true),
+        DType::F64 => scan_real!(f64, |v: f64| v.is_nan()),
         DType::C64 => scan_complex!(f32),
         DType::C128 => scan_complex!(f64),
         d @ crate::dtype::not_numeric!() => {

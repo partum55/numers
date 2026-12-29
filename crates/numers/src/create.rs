@@ -706,7 +706,10 @@ pub fn arange(start: Scalar, stop: Scalar, step: Scalar, dtype: Option<DType>) -
         s.dtype().numeric("arange")?;
     }
     if [start, stop, step].iter().any(|s| s.dtype().is_complex()) {
-        return Err(Error::NotImplemented("arange of complex numbers"));
+        return Err(Error::value(
+            "arange: step must be specified when start or stop is complex; use numpy.linspace to generate evenly spaced \
+             complex values.",
+        ));
     }
     if target.is_complex() {
         return arange(start, stop, step, Some(DType::F64))?.astype(target);
@@ -1209,7 +1212,12 @@ pub fn linspace_arrays(
         Operand::Float(num as f64),
     ])?;
     let (start, stop) = (start.astype(dt)?, stop.astype(dt)?);
-    let delta = binary(Ufunc::Subtract, &stop, &start)?;
+    // Equal ends, infinities too, have the step 0.
+    let equal = binary(Ufunc::Equal, &stop, &start)?;
+    let zero = Array::zeros(dt, &[], Order::C)?;
+    let to = equal.where_select(&zero, &stop)?;
+    let from = equal.where_select(&zero, &start)?;
+    let delta = binary(Ufunc::Subtract, &to, &from)?;
     let mut shape = vec![1; delta.ndim() + 1];
     shape[0] = num;
     let at = Array::from_vec((0..num as i64).collect(), &shape)?.astype(dt)?;

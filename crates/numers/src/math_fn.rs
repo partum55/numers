@@ -666,94 +666,139 @@ pub fn i0(a: &Array) -> Result<Array> {
     }
 }
 
+/// Unwraps one lane by NumPy's steps. `half` is `period / 2`, and `between` says that a jump of just
+/// that much could go either way. Gives whether a number met one that made it NaN.
 #[inline(always)]
-fn unwrap_lane<T: Float>(row: &mut [T], discont: f64, period: f64) {
-    if row.len() <= 1 {
-        return;
-    }
+#[allow(clippy::eq_op)] // only NaN is not itself
+fn unwrap_lane<T: Number>(
+    row: &mut [T],
+    (period, half, between): (T, T, bool),
+    near: impl Fn(T) -> bool,
+) -> bool {
     let zero = T::default();
-    let per = T::from_f64(period);
-    let half = per.divide(T::from_f64(2.0));
     let low = zero.subtract(half);
-    let disc = T::from_f64(discont).maximum(half);
-    let mut prev = row[0];
-    let mut acc = zero;
+    let mut prev = row.first().copied().unwrap_or(zero);
+    let (mut total, mut fails) = (zero, false);
     for slot in row.iter_mut().skip(1) {
         let cur = *slot;
-        let dd = cur.subtract(prev);
+        let step = cur.subtract(prev);
         // The usual step is no jump, and needs no remainder.
-        let corr = if dd.absolute() < disc {
-            zero
-        } else {
-            let mut ddmod = dd.subtract(low).remainder(per).add(low);
-            if ddmod == low && dd > zero {
-                ddmod = half;
+        if !near(step) {
+            let mut back = step.subtract(low).remainder(period).add(low);
+            if between && back == low && step > zero {
+                back = half;
             }
-            ddmod.subtract(dd)
-        };
-        acc = acc.add(corr);
-        *slot = cur.add(acc);
+            let by = back.subtract(step);
+            fails |= (by != by) & (cur == cur) & (prev == prev);
+            total = total.add(by);
+        }
+        *slot = cur.add(total);
         prev = cur;
     }
+    fails
 }
 
-/// Unwraps phase jumps along `axis` exceeding `max(discont, period / 2)` (`numpy.unwrap`).
+/// Unwraps phase jumps along `axis` that are not below `discont`, by default half of `period`
+/// (`numpy.unwrap`).
 pub fn unwrap(p: &Array, discont: Option<f64>, axis: isize, period: f64) -> Result<Array> {
-    if p.dtype() == DType::F16 {
-        return narrow(unwrap(&widen(p)?, discont, axis, period)?);
-    }
     let ax = resolve_axis(axis, p.ndim())?;
-    let disc = discont.unwrap_or(period / 2.0);
-    if !period.is_finite() || period == 0.0 || disc.is_nan() {
-        return Err(Error::InvalidValue);
-    }
     if p.dtype() == DType::F128 {
         return float128_fn::unwrap(p, discont, ax, period);
     }
-    let dt = real_float_for(p.dtype())?;
-    let out = cast_checked_array(p, dt)?.try_copy_with(CopyOrder::K)?;
+    let disc = discont.unwrap_or(period / 2.0);
+    let dt = match p.dtype() {
+        DType::F16 => DType::F16,
+        d => real_float_for(d)?,
+    };
+    let out = p.astype(dt)?.try_copy_with(CopyOrder::K)?;
+    let fails = std::sync::atomic::AtomicBool::new(false);
+    let note = |f: bool| fails.fetch_or(f, std::sync::atomic::Ordering::Relaxed);
+    macro_rules! lanes {
+        ($t:ty) => {
+            out.update_rows::<$t>(ax as isize, |_, row| {
+                crate::kernels::walk::simd(
+                    #[inline(always)]
+                    || {
+                        let per = <$t>::from_f64(period);
+                        let parts = (per, per.divide(2.0), true);
+                        let disc = <$t>::from_f64(disc);
+                        note(unwrap_lane(row, parts, |step: $t| step.absolute() < disc));
+                    },
+                );
+            })?
+        };
+    }
     match dt {
-        DType::F32 => out.update_rows::<f32>(ax as isize, |_, row| {
-            crate::kernels::walk::simd(
-                #[inline(always)]
-                || unwrap_lane(row, disc, period),
-            );
+        DType::F16 => out.update_rows::<f16>(ax as isize, |_, row| {
+            note(unwrap_half(row, disc, period));
         })?,
-        DType::F64 => out.update_rows::<f64>(ax as isize, |_, row| {
-            crate::kernels::walk::simd(
-                #[inline(always)]
-                || unwrap_lane(row, disc, period),
-            );
-        })?,
+        DType::F32 => lanes!(f32),
+        DType::F64 => lanes!(f64),
         _ => unreachable!(),
+    }
+    if fails.into_inner() {
+        report(FpFlags::INVALID, "_unwrap")?;
     }
     Ok(out)
 }
 
-/// [`unwrap`] of integers with an integer `period`, in integer arithmetic; the dtype stays.
-pub fn unwrap_int(p: &Array, discont: Option<f64>, axis: isize, period: i64) -> Result<Array> {
-    if !p.dtype().is_integer() || period <= 0 {
-        return Err(Error::InvalidValue);
-    }
-    let disc = discont.unwrap_or(period as f64 / 2.0);
-    let high = period / 2;
-    let out = p.astype(DType::I64)?.try_copy_with(CopyOrder::K)?;
-    out.update_rows::<i64>(axis, |_, row| {
-        let (mut prev, mut total) = (row.first().copied().unwrap_or(0), 0i64);
-        for x in row.iter_mut().skip(1) {
-            let step = x.wrapping_sub(prev);
-            let mut back = step.wrapping_add(high).rem_euclid(period) - high;
-            if period % 2 == 0 && back == -high && step > 0 {
-                back = high;
+/// [`unwrap_lane`] of float16, which NumPy rounds after every step.
+fn unwrap_half(row: &mut [f16], discont: f64, period: f64) -> bool {
+    let r = |x: f32| f16::from_f32(x).to_f32();
+    let period = f16::from_f64(period).to_f32();
+    let disc = f64::from(f16::from_f64(discont).to_f32());
+    let half = r(period / 2.0);
+    let mut prev = row.first().map_or(0.0, |x| x.to_f32());
+    let (mut total, mut fails) = (0.0, false);
+    for slot in row.iter_mut().skip(1) {
+        let cur = slot.to_f32();
+        let step = r(cur - prev);
+        let near = f64::from(step.abs()) < disc;
+        if !near {
+            let mut back = r(r(r(step + half).remainder(period)) - half);
+            if back == -half && step > 0.0 {
+                back = half;
             }
-            if step.abs() as f64 >= disc {
-                total = total.wrapping_add(back.wrapping_sub(step));
-            }
-            prev = *x;
-            *x = x.wrapping_add(total);
+            let by = r(back - step);
+            fails |= by.is_nan() && !cur.is_nan() && !prev.is_nan();
+            total = r(total + by);
         }
-    })?;
-    out.astype(p.dtype())
+        *slot = f16::from_f32(cur + total);
+        prev = cur;
+    }
+    fails
+}
+
+/// [`unwrap`] of signed integers with an integer `period`, in the arithmetic of their dtype.
+pub fn unwrap_int(p: &Array, discont: Option<f64>, axis: isize, period: i64) -> Result<Array> {
+    let ax = resolve_axis(axis, p.ndim())?;
+    let disc = discont.unwrap_or(period as f64 / 2.0);
+    if p.dtype().is_integer() && !p.dtype().holds_int(period.into()) {
+        return Err(Error::Bounds(format!(
+            "Python integer {period} out of bounds for {}",
+            p.dtype().name()
+        )));
+    }
+    let out = p.try_copy_with(CopyOrder::K)?;
+    macro_rules! lanes {
+        ($t:ty) => {
+            out.update_rows::<$t>(ax as isize, |_, row| {
+                let parts = (period as $t, period.div_euclid(2) as $t, period % 2 == 0);
+                unwrap_lane(row, parts, |step: $t| (step as f64).abs() < disc);
+            })?
+        };
+    }
+    match p.dtype() {
+        DType::I8 => lanes!(i8),
+        DType::I16 => lanes!(i16),
+        DType::I32 => lanes!(i32),
+        DType::I64 => lanes!(i64),
+        _ => return Err(Error::InvalidValue),
+    }
+    if period == 0 && p.shape()[ax] > 1 && !p.is_empty() {
+        report(FpFlags::DIVIDE, "_unwrap")?;
+    }
+    Ok(out)
 }
 
 /// `n` times `a[1:] - a[:-1]` along `ax` with the `subtract` ufunc (`not_equal` for booleans), as
@@ -1938,10 +1983,7 @@ pub fn digitize(x: &Array, bins: &Array, right: bool) -> Result<Array> {
         return Err(Error::dtype("x may not be complex"));
     }
     if bins.ndim() != 1 {
-        return Err(Error::value(match bins.ndim() {
-            0 => "object of too small depth for desired array",
-            _ => "object too deep for desired array",
-        }));
+        return Err(Error::value("bins must be one-dimensional"));
     }
     if float128_fn::any(&[x, bins]) {
         let ranks = crate::element::ranks(&[x, bins])?;
@@ -2554,7 +2596,10 @@ pub fn histogramdd(
     let w_vals = match weights {
         Some(w) => {
             if w.ndim() != 1 || w.len() != n {
-                return Err(Error::ShapeMismatch);
+                return Err(Error::Value(format!(
+                    "weights should have the same shape as the sample points, expected ({n},) but got {}.",
+                    crate::layout::shape_text(w.shape())
+                )));
             }
             Some(to_f64_vec(w)?)
         }
@@ -3011,9 +3056,14 @@ pub fn intersect1d(
         })?;
         return Ok((values, found));
     }
-    let dt = promote_types(a.dtype(), b.dtype())?;
-    let ac = cast_checked_array(a, dt)?;
-    let bc = cast_checked_array(b, dt)?;
+    let mut dt = promote_types(a.dtype(), b.dtype())?;
+    // Beside uint64 a signed integer stays exact: what both hold fits int64, and is not negative.
+    let exact = dt == DType::F64 && a.dtype().is_integer() && b.dtype().is_integer();
+    if exact {
+        dt = DType::I64;
+    }
+    let ac = a.astype(dt)?;
+    let bc = b.astype(dt)?;
 
     let ua = if assume_unique {
         let (keys, scalars, _) = array_keys_and_scalars(&ac)?;
@@ -3048,6 +3098,10 @@ pub fn intersect1d(
         match ua[i].0.cmp(&ub[j].0) {
             Ordering::Less => i += 1,
             Ordering::Greater => j += 1,
+            Ordering::Equal if exact && ua[i].1.to_i64().is_some_and(|v| v < 0) => {
+                i += 1;
+                j += 1;
+            }
             Ordering::Equal => {
                 vals.push(ua[i].1);
                 if return_indices {

@@ -436,17 +436,19 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
                 .collect();
             Array::from_vec(truth, src.shape())
         }
-        (DType::VString(from), DType::Str(0) | DType::Bytes(0) | DType::Opaque { size: 0, .. }) => {
-            Err(Error::Type(format!(
-                "cannot cast dtype {} to <class 'numpy.dtypes.{}'>.",
-                from.repr_text(),
-                match to {
-                    DType::Str(_) => "StrDType",
-                    DType::Bytes(_) => "BytesDType",
-                    _ => "VoidDType",
-                },
-            )))
+        // As wide as the longest one.
+        (DType::VString(from), DType::Str(0)) => fixed(src, from),
+        (DType::VString(from), DType::Bytes(0)) => {
+            let text = fixed(src, from)?;
+            let DType::Str(n) = text.dtype() else {
+                return Ok(text);
+            };
+            text.astype(DType::Bytes(n))
         }
+        (DType::VString(from), DType::Opaque { size: 0, .. }) => Err(Error::Type(format!(
+            "cannot cast dtype {} to <class 'numpy.dtypes.VoidDType'>.",
+            from.repr_text(),
+        ))),
         (DType::VString(_), DType::Struct(_)) => Err(Error::Type(format!(
             "Only casts from StringDType to unstructured void dtypes are supported, but {to} is a \
              structured or subarray dtype."
@@ -490,8 +492,25 @@ pub(crate) fn cast(src: &Array, to: DType) -> Result<Array> {
                 .iter()
                 .map(|b| {
                     let end = b.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1);
-                    let s = std::str::from_utf8(&b[..end])
-                        .map_err(|_| Error::Type("Invalid UTF-8 bytes in the array".into()))?;
+                    let s = std::str::from_utf8(&b[..end]).map_err(|e| {
+                        let start = e.valid_up_to();
+                        // Python counts one byte where the text ends too early.
+                        let (len, reason) = match e.error_len() {
+                            None => (end - start, "unexpected end of data"),
+                            Some(n) if n == 1 && !(0xc2..=0xf4).contains(&b[start]) => {
+                                (1, "invalid start byte")
+                            }
+                            Some(n) => (n, "invalid continuation byte"),
+                        };
+                        Error::Codec {
+                            encode: false,
+                            encoding: "utf-8",
+                            input: b[..end].iter().map(|&b| u32::from(b)).collect(),
+                            start,
+                            end: start + len,
+                            reason: reason.into(),
+                        }
+                    })?;
                     Ok(Some(s.into()))
                 })
                 .collect::<Result<Vec<Value>>>()?;
@@ -680,13 +699,13 @@ pub(crate) fn ufunc(op: Ufunc, args: &[Input], dtype: Option<DType>) -> Result<A
         from_values(spec, &shape, &found)
     };
     match op {
-        // A missing NaN is neither equal nor unequal; other missing values equal each other.
+        // A missing NaN is unequal to everything; other missing values equal each other.
         Ufunc::Equal | Ufunc::NotEqual => {
             let want = op == Ufunc::Equal;
             let found: Vec<RawBool> = pairs
                 .clone()
                 .map(|(p, q)| match (p, q) {
-                    (None, _) | (_, None) if nan => false,
+                    (None, _) | (_, None) if nan => !want,
                     _ => (p == q) == want,
                 })
                 .map(Into::into)
@@ -775,6 +794,14 @@ fn repeat(a: &Array, n: &Input, refuse: &dyn Fn() -> Error) -> Result<Array> {
         })
         .collect::<Result<Vec<Value>>>()?;
     from_values(spec, &shape, &found)
+}
+
+/// The places of the missing strings of `a`, flat, which `equal_nan=False` keeps apart.
+pub(crate) fn missing(a: &Array) -> Result<Vec<i64>> {
+    let found = values(a)?;
+    let nan = spec_of(a)?.nan_like();
+    let at = (0..found.len()).filter(|&i| nan && found[i].is_none());
+    Ok(at.map(|i| i as i64).collect())
 }
 
 /// The different strings of `a` in no promised order, for which a missing one needs no place among

@@ -419,10 +419,12 @@ pub fn ufunc_with(
     if out.is_none()
         && where_.is_none()
         && dtype.is_none()
+        && !matches!(casting, Casting::No | Casting::Equiv)
         && let Some(r) = usual_call(py, op, args, casting)?
     {
         return Ok(Some(r));
     }
+    crate::ufunc::text_as_is(args, casting)?;
     let mut ops = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
         // `Operand::of` converts to native order, so what forbids that is checked first.
@@ -445,10 +447,14 @@ pub fn ufunc_with(
             None => return Ok(None),
         }
     }
-    if ops
-        .iter()
-        .all(|o| !matches!(o, Operand::Array(_) | Operand::Scalar(_)))
-    {
+    let typed = |o: &Operand| matches!(o, Operand::Array(_) | Operand::Scalar(_));
+    if matches!(casting, Casting::No | Casting::Equiv) && ops.iter().any(typed) {
+        let inputs: Vec<Input<'_>> = ops.iter().map(|o| o.input(None)).collect();
+        if let Some((run, _)) = op.types_inputs(&inputs) {
+            crate::ufunc::python_as_is(&inputs, dtype.unwrap_or(run), casting)?;
+        }
+    }
+    if !ops.iter().any(typed) {
         let ints = ops.len() == 2
             && dtype.is_none()
             && ops
@@ -492,6 +498,17 @@ pub fn ufunc_with(
             && ops.iter().any(|o| matches!(o, Operand::Int(_)))
         {
             deprecated(py, numers::GENERIC_TIMEDELTA)?;
+        }
+        let whole = |d: DType| d.is_integer() || d == DType::Bool;
+        if timed
+            && matches!(op, Ufunc::Add | Ufunc::Subtract)
+            && ops.iter().any(|o| match o {
+                Operand::Array(a) => whole(a.dtype().native()),
+                Operand::Scalar(s) => whole(s.dtype()),
+                _ => false,
+            })
+        {
+            deprecated(py, numers::GENERIC_INTEGERS)?;
         }
         let quad = |o: &Operand| matches!(o, Operand::Array(a) if a.dtype() == DType::F128);
         if ops.iter().any(quad) {
@@ -1927,6 +1944,17 @@ impl PyArray {
             )
         })?;
         let a = slf.borrow().inner.clone();
+        if let (DType::Opaque { .. }, DType::Str(0) | DType::Bytes(0)) = (a.dtype(), to) {
+            return Err(PyTypeError::new_err(format!(
+                "cannot cast dtype {} to <class 'numpy.dtypes.{}'>.",
+                a.dtype(),
+                if to == DType::Str(0) {
+                    "StrDType"
+                } else {
+                    "BytesDType"
+                }
+            )));
+        }
         // Only numbers have values to compare.
         let number = |d: DType| d.is_numeric() || d.native() == DType::F128;
         let numbers = number(a.dtype()) && number(to);
@@ -2388,6 +2416,17 @@ impl PyArray {
 #[pyclass(name = "flagsobj", module = "numers")]
 pub struct Flags(Py<PyArray>);
 
+/// The name of a flag; as in NumPy it may be `bytes`.
+fn flag_name(key: &Bound<'_, PyAny>) -> PyResult<String> {
+    let bytes = key.extract::<Vec<u8>>().ok();
+    let name = match (key.cast::<PyString>(), bytes) {
+        (Ok(s), _) => s.to_str().ok().map(str::to_string),
+        (_, Some(b)) => String::from_utf8(b).ok(),
+        _ => None,
+    };
+    name.ok_or_else(|| PyKeyError::new_err("Unknown flag"))
+}
+
 #[pymethods]
 impl Flags {
     /// Two sets of flags are equal if every flag is.
@@ -2488,8 +2527,8 @@ impl Flags {
             | i32::from(self.writeable(py)) << 10
     }
 
-    fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<bool> {
-        Ok(match key {
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(match &*flag_name(key)? {
             "C_CONTIGUOUS" | "C" | "CONTIGUOUS" => self.c_contiguous(py),
             "F_CONTIGUOUS" | "F" | "FORTRAN" => self.f_contiguous(py),
             "WRITEABLE" | "W" => self.writeable(py),
@@ -2501,14 +2540,14 @@ impl Flags {
             "BEHAVED" | "B" => self.behaved(py),
             "CARRAY" | "CA" => self.carray(py),
             "FARRAY" | "FA" => self.farray(py),
-            _ => return Err(PyKeyError::new_err(format!("Unknown flag {key}"))),
+            _ => return Err(PyKeyError::new_err("Unknown flag")),
         })
     }
 
-    fn __setitem__(&self, py: Python<'_>, key: &str, on: bool) -> PyResult<()> {
-        match key {
+    fn __setitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>, on: bool) -> PyResult<()> {
+        match &*flag_name(key)? {
             "WRITEABLE" | "W" => self.set_writeable(py, on),
-            _ => Err(PyKeyError::new_err(format!("Unknown flag {key}"))),
+            _ => Err(PyKeyError::new_err("Unknown flag")),
         }
     }
 

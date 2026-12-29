@@ -342,6 +342,9 @@ impl PyArray {
         let own = if py.version_info() >= (3, 14) { 1 } else { 2 };
         let refs = crate::ffi::refcount(slf.as_any());
         let mut me = slf.borrow_mut();
+        if !me.inner.is_writeable() {
+            return Err(PyValueError::new_err("resize is read-only"));
+        }
         let single = me.inner.is_c_contiguous() || me.inner.is_f_contiguous();
         // There, two references can also be one variable and the call, and NumPy says so.
         let unsure = own == 1

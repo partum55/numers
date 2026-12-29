@@ -125,8 +125,8 @@ pub use quad::f128;
 pub use random::{Generator, MvNormMethod, Pcg64, RandomState, SeedSequence};
 pub use scalar::Scalar;
 pub use signals::{
-    GENERIC_TIMEDELTA, cast_flags, cast_scalar_flags, check_same_value, discards_imaginary,
-    reporting_casts, scalar_overflows, takes_integer_as_time,
+    GENERIC_INTEGERS, GENERIC_TIMEDELTA, cast_flags, cast_scalar_flags, check_same_value,
+    discards_imaginary, reporting_casts, scalar_overflows, takes_integer_as_time,
 };
 pub use storage::{ALIGN, Export, MapAccess, Storage};
 pub use vstring::{Na, NaKind, VString};

@@ -148,20 +148,22 @@ pub fn _holder<'py>(
     Ok(best.1)
 }
 
+/// Whether `x` is a Python number, which gives way to other dtypes.
+fn python_number(x: &Obj<'_>) -> bool {
+    x.is_exact_instance_of::<PyFloat>()
+        || x.is_exact_instance_of::<PyInt>()
+        || x.is_exact_instance_of::<PyComplex>()
+}
+
 /// The common dtype of the items of `seq` if Python numbers, which only count for their kind,
 /// stand next to others.
 fn weak_dtype(py: Python<'_>, seq: &Obj<'_>) -> PyResult<Option<DType>> {
-    let python = |x: &Obj<'_>| {
-        x.is_exact_instance_of::<PyFloat>()
-            || x.is_exact_instance_of::<PyInt>()
-            || x.is_exact_instance_of::<PyComplex>()
-    };
     let items = seq.try_iter()?.collect::<PyResult<Vec<_>>>()?;
-    let weak = items.iter().filter(|x| python(x)).count();
+    let weak = items.iter().filter(|x| python_number(x)).count();
     if weak == 0 || weak == items.len() {
         return Ok(None);
     }
-    let args = items.into_iter().map(|x| match python(&x) {
+    let args = items.into_iter().map(|x| match python_number(&x) {
         true => Ok(x),
         false => Ok(PyArray::new(to_array(&x, None)?.0)
             .into_pyobject(py)?
@@ -201,8 +203,7 @@ pub fn _join(
             _ => "arrays to stack must be passed as a \"sequence\" type such as list or tuple.",
         }));
     }
-    let all = arrays(seq)?;
-    let refs: Vec<&Array> = all.iter().collect();
+    let mut all = arrays(seq)?;
     if let Some(d) = dtype.filter(|d| !d.is_none())
         && !shaped_dtype(d, false)?.1.is_empty()
     {
@@ -213,10 +214,34 @@ pub fn _join(
     }
     let mut dtype = dtype_opt(dtype)?;
     // Along no axis scalars may stand among the arrays, and Python's give way to the others.
-    if axis.is_none() && mode == "concatenate" && dtype.is_none() && out.is_none_or(|o| o.is_none())
-    {
-        dtype = weak_dtype(py, seq)?;
+    if axis.is_none() && mode == "concatenate" && dtype.is_none() {
+        let weak = weak_dtype(py, seq)?;
+        if out.is_none_or(|o| o.is_none()) {
+            dtype = weak;
+        }
+        if let Some(d) = weak {
+            for (x, a) in seq.try_iter()?.zip(&mut all) {
+                let x = x?;
+                if python_number(&x) {
+                    *a = to_array(&x, Some(d))?.0;
+                }
+            }
+        }
     }
+    // A Python int has to fit the dtype asked for, whatever a cast would wrap it to.
+    if let Some(d) = dtype.filter(|d| d.is_integer())
+        && axis.is_none()
+        && mode == "concatenate"
+        && !matches!(casting, "no" | "equiv")
+    {
+        for x in seq.try_iter()? {
+            let x = x?;
+            if x.is_exact_instance_of::<pyo3::types::PyInt>() {
+                to_array(&x, Some(d))?;
+            }
+        }
+    }
+    let refs: Vec<&Array> = all.iter().collect();
     let out = out
         .filter(|o| !o.is_none())
         .map(|o| o.cast::<PyArray>().cloned())
@@ -645,7 +670,13 @@ pub fn roll(a: &Obj<'_>, shift: &Obj<'_>, axis: Option<&Obj<'_>>) -> PyResult<Py
 #[pyfunction]
 #[pyo3(name = "tile")]
 pub fn tile(a: &Obj<'_>, reps: &Obj<'_>) -> PyResult<Py<PyAny>> {
-    let (x, reps) = (to_array_kept(a, None)?.0, sizes(reps)?);
+    let (x, reps) = (to_array_kept(a, None)?.0, ints(reps)?);
+    if reps.iter().any(|&n| n < 0) {
+        return Err(PyValueError::new_err(
+            "repeats may not contain negative values",
+        ));
+    }
+    let reps: Vec<usize> = reps.into_iter().map(|n| n as usize).collect();
     let r = guard(a.py(), "tile", || x.tile(&reps))?;
     result(a.py(), r, None)
 }
@@ -740,7 +771,13 @@ fn index_list(
                     _ => "boolean array argument obj to insert must be one dimensional".into(),
                 }));
             }
-            at = guard(py, what, || at.flatnonzero())?;
+            // The masked elements of a masked array are not true.
+            at = match obj.cast::<PyArray>() {
+                Ok(m) if !m.is_exact_instance_of::<PyArray>() => {
+                    to_array(&m.call_method0("nonzero")?.get_item(0)?, None)?.0
+                }
+                _ => guard(py, what, || at.flatnonzero())?,
+            };
         } else if at.is_empty() && !obj.is_instance_of::<PyArray>() {
             at = guard(py, what, || at.astype(numers::INTP))?; // `[]` is no float array here
         }

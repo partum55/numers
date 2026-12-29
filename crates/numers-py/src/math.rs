@@ -270,21 +270,44 @@ pub fn unwrap(
     axis: isize,
     period: Option<&Obj<'_>>,
 ) -> PyResult<Py<PyAny>> {
-    let a = arr(p)?;
+    let mut a = arr(p)?;
+    let by = match period {
+        Some(p) => p.clone(),
+        None => PyFloat::new(py, std::f64::consts::TAU).into_any(),
+    };
+    let own = Bound::new(py, PyArray::new(a.clone()))?.into_any();
+    let to = crate::misc::result_type(py, vec![own, by])?.get().0;
+    if !(to.is_float() || to == DType::F128 || to.is_integer() && !to.is_unsigned()) {
+        let dtypes = py.import("numers.dtypes")?;
+        let class = |d: numers::DType| -> PyResult<String> {
+            let of = dtypes.call_method1("_class_of", (crate::dtype::PyDType::from(d),))?;
+            Ok(of.repr()?.to_string())
+        };
+        let (own, disc) = (class(to)?, class(numers::DType::F64)?);
+        return Err(PyTypeError::new_err(format!(
+            "ufunc '_unwrap' did not contain a loop with signature matching types ({own}, {disc}, {own}) -> {own}"
+        )));
+    }
+    if to != a.dtype() {
+        a = guard(py, "_unwrap", || a.astype(to))?;
+    }
+    // In the class of `p`; a masked array keeps its mask.
+    let like = |r: Py<PyAny>| match p.getattr_opt("_numers_wrap")? {
+        Some(wrap) => Ok(wrap.call1((r,))?.unbind()),
+        None => crate::ufunc::wrap_result(&[p], r),
+    };
     if let Some(period) = period
-        && a.dtype().is_integer()
-        && let Ok(period) = period.extract::<i64>()
+        && to.is_integer()
     {
-        let r = guard(py, "unwrap", || {
+        let period = period.extract::<i64>()?;
+        let r = guard(py, "_unwrap", || {
             math_fn::unwrap_int(&a, discont, axis, period)
         })?;
-        return new(py, r);
+        return like(new(py, r)?);
     }
     let period = period.map_or(Ok(std::f64::consts::TAU), |p| p.extract())?;
-    new(
-        py,
-        guard(py, "unwrap", || math_fn::unwrap(&a, discont, axis, period))?,
-    )
+    let r = guard(py, "_unwrap", || math_fn::unwrap(&a, discont, axis, period))?;
+    like(new(py, r)?)
 }
 
 /// The n-th discrete difference along an axis.
@@ -334,6 +357,24 @@ pub fn ediff1d(
     )
 }
 
+/// The coordinates `v`; integers from the first of them, so that large ones lose no digits.
+fn coordinates(v: &Obj<'_>) -> PyResult<Vec<f64>> {
+    let a = arr(v)?;
+    if !a.dtype().native().is_integer() {
+        return floats(v);
+    }
+    let mut whole: Vec<i128> = Vec::with_capacity(a.len());
+    guard(v.py(), "gradient", || {
+        a.for_each_scalar(|_, s| {
+            whole.push(match s {
+                numers::Scalar::U64(v) => v.into(),
+                s => s.to_i64().unwrap_or(0).into(),
+            })
+        })
+    })?;
+    Ok(whole.iter().map(|x| (x - whole[0]) as f64).collect())
+}
+
 /// The axes and the spacing along each of them of a call of `gradient`.
 pub(crate) fn gradient_args(
     a: &Array,
@@ -358,7 +399,7 @@ pub(crate) fn gradient_args(
                         "distances must be either scalars or 1d",
                     ));
                 }
-                Spacing::Coords(floats(&v)?)
+                Spacing::Coords(coordinates(&v)?)
             }
         });
     }
@@ -651,6 +692,9 @@ pub fn corrcoef(
 #[pyo3(signature = (x, bins, right=false))]
 pub fn digitize(py: Python<'_>, x: &Obj<'_>, bins: &Obj<'_>, right: bool) -> PyResult<Py<PyAny>> {
     let (xa, b) = (arr(x)?, arr(bins)?);
+    if b.dtype().native().is_complex() && !xa.dtype().native().is_complex() {
+        return Err(PyTypeError::new_err("bins may not be complex"));
+    }
     new(
         py,
         guard(py, "digitize", || math_fn::digitize(&xa, &b, right))?,

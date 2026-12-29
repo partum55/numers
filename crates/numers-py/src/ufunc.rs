@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use pyo3::exceptions::{
-    PyIndexError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyUserWarning, PyValueError,
+    PyIndexError, PyNotImplementedError, PyOverflowError, PyRuntimeError, PyTypeError,
+    PyUserWarning, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -568,6 +569,49 @@ fn no_matching_loop(name: &str) -> PyErr {
     ))
 }
 
+/// An error if a Python number among `inputs` is not of the dtype `run` already: it converts to any
+/// dtype of its kind, which `casting` "no" and "equiv" forbid.
+pub fn python_as_is(inputs: &[Input<'_>], run: DType, casting: Casting) -> PyResult<()> {
+    if !matches!(casting, Casting::No | Casting::Equiv) {
+        return Ok(());
+    }
+    for x in inputs {
+        let (kind, own) = match x {
+            Input::Int(_) => ("int", DType::I64),
+            Input::Float(_) => ("float", DType::F64),
+            Input::Complex(_) => ("complex", DType::C128),
+            _ => continue,
+        };
+        if own != run {
+            return Err(PyTypeError::new_err(format!(
+                "cannot cast Python {kind} to {run} under the casting rule '{}'",
+                casting_name(casting)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The same for a Python `str` next to an array of `StringDType`.
+pub fn text_as_is(args: &[&Obj<'_>], casting: Casting) -> PyResult<()> {
+    if !matches!(casting, Casting::No | Casting::Equiv)
+        || !args.iter().any(|a| a.is_exact_instance_of::<PyString>())
+    {
+        return Ok(());
+    }
+    for a in args {
+        if let Ok(a) = a.cast::<PyArray>()
+            && let d @ DType::VString(_) = a.borrow().inner.dtype()
+        {
+            return Err(PyTypeError::new_err(format!(
+                "cannot cast Python str to {d} under the casting rule '{}'",
+                casting_name(casting)
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn cast_error(name: &str, operand: &str, from: DType, to: DType, casting: Casting) -> PyErr {
     PyTypeError::new_err(format!(
         "Cannot cast ufunc '{name}' {operand} from dtype({}) to dtype({}) with casting rule '{}'",
@@ -868,6 +912,15 @@ impl PyUfunc {
         })?;
         let r = r.map_err(|e| match e {
             Error::InvalidValue => no_types(name),
+            Error::UnsupportedDType { .. } if op == MixedUfunc::Ldexp && dtype.is_some() => {
+                let text = |d: DType| format!("dtype({})", d.repr_text());
+                let given: Vec<String> = held.iter().map(|a| text(a.dtype())).collect();
+                PyTypeError::new_err(format!(
+                    "ufunc 'ldexp' did not contain a loop with signature matching types ({}) -> {}",
+                    given.join(", "),
+                    dtype.map_or_else(|| "None".into(), text)
+                ))
+            }
             Error::UnsupportedDType { .. } => no_matching_loop(name),
             Error::CastError { from, to } => {
                 let out = refs
@@ -1249,8 +1302,8 @@ impl PyUfunc {
     fn reducible(&self, method: &str) -> PyResult<Ufunc> {
         Err(match self.0 {
             Kind::Plain(op) if op.inputs() == 2 => return Ok(op),
-            Kind::Mixed(MixedUfunc::Divmod) => PyValueError::new_err(format!(
-                "{method} only supported for functions returning a single value"
+            Kind::Mixed(MixedUfunc::Divmod) => PyTypeError::new_err(format!(
+                "divmod.{method} is not supported: the resolved loop does not register a reduction loop"
             )),
             Kind::Mixed(MixedUfunc::Ldexp) => {
                 PyNotImplementedError::new_err(format!("numers: ldexp.{method} is not implemented"))
@@ -1740,6 +1793,28 @@ impl PyUfunc {
             operand(name, &args.get_item(0)?)?,
             operand(name, &args.get_item(1)?)?,
         );
+        // The call below knows the bounds of Python numbers, and what they do beside each dtype.
+        let big = |o: &Operand| match *o {
+            Operand::Int(v) => i64::try_from(v).is_err(),
+            Operand::BigInt(_) => true,
+            _ => false,
+        };
+        let fits = |n: &Operand, o: &Operand| match (n, o) {
+            (Operand::Int(v), Operand::Array(a)) => {
+                !a.dtype().is_integer() || a.dtype().holds_int(*v)
+            }
+            _ => !big(n),
+        };
+        if !(fits(&x, &y) && fits(&y, &x)) {
+            return Err(PyOverflowError::new_err(match (&x, &y) {
+                (Operand::Int(v), Operand::Array(a)) | (Operand::Array(a), Operand::Int(v))
+                    if !big(&x) && !big(&y) =>
+                {
+                    format!("Python integer {v} out of bounds for {}", a.dtype().name())
+                }
+                _ => "Python int too large to convert to C long".into(),
+            }));
+        }
         if let (Kind::Plain(op), None) = (this.0, kwargs) {
             let ([out], keep) = out.one()?;
             let o = out.as_ref().map(|o| o.borrow().inner.clone());
@@ -1820,6 +1895,20 @@ impl PyUfunc {
             .filter(|b| !b.is_none())
             .map(|b| operand(name(op), &b))
             .transpose()?;
+        // A Python int past int64 is a number of the array's dtype.
+        let d = target.dtype().native();
+        let b = match b {
+            Some(Operand::Int(v)) if i64::try_from(v).is_err() && d != DType::F128 => {
+                Some(match u64::try_from(v) {
+                    _ if !d.is_integer() => Operand::Float(v as f64),
+                    Ok(v) if d == DType::U64 => Operand::Scalar(Scalar::U64(v)),
+                    _ => return Err(crate::scalar::too_big()),
+                })
+            }
+            Some(Operand::BigInt(_)) if d.is_integer() => return Err(crate::scalar::too_big()),
+            Some(Operand::BigInt(v)) => Some(Operand::Float(v)),
+            b => b,
+        };
         run(py, name(op), || {
             op.at_index(shared_mut(&target), &key, b.as_ref().map(|b| b.input(None)))
         })?
@@ -1872,6 +1961,13 @@ impl PyUfunc {
             .any(|d| d.cast::<PyDType>().is_ok_and(|d| d.get().is_subarray()))
         {
             return Err(no_types(name));
+        }
+        if !reduction
+            && !matches!(dtypes.get_item(nin)?, d if d.is_none() || d.is_instance_of::<PyDType>())
+        {
+            return Err(PyTypeError::new_err(
+                "Output descriptors must be NumPy dtypes or None.",
+            ));
         }
         // Strings compare as they are.
         if op.compares() && !reduction && signature.is_none() {
@@ -1930,28 +2026,25 @@ impl PyUfunc {
                     Input::Scalar(guard(py, name, || Scalar::zero(d))?)
                 });
             }
-            let (mut run, mut res) = op.types_inputs(&inputs).ok_or_else(|| no_loop(op, &[]))?;
+            // Python numbers alone have the dtypes of arrays of them.
+            let strong = inputs.iter().map(|x| match x {
+                Input::Int(_) => Input::Scalar(Scalar::I64(0)),
+                Input::Float(_) => Input::Scalar(Scalar::F64(0.0)),
+                Input::Complex(z) => Input::Scalar(Scalar::C128(*z)),
+                x => *x,
+            });
+            let weak = inputs.iter().all(|x| !matches!(x, Input::Scalar(_)));
+            let given: Vec<_> = if weak {
+                strong.collect()
+            } else {
+                inputs.clone()
+            };
+            let (mut run, mut res) = op.types_inputs(&given).ok_or_else(|| no_loop(op, &[]))?;
             if let Some(d) = chosen {
                 let result = op.loops().into_iter().find(|l| l.0 == d);
                 (run, res) = (d, result.map_or(d, |l| l.1));
             }
-            // A Python number converts to any dtype of its kind, which is no equivalent one.
-            if matches!(casting, Casting::No | Casting::Equiv) {
-                for x in &inputs {
-                    let (kind, own) = match x {
-                        Input::Int(_) => ("int", DType::I64),
-                        Input::Float(_) => ("float", DType::F64),
-                        Input::Complex(_) => ("complex", DType::C128),
-                        _ => continue,
-                    };
-                    if own != run {
-                        return Err(PyTypeError::new_err(format!(
-                            "cannot cast Python {kind} to {run} under the casting rule '{}'",
-                            casting_name(casting)
-                        )));
-                    }
-                }
-            }
+            python_as_is(&inputs, run, casting)?;
             for (i, x) in inputs.iter().enumerate() {
                 if let Input::Scalar(s) = x
                     && !numers::can_cast(s.dtype(), run, casting)

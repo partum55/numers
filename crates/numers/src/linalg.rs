@@ -809,7 +809,11 @@ pub fn cross_axes(
     axis_out: isize,
 ) -> Result<Array> {
     if a.ndim() == 0 || b.ndim() == 0 {
-        return Err(Error::value("At least one array has zero dimension"));
+        return Err(Error::Value(format!(
+            "Input arrays must be at least 1-dimensional, but a.ndim = {} and b.ndim = {}",
+            a.ndim(),
+            b.ndim()
+        )));
     }
     let ax_a = resolve_axis(axis_a, a.ndim())?;
     let ax_b = resolve_axis(axis_b, b.ndim())?;
@@ -1570,7 +1574,30 @@ fn contract(
     }
 
     let dtypes: Vec<DType> = operands.iter().map(|a| a.dtype()).collect();
-    let common_dtype = common_product_dtype(&dtypes)?;
+    let invalid = || Error::Type("invalid data type for einsum".into());
+    if let ([a], [labels]) = (operands, &spec.inputs[..])
+        && ensure_product(a.dtype()).is_err()
+    {
+        // Elements that have no products can still be seen in another order.
+        if labels.iter().any(|l| !spec.output.contains(l)) {
+            return Err(invalid());
+        }
+        let (x, kept) = collapse_single_operand(a, labels, &spec.dim_sizes)?;
+        let axes: Vec<usize> = (spec.output.iter())
+            .map(|l| pos(&kept, l))
+            .collect::<Result<_>>()?;
+        let x = x.permute(&axes)?;
+        return match dtype_override {
+            Some(to) if to == x.dtype() => Ok(x),
+            Some(to) if can_cast(x.dtype(), to, casting) => x.astype(to),
+            Some(to) => Err(Error::CastError {
+                from: x.dtype(),
+                to,
+            }),
+            None => Ok(x),
+        };
+    }
+    let common_dtype = common_product_dtype(&dtypes).map_err(|_| invalid())?;
     let target_dtype = match dtype_override {
         Some(dt) => {
             ensure_product(dt)?;
@@ -1809,7 +1836,13 @@ pub fn vector_norm(x: &Array, axes: Option<&[isize]>, keepdims: bool, ord: f64) 
         }
         let power =
             |a: &Array, e| Ok(call(Ufunc::Power, &[Arg::Array(a), Arg::Float(e)], None)?.array);
-        return power(&reduce(&power(&mags, ord)?, Reduction::Sum)?, ord.recip());
+        // A zero has an infinite negative power, which is no error here: the norm is then 0.
+        let state = crate::err_state::ErrState {
+            divide: crate::err_state::ErrAction::Ignore,
+            ..crate::err_state::get_err()
+        };
+        let powers = crate::err_state::with_errstate(state, || power(&mags, ord))?;
+        return power(&reduce(&powers, Reduction::Sum)?, ord.recip());
     }
 
     let mut perm = kept;

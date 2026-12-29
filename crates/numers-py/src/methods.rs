@@ -266,6 +266,17 @@ fn sort_args(
     Ok((kind, descending == Some(true)))
 }
 
+/// Whether a partition with these arguments is descending.
+fn partition_args(kind: Option<&str>, descending: Option<&Obj<'_>>) -> PyResult<bool> {
+    let descending = truthy(descending)?;
+    if kind.is_some() && descending.is_some() {
+        return Err(PyValueError::new_err(
+            "`kind` and keyword parameters can't be provided at the same time. Use only one of them.",
+        ));
+    }
+    Ok(descending == Some(true))
+}
+
 /// `a` with the fields of `order=` first, for sorting records by them.
 fn ordered(a: Array, order: Option<&Obj<'_>>) -> PyResult<Array> {
     let Some(order) = order.filter(|o| !o.is_none()) else {
@@ -312,13 +323,17 @@ pub fn index_array(obj: &Obj<'_>) -> PyResult<Array> {
     }
     let exact = a.dtype().is_integer() || a.dtype().is_bool();
     if a.dtype().is_complex() || !exact && obj.is_instance_of::<PyArray>() {
-        return Err(crate::error::cast_error(a.dtype(), numers::INTP, "safe"));
+        return Err(crate::error::cast_error(
+            a.dtype(),
+            numers::INTP,
+            "same_kind",
+        ));
     }
     guard(py, "astype", || a.astype(numers::INTP))
 }
 
-/// The arrays `objs` in their common dtype, in which Python numbers are weak (NEP 50): those wrap
-/// around if they do not fit it.
+/// The arrays `objs` in their common dtype, in which Python numbers are weak (NEP 50): those that
+/// do not fit it are an `OverflowError`.
 pub fn common_arrays(py: Python<'_>, objs: &[Obj<'_>]) -> PyResult<Vec<Array>> {
     let mut arrays = Vec::with_capacity(objs.len());
     let mut ops = Vec::with_capacity(objs.len());
@@ -332,6 +347,17 @@ pub fn common_arrays(py: Python<'_>, objs: &[Obj<'_>]) -> PyResult<Vec<Array>> {
     }
     let dtype =
         numers::dtype::result_type(&ops).map_err(|e| crate::error::to_py(py, e, "result_type"))?;
+    for op in &ops {
+        if let numers::dtype::Operand::Int(v) = *op
+            && dtype.is_integer()
+            && !dtype.holds_int(v)
+        {
+            return Err(PyOverflowError::new_err(format!(
+                "Python integer {v} out of bounds for {}",
+                dtype.name()
+            )));
+        }
+    }
     guard(py, "astype", || {
         arrays.iter().map(|a| a.astype(dtype)).collect()
     })
@@ -397,8 +423,10 @@ pub fn index_mode(mode: &str) -> PyResult<IndexMode> {
     })
 }
 
-fn kth_of(kth: &Obj<'_>, kind: &str) -> PyResult<Vec<isize>> {
-    if kind != "introselect" {
+fn kth_of(kth: &Obj<'_>, kind: Option<&str>) -> PyResult<Vec<isize>> {
+    if let Some(kind) = kind
+        && kind != "introselect"
+    {
         return Err(PyValueError::new_err(format!(
             "select kind must be 'introselect' (got '{kind}')"
         )));
@@ -828,34 +856,40 @@ impl PyArray {
     /// Partially sorts the array in place so that the kth element is where a sort puts it.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.partition.html
-    #[pyo3(signature = (kth, axis=-1, kind="introselect", order=None))]
+    #[pyo3(signature = (kth, axis=-1, kind=None, order=None, *, descending=None))]
     fn partition(
         slf: &Bound<'_, Self>,
         kth: &Obj<'_>,
         axis: isize,
-        kind: &str,
+        kind: Option<&str>,
         order: Option<&Obj<'_>>,
+        descending: Option<&Obj<'_>>,
     ) -> PyResult<()> {
         let (a, kth) = (ordered(inner(slf), order)?, kth_of(kth, kind)?);
-        guard_sized(slf.py(), "partition", a.len(), || {
-            shared_mut(&a).partition_in_place(&kth, axis)
+        let descending = partition_args(kind, descending)?;
+        guard_sized(slf.py(), "partition", a.len(), || match descending {
+            true => numers::sort::partition_descending_in_place(shared_mut(&a), &kth, axis),
+            false => shared_mut(&a).partition_in_place(&kth, axis),
         })
     }
 
     /// The indices that partition the array around the kth element.
     ///
     /// See https://numpy.org/doc/stable/reference/generated/numpy.ndarray.argpartition.html
-    #[pyo3(signature = (kth, axis=Some(-1), kind="introselect", order=None))]
+    #[pyo3(signature = (kth, axis=Some(-1), kind=None, order=None, *, descending=None))]
     fn argpartition(
         slf: &Bound<'_, Self>,
         kth: &Obj<'_>,
         axis: Option<isize>,
-        kind: &str,
+        kind: Option<&str>,
         order: Option<&Obj<'_>>,
+        descending: Option<&Obj<'_>>,
     ) -> PyResult<Py<PyAny>> {
         let (a, kth) = (ordered(values(slf)?, order)?, kth_of(kth, kind)?);
-        let r = guard_sized(slf.py(), "argpartition", a.len(), || {
-            a.argpartition(&kth, axis)
+        let descending = partition_args(kind, descending)?;
+        let r = guard_sized(slf.py(), "argpartition", a.len(), || match descending {
+            true => numers::sort::argpartition_descending(&a, &kth, axis),
+            false => a.argpartition(&kth, axis),
         })?;
         done(slf, r, None)
     }
@@ -1057,6 +1091,7 @@ impl PyArray {
         out: Option<Bound<'_, PyArray>>,
     ) -> PyResult<Py<PyAny>> {
         let (a, b) = (values(slf)?, to_array(b, None)?.0);
+        crate::linalg::warn_interleaved(slf.py(), &a, &b)?;
         let work = a
             .len()
             .saturating_mul(b.len().min(a.shape().last().copied().unwrap_or(1)));

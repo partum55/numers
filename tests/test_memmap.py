@@ -188,8 +188,10 @@ def test_resize_is_refused(tmp_path, mode):
     m = nm.memmap(path, dtype="i8", mode=mode, shape=(2, 2))
     alias = m
     for refcheck in (True, False):
-        with pytest.raises(ValueError, match="does not own its data"):
+        with pytest.raises(ValueError, match="read-only" if mode == "r" else "does not own its data"):
             alias.resize((3, 3), refcheck=refcheck)
+    if mode == "r":
+        return
     m.resize(4)  # the same size only changes the shape
     assert (m.shape, m.tolist(), path.read_bytes()) == ((4,), [0, 1, 2, 3], before)
 

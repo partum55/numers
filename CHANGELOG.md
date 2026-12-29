@@ -6,6 +6,54 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+numers follows NumPy 2.6, with what it added, changed and deprecated.
+
+### Added
+
+- `top_k`, `minmax`, `ma.minmax`, `ma.unwrap` and `ma.assert_array_equal`; `descending=True` in `partition` and
+  `argpartition`.
+- The abstract dtype classes `dtypes.NumberAbstractDType`, `IntegerAbstractDType`, ..., which `isdtype` takes too, and
+  `typing.Array0D` to `Array4D`.
+- Scalars have `__dlpack__`, read-only unless a copy is asked for. Timedeltas can be divided by `bool`, and `positive` takes
+  `bool`.
+- `datetime` objects with a time zone, as the time in UTC and with NumPy's `UserWarning`; complex types of `ctypes` as dtypes;
+  `bytes` as the names of flags of arrays and `nditer`; `include_initial` in `cumulative_sum` of strings; `einsum` of one
+  operand of any dtype, if nothing has to be added up.
+- `StringDType` arrays convert to `U` and `S` without a size, as wide as their longest string.
+
+### Changed
+
+- `random.Generator.poisson` and `negative_binomial` are more accurate for large means, and so may give other samples for the
+  same seed than before. `RandomState` keeps its samples.
+- `unwrap` keeps the dtype of its input, integers and `float16` too, and takes periods of any sign; unsigned integers and
+  complex numbers are a `TypeError`.
+- `nansum`, `nanmean`, `nancumsum`, `nanargmin` and `nanargmax` skip `NaT`.
+- `intersect1d` of signed integers with `uint64` gives `int64`, not `float64`.
+- `insert` gives an `IndexError` for every index out of bounds, and reads a list of booleans as a mask.
+- Python integers that do not fit the dtype are an `OverflowError` in `ufunc.at`, `ufunc.outer`, `concatenate` and `choose`.
+- A missing value of `StringDType` that is like NaN is unequal (`!=`) to everything. Bytes that are no UTF-8 are a
+  `UnicodeDecodeError`.
+- `m8[ns]` and `m8[1000ps]` are equal dtypes, and need no cast.
+- `unique` keeps the byte order of its input, and `equal_nan=False` holds for `StringDType` too.
+- `ones` of a `datetime64` without a unit, and `resolve_dtypes` with a Python type for an output, are errors. So are Python
+  numbers in a ufunc with `casting="no"` or `"equiv"` that do not have its dtype already.
+- `numers.load` of a broken `.npz` raises `zipfile.BadZipFile`, not `OSError`.
+- `linalg.qr` no longer takes the modes `"full"` and `"economic"`.
+- Deprecated, with NumPy's warnings: integers of any kind added to times or subtracted from them; `isfortran`; `dot` of
+  arrays that puts the axes of the second one in the middle; FFTs over no axes; `append` where a Python number would change the dtype; `isdtype` with a dtype instance; `require` with several
+  requirements in one string; `einsum` with a `dtype` that it ignores.
+
+### Fixed
+
+- `i0` of large numbers and of infinity, `reciprocal(0j)`, `spacing(nan)`, and `linspace` between equal infinities.
+- `gradient` over large integer coordinates, such as times in nanoseconds, which lost their last digits.
+- `fromroots(roots, domain=None)` of one root, or of equal ones, gave NaN.
+- Norms of a negative order warn no more about vectors with a zero, and `concatenate` finds one dtype for all arrays at once:
+  `int8`, `uint8` and `float16` give `float16`.
+- `mean` and `nanmean` of timedeltas into an `out` of a finer unit keep the fraction.
+- Threads can call `SeedSequence.spawn` at once. More than 2**32 - 1 children are an `OverflowError`.
+- `put` into masked arrays with a hard mask repeats short values and follows `mode`.
+
 ## [2.3.1] - 2026-12-28
 
 numers 2.3.1 corrects norms of arrays with NaN, and makes complex numbers with real ones, norms and calls on single numbers
@@ -764,7 +812,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v2.3.0...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v2.3.1...HEAD
+[2.3.1]: https://github.com/partum55/numers/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/partum55/numers/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/partum55/numers/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/partum55/numers/compare/v2.0.0...v2.1.0

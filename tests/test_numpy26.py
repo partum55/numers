@@ -69,149 +69,149 @@ def test_minmax_out():
             nr.minmax(a, axis=0, out=out)
 
 # What gives the same result, dtype, error and warnings as NumPy 2.6.
-SAME = """
-np.nanmean(a,axis=1)
-np.nanmean(a)
-np.nansum(a,axis=1)
-np.nanargmin(a[0])
-np.nanargmax(a,axis=1)
-np.nancumsum(a,axis=1)
-np.nancumsum(d)
-np.nanmean(a,axis=1,where=[True,True,False])
-np.nanmin(a,axis=1)
-np.nanmax(d,axis=1)
-np.nanmean(a[0],keepdims=True)
-np.nansum(np.array([],'m8[s]'))
-np.nansum(a,initial=np.timedelta64(1,'s'))
-np.nanmean(np.array([-5,-2],'m8[s]'))
-np.add.at(np.zeros(2,'u1'),[0],-1)
-np.add.at(np.zeros(2,'u1'),[0],300)
-np.add.outer(1.,np.zeros(2,'f4'))
-np.add.outer(2**70,np.zeros(2,'i8'))
-np.add.outer(2**100,1)
-np.add.outer(300,np.zeros(2,'u1'))
-np.add.outer(1.,np.zeros(2,'f4'),dtype='f4')
-np.reciprocal(np.array([0j,-0.0+0j,complex(0,-0.0),2j]))
-np.reciprocal(0j)
-np.reciprocal(np.complex64(0j))
-np.i0([np.inf,-np.inf,np.nan,0])
-np.positive(np.array([True]))
-+np.True_
-np.positive(True)
-np.base_repr(0,2,3)
-np.base_repr(0,2,-1)
-np.base_repr(5,2,-1)
-np.spacing(np.float16([np.inf,np.nan]))
-np.spacing([np.inf,np.nan])
-np.linspace(np.inf,np.inf,3)
-np.linspace(np.inf,np.inf,3,retstep=True)
-np.linspace([np.inf,0],[np.inf,1],3)
-np.arange(1j)
-np.arange(0,1j)
-np.divmod.reduce([1,2])
-np.divmod.accumulate([1,2])
-np.divmod.reduceat([1,2],[0])
-np.common_type(np.dtype('f4'))
-np.common_type(np.float32)
-np.intersect1d(np.array([1,2],'i8'),np.array([2,3],'u8'))
-np.intersect1d(np.array([1,2],'u8'),np.array([2,3],'i4'),return_indices=True)
-np.linalg.qr(np.eye(2),mode='full')
-np.linalg.qr(np.eye(2),mode='e')
-np.linalg.qr(np.eye(2),mode='zz')
-np.isfortran(np.ones(2))
-np.require([[1]],requirements='CAW').shape
-np.require([1],requirements='C').shape
-np.dot(np.ones((2,2)),np.ones((2,2,2))).shape
-np.ones((2,2)).dot(np.ones((2,2,2))).shape
-np.isdtype(np.dtype('f4'),np.dtype('f4'))
-np.isdtype(np.dtype('f4'),np.float32)
-np.fft.fftn(np.ones(3),axes=())
-np.fft.irfftn(np.ones(3),axes=())
-np.fft.irfft2(np.ones((3,3)),axes=())
-np.append(np.array([1],'u1'),1)
-np.append(np.array([1],'u1'),300)
-np.append([1.0],2)
-np.append(1,2)
-np.insert([1,2,3],[0,9],1)
-np.insert([1,2,3],[True,False,True],7)
-np.insert([1,2,3],(True,False),7)
-np.insert([1,2,3],np.array([True,False,True]),7)
-np.insert([1,2,3],[-9,1],1)
-np.concatenate([np.array([1],'u1'),300],axis=None)
-np.concatenate([np.array([1],'u1'),3],axis=None)
-np.choose([0],[300,np.uint8(1)])
-np.array(5,'m8[s]')/True
-np.array(5,'m8[s]')//True
-np.array([5,'NaT'],'m8[s]')/np.array([True,False])
-np.logaddexp(np.nan,1)
-np.logaddexp2([np.nan,1],1)
-np.log(complex(np.nan,1))
-np.histogramdd(np.array([1.,2.]))[0]
-np.searchsorted([1,2],[1],sorter=np.array([0,1],'u8'))
-np.repeat([1],np.array([2],'u8'))
-np.put(np.zeros(2),np.array([1],'u8'),1)
-np.choose(np.array([1],'u8'),[1,2])
-np.take_along_axis([3,1],[1,0],0)
-np.apply_over_axes(np.sum,[[1,2]],[0])
-np.array([1]).any(0,np.array(False))
-np.linalg.svd([[np.inf,1],[1,1]])
-np.linalg.cond([[np.inf,1],[1,1]])
-np.linalg.cond([[np.nan,1],[1,1]])
-np.linalg.cond([[np.inf,1],[1,1]],1)
-np.linalg.lstsq([[np.inf,1],[1,1]],[1,2])
-np.digitize([2**62+1],[2**62,2**62+1,2**62+2])
-np.unwrap([1,2],period=0)
-np.unwrap([1.,2],period=0)
-np.unwrap(np.array([1,250],'u1'),period=256)
-np.unwrap(1j*np.ones(2))
-np.unwrap([1,2,9],period=-3)
-np.unwrap([1.,2,9],period=-3)
-np.unwrap([0.,np.nan,9,20,30])
-np.unwrap(np.float16([0,3,6,9,1]))
-np.unwrap(np.array([1,250,3],'i4'),period=256)
-np.unwrap([1,5,9],period=4,discont=7)
-np.dtype('m8[ns]')==np.dtype('m8[1000ps]')
-np.dtype('m8[1000ps]')==np.dtype('m8[ns]')
-np.dtype('m8[2ns]')==np.dtype('m8[2001ps]')
-hash(np.dtype('m8[ns]'))==hash(np.dtype('m8[1000ps]'))
-np.cross(1,[1,2,3])
-np.tile([1,2],-1)
-np.nanquantile(a,.5)
-np.nanmedian(a[1])
-np.nanpercentile(d,[30,70],axis=1)
-np.quantile([1,2],.5,method='x')
-np.ldexp([1.0],2,dtype='f4')
-np.float64(1.5).astype(float,copy=False)
-np.array([1,2,3]).resize(2,refcheck=False)
-np.histogram2d([1,2],[1,2],weights=[1])
-np.histogramdd([[1,2],[3,4]],weights=[1])
-np.digitize([1],[[1,2]])
-np.digitize([1j],[1,2])
-np.bincount(np.array([2**63],'u8'))
-np.gradient([1,4,9],2)
-np.partition([1],3)
-np.maximum(np.array([1],'m8[s]'),3)
-np.array(['a'],'T')!='a'
-np.array(['a',np.nan],np.dtypes.StringDType(na_object=np.nan))!='a'
-np.nonzero(np.array(['','x'],'T'))
-np.array(['','x'],'T').astype(bool)
-np.array(['ab','x'],'T').astype('U')
-np.array(['ab','x'],'T').astype(np.str_)
-np.array(['ab','x'],'T').astype('S')
-np.can_cast('U3',np.dtypes.StringDType(),'safe')
-np.can_cast('S3',np.dtypes.StringDType(),'safe')
-np.array([b'\\xff']).astype('T')
-np.array([1.5,np.nan]).astype(np.dtypes.StringDType(na_object=np.nan))
-np.array(['1.5',np.nan],np.dtypes.StringDType(na_object=np.nan)).astype(float)
-np.sum(np.array([],'T'))
-np.strings.partition(np.array(['a-b'],'T'),'-')
-np.einsum('ii->i',np.eye(2),dtype='f4')
-np.array(1).byteswap()
-np.array([b'ab']).byteswap()
-np.full(2,'x\\0',dtype=np.dtypes.StringDType())
-np.nanmean(np.ma.array([1.,2.],mask=True))
-np.lib.stride_tricks.sliding_window_view(np.arange(4),2)
-""".split("\n")[1:-1]
+SAME = [
+    "np.nanmean(a,axis=1)",
+    "np.nanmean(a)",
+    "np.nansum(a,axis=1)",
+    "np.nanargmin(a[0])",
+    "np.nanargmax(a,axis=1)",
+    "np.nancumsum(a,axis=1)",
+    "np.nancumsum(d)",
+    "np.nanmean(a,axis=1,where=[True,True,False])",
+    "np.nanmin(a,axis=1)",
+    "np.nanmax(d,axis=1)",
+    "np.nanmean(a[0],keepdims=True)",
+    "np.nansum(np.array([],'m8[s]'))",
+    "np.nansum(a,initial=np.timedelta64(1,'s'))",
+    "np.nanmean(np.array([-5,-2],'m8[s]'))",
+    "np.add.at(np.zeros(2,'u1'),[0],-1)",
+    "np.add.at(np.zeros(2,'u1'),[0],300)",
+    "np.add.outer(1.,np.zeros(2,'f4'))",
+    "np.add.outer(2**70,np.zeros(2,'i8'))",
+    "np.add.outer(2**100,1)",
+    "np.add.outer(300,np.zeros(2,'u1'))",
+    "np.add.outer(1.,np.zeros(2,'f4'),dtype='f4')",
+    "np.reciprocal(np.array([0j,-0.0+0j,complex(0,-0.0),2j]))",
+    "np.reciprocal(0j)",
+    "np.reciprocal(np.complex64(0j))",
+    "np.i0([np.inf,-np.inf,np.nan,0])",
+    "np.positive(np.array([True]))",
+    "+np.True_",
+    "np.positive(True)",
+    "np.base_repr(0,2,3)",
+    "np.base_repr(0,2,-1)",
+    "np.base_repr(5,2,-1)",
+    "np.spacing(np.float16([np.inf,np.nan]))",
+    "np.spacing([np.inf,np.nan])",
+    "np.linspace(np.inf,np.inf,3)",
+    "np.linspace(np.inf,np.inf,3,retstep=True)",
+    "np.linspace([np.inf,0],[np.inf,1],3)",
+    "np.arange(1j)",
+    "np.arange(0,1j)",
+    "np.divmod.reduce([1,2])",
+    "np.divmod.accumulate([1,2])",
+    "np.divmod.reduceat([1,2],[0])",
+    "np.common_type(np.dtype('f4'))",
+    "np.common_type(np.float32)",
+    "np.intersect1d(np.array([1,2],'i8'),np.array([2,3],'u8'))",
+    "np.intersect1d(np.array([1,2],'u8'),np.array([2,3],'i4'),return_indices=True)",
+    "np.linalg.qr(np.eye(2),mode='full')",
+    "np.linalg.qr(np.eye(2),mode='e')",
+    "np.linalg.qr(np.eye(2),mode='zz')",
+    "np.isfortran(np.ones(2))",
+    "np.require([[1]],requirements='CAW').shape",
+    "np.require([1],requirements='C').shape",
+    "np.dot(np.ones((2,2)),np.ones((2,2,2))).shape",
+    "np.ones((2,2)).dot(np.ones((2,2,2))).shape",
+    "np.isdtype(np.dtype('f4'),np.dtype('f4'))",
+    "np.isdtype(np.dtype('f4'),np.float32)",
+    "np.fft.fftn(np.ones(3),axes=())",
+    "np.fft.irfftn(np.ones(3),axes=())",
+    "np.fft.irfft2(np.ones((3,3)),axes=())",
+    "np.append(np.array([1],'u1'),1)",
+    "np.append(np.array([1],'u1'),300)",
+    "np.append([1.0],2)",
+    "np.append(1,2)",
+    "np.insert([1,2,3],[0,9],1)",
+    "np.insert([1,2,3],[True,False,True],7)",
+    "np.insert([1,2,3],(True,False),7)",
+    "np.insert([1,2,3],np.array([True,False,True]),7)",
+    "np.insert([1,2,3],[-9,1],1)",
+    "np.concatenate([np.array([1],'u1'),300],axis=None)",
+    "np.concatenate([np.array([1],'u1'),3],axis=None)",
+    "np.choose([0],[300,np.uint8(1)])",
+    "np.array(5,'m8[s]')/True",
+    "np.array(5,'m8[s]')//True",
+    "np.array([5,'NaT'],'m8[s]')/np.array([True,False])",
+    "np.logaddexp(np.nan,1)",
+    "np.logaddexp2([np.nan,1],1)",
+    "np.log(complex(np.nan,1))",
+    "np.histogramdd(np.array([1.,2.]))[0]",
+    "np.searchsorted([1,2],[1],sorter=np.array([0,1],'u8'))",
+    "np.repeat([1],np.array([2],'u8'))",
+    "np.put(np.zeros(2),np.array([1],'u8'),1)",
+    "np.choose(np.array([1],'u8'),[1,2])",
+    "np.take_along_axis([3,1],[1,0],0)",
+    "np.apply_over_axes(np.sum,[[1,2]],[0])",
+    "np.array([1]).any(0,np.array(False))",
+    "np.linalg.svd([[np.inf,1],[1,1]])",
+    "np.linalg.cond([[np.inf,1],[1,1]])",
+    "np.linalg.cond([[np.nan,1],[1,1]])",
+    "np.linalg.cond([[np.inf,1],[1,1]],1)",
+    "np.linalg.lstsq([[np.inf,1],[1,1]],[1,2])",
+    "np.digitize([2**62+1],[2**62,2**62+1,2**62+2])",
+    "np.unwrap([1,2],period=0)",
+    "np.unwrap([1.,2],period=0)",
+    "np.unwrap(np.array([1,250],'u1'),period=256)",
+    "np.unwrap(1j*np.ones(2))",
+    "np.unwrap([1,2,9],period=-3)",
+    "np.unwrap([1.,2,9],period=-3)",
+    "np.unwrap([0.,np.nan,9,20,30])",
+    "np.unwrap(np.float16([0,3,6,9,1]))",
+    "np.unwrap(np.array([1,250,3],'i4'),period=256)",
+    "np.unwrap([1,5,9],period=4,discont=7)",
+    "np.dtype('m8[ns]')==np.dtype('m8[1000ps]')",
+    "np.dtype('m8[1000ps]')==np.dtype('m8[ns]')",
+    "np.dtype('m8[2ns]')==np.dtype('m8[2001ps]')",
+    "hash(np.dtype('m8[ns]'))==hash(np.dtype('m8[1000ps]'))",
+    "np.cross(1,[1,2,3])",
+    "np.tile([1,2],-1)",
+    "np.nanquantile(a,.5)",
+    "np.nanmedian(a[1])",
+    "np.nanpercentile(d,[30,70],axis=1)",
+    "np.quantile([1,2],.5,method='x')",
+    "np.ldexp([1.0],2,dtype='f4')",
+    "np.float64(1.5).astype(float,copy=False)",
+    "np.array([1,2,3]).resize(2,refcheck=False)",
+    "np.histogram2d([1,2],[1,2],weights=[1])",
+    "np.histogramdd([[1,2],[3,4]],weights=[1])",
+    "np.digitize([1],[[1,2]])",
+    "np.digitize([1j],[1,2])",
+    "np.bincount(np.array([2**63],'u8'))",
+    "np.gradient([1,4,9],2)",
+    "np.partition([1],3)",
+    "np.maximum(np.array([1],'m8[s]'),3)",
+    "np.array(['a'],'T')!='a'",
+    "np.array(['a',np.nan],np.dtypes.StringDType(na_object=np.nan))!='a'",
+    "np.nonzero(np.array(['','x'],'T'))",
+    "np.array(['','x'],'T').astype(bool)",
+    "np.array(['ab','x'],'T').astype('U')",
+    "np.array(['ab','x'],'T').astype(np.str_)",
+    "np.array(['ab','x'],'T').astype('S')",
+    "np.can_cast('U3',np.dtypes.StringDType(),'safe')",
+    "np.can_cast('S3',np.dtypes.StringDType(),'safe')",
+    "np.array([b'\\xff']).astype('T')",
+    "np.array([1.5,np.nan]).astype(np.dtypes.StringDType(na_object=np.nan))",
+    "np.array(['1.5',np.nan],np.dtypes.StringDType(na_object=np.nan)).astype(float)",
+    "np.sum(np.array([],'T'))",
+    "np.strings.partition(np.array(['a-b'],'T'),'-')",
+    "np.einsum('ii->i',np.eye(2),dtype='f4')",
+    "np.array(1).byteswap()",
+    "np.array([b'ab']).byteswap()",
+    "np.full(2,'x\\0',dtype=np.dtypes.StringDType())",
+    "np.nanmean(np.ma.array([1.,2.],mask=True))",
+    "np.lib.stride_tricks.sliding_window_view(np.arange(4),2)",
+]
 
 
 def outcome(xp, text):
@@ -310,3 +310,12 @@ def test_broken_npz(tmp_path):
     path.write_bytes(b"PK\x03\x04 not a zip")
     with pytest.raises(zipfile.BadZipFile):
         nr.load(path)
+
+
+def test_array_method_that_gives_text():
+    class Text:
+        def __array__(self, dtype=None, copy=None):
+            return nr.array(["a-b"], dtype="T")
+
+    assert nr.asarray(Text()).dtype == "T"
+    assert nr.strings.partition(Text(), "-")[2].tolist() == ["b"]

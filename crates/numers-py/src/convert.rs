@@ -100,7 +100,12 @@ fn array_method(
         }
     };
     // A class of NumPy's arrays may have an `__array__` that gives the array itself.
-    let a = foreign(&made)?
+    let own = made
+        .cast::<PyArray>()
+        .ok()
+        .map(|a| a.borrow().inner.clone());
+    let a = own
+        .map_or_else(|| foreign(&made), |a| Ok(Some(a)))?
         .ok_or_else(|| PyValueError::new_err("object __array__ method not producing an array"))?;
     if old {
         let a = guard(py, "array", || a.try_copy_with(CopyOrder::K))?;
@@ -388,7 +393,14 @@ fn time_object(obj: &Bound<'_, PyAny>, warn: bool) -> PyResult<Option<Element>> 
     let unit = if is("datetime")? {
         let zone = obj.getattr("tzinfo")?;
         if !zone.is_none() {
-            if warn {
+            let offset = zone.call_method1("utcoffset", (&obj,))?;
+            let far = !offset.is_none()
+                && offset
+                    .call_method0("total_seconds")?
+                    .extract::<f64>()?
+                    .abs()
+                    > f64::from(i32::MAX);
+            if warn || far {
                 let msg = c"no explicit representation of timezones available for np.datetime64";
                 PyErr::warn(
                     py,
@@ -397,19 +409,12 @@ fn time_object(obj: &Bound<'_, PyAny>, warn: bool) -> PyResult<Option<Element>> 
                     1,
                 )?;
             }
+            if far {
+                return Err(PyValueError::new_err("timezone offset is out of range"));
+            }
             // The time in UTC.
             let kwargs = PyDict::new(py);
             kwargs.set_item("tzinfo", py.None())?;
-            let offset = zone.call_method1("utcoffset", (&obj,))?;
-            if !offset.is_none()
-                && offset
-                    .call_method0("total_seconds")?
-                    .extract::<f64>()?
-                    .abs()
-                    > f64::from(i32::MAX)
-            {
-                return Err(PyValueError::new_err("timezone offset is out of range"));
-            }
             obj = obj.call_method("replace", (), Some(&kwargs))?;
             if !offset.is_none() {
                 obj = obj.sub(offset)?;

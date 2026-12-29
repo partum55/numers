@@ -6955,6 +6955,7 @@ fn poisson_log(k: i64, lam: f64) -> f64 {
 
 /// `ln(n!) - ln(sqrt(2 pi n) (n / e)^n)`.
 fn stirling_error(n: i64) -> f64 {
+    #[allow(clippy::excessive_precision)]
     const SMALL: [f64; 16] = [
         0.0,
         0.081061466795327258219670264,

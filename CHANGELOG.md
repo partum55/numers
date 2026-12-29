@@ -6,6 +6,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the 
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-29
+
 numers follows NumPy 2.6, with what it added, changed and deprecated.
 
 ### Added
@@ -812,7 +814,8 @@ Rust and Python.
 
 - First release on PyPI and crates.io.
 
-[Unreleased]: https://github.com/partum55/numers/compare/v2.3.1...HEAD
+[Unreleased]: https://github.com/partum55/numers/compare/v2.4.0...HEAD
+[2.4.0]: https://github.com/partum55/numers/compare/v2.3.1...v2.4.0
 [2.3.1]: https://github.com/partum55/numers/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/partum55/numers/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/partum55/numers/compare/v2.1.0...v2.2.0
